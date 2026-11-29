@@ -17,8 +17,6 @@ GPUClusterModels::GPUClusterModels(IAllocator& allocator)
 	, free_entries(allocator)
 	, map(allocator)
 	, model_table(allocator, "gpu scene cluster models")
-	, mesh_ranges(allocator)
-	, mesh_table(allocator, "gpu scene cluster meshes")
 	, depth_counts(allocator)
 {}
 
@@ -48,40 +46,28 @@ u32 findClusterModel(const GPUClusterModels& models, const Model& model) {
 	return iter.isValid() ? iter.value() : GPUSceneConst::INVALID_MODEL;
 }
 
-// Writes the entry of the model and the entries of its meshes. A model that can not be drawn (not complete) has no meshes.
+// Writes the entry of the model in the table. A model that can not be drawn (not complete) is all zeros.
 static void buildClusterModel(GPUSceneRegistry& res, u32 id) {
 	GPUClusterModels& models = res.clusters;
 	GPUClusterModelEntry& entry = models.entries[id];
 	const Model& model = *entry.model;
-	GPUClusterModel& gm = *(GPUClusterModel*)mirrorWrite(models.model_table, id * sizeof(GPUClusterModel), sizeof(GPUClusterModel));
-	memset(&gm, 0, sizeof(gm));
+	GPUClusterModel& m = *(GPUClusterModel*)mirrorWrite(models.model_table, id * sizeof(GPUClusterModel), sizeof(GPUClusterModel));
+	memset(&m, 0, sizeof(m));
 
 	if (model.getMeshCount() == 0 || !model.isReady()) return;
-	// a model that is not complete has no meshes in the table rather than some
+	// a model that is not complete is not in the table rather than partially
 	const i32 end = model.getClusterMeshesEnd();
 	if (end < 0) return;
 	const Mesh::MeshClusterData& mc = model.getMesh(0).clusters;
 	if (mc.table_size == 0 || mc.cluster_count == 0 || mc.group_size == 0) return;
 
 	entry.default_set = acquireDefaultSet(res, id, model);
-	const u32 default_first = res.sets[entry.default_set].first;
-
-	entry.first_mesh = rangeAlloc(models.mesh_ranges, 1);
-	entry.mesh_count = 1;
-	if (models.mesh_ranges.size * sizeof(GPUClusterMesh) > models.mesh_table.data.size()) mirrorResize(models.mesh_table, models.mesh_ranges.size * sizeof(GPUClusterMesh));
-	GPUClusterMesh* meshes = (GPUClusterMesh*)mirrorWrite(models.mesh_table, entry.first_mesh * sizeof(GPUClusterMesh), sizeof(GPUClusterMesh));
-	memset(meshes, 0, sizeof(GPUClusterMesh));
-
-	gm.first_mesh = entry.first_mesh;
-	gm.mesh_count = 1;
-	GPUClusterMesh& m = meshes[0];
 	m.clusters = mc.table_offset;
 	m.group_table = mc.group_offset;
 	m.cluster_count = mc.cluster_count;
 	m.node_count = mc.node_count;
 	m.root_count = mc.root_count;
-	m.material_entry = default_first;
-	m.index_in_model = 0;
+	m.material_entry = res.sets[entry.default_set].first;
 	// the shaders derive these
 	ASSERT(clusterNodesOffset(m) == mc.node_table_offset);
 	ASSERT(clusterHeadersOffset(m) == mc.header_offset);
@@ -117,13 +103,10 @@ void releaseClusterModel(GPUSceneRegistry& res, u32 id) {
 	ASSERT(entry.refs > 0);
 	if (--entry.refs > 0) return;
 
-	if (entry.mesh_count > 0) {
-		GPUClusterMesh* meshes = (GPUClusterMesh*)mirrorWrite(models.mesh_table, entry.first_mesh * sizeof(GPUClusterMesh), entry.mesh_count * sizeof(GPUClusterMesh));
-		memset(meshes, 0, entry.mesh_count * sizeof(GPUClusterMesh));
-		rangeFree(models.mesh_ranges, entry.first_mesh, entry.mesh_count);
+	if (entry.default_set != GPUSceneConst::INVALID_SET) {	// the model was built
 		addDepth(models, entry.tree_depth, -1);
+		releaseGPUMaterialSet(res, entry.default_set);
 	}
-	if (entry.default_set != GPUSceneConst::INVALID_SET) releaseGPUMaterialSet(res, entry.default_set);
 	memset(mirrorWrite(models.model_table, id * sizeof(GPUClusterModel), sizeof(GPUClusterModel)), 0, sizeof(GPUClusterModel));
 	models.map.erase(entry.model);
 	memset(&entry, 0, sizeof(entry));
@@ -133,12 +116,10 @@ void releaseClusterModel(GPUSceneRegistry& res, u32 id) {
 
 void flushClusterModels(GPUSceneRegistry& res) {
 	mirrorUpload(res.clusters.model_table, res.renderer, res.queue);
-	mirrorUpload(res.clusters.mesh_table, res.renderer, res.queue);
 }
 
 void destroyClusterModels(GPUSceneRegistry& res) {
 	mirrorDestroy(res.clusters.model_table, res.renderer);
-	mirrorDestroy(res.clusters.mesh_table, res.renderer);
 }
 
 } // namespace Lumix

@@ -23,14 +23,14 @@ struct Transform;
 // precision depends only on the distance to the camera, not on the distance to the origin.
 
 // Hot part of a model instance: what a pass that tests every model instance needs, the sphere around all of it (all its instances). radius < 0 marks a free or disabled slot.
-// Same layout in gpu_scene.hlsl and gpu_scene_cull.hlsl.
+// Same layout in gpu_scene.hlsl and scene_cull.hlsl.
 struct GPUSceneBounds {
 	i32 p[3];
 	float radius;
 };
 static_assert(sizeof(GPUSceneBounds) == 16);
 
-// Cold part of a model instance, 96 bytes: read for visible instances only. The same layout in gpu_scene.hlsl, gpu_scene_cull.hlsl, nanite.hlsl and gpu_scene_variants.hlsl.
+// Cold part of a model instance, 96 bytes: read for visible instances only. The same layout in gpu_scene.hlsl, scene_cull.hlsl, cluster_cull.hlsl and scene_variants.hlsl.
 // The previous transform (prev_*) is valid only if moved_frame is the number of the current frame (the instance was moved in this frame), otherwise the instance did
 // not move since the last frame and the previous transform is the current one.
 struct GPUSceneInstance {
@@ -42,13 +42,13 @@ struct GPUSceneInstance {
 
 	Quat rot;
 	i32 p[3];
-	u32 model;				// id of the model (acquireGPUModel), the bit LOD_MODEL_BIT: a model without clusters
 	Vec3 scale;
+	u32 model;				// id of the model (acquireGPUModel), the bit LOD_MODEL_BIT: a model without clusters
 	u32 flags;
 	Quat prev_rot;
 	i32 prev_p[3];
-	u32 material_set;		// the first entry of the material set (GPUSceneRegistry::set_table), NO_MATERIAL_SET: it has the materials of its model
 	Vec3 prev_scale;
+	u32 material_set;		// the first entry of the material set (GPUSceneRegistry::set_table), NO_MATERIAL_SET: it has the materials of its model
 	u32 moved_frame;		// the frame of the last change of the transform
 };
 static_assert(sizeof(GPUSceneInstance) == 96);

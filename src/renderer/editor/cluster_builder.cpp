@@ -474,6 +474,40 @@ void buildNodes(MeshClusters& out, u32 first, u32 count) {
 	out.roots.push(level_first);
 }
 
+// The roots go after all the other nodes, so that they are consecutive: the roots of a mesh are its last root_count nodes. The children of a node still have lower
+// numbers than the node (ClusterStream::refreshNodes relies on it): a root is nobody's child and a run of children does not contain a root.
+static void moveRootsToEnd(MeshClusters& out, IAllocator& allocator) {
+	const u32 node_count = out.nodes.size();
+	const u32 root_count = out.roots.size();
+	if (root_count == 0) return;
+	Array<u32> remap(allocator);	// the new index of each node
+	remap.resize(node_count);
+	u32 next_root = 0;
+	for (u32 i = 0; i < node_count; ++i) {
+		if (next_root < root_count && out.roots[next_root] == i) {
+			remap[i] = node_count - root_count + next_root;
+			++next_root;
+		}
+		else {
+			remap[i] = i - next_root;
+		}
+	}
+	ASSERT(next_root == root_count);
+	Array<MeshNodeGPU> moved(allocator);
+	moved.resize(node_count);
+	for (u32 i = 0; i < node_count; ++i) {
+		MeshNodeGPU node = out.nodes[i];
+		if (!(node.count_and_flags & MeshClusters::LEAF_FLAG)) {
+			const u32 count = node.count_and_flags & 0x7fffFFFFu;
+			ASSERT(remap[node.first + count - 1] == remap[node.first] + count - 1);
+			node.first = remap[node.first];
+		}
+		moved[remap[i]] = node;
+	}
+	out.nodes.swap(moved);
+	for (u32 i = 0; i < root_count; ++i) out.roots[i] = node_count - root_count + i;
+}
+
 struct GroupResult {
 	explicit GroupResult(IAllocator& alloc)
 		: clusters(alloc)
@@ -782,6 +816,7 @@ bool buildMeshClusters(Span<const Vec3> positions, Span<const Vec3> normals, Spa
 		PROFILE_BLOCK("build cluster nodes");
 		buildNodes(out, 0, out.leaf_cluster_count);
 		for (u32 i = 0; i + 1 < (u32)ctx.level_ranges.size(); i += 2) buildNodes(out, ctx.level_ranges[i], ctx.level_ranges[i + 1]);
+		moveRootsToEnd(out, allocator);
 	}
 
 	return true;

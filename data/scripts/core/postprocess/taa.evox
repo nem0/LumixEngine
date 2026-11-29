@@ -12,7 +12,7 @@ struct TaaState {
 	height : u32;
 }
 
-// Layout of the constant buffer of engine/shaders/taa.hlsl
+// Layout of the constant buffer of engine/shaders/postprocess/taa.hlsl
 struct TaaUniform {
 	width : f32;
 	height : f32;
@@ -37,7 +37,7 @@ fn taa(ctx : Context, hdr : RenderBuffer) : RenderBuffer {
 		return invalidBuffer();
 	}
 
-	const shader = ctx.loadShader("engine/shaders/taa.hlsl");
+	const shader = ctx.loadShader("engine/shaders/postprocess/taa.hlsl");
 	if not shader.isReady() {
 		return invalidBuffer();
 	}

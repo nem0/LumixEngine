@@ -1,4 +1,4 @@
-shader "/engine/shaders/standard.hlsl"
+shader "/engine/shaders/materials/standard.hlsl"
 backface_culling false
 layer "default"
 define "ALPHA_CUTOUT"
@@ -6,7 +6,7 @@ texture "tree_leaf.ltct"
 texture "tree_leaf_normal.ltct"
 texture "tree_leaf_roughness.ltct"
 texture ""
-uniform "Material color", { 0.263368, 0.328402, 0.219583, 1.000000 }
+uniform "Material color", { 1.000000, 1.000000, 1.000000, 1.000000 }
 uniform "Roughness", 0.700000
 uniform "Metallic", 0.000000
 uniform "Emission", 0.000000

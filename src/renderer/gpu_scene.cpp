@@ -49,7 +49,7 @@ GPUScene::GPUScene(Renderer& renderer, IAllocator& allocator)
 	, slot_set(allocator)
 {
 	capacity = GPUSceneConst::INITIAL_CAPACITY;
-	shader = renderer.getEngine().getResourceManager().load<Shader>(Path("engine/shaders/gpu_scene.hlsl"));
+	shader = renderer.getEngine().getResourceManager().load<Shader>(Path("engine/shaders/gpu_scene/gpu_scene.hlsl"));
 }
 
 void destroyGPUScene(GPUScene& scene) {

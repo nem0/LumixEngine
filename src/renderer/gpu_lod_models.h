@@ -11,14 +11,14 @@ namespace Lumix {
 struct GPUSceneRegistry;
 struct Model;
 
-// Models without clusters (not Model::hasClusters) of the GPU scene, drawn mesh by mesh: the LOD of an instance is chosen by gpu_scene_cull.hlsl by the distance, and each
+// Models without clusters (not Model::hasClusters) of the GPU scene, drawn mesh by mesh: the LOD of an instance is chosen by scene_cull.hlsl by the distance, and each
 // mesh of the LOD is drawn by a command of its own (one for each mesh and material). They have no table of meshes: the vertices and indices of a mesh are in a range of the
 // buffer of cluster data (GPUMeshPool), the material of a mesh is the entry `default_first + index of the mesh` of the default material set of the model, and the selected meshes
 // are (slot, index of the mesh in its model). The ids of these models are the indices of GPULodModels::entries with GPUSceneConst::LOD_MODEL_BIT set.
 
-// 40 bytes, the layout of gpu_scene_cull.hlsl and gpu_scene_variants.hlsl. A model that can not be drawn has no LODs and no default set.
+// 40 bytes, the layout of scene_cull.hlsl and scene_variants.hlsl. A model that can not be drawn has no LODs and no default set.
 // The meshes of the LOD `l` are lod[l]: the first mesh in the low 16 bits and the last + 1 in the high 16 bits (0: the LOD has no meshes). The LOD of an instance is the
-// first one with squared distance < lod_distance[l] (the last one, lod4, if there is none), see emitLod in gpu_scene_cull.hlsl.
+// first one with squared distance < lod_distance[l] (the last one, lod4, if there is none), see emitLod in scene_cull.hlsl.
 struct GPULodModel {
 	u32 default_first;		// the first entry of the default material set (GPUSceneRegistry::set_table)
 	u32 lod4;

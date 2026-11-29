@@ -1,4 +1,4 @@
-shader "/engine/shaders/particles.hlsl"
+shader "/engine/shaders/materials/particles.hlsl"
 backface_culling true
 layer "transparent"
 define "WORLD_SPACE"

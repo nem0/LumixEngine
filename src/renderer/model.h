@@ -172,7 +172,7 @@ struct LUMIX_RENDERER_API Model final : Resource {
 	// The version of the file format. Increase it whenever the format changes, models of other versions are rejected (see doLoad).
 	// The numbers up to 15 were used by older formats, they must not be used again.
 	enum class FileVersion : u32 {
-		FIRST_SUPPORTED = 18, // combined multi-mesh cluster DAG per model with per-cluster material index
+		FIRST_SUPPORTED = 19, // the roots of the trees of nodes are the last root_count nodes, there is no array of roots
 
 		LATEST
 	};

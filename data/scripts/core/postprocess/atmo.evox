@@ -16,7 +16,7 @@ struct AtmoState {
 	optical_depth_valid : bool;
 }
 
-// Layout of the constant buffers of engine/shaders/atmo_optical_depth.hlsl, atmo_scattering.hlsl, atmo_sky.hlsl and lighting.hlsl
+// Layout of the constant buffers of engine/shaders/atmosphere/atmo_optical_depth.hlsl, atmo_scattering.hlsl, atmo_sky.hlsl and lighting.hlsl
 // (`AtmoParams` in atmo_common.hlsli). The shaders use different handles at the end and share this struct.
 struct AtmoUniform {
 	bot : f32;
@@ -61,7 +61,7 @@ fn prepareAtmo(ctx : Context) : AtmoPrepared {
 	var res = AtmoPrepared {
 		false,
 		AtmoUniform {0, 0, 0, 0, Vec4{0,0,0,0}, Vec4{0,0,0,0}, Vec4{0,0,0,0}, Vec4{0,0,0,0}, Vec4{0,0,0,0}, Vec4{0,0,0,0}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-		ctx.loadShader("engine/shaders/atmo_sky.hlsl"),
+		ctx.loadShader("engine/shaders/atmosphere/atmo_sky.hlsl"),
 		"",
 		""
 	};
@@ -74,8 +74,8 @@ fn prepareAtmo(ctx : Context) : AtmoPrepared {
 	if not env.getAtmoEnabled() {
 		return res;
 	}
-	const optical_depth_shader = ctx.loadShader("engine/shaders/atmo_optical_depth.hlsl");
-	const scattering_shader = ctx.loadShader("engine/shaders/atmo_scattering.hlsl");
+	const optical_depth_shader = ctx.loadShader("engine/shaders/atmosphere/atmo_optical_depth.hlsl");
+	const scattering_shader = ctx.loadShader("engine/shaders/atmosphere/atmo_scattering.hlsl");
 	if not optical_depth_shader.isReady() or not scattering_shader.isReady() or not res.sky_shader.isReady() {
 		return res;
 	}

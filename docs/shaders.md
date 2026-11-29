@@ -25,7 +25,7 @@ float4 mainPS() : SV_Target {
 If there's **no** `//@surface` directive, the HLSL file is considered as a compute shader. Compute shader entry point must be named `main`.
 
 ```hlsl
-#include "engine/shaders/common.hlsli"
+#include "engine/shaders/common/common.hlsli"
 
 [numthreads(16, 16, 1)]
 void main(uint3 thread_id : SV_DispatchThreadID) {
@@ -38,7 +38,7 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 HLSL files can include other files with standard include directive. Included files must have `.hlsli` extension to be recognized by the editor - i.e. so they can be visible in asset browser and editable.
 
 ```hlsl
-#include "engine/shaders/common.hlsli"
+#include "engine/shaders/common/common.hlsli"
 ```
 
 ## Directives

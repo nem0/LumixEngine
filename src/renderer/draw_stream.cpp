@@ -428,6 +428,8 @@ void DrawStream::createProgram(gpu::ProgramHandle prog
 		#define TextureHandle int
 		#define RWTextureHandle int
 		#define TextureCubeArrayHandle int
+		#define BufferHandle uint
+		#define RWBufferHandle uint
 
 		Texture2D<float4> bindless_textures[] : register(t0, space1);
 		TextureCubeArray bindless_cube_arrays[] : register(t0, space2);
@@ -436,6 +438,7 @@ void DrawStream::createProgram(gpu::ProgramHandle prog
 		ByteAddressBuffer bindless_buffers[] : register(t0, space5);
 		RWTexture2D<float4> bindless_rw_textures[] : register(u0, space0);
 		RWByteAddressBuffer bindless_rw_buffers[] : register(u0, space1);
+		globallycoherent RWByteAddressBuffer bindless_coherent_buffers[] : register(u0, space2);
 		ByteAddressBuffer b_material : register(t5);
 
 		SamplerState LinearSamplerClamp : register(s0);

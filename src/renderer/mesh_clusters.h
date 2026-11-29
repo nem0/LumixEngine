@@ -8,7 +8,7 @@
 
 namespace Lumix {
 
-// One node of a mesh's cluster DAG, also the GPU layout (72 bytes), read by data/shaders/nanite.hlsl.
+// One node of a mesh's cluster DAG, also the GPU layout (72 bytes), read by data/shaders/cluster_cull.hlsl.
 // Clusters of all DAG levels reference the vertices of the original mesh, so no new vertices are created.
 //
 // A cluster is drawn if its `error` is small enough on the screen and the `error` of its parent is not.
@@ -51,7 +51,7 @@ static_assert(sizeof(MeshGroupGPU) == 16);
 // the buffer, so that the data of a group can be anywhere in it.
 struct MeshGroupAddressGPU {
 	enum Flags : u32 {
-		LOADED = 1 << 0,		// the data of the group is in the buffer, the clusters of a group that is not loaded are not drawn (the parents are, see nanite.hlsl)
+		LOADED = 1 << 0,		// the data of the group is in the buffer, the clusters of a group that is not loaded are not drawn (the parents are, see cluster_cull.hlsl)
 		PERMANENT = 1 << 1		// never unloaded
 	};
 	u32 stream_address;		// of the vertex stream of the group, positions and attributes of its clusters, see MeshClusterVertexGPU::pos_bit_offset
@@ -61,7 +61,7 @@ struct MeshGroupAddressGPU {
 };
 static_assert(sizeof(MeshGroupAddressGPU) == 16);
 
-// A node of the tree over the clusters of a mesh (52 bytes, the GPU layout, read by data/shaders/nanite.hlsl). The clusters of every level of the
+// A node of the tree over the clusters of a mesh (52 bytes, the GPU layout, read by data/shaders/cluster_cull.hlsl). The clusters of every level of the
 // DAG have their own tree, the trees are built over runs of consecutive clusters. The shader walks the trees from the roots and skips a node,
 // with everything under it, if no cluster of it can be selected: its smallest error is too large for the distance, or the largest error of the
 // parents of its clusters is small enough to be drawn instead of any of them. So the clusters of the levels that are not near the cut are never tested.
@@ -168,7 +168,7 @@ struct MeshClusters {
 	Array<u32> indices;			// indices of vertices of the mesh, used while the clusters are built. See local_indices
 	Array<Vec3> index_positions;	// if the borders of the clusters are dilated (see buildMeshClusters): the position that the vertex of each entry of `indices` has in its cluster, otherwise empty
 	Array<MeshNodeGPU> nodes;
-	Array<u32> roots;			// indices of the roots of the trees (one for each level)
+	Array<u32> roots;			// indices of the roots of the trees (one for each level), the last nodes (moveRootsToEnd)
 	u32 leaf_index_count = 0; // the first leaf_index_count indices are the finest clusters, they contain every triangle once
 	u32 leaf_cluster_count = 0; // the finest clusters are the first ones, a selection can not have more clusters than that
 
@@ -238,12 +238,12 @@ struct MeshPagesView {
 };
 
 // The residency of the groups of one mesh with clusters. The tables (clusters, nodes, headers, the table of group addresses) of a mesh are always in the buffer of cluster data, the
-// payload of the groups (vertex stream and indices) is loaded and unloaded in pages (ClusterStream::Page) while the game runs. The GPU says which ones it needs (see nanite.hlsl and
+// payload of the groups (vertex stream and indices) is loaded and unloaded in pages (ClusterStream::Page) while the game runs. The GPU says which ones it needs (see cluster_cull.hlsl and
 // Renderer::getClusterFeedbackBuffer), the renderer reads them from the model file (Model::requestClusterPage, the payload is not kept in memory) and uploads them when they
 // arrive (RendererImpl::updateClusterStreaming).
 //
 // Invariant: a group is loaded only if every group that has a cluster refined from it (MeshClusterGPU::refined_group == the group) is loaded, the groups of its "parents". Without it
-// both the clusters of the group and the coarser ones would be drawn, see processCluster in nanite.hlsl. So a page is loaded after the pages of its parents, and a page is unloaded only
+// both the clusters of the group and the coarser ones would be drawn, see processCluster in cluster_cull.hlsl. So a page is loaded after the pages of its parents, and a page is unloaded only
 // if the groups that it has are not parents of loaded groups of other pages. The groups of permanent pages never unload.
 struct ClusterStream {
 	static constexpr u32 NONE = 0xffFFffFFu;

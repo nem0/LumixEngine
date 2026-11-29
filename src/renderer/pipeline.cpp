@@ -285,8 +285,8 @@ struct JobsGroup {
 // Counts of the GPU cluster culling (the selected and occluded lists, the work queues), read back some frames after the cull and pushed to the profiler.
 // One instance for each read, it deletes itself in the callback, which runs on the render thread (with an empty span if the read failed).
 struct SceneStatsRead {
-	enum Kind : u32 { SELECTED, OCCLUDED, CULL, VOXELS, VOXEL_POOL, VOXEL_CULL };			// what is read: selected count, occluded count, the counters of the cull (COUNTER_* of gpu_scene_layout.hlsli), the bricks of voxels of a view, the end of the pool of bricks
-	enum Stat : u32 { STAT_SELECTED, STAT_OCCLUDED, STAT_CANDIDATES, STAT_TREE, STAT_CHUNKS, STAT_VOXEL_BRICKS, STAT_VOXEL_TESTED, STAT_VOXEL_FRUSTUM, STAT_VOXEL_HZB, STAT_COUNT };
+	enum Kind : u32 { SELECTED, OCCLUDED, CULL, VOXELS, VOXEL_POOL, VOXEL_CULL };			// what is read: selected count, occluded count, the counters of the cull (COUNTER_* of scene_layout.hlsli), the bricks of voxels of a view, the end of the pool of bricks
+	enum Stat : u32 { STAT_SELECTED, STAT_OCCLUDED, STAT_CHUNKS, STAT_VOXEL_BRICKS, STAT_VOXEL_TESTED, STAT_VOXEL_FRUSTUM, STAT_VOXEL_HZB, STAT_COUNT };
 	enum View : u32 { VIEW_MAIN, VIEW_SHADOW, VIEW_SHADOW_0, VIEW_SHADOW_3 = VIEW_SHADOW_0 + 3, VIEW_MAIN_POST, VIEW_COUNT };
 
 	static View getView(bool post, bool is_shadow, i32 shadow_slice) {
@@ -299,7 +299,7 @@ struct SceneStatsRead {
 	static void pushStat(Stat stat, View view, u32 value) {
 		#define VIEW_NAMES(p) { p " (main)", p " (shadow)", p " (shadow 0)", p " (shadow 1)", p " (shadow 2)", p " (shadow 3)", p " (main post)" }
 		static const char* const names[STAT_COUNT][VIEW_COUNT] = {
-			VIEW_NAMES("Selected clusters"), VIEW_NAMES("Occluded clusters"), VIEW_NAMES("Candidate clusters"), VIEW_NAMES("Tree items"), VIEW_NAMES("Chunk items"), VIEW_NAMES("Voxel bricks"), VIEW_NAMES("Voxel bricks in selected clusters"), VIEW_NAMES("Voxel bricks outside frustum"), VIEW_NAMES("Voxel bricks hidden by HZB")
+			VIEW_NAMES("Selected clusters"), VIEW_NAMES("Occluded clusters"), VIEW_NAMES("Chunk items"), VIEW_NAMES("Voxel bricks"), VIEW_NAMES("Voxel bricks in selected clusters"), VIEW_NAMES("Voxel bricks outside frustum"), VIEW_NAMES("Voxel bricks hidden by HZB")
 		};
 		#undef VIEW_NAMES
 		static u32 ids[STAT_COUNT][VIEW_COUNT];
@@ -326,7 +326,7 @@ struct SceneStatsRead {
 	}
 
 	void onRead(Span<const u8> data) {
-		const u32 words = (kind == CULL || kind == VOXEL_POOL) ? 5 : kind == VOXEL_CULL ? 3 : 1;
+		const u32 words = kind == VOXEL_POOL ? 5 : kind == VOXEL_CULL ? 3 : kind == CULL ? 2 : 1;
 		if (data.length() >= words * sizeof(u32)) {
 			u32 v[5];
 			memcpy(v, data.begin(), words * sizeof(u32));
@@ -352,11 +352,8 @@ struct SceneStatsRead {
 					pushOverflow("Occluded voxel bricks overflow", v[4], capacity1);
 					break;
 				case CULL:
-					pushStat(STAT_CANDIDATES, view, v[4]);		// COUNTER_CANDIDATE_CLUSTERS
-					pushStat(STAT_TREE, view, v[1]);			// COUNTER_TREE
-					pushStat(STAT_CHUNKS, view, v[2]);			// COUNTER_CHUNK
-					pushOverflow("Tree items overflow", v[1], capacity0);
-					pushOverflow("Chunk items overflow", v[2], capacity1);
+					pushStat(STAT_CHUNKS, view, v[1]);			// COUNTER_CHUNK
+					pushOverflow("Chunk items overflow", v[1], capacity1);
 					break;
 			}
 		}
@@ -515,12 +512,12 @@ struct PipelineImpl final : Pipeline {
 		Array<u64> values;
 	};
 
-	// Indirect dispatch argument byte offsets in m_scene_cull_args / m_voxel_args (matching gpu_scene_layout.hlsli)
+	// Indirect dispatch argument byte offsets in m_scene_cull_args / m_voxel_args (matching scene_layout.hlsli)
 	static constexpr u32 ARGS_MODEL_INSTANCES = 0;
 	static constexpr u32 ARGS_POST = 16;
-	static constexpr u32 ARGS_TREE = 32;
 	static constexpr u32 ARGS_BIN = 48;
 	static constexpr u32 ARGS_CHUNK_INSTANCES = 64;
+	static constexpr u32 ARGS_LEAVES = 80;
 	static constexpr u32 VOXEL_ARGS_EXPAND = 0;
 	static constexpr u32 VOXEL_ARGS_RETEST = 16;
 
@@ -538,37 +535,33 @@ struct PipelineImpl final : Pipeline {
 	};
 	static_assert(sizeof(HZBUniforms) == 176);
 
-	// The uniforms of nanite.hlsl
+	// The uniforms of cluster_cull.hlsl
 	struct ClusterViewUniforms {
 		Vec4 planes[6];
-		Vec4 cull_offset;		// camera of the culling - camera of the drawing, added to the positions that culling tests
+		Vec4 cull_offset;		// camera of the drawing - camera of the culling, for the depth bins
 		float lod_k;
 		u32 is_ortho;
 		gpu::BindlessHandle items;
-		u32 item_capacity;
-		gpu::RWBindlessHandle scratch;
-		u32 scratch_size;
-		u32 selected_capacity;
-		gpu::RWBindlessHandle selected;
+		u32 padding_items;
 		i32 cam_p[3];			// the camera in the fixed point of the GPU scene
-		u32 node_pass;			// 0 or 1: which ping-pong node queue is read in TREE_ARGS / TREE_STEP
+		u32 selected_capacity;
 		float cam_frac[3];
-		gpu::BindlessHandle meshes;
+		gpu::RWBindlessHandle scratch;
+		gpu::RWBindlessHandle selected;
+		gpu::BindlessHandle models;		// GPUClusterModel[]
 		gpu::BindlessHandle instances;	// the model instances of the GPU scene
 		gpu::BindlessHandle chunks;		// the chunks of instanced models
 		gpu::BindlessHandle cluster_data;	// the buffer with clusters and nodes of all meshes
-		u32 node_queue_capacity;	// max uint2 entries in each of the two ping-pong node queues in scratch
 		gpu::RWBindlessHandle counts;
 		gpu::RWBindlessHandle feedback;	// streaming of clusters, see ClusterStreamer::getFeedbackBuffer
 		gpu::RWBindlessHandle occluded;	// clusters hidden by pass 1 HZB, re-tested by POST_OCCLUDED
-		u32 feedback_capacity;			// groups in the feedback, 0: no feedback
+		u32 feedback_capacity;			// page ids (bits) in the feedback, 0: no feedback
 		u32 occluded_capacity;			// entries of occluded
-		gpu::RWBindlessHandle args;		// indirect dispatch args (POST_ARGS / TREE_ARGS)
+		gpu::RWBindlessHandle args;		// indirect dispatch args, ARGS_LEAVES (LEAF_ARGS) and ARGS_POST (POST_ARGS)
 		gpu::RWBindlessHandle voxel_clusters;	// selected voxel clusters (index_count == 0)
-		u32 padding0;
 		HZBUniforms hzb;
 	};
-	static_assert(sizeof(ClusterViewUniforms) == 400);
+	static_assert(sizeof(ClusterViewUniforms) == 384);
 
 	struct View {
 		View(ArenaAllocator& allocator, PageAllocator& page_allocator) 
@@ -618,17 +611,17 @@ struct PipelineImpl final : Pipeline {
 	{
 		m_viewport.w = m_viewport.h = 800;
 		ResourceManagerHub& rm = renderer.getEngine().getResourceManager();
-		m_blit_shader = rm.load<Shader>(Path("engine/shaders/blit.hlsl"));
-		m_draw2d_shader = rm.load<Shader>(Path("engine/shaders/draw2d.hlsl"));
-		m_downscale_depth_shader = rm.load<Shader>(Path("engine/shaders/downscale_depth.hlsl"));
-		m_debug_shape_shader = rm.load<Shader>(Path("engine/shaders/debug_shape.hlsl"));
-		m_cluster_shader = rm.load<Shader>(Path("engine/shaders/nanite.hlsl"));
-		m_scene_cull_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene_cull.hlsl"));
-		m_hzb_shader = rm.load<Shader>(Path("engine/shaders/hzb.hlsl"));
-		m_scene_variants_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene_variants.hlsl"));
-		m_flatten_shader = rm.load<Shader>(Path("engine/shaders/flatten_cube.hlsl"));
-		m_voxel_bricks_shader = rm.load<Shader>(Path("engine/shaders/voxel_bricks.hlsl"));
-		m_voxel_shader = rm.load<Shader>(Path("engine/shaders/voxels.hlsl"));
+		m_blit_shader = rm.load<Shader>(Path("engine/shaders/common/blit.hlsl"));
+		m_draw2d_shader = rm.load<Shader>(Path("engine/shaders/editor/draw2d.hlsl"));
+		m_downscale_depth_shader = rm.load<Shader>(Path("engine/shaders/common/downscale_depth.hlsl"));
+		m_debug_shape_shader = rm.load<Shader>(Path("engine/shaders/editor/debug_shape.hlsl"));
+		m_cluster_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene/cluster_cull.hlsl"));
+		m_scene_cull_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene/scene_cull.hlsl"));
+		m_hzb_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene/hzb.hlsl"));
+		m_scene_variants_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene/scene_variants.hlsl"));
+		m_flatten_shader = rm.load<Shader>(Path("engine/shaders/common/flatten_cube.hlsl"));
+		m_voxel_bricks_shader = rm.load<Shader>(Path("engine/shaders/voxels/voxel_bricks.hlsl"));
+		m_voxel_shader = rm.load<Shader>(Path("engine/shaders/voxels/voxels.hlsl"));
 
 		m_draw2d.clear();
 
@@ -663,17 +656,10 @@ struct PipelineImpl final : Pipeline {
 		const Renderer::MemRef ib_mem = m_renderer.copy(cube_indices, sizeof(cube_indices));
 		m_cube_ib = m_renderer.createBuffer(ib_mem, gpu::BufferFlags::IMMUTABLE, "cube_indices");
 
-		// the cube of a brick of voxels, the corner is bit 0: x, bit 1: y, bit 2: z of SV_VertexID (voxels.hlsl). The indices are shared, so the vertex shader runs 8 times for a cube
-		const u16 voxel_indices[36] = {
-			0, 2, 1, 1, 2, 3,	// -z
-			4, 5, 6, 5, 7, 6,	// +z
-			0, 1, 4, 1, 5, 4,	// -y
-			2, 6, 3, 3, 6, 7,	// +y
-			0, 4, 2, 2, 4, 6,	// -x
-			1, 3, 5, 3, 7, 5	// +x
-		};
+		// the screen-space quad of a brick of voxels, the corner is bit 0: x, bit 1: y of SV_VertexID (voxels.hlsl)
+		const u16 voxel_indices[6] = { 0, 2, 1, 1, 2, 3 };
 		const Renderer::MemRef voxel_ib_mem = m_renderer.copy(voxel_indices, sizeof(voxel_indices));
-		m_voxel_cube_ib = m_renderer.createBuffer(voxel_ib_mem, gpu::BufferFlags::IMMUTABLE, "voxel cube indices");
+		m_voxel_quad_ib = m_renderer.createBuffer(voxel_ib_mem, gpu::BufferFlags::IMMUTABLE, "voxel quad indices");
 
 		createClusterBuffers();
 
@@ -721,7 +707,7 @@ struct PipelineImpl final : Pipeline {
 
 		stream.destroy(m_cube_ib);
 		stream.destroy(m_cube_vb);
-		stream.destroy(m_voxel_cube_ib);
+		stream.destroy(m_voxel_quad_ib);
 		if (m_voxel_bricks) stream.destroy(m_voxel_bricks);
 		if (m_voxel_quads) stream.destroy(m_voxel_quads);
 		if (m_voxel_counters) stream.destroy(m_voxel_counters);
@@ -1139,7 +1125,7 @@ struct PipelineImpl final : Pipeline {
 		rows[3] = Vec4(m.columns[0].w, m.columns[1].w, m.columns[2].w, m.columns[3].w);
 	}
 
-	// The two pyramids of depths (R32F, all the levels but the first one, the texture is half of the size of the viewport and its mip i is the level i + 1 of nanite.hlsl): the one
+	// The two pyramids of depths (R32F, all the levels but the first one, the texture is half of the size of the viewport and its mip i is the level i + 1 of cluster_cull.hlsl): the one
 	// that the frame before made (m_hzb[m_hzb_prev]) and the one of this frame. Made again if the size of the viewport changed. False if the shaders are not ready.
 	bool ensureOcclusionPyramids() {
 		if (!m_hzb_shader->isReady()) return false;
@@ -2325,11 +2311,11 @@ struct PipelineImpl final : Pipeline {
 		streamer.getScratchBuffer();
 		streamer.getCommandsBuffer();
 
-		// the counters of the work items and tree/cluster queues (COUNTER_COUNT = 6 u32s, 32 bytes aligned)
-		const Renderer::MemRef counter_mem = { 32, nullptr, false };
+		// the counters of the work items and of the persistent threads (COUNTER_COUNT u32s of scene_layout.hlsli)
+		const Renderer::MemRef counter_mem = { 64, nullptr, false };
 		m_scene_cull_counter = m_renderer.createBuffer(counter_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cull counter");
-		// the groups of the indirect dispatches: model instances (0), flat items (16), tree items (32), variants (48), instances of chunks (64)
-		const Renderer::MemRef args_mem = { 80, nullptr, false };
+		// the groups of the indirect dispatches: model instances (0), flat items (16), variants (48), instances of chunks (64), leaf clusters (80)
+		const Renderer::MemRef args_mem = { 96, nullptr, false };
 		m_scene_cull_args = m_renderer.createBuffer(args_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cull args");
 	}
 
@@ -2341,7 +2327,7 @@ struct PipelineImpl final : Pipeline {
 		m_scene_work_items = large ? SCENE_WORK_ITEMS : SCENE_WORK_ITEMS_SMALL;
 		m_scene_selected_capacity = large ? SCENE_SELECTED : SCENE_SELECTED_SMALL;
 		m_scene_draw_slots = large ? SCENE_DRAW_SLOTS : SCENE_DRAW_SLOTS_SMALL;
-		const Renderer::MemRef items_mem = { m_scene_work_items * 16, nullptr, false };
+		const Renderer::MemRef items_mem = { m_scene_work_items * 8, nullptr, false };
 		m_scene_tree_items = m_renderer.createBuffer(items_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene tree items");
 		m_scene_chunk_capacity = large ? SCENE_CHUNK_ITEMS : SCENE_CHUNK_ITEMS_SMALL;
 		const Renderer::MemRef chunk_items_mem = { m_scene_chunk_capacity * 16, nullptr, false };
@@ -2381,7 +2367,7 @@ struct PipelineImpl final : Pipeline {
 		u32 brick_capacity;
 		u32 view_slot;
 		gpu::BindlessHandle selected;
-		gpu::BindlessHandle meshes;
+		gpu::BindlessHandle models;
 		gpu::BindlessHandle cluster_data;
 		gpu::RWBindlessHandle bricks;
 		gpu::RWBindlessHandle counters;
@@ -2404,7 +2390,7 @@ struct PipelineImpl final : Pipeline {
 		gpu::BindlessHandle instances;
 		gpu::RWBindlessHandle counters;
 		gpu::RWBindlessHandle commands;
-		gpu::BindlessHandle meshes;
+		gpu::BindlessHandle models;
 		gpu::BindlessHandle variants;
 		u32 variant_count;
 		gpu::BindlessHandle group_base;
@@ -2548,7 +2534,6 @@ struct PipelineImpl final : Pipeline {
 		GPUSceneView scene_view;
 		GPUSceneView cull_view;
 		gpu::BufferHandle model_table;
-		gpu::BufferHandle mesh_table;
 		gpu::BufferHandle lod_table;
 		gpu::BufferHandle set_table;
 		gpu::BufferHandle variant_table;
@@ -2583,7 +2568,7 @@ struct PipelineImpl final : Pipeline {
 			stream.barrier(ctx.scene.instances, gpu::BarrierType::READ);
 			stream.barrier(ctx.scene_chunks.chunks.buffer, gpu::BarrierType::READ);
 			for (const GPUSceneInstanceBuffer& b : ctx.scene_chunks.instance_buffers) stream.barrier(b.buffer, gpu::BarrierType::READ);
-			stream.barrier(ctx.mesh_table, gpu::BarrierType::READ);
+			stream.barrier(ctx.model_table, gpu::BarrierType::READ);
 			stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
 			stream.barrier(m_scene_selected, gpu::BarrierType::WRITE);
 			if (!ctx.entities && m_voxel_clusters) stream.barrier(m_voxel_clusters, gpu::BarrierType::WRITE);
@@ -2602,10 +2587,7 @@ struct PipelineImpl final : Pipeline {
 			gpu::RWBindlessHandle args;
 			u32 selected_capacity;
 			gpu::BindlessHandle instances;
-			u32 model_count;
 			gpu::BindlessHandle models;			// GPUClusterModel[]
-			gpu::BindlessHandle meshes;			// GPUClusterMesh[]
-			u32 padding0;
 			gpu::RWBindlessHandle tree_items;
 			u32 item_capacity;
 			u32 clear_occluded;
@@ -2617,12 +2599,15 @@ struct PipelineImpl final : Pipeline {
 			float lod_scale;
 			gpu::BindlessHandle filter;			// bit for each slot, FILTER variant only
 			u32 filter_offset;
-			u32 lod_model_count;
 			gpu::RWBindlessHandle occluded;
 			gpu::BindlessHandle chunk_bounds;	// GPUSceneBounds[], the chunks of instanced models (gpu_scene_chunks.h)
 			gpu::BindlessHandle chunks;			// GPUSceneChunk[]
 			u32 chunk_slots;
 			gpu::RWBindlessHandle voxel_clusters;
+			float lod_k;
+			u32 is_ortho;
+			gpu::BindlessHandle cluster_data;
+			gpu::RWBindlessHandle scratch;
 		};
 		static_assert(sizeof(Uniforms) == 240);
 		Uniforms ub;
@@ -2636,14 +2621,11 @@ struct PipelineImpl final : Pipeline {
 		ub.counter = gpu::getRWBindlessHandle(m_scene_cull_counter);
 		ub.args = gpu::getRWBindlessHandle(m_scene_cull_args);
 		ub.instances = gpu::getBindlessHandle(ctx.scene.instances);
-		ub.model_count = ctx.res.clusters.entries.size();
 		ub.models = gpu::getBindlessHandle(ctx.model_table);
 		ub.lod_models = gpu::getBindlessHandle(ctx.lod_table);
-		ub.lod_model_count = ctx.res.lod.entries.size();
 		ub.chunk_bounds = gpu::getBindlessHandle(ctx.scene_chunks.bounds.buffer);
 		ub.chunks = gpu::getBindlessHandle(ctx.scene_chunks.chunks.buffer);
 		ub.chunk_slots = ctx.scene_chunks.next_slot;
-		ub.meshes = gpu::getBindlessHandle(ctx.mesh_table);
 		ub.tree_items = gpu::getRWBindlessHandle(m_scene_tree_items);
 		ub.item_capacity = m_scene_work_items;
 		ub.clear_occluded = ctx.clear_occluded ? 1 : 0;
@@ -2653,6 +2635,10 @@ struct PipelineImpl final : Pipeline {
 		ub.chunk_items = gpu::getRWBindlessHandle(m_scene_chunk_items);
 		ub.chunk_capacity = m_scene_chunk_capacity;
 		ub.selected_capacity = m_scene_selected_capacity;
+		ub.lod_k = clusterLodK(ctx);
+		ub.is_ortho = ctx.cull_cp.projection.columns[3].w == 1.f ? 1 : 0;
+		ub.cluster_data = gpu::getBindlessHandle(ctx.streamer.getDataBuffer());
+		ub.scratch = gpu::getRWBindlessHandle(ctx.cluster_scratch);
 		if (ctx.entities) {
 			ub.filter = gpu::getBindlessHandle(ctx.entities->filter.buffer);
 			ub.filter_offset = ctx.entities->filter.offset;
@@ -2673,11 +2659,12 @@ struct PipelineImpl final : Pipeline {
 		stream.barrier(ctx.scene_chunks.bounds.buffer, gpu::BarrierType::READ);
 		stream.barrier(ctx.scene_chunks.chunks.buffer, gpu::BarrierType::READ);
 		stream.barrier(ctx.model_table, gpu::BarrierType::READ);
-		stream.barrier(ctx.mesh_table, gpu::BarrierType::READ);
 		stream.barrier(ctx.lod_table, gpu::BarrierType::READ);
 		stream.barrier(m_scene_tree_items, gpu::BarrierType::WRITE);
 		stream.barrier(m_scene_chunk_items, gpu::BarrierType::WRITE);
 		stream.barrier(m_scene_cull_counter, gpu::BarrierType::WRITE);
+		stream.barrier(ctx.cluster_scratch, gpu::BarrierType::WRITE);
+		stream.barrier(ctx.streamer.getDataBuffer(), gpu::BarrierType::READ);
 		stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
 		stream.barrier(m_scene_selected, gpu::BarrierType::WRITE);
 		if (!ctx.entities && m_voxel_clusters) stream.barrier(m_voxel_clusters, gpu::BarrierType::WRITE);
@@ -2698,6 +2685,7 @@ struct PipelineImpl final : Pipeline {
 		stream.memoryBarrier(m_scene_tree_items);
 		stream.memoryBarrier(m_scene_chunk_items);
 		stream.memoryBarrier(m_scene_selected);
+		stream.memoryBarrier(ctx.cluster_scratch);
 
 		if (!ctx.entities && ctx.scene_chunks.next_slot > 0) {
 			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_CULL")));
@@ -2719,6 +2707,7 @@ struct PipelineImpl final : Pipeline {
 			stream.memoryBarrier(m_scene_cull_counter);
 			stream.memoryBarrier(m_scene_tree_items);
 			stream.memoryBarrier(m_scene_selected);
+			stream.memoryBarrier(ctx.cluster_scratch);
 		}
 
 		stream.endProfileBlock();	// scene instance cull
@@ -2726,35 +2715,35 @@ struct PipelineImpl final : Pipeline {
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "cluster cull"), 0, false);
 		stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
 		stream.barrier(m_scene_selected, gpu::BarrierType::WRITE);
-		stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("ARGS")));
-		stream.dispatch(1, 1, 1);
-		stream.memoryBarrier(m_scene_cull_args);
-		stream.memoryBarrier(m_scene_selected);
 	}
 
-	void cullClusters(const SceneCullContext& ctx, ClusterViewUniforms& cu) {
-		DrawStream& stream = ctx.stream;
-		const u32 node_queue_capacity = ctx.streamer.getScratchCapacity() / 8;
+	// the camera of the culling - the camera of the drawing, added to the positions that the culling of clusters tests (cluster_cull.hlsl, cluster_tree.hlsli)
+	Vec4 clusterCullOffset(const SceneCullContext& ctx) const {
+		return ctx.frozen ? Vec4(Vec3(ctx.view_cp.pos - m_cluster_frozen_cp.pos), 0) : Vec4(0, 0, 0, 0);
+	}
 
-		memset(&cu, 0, sizeof(cu));
-		toPlanes(ctx.cull_cp, Span(cu.planes));
-		cu.cull_offset = ctx.frozen ? Vec4(Vec3(ctx.view_cp.pos - m_cluster_frozen_cp.pos), 0) : Vec4(0, 0, 0, 0);
+	// a cluster is accurate enough if its error <= lod_k * distance
+	float clusterLodK(const SceneCullContext& ctx) const {
 		const Matrix& projection = ctx.cull_cp.projection;
 		const float lod_multiplier = maximum(m_renderer.getLODMultiplier(), 0.01f);
 		const float view_height = ctx.cull_cp.viewport_height > 0 ? (float)ctx.cull_cp.viewport_height : (m_viewport.h > 1 ? (float)m_viewport.h : 1.f);
 		const float viewport_height = ctx.frozen ? m_cluster_frozen_height : view_height;
-		cu.lod_k = 2.f * maximum(m_cluster_error_pixels * (ctx.view_cp.is_shadow ? m_cluster_shadow_error_scale : 1.f), 0.01f) / (viewport_height * maximum(fabsf(projection.columns[1].y), 1e-6f) * lod_multiplier);
-		cu.is_ortho = projection.columns[3].w == 1.f ? 1 : 0;
+		return 2.f * maximum(m_cluster_error_pixels * (ctx.view_cp.is_shadow ? m_cluster_shadow_error_scale : 1.f), 0.01f) / (viewport_height * maximum(fabsf(projection.columns[1].y), 1e-6f) * lod_multiplier);
+	}
+
+	void cullClusters(const SceneCullContext& ctx, ClusterViewUniforms& cu) {
+		DrawStream& stream = ctx.stream;
+		memset(&cu, 0, sizeof(cu));
+		toPlanes(ctx.cull_cp, Span(cu.planes));
+		cu.cull_offset = clusterCullOffset(ctx);
+		cu.lod_k = clusterLodK(ctx);
+		cu.is_ortho = ctx.cull_cp.projection.columns[3].w == 1.f ? 1 : 0;
 		cu.scratch = gpu::getRWBindlessHandle(ctx.cluster_scratch);
-		cu.scratch_size = ctx.streamer.getScratchCapacity();
-		cu.node_pass = 0;
-		cu.node_queue_capacity = node_queue_capacity;
-		cu.item_capacity = m_scene_work_items;
 		const u32 tree_depth = getMaxTreeDepth(ctx.res.clusters);
-		memcpy(cu.cam_p, ctx.scene_view.cam_p, sizeof(cu.cam_p));
-		memcpy(cu.cam_frac, ctx.scene_view.cam_frac, sizeof(cu.cam_frac));
+		memcpy(cu.cam_p, ctx.cull_view.cam_p, sizeof(cu.cam_p));
+		memcpy(cu.cam_frac, ctx.cull_view.cam_frac, sizeof(cu.cam_frac));
 		cu.selected_capacity = m_scene_selected_capacity;
-		cu.meshes = gpu::getBindlessHandle(ctx.mesh_table);
+		cu.models = gpu::getBindlessHandle(ctx.model_table);
 		cu.instances = gpu::getBindlessHandle(ctx.scene.instances);
 		cu.chunks = gpu::getBindlessHandle(ctx.scene_chunks.chunks.buffer);
 		cu.selected = gpu::getRWBindlessHandle(m_scene_selected);
@@ -2811,55 +2800,31 @@ struct PipelineImpl final : Pipeline {
 			stream.bindIndirectBuffer(m_scene_cull_args);
 
 			cu.items = gpu::getBindlessHandle(m_scene_tree_items);
-			cu.node_pass = 0;
-			const TransientSlice cu_tree_slice[3] = {
-				alloc(m_renderer.getUniformPool(), &cu, sizeof(cu)),
-				[&]() { cu.node_pass = 1; return alloc(m_renderer.getUniformPool(), &cu, sizeof(cu)); }(),
-				[&]() { cu.node_pass = 2; return alloc(m_renderer.getUniformPool(), &cu, sizeof(cu)); }()
-			};
+			const TransientSlice cu_slice = alloc(m_renderer.getUniformPool(), &cu, sizeof(cu));
 
 			if (tree_depth > 0) {
-				const u64 tree_init_define = sceneDefine("TREE_INIT");
-				const u64 tree_args_define = sceneDefine("TREE_ARGS");
-				const u64 tree_step_define = sceneDefine("TREE_STEP");
-				const u64 cluster_cull_define = sceneDefine("CLUSTER_CULL");
-
-				// Level 0 (roots): 1 thread per (instance, mesh) item
-				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_tree_slice[0].buffer, cu_tree_slice[0].offset, sizeof(cu));
-				stream.useProgram(m_cluster_shader->getProgram(tree_init_define));
-				stream.dispatchIndirect(ARGS_TREE);
-				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-				stream.memoryBarrier(ctx.cluster_scratch);
+				// the instance cull appended the first entries (the children of the needed roots), a fixed number of groups traverses the rest
+				const u32 persistent_groups = 384;
+				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_slice.buffer, cu_slice.offset, sizeof(cu));
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("PERSISTENT_CULL")));
+				stream.beginProfileBlock(makeSceneScopeName(ctx, "persistent cull"), 0, false);
+				stream.dispatch(persistent_groups, 1, 1);
+				stream.endProfileBlock();
 				stream.memoryBarrier(m_scene_cull_counter);
+				stream.memoryBarrier(ctx.cluster_scratch);
 
-				// Levels 1 .. tree_depth - 1: breadth-first (instance, node) traversal across global ping-pong queues
-				for (u32 level = 1; level < tree_depth; ++level) {
-					const u32 cur = (level - 1) & 1;
-					stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-					stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_tree_slice[cur].buffer, cu_tree_slice[cur].offset, sizeof(cu));
-					stream.useProgram(m_cluster_shader->getProgram(tree_args_define));
-					stream.dispatch(1, 1, 1);
-					stream.memoryBarrier(m_scene_cull_args);
-					stream.memoryBarrier(m_scene_cull_counter);
-
-					stream.bindIndirectBuffer(m_scene_cull_args);
-					stream.useProgram(m_cluster_shader->getProgram(tree_step_define));
-					stream.dispatchIndirect(ARGS_TREE);
-					stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-					stream.memoryBarrier(ctx.cluster_scratch);
-					stream.memoryBarrier(m_scene_cull_counter);
-				}
-
-				// Leaf clusters: 1 thread per candidate (instance, cluster)
+				// the clusters of the leaves that the persistent groups found, 1 thread each
+				// the args buffer is in the indirect state while it is bound, it is written as a UAV by LEAF_ARGS
+				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
 				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_tree_slice[2].buffer, cu_tree_slice[2].offset, sizeof(cu));
-				stream.useProgram(m_cluster_shader->getProgram(tree_args_define));
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_ARGS")));
 				stream.dispatch(1, 1, 1);
 				stream.memoryBarrier(m_scene_cull_args);
-
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_CULL")));
 				stream.bindIndirectBuffer(m_scene_cull_args);
-				stream.useProgram(m_cluster_shader->getProgram(cluster_cull_define));
-				stream.dispatchIndirect(ARGS_TREE);
+				stream.beginProfileBlock(makeSceneScopeName(ctx, "leaf cull"), 0, false);
+				stream.dispatchIndirect(ARGS_LEAVES);
+				stream.endProfileBlock();
 			}
 
 			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
@@ -2883,7 +2848,7 @@ struct PipelineImpl final : Pipeline {
 			ctx.stream.readBuffer(buffer, 0, words * sizeof(u32), makeDelegate<&SceneStatsRead::onRead>(r));
 		};
 		read_stat(SceneStatsRead::SELECTED, m_scene_selected, 1, m_scene_selected_capacity, 0);
-		if (!ctx.post) read_stat(SceneStatsRead::CULL, m_scene_cull_counter, 5, m_scene_work_items, m_scene_chunk_capacity);
+		if (!ctx.post) read_stat(SceneStatsRead::CULL, m_scene_cull_counter, 2, m_scene_work_items, m_scene_chunk_capacity);
 		if (ctx.clear_occluded) read_stat(SceneStatsRead::OCCLUDED, m_scene_occluded, 1, m_scene_selected_capacity, 0);
 	}
 
@@ -2905,7 +2870,7 @@ struct PipelineImpl final : Pipeline {
 		draw_ub.scratch = gpu::getRWBindlessHandle(ctx.cluster_scratch);
 		draw_ub.counters = gpu::getRWBindlessHandle(m_scene_counters);
 		draw_ub.commands = gpu::getRWBindlessHandle(m_scene_commands);
-		draw_ub.meshes = gpu::getBindlessHandle(ctx.mesh_table);
+		draw_ub.models = gpu::getBindlessHandle(ctx.model_table);
 		draw_ub.variants = gpu::getBindlessHandle(ctx.variant_table);
 		draw_ub.variant_count = ctx.res.variants.size();
 		draw_ub.group_base = gpu::getBindlessHandle(ctx.group_base.buffer);
@@ -2926,7 +2891,7 @@ struct PipelineImpl final : Pipeline {
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "scene variants"), 0, false);
 		stream.barrier(ctx.group_base.buffer, gpu::BarrierType::READ);
 		stream.barrier(ctx.variant_table, gpu::BarrierType::READ);
-		stream.barrier(ctx.mesh_table, gpu::BarrierType::READ);
+		stream.barrier(ctx.model_table, gpu::BarrierType::READ);
 		stream.barrier(ctx.lod_table, gpu::BarrierType::READ);
 		stream.barrier(ctx.set_table, gpu::BarrierType::READ);
 		if (frame_bones.table) stream.barrier(frame_bones.table, gpu::BarrierType::READ);
@@ -2977,7 +2942,7 @@ struct PipelineImpl final : Pipeline {
 
 		struct SceneVertexBufferBinding {
 			Mesh::VertexBufferBinding binding;
-			u32 meshes;
+			u32 padding0;
 			u32 scene_instances;
 			u32 scene_chunks;
 			u32 frame;
@@ -2989,7 +2954,6 @@ struct PipelineImpl final : Pipeline {
 		static_assert(sizeof(SceneVertexBufferBinding) == 64);
 		SceneVertexBufferBinding vertex_buffer_binding = {};
 		vertex_buffer_binding.binding = { gpu::getBindlessHandle(cluster_data).value, gpu::getBindlessHandle(m_scene_out).value, 0, 0 };
-		vertex_buffer_binding.meshes = gpu::getBindlessHandle(ctx.mesh_table).value;
 		vertex_buffer_binding.scene_instances = gpu::getBindlessHandle(ctx.scene.instances).value;
 		vertex_buffer_binding.scene_chunks = gpu::getBindlessHandle(ctx.scene_chunks.chunks.buffer).value;
 		vertex_buffer_binding.frame = m_renderer.frameNumber();
@@ -3091,7 +3055,7 @@ struct PipelineImpl final : Pipeline {
 		brick_ub.brick_capacity = m_voxel_brick_capacity;
 		brick_ub.view_slot = ctx.view_slot;
 		brick_ub.selected = gpu::getBindlessHandle(m_voxel_clusters);
-		brick_ub.meshes = gpu::getBindlessHandle(ctx.mesh_table);
+		brick_ub.models = gpu::getBindlessHandle(ctx.model_table);
 		brick_ub.cluster_data = gpu::getBindlessHandle(cluster_data);
 		brick_ub.bricks = gpu::getRWBindlessHandle(m_voxel_bricks);
 		brick_ub.counters = gpu::getRWBindlessHandle(m_voxel_counters);
@@ -3115,7 +3079,7 @@ struct PipelineImpl final : Pipeline {
 		for (const GPUSceneInstanceBuffer& b : ctx.scene_chunks.instance_buffers) stream.barrier(b.buffer, gpu::BarrierType::READ);
 		if (cu.hzb.mode == 1) stream.barrier(ctx.view_ptr->hzb_prev, gpu::BarrierType::READ);
 		if (cu.hzb.mode == 2) stream.barrier(ctx.view_ptr->hzb_cur, gpu::BarrierType::READ);
-		stream.barrier(ctx.mesh_table, gpu::BarrierType::READ);
+		stream.barrier(ctx.model_table, gpu::BarrierType::READ);
 		stream.barrier(cluster_data, gpu::BarrierType::READ);
 		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, brick_ub_slice.buffer, brick_ub_slice.offset, sizeof(brick_ub));
 
@@ -3211,7 +3175,7 @@ struct PipelineImpl final : Pipeline {
 		const u64 voxel_defines = voxel_bucket.define_mask | voxel_debug_define | (ctx.is_shadow && m_voxel_solid_shadow_depth ? sceneDefine("SOLID_DEPTH") : 0);
 		voxel_draw.beginProfileBlock(makeSceneScopeName(ctx, "voxel draw"), 0, false);
 		voxel_draw.useProgram(m_voxel_shader->getProgram(voxel_bucket.state | gpu::StateFlags::CULL_BACK, gpu::PrimitiveType::TRIANGLES, voxel_defines, ""));
-		voxel_draw.bindIndexBuffer(m_voxel_cube_ib);
+		voxel_draw.bindIndexBuffer(m_voxel_quad_ib);
 		voxel_draw.bindUniformBuffer(UniformBuffer::DRAWCALL, voxel_ub_slice.buffer, voxel_ub_slice.offset, sizeof(voxel_ub));
 		voxel_draw.barrier(m_voxel_bricks, gpu::BarrierType::READ);
 		voxel_draw.barrier(m_voxel_quads, gpu::BarrierType::READ);
@@ -3236,17 +3200,16 @@ struct PipelineImpl final : Pipeline {
 		if (post && (!view_ptr || !view_ptr->occlusion || !view_ptr->hzb_prev_valid)) return;
 		if (m_cluster_shader->isFailure() && !m_cluster_shader_failure_logged) {
 			m_cluster_shader_failure_logged = true;
-			logError("Cluster shader nanite.hlsl failed to load, models with clusters are not drawn");
+			logError("Cluster shader cluster_cull.hlsl failed to load, models with clusters are not drawn");
 		}
 		if (!m_scene_cull_shader->isReady() || !m_scene_variants_shader->isReady() || !m_cluster_shader->isReady()) return;
 		if (!m_scene_cull_counter || !m_scene_cull_args || !isGPUSceneUploaded(scene) || !isGPUSceneChunksUploaded(scene_chunks)) return;
 
 		const gpu::BufferHandle model_table = res.clusters.model_table.buffer;
-		const gpu::BufferHandle mesh_table = res.clusters.mesh_table.buffer;
 		const gpu::BufferHandle lod_table = res.lod.model_table.buffer;
 		const gpu::BufferHandle set_table = res.set_table.buffer;
 		const gpu::BufferHandle variant_table = res.variant_table.buffer;
-		if (!model_table || !mesh_table || !lod_table || !set_table || !variant_table) return;
+		if (!model_table || !lod_table || !set_table || !variant_table) return;
 		if (!m_scene_tree_items || !m_scene_chunk_items || !m_scene_selected || !m_scene_occluded || !m_scene_counters || !m_scene_commands || !m_scene_out) return;
 
 		const gpu::BufferHandle cluster_scratch = streamer.getScratchBuffer();
@@ -3283,7 +3246,6 @@ struct PipelineImpl final : Pipeline {
 			scene_view,
 			frozen ? makeGPUSceneView(cull_cp.pos) : scene_view,
 			model_table,
-			mesh_table,
 			lod_table,
 			set_table,
 			variant_table,
@@ -4398,14 +4360,14 @@ struct PipelineImpl final : Pipeline {
 	RenderBufferHandle m_downscaled_depth = INVALID_RENDERBUFFER;
 	Shader* m_debug_shape_shader;
 	Shader* m_cluster_shader;
-	Shader* m_scene_variants_shader;									// sorts the selected clusters and meshes into variants of draws, see gpu_scene_variants.hlsl
+	Shader* m_scene_variants_shader;									// sorts the selected clusters and meshes into variants of draws, see scene_variants.hlsl
 	Shader* m_scene_cull_shader;									// counts the slots of the GPU scene inside a frustum, see runGPUSceneCulling
 	gpu::BufferHandle m_scene_cull_counter = gpu::INVALID_BUFFER;
 	gpu::BufferHandle m_scene_cull_args = gpu::INVALID_BUFFER;
-	gpu::BufferHandle m_scene_tree_items = gpu::INVALID_BUFFER;		// work items of clusters generated by the culling of instances, see gpu_scene_cull.hlsl
-	gpu::BufferHandle m_scene_chunk_items = gpu::INVALID_BUFFER;	// visible chunks of instanced models, 64 instances for each item, see gpu_scene_cull.hlsl
+	gpu::BufferHandle m_scene_tree_items = gpu::INVALID_BUFFER;		// work items of clusters generated by the culling of instances, see scene_cull.hlsl
+	gpu::BufferHandle m_scene_chunk_items = gpu::INVALID_BUFFER;	// visible chunks of instanced models, 64 instances for each item, see scene_cull.hlsl
 	u32 m_scene_chunk_capacity = 0;
-	gpu::BufferHandle m_scene_counters = gpu::INVALID_BUFFER;			// counters of the variants, see gpu_scene_variants.hlsl
+	gpu::BufferHandle m_scene_counters = gpu::INVALID_BUFFER;			// counters of the variants, see scene_variants.hlsl
 	gpu::BufferHandle m_scene_commands = gpu::INVALID_BUFFER;	// a draw command for each variant of a view
 	gpu::BufferHandle m_scene_out = gpu::INVALID_BUFFER;			// instance data of the draws
 	u32 m_scene_work_items = 0;										// capacities of the buffers of the GPU scene, set when they are created
@@ -4419,10 +4381,10 @@ struct PipelineImpl final : Pipeline {
 	gpu::BufferHandle m_voxel_bricks = gpu::INVALID_BUFFER;			// the bricks of each view (16 bytes each)
 	gpu::BufferHandle m_voxel_quads = gpu::INVALID_BUFFER;			// precomputed screen-space quad bounds per brick (16 bytes each)
 	gpu::BufferHandle m_voxel_counters = gpu::INVALID_BUFFER;		// counters and draw commands of each view
-	gpu::BufferHandle m_voxel_cube_ib = gpu::INVALID_BUFFER;
+	gpu::BufferHandle m_voxel_quad_ib = gpu::INVALID_BUFFER;
 	u32 m_voxel_brick_capacity = 0;									// bricks of a view
 	gpu::BufferHandle m_voxel_occluded = gpu::INVALID_BUFFER;		// the bricks that the pass 1 of the main view found hidden, tested again in pass 2 (RETEST)
-	gpu::BufferHandle m_voxel_clusters = gpu::INVALID_BUFFER;		// selected voxel clusters (index_count == 0) written by nanite.hlsl
+	gpu::BufferHandle m_voxel_clusters = gpu::INVALID_BUFFER;		// selected voxel clusters (index_count == 0) written by cluster_cull.hlsl
 	gpu::BufferHandle m_voxel_args = gpu::INVALID_BUFFER;			// indirect dispatch args for EXPAND (0) and RETEST (16)
 	u32 m_voxel_occluded_capacity = 0;
 	Shader* m_flatten_shader;
@@ -4436,9 +4398,9 @@ struct PipelineImpl final : Pipeline {
 		SCENE_VIEWS = 32,							// views of a frame that are drawn from the GPU scene, each has its own commands
 		SCENE_DRAW_SLOTS = 1 << 20,					// compact entries of these draws (32 bytes each), scene and game views
 		SCENE_DRAW_SLOTS_SMALL = 1 << 16,			// the same for previews and other small pipelines
-		SCENE_SELECTED = 1 << 20,					// capacity of the list of clusters selected from the lists of work (nanite.hlsl)
+		SCENE_SELECTED = 1 << 20,					// capacity of the list of clusters selected from the lists of work (cluster_cull.hlsl)
 		SCENE_SELECTED_SMALL = 1 << 16,
-		SCENE_WORK_ITEMS = 1 << 20,					// capacity of each list of work items generated by the culling of instances (gpu_scene_cull.hlsl)
+		SCENE_WORK_ITEMS = 1 << 20,					// capacity of each list of work items generated by the culling of instances (scene_cull.hlsl)
 		SCENE_WORK_ITEMS_SMALL = 1 << 16,
 		SCENE_CHUNK_ITEMS = 1 << 18,				// capacity of the list of visible chunks of instanced models (64 instances each)
 		SCENE_CHUNK_ITEMS_SMALL = 1 << 12,

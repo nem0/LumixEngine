@@ -59,10 +59,10 @@ struct BlitUniform {
 }
 
 fn shadersReady(ctx : Context) : bool {
-	return ctx.loadShader("engine/shaders/ssao.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/ssao_blit.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/ssao_blur.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/ssao_downscale_depth.hlsl").isReady();
+	return ctx.loadShader("engine/shaders/postprocess/ssao.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/ssao_blit.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/ssao_blur.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/ssao_downscale_depth.hlsl").isReady();
 }
 
 // Screen space ambient occlusion, writes the occlusion into G-buffer B before lighting.
@@ -83,7 +83,7 @@ fn ssao(ctx : Context) : void {
 	if g_downscale > 0 {
 		depth_buffer = ctx.createBuffer(width, height, .R32F);
 		ctx.beginBlock("ssao downscale depth");
-		const downscale_shader = ctx.loadShader("engine/shaders/ssao_downscale_depth.hlsl");
+		const downscale_shader = ctx.loadShader("engine/shaders/postprocess/ssao_downscale_depth.hlsl");
 		ctx.dispatch(downscale_shader, DownscaleDepthUniform {
 			(1 as u32) << g_downscale,
 			ctx.bindless(ctx.depth()),
@@ -107,7 +107,7 @@ fn ssao(ctx : Context) : void {
 
 	const rcp_width = 1.0 / width as f32;
 	const rcp_height = 1.0 / height as f32;
-	const ssao_shader = ctx.loadShader("engine/shaders/ssao.hlsl");
+	const ssao_shader = ctx.loadShader("engine/shaders/postprocess/ssao.hlsl");
 	var define : []const u8 = "";
 	if g_temporal {
 		define = "TEMPORAL";
@@ -134,7 +134,7 @@ fn ssao(ctx : Context) : void {
 	if g_blur_iterations > 0 {
 		ctx.beginBlock("ssao_blur");
 		var blurred = ctx.createBuffer(width, height, .R8);
-		const blur_shader = ctx.loadShader("engine/shaders/ssao_blur.hlsl");
+		const blur_shader = ctx.loadShader("engine/shaders/postprocess/ssao_blur.hlsl");
 		for i in 0..g_blur_iterations {
 			ctx.dispatch(blur_shader, BlurUniform {
 				rcp_width,
@@ -155,7 +155,7 @@ fn ssao(ctx : Context) : void {
 	}
 
 	ctx.beginBlock("ssao_blit");
-	const blit_shader = ctx.loadShader("engine/shaders/ssao_blit.hlsl");
+	const blit_shader = ctx.loadShader("engine/shaders/postprocess/ssao_blit.hlsl");
 	ctx.dispatch(blit_shader, BlitUniform {
 		g_downscale,
 		g_depth_diff_weight,

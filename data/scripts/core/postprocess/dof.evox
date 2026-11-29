@@ -3,7 +3,7 @@ import "core:renderer/camera"
 import "core:renderer/module"
 import "core:renderer/pipelinetype"
 
-// Layout of `Drawcall` in engine/shaders/dof.hlsl
+// Layout of `Drawcall` in engine/shaders/postprocess/dof.hlsl
 struct DofUniform {
 	distance : f32;
 	range : f32;
@@ -25,7 +25,7 @@ fn dof(ctx : Context, input : RenderBuffer) : RenderBuffer {
 	if not camera.getDofEnabled() {
 		return input;
 	}
-	const shader = ctx.loadShader("engine/shaders/dof.hlsl");
+	const shader = ctx.loadShader("engine/shaders/postprocess/dof.hlsl");
 	if not shader.isReady() {
 		return input;
 	}

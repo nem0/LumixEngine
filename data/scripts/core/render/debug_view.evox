@@ -1,7 +1,7 @@
 import "core:render"
 import "core:vec4"
 
-// Layout of `Data` in engine/shaders/debug_velocity.hlsl and debug_clusters.hlsl
+// Layout of `Data` in engine/shaders/editor/debug_velocity.hlsl and debug_clusters.hlsl
 struct DebugUniform {
 	input : u32;
 	output : u32;
@@ -47,12 +47,12 @@ fn showDebugView(ctx : Context, gbuffer : GBuffer, output : RenderBuffer) : bool
 		return true;
 	}
 	if show == .VELOCITY {
-		const shader = ctx.loadShader("engine/shaders/debug_velocity.hlsl");
+		const shader = ctx.loadShader("engine/shaders/editor/debug_velocity.hlsl");
 		ctx.dispatch(shader, DebugUniform {ctx.bindless(gbuffer.D), ctx.rwBindless(output)}, groups_x, groups_y, 1);
 		return true;
 	}
 	if show == .LIGHT_CLUSTERS or show == .PROBE_CLUSTERS {
-		const shader = ctx.loadShader("engine/shaders/debug_clusters.hlsl");
+		const shader = ctx.loadShader("engine/shaders/editor/debug_clusters.hlsl");
 		var define = "";
 		if show == .LIGHT_CLUSTERS {
 			define = "LIGHTS";

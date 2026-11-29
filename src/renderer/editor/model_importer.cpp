@@ -653,7 +653,7 @@ bool ModelImporter::writeSubmodels(const Path& src, const ModelMeta& meta) {
 
 // TODO move this to the constructor?
 void ModelImporter::init() {
-	m_impostor_shadow_shader = m_app.getEngine().getResourceManager().load<Shader>(Path("engine/shaders/impostor_shadow.hlsl"));
+	m_impostor_shadow_shader = m_app.getEngine().getResourceManager().load<Shader>(Path("engine/shaders/materials/impostor_shadow.hlsl"));
 }
 
 void ModelImporter::createImpostorTextures(Model* model, ImpostorTexturesContext& ctx, bool bake_normals)
@@ -897,7 +897,7 @@ bool ModelImporter::writeMaterials(const Path& src, const ModelMeta& meta, bool 
 		}
 		blob.clear();
 
-		blob << "shader \"/engine/shaders/standard.hlsl\"\n";
+		blob << "shader \"/engine/shaders/materials/standard.hlsl\"\n";
 		if (!material.textures[2].src.empty()) blob << "uniform \"Metallic\", 1.000000\n";
 
 		auto writeTexture = [&](const ImportTexture& texture, u32 idx) {
@@ -1992,7 +1992,6 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 		write(semantics, sizeof(semantics));
 		write(clusters->clusters.begin(), clusters->clusters.byte_size());
 		write(clusters->nodes.begin(), clusters->nodes.byte_size());
-		write(clusters->roots.begin(), clusters->roots.byte_size());
 		// the headers of the vertices are in the tables, the interleaved positions and attributes and the indices are in the payloads of pages
 		write(clusters->vertex_headers.begin(), clusters->vertex_headers.byte_size());
 		for (u32 i = 0; i < mesh_count; ++i) {

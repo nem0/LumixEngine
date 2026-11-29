@@ -121,7 +121,7 @@ Formats are values of `TextureFormat` from `core:renderer/gpu/textureformat`, e.
 ### Shaders and drawing
 
 ```
-const shader = ctx.loadShader("engine/shaders/film_grain.hlsl");
+const shader = ctx.loadShader("engine/shaders/postprocess/film_grain.hlsl");
 if not shader.isReady() {
 	return input;
 }

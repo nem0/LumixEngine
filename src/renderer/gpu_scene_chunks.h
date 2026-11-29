@@ -16,14 +16,14 @@ struct GPUSceneRegistry;
 
 // What a world draws from the GPU scene as instanced models (InstancedModel), separate from the model instances of GPUScene (gpu_scene.h). The instances of an instanced
 // model are sorted along a curve and cut into chunks of GPUSceneConst::CHUNK_INSTANCES, a chunk is one entry of the table of chunks. A chunk is not drawn itself: the
-// culling tests the sphere of the chunk (gpu_scene_cull.hlsl, CHUNK_CULL) and then each of its instances (CHUNK_INSTANCE_CULL), 32 bytes each in a buffer of their own (InstancedModel::InstanceData:
+// culling tests the sphere of the chunk (scene_cull.hlsl, CHUNK_CULL) and then each of its instances (CHUNK_INSTANCE_CULL), 32 bytes each in a buffer of their own (InstancedModel::InstanceData:
 // float4(rotation xyz, lod), float4(position, uniform scale)), relative to the position of the chunk. The work of an instance goes to the same lists as the work of a model
-// instance, with the index of the instance (+ 1) in the `instance` word: the index of the chunk then replaces the slot of a model instance (gpu_scene_cull.hlsl, nanite.hlsl,
-// gpu_scene_variants.hlsl). Instanced models do not move, so a chunk has no previous transform, and they have the materials of their model.
+// instance, with the index of the instance (+ 1) in the `instance` word: the index of the chunk then replaces the slot of a model instance (scene_cull.hlsl, cluster_cull.hlsl,
+// scene_variants.hlsl). Instanced models do not move, so a chunk has no previous transform, and they have the materials of their model.
 // The tables are written on the CPU (GPUMirror) when a chunk is made or its position changes.
 
-// Hot part of a chunk is GPUSceneBounds, the sphere around all of its instances, radius < 0 marks a free chunk. Same layout in gpu_scene_cull.hlsl, nanite.hlsl and
-// gpu_scene_variants.hlsl.
+// Hot part of a chunk is GPUSceneBounds, the sphere around all of its instances, radius < 0 marks a free chunk. Same layout in scene_cull.hlsl, cluster_cull.hlsl and
+// scene_variants.hlsl.
 struct GPUSceneChunk {
 	i32 p[3];				// the position of the chunk, fixed point (the instances are relative to it)
 	u32 model;				// id of the model (acquireGPUModel)

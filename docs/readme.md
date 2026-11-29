@@ -39,6 +39,7 @@
 * [Custom postprocess](renderer/postprocess.md)
 * [Evox render scripts](render_scripts.md)
 * [Particle script](renderer/particle_script.md)
+* [Cluster rendering](renderer/clusters.md)
 
 # Physics
 

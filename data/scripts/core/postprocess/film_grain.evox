@@ -3,7 +3,7 @@ import "core:renderer/camera"
 import "core:renderer/module"
 import "core:renderer/pipelinetype"
 
-// Layout of `Drawcall` in engine/shaders/film_grain.hlsl
+// Layout of `Drawcall` in engine/shaders/postprocess/film_grain.hlsl
 struct FilmGrainUniform {
 	intensity : f32;
 	lumamount : f32;
@@ -22,7 +22,7 @@ fn filmGrain(ctx : Context, input : RenderBuffer) : RenderBuffer {
 	if intensity <= 0.00001 {
 		return input;
 	}
-	const shader = ctx.loadShader("engine/shaders/film_grain.hlsl");
+	const shader = ctx.loadShader("engine/shaders/postprocess/film_grain.hlsl");
 	if not shader.isReady() {
 		return input;
 	}

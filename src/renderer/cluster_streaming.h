@@ -21,7 +21,7 @@ struct LUMIX_RENDERER_API ClusterStreamer {
 	static constexpr u32 DATA_POOL_SIZE = 256 * 1024 * 1024;
 	static constexpr u32 DATA_ALIGN = 16;
 	static constexpr u32 DATA_FREE_DELAY = 4;				// frames
-	static constexpr u32 SCRATCH_CAPACITY = 1 << 22;		// u32 in the scratch buffer of the culling of trees (16 MB)
+	static constexpr u32 SCRATCH_CAPACITY = 3 << 20;		// u32 in the scratch buffer of the culling of trees (12 MB)
 	static constexpr u32 COMMANDS_CAPACITY = 262144;		// 256K clusters per draw group * 24 B = 6 MB
 
 	static constexpr u32 STREAM_MAX_GROUPS = 1 << 20;		// pages with ids in the feedback buffer, 128 KB (1 bit each)

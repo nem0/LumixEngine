@@ -9,7 +9,7 @@ struct SssState {
 	history : RenderBuffer;
 }
 
-// Layouts of the constant buffers of engine/shaders/sss.hlsl and sss_blit.hlsl
+// Layouts of the constant buffers of engine/shaders/postprocess/sss.hlsl and sss_blit.hlsl
 struct SssUniform {
 	max_steps : f32;
 	stride : f32;
@@ -37,8 +37,8 @@ fn groups(size : u32) : u32 {
 //     ...
 //     sss.sss(ctx);
 fn sss(ctx : Context) : void {
-	const trace = ctx.loadShader("engine/shaders/sss.hlsl");
-	const blit = ctx.loadShader("engine/shaders/sss_blit.hlsl");
+	const trace = ctx.loadShader("engine/shaders/postprocess/sss.hlsl");
+	const blit = ctx.loadShader("engine/shaders/postprocess/sss_blit.hlsl");
 	if not g_enabled {
 		var disabled_state = ctx.state(SssState);
 		ctx.releaseBuffer(disabled_state.history);

@@ -92,7 +92,7 @@ struct GPUSceneRegistry {
 	RangeAllocator set_ranges;
 	Array<GPUSetEntry> set_entries;
 	// 8 bytes for each entry of the sets: variant (INVALID_VARIANT: not drawn), material index. All the materials of the meshes are here: the default set of
-	// each model (GPUClusterMesh::material_entry, GPULodModel::default_first) and the sets of overrides.
+	// each model (GPUClusterModel::material_entry, GPULodModel::default_first) and the sets of overrides.
 	GPUMirror set_table;
 
 	Array<GPUDrawGroup> draw_groups;

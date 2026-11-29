@@ -626,9 +626,9 @@ struct SceneView::RenderPlugin : Lumix::RenderPlugin {
 		: m_scene_view(view)
 	{
 		ResourceManagerHub& rm = renderer.getEngine().getResourceManager();
-		m_grid_shader = rm.load<Shader>(Path("engine/shaders/grid.hlsl"));
-		m_debug_shape_shader = rm.load<Shader>(Path("engine/shaders/debug_shape.hlsl"));
-		m_selection_outline_shader = rm.load<Shader>(Path("engine/shaders/selection_outline.hlsl"));
+		m_grid_shader = rm.load<Shader>(Path("engine/shaders/editor/grid.hlsl"));
+		m_debug_shape_shader = rm.load<Shader>(Path("engine/shaders/editor/debug_shape.hlsl"));
+		m_selection_outline_shader = rm.load<Shader>(Path("engine/shaders/editor/selection_outline.hlsl"));
 	}
 
 	~RenderPlugin() {

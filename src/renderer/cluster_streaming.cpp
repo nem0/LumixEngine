@@ -404,7 +404,9 @@ void ClusterStreamer::updateData(u32 offset, const void* data, u32 size) {
 
 gpu::BufferHandle ClusterStreamer::getScratchBuffer() {
 	if (!m_scratch_buffer) {
-		m_scratch_buffer = m_renderer.createBuffer(Renderer::MemRef{ SCRATCH_CAPACITY * sizeof(u32), nullptr, false }, gpu::BufferFlags::SHADER_BUFFER, "cluster scratch");
+		Renderer::MemRef mem = m_renderer.allocate(SCRATCH_CAPACITY * sizeof(u32));
+		memset(mem.data, 0, mem.size);
+		m_scratch_buffer = m_renderer.createBuffer(mem, gpu::BufferFlags::SHADER_BUFFER, "cluster scratch");
 	}
 	return m_scratch_buffer;
 }

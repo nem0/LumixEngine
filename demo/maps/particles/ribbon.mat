@@ -1,4 +1,4 @@
-shader "/engine/shaders/ribbon.hlsl"
+shader "/engine/shaders/materials/ribbon.hlsl"
 backface_culling false
 layer "transparent"
 texture "explosion.ltc"

@@ -71,7 +71,7 @@ fn groups(size : u32) : u32 {
 }
 
 fn computeAvgLuminance(ctx : Context, state : *BloomState, input : RenderBuffer, accomodation_speed : f32, width : u32, height : u32) : void {
-	const shader = ctx.loadShader("engine/shaders/avg_luminance.hlsl");
+	const shader = ctx.loadShader("engine/shaders/postprocess/avg_luminance.hlsl");
 	ctx.beginBlock("autoexposure");
 	const image = ctx.bindless(input);
 	ctx.dispatchDefine(shader, "PASS0", AvgLuminanceUniform {accomodation_speed, image, ctx.rwBindlessStorage(state.luminance)}, 1, 1, 1);
@@ -82,14 +82,14 @@ fn computeAvgLuminance(ctx : Context, state : *BloomState, input : RenderBuffer,
 
 fn downscale(ctx : Context, big : RenderBuffer, width : u32, height : u32) : RenderBuffer {
 	const small = ctx.createRenderTarget(width, height, .RGBA16F);
-	const shader = ctx.loadShader("engine/shaders/bloom_downscale.hlsl");
+	const shader = ctx.loadShader("engine/shaders/postprocess/bloom_downscale.hlsl");
 	ctx.dispatch(shader, DownscaleUniform {ctx.bindless(big), ctx.rwBindless(small)}, groups(width), groups(height), 1);
 	return small;
 }
 
 // two pass blur of `source`, in place
 fn blur(ctx : Context, width : u32, height : u32, source : RenderBuffer) : void {
-	const shader = ctx.loadShader("engine/shaders/blur.hlsl");
+	const shader = ctx.loadShader("engine/shaders/postprocess/blur.hlsl");
 	const temp = ctx.createRenderTarget(width, height, .RGBA16F);
 	const inv_x = 1.0 / width as f32;
 	const inv_y = 1.0 / height as f32;
@@ -105,8 +105,8 @@ fn blur(ctx : Context, width : u32, height : u32, source : RenderBuffer) : void 
 
 // blurs `big` (width x height) together with the smaller `small` buffer, in place
 fn blurUpscale(ctx : Context, width : u32, height : u32, big : RenderBuffer, small : RenderBuffer) : void {
-	const blur_h_shader = ctx.loadShader("engine/shaders/bloom_blur.hlsl");
-	const blur_shader = ctx.loadShader("engine/shaders/blur.hlsl");
+	const blur_h_shader = ctx.loadShader("engine/shaders/postprocess/bloom_blur.hlsl");
+	const blur_shader = ctx.loadShader("engine/shaders/postprocess/blur.hlsl");
 	const temp = ctx.createRenderTarget(width, height, .RGBA16F);
 	const inv_x = 1.0 / width as f32;
 	const inv_y = 1.0 / height as f32;
@@ -121,13 +121,13 @@ fn blurUpscale(ctx : Context, width : u32, height : u32, big : RenderBuffer, sma
 }
 
 fn shadersReady(ctx : Context) : bool {
-	return ctx.loadShader("engine/shaders/bloom.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/bloom_extract.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/bloom_downscale.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/bloom_tonemap.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/blur.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/avg_luminance.hlsl").isReady()
-		and ctx.loadShader("engine/shaders/bloom_blur.hlsl").isReady();
+	return ctx.loadShader("engine/shaders/postprocess/bloom.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/bloom_extract.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/bloom_downscale.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/bloom_tonemap.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/blur.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/avg_luminance.hlsl").isReady()
+		and ctx.loadShader("engine/shaders/postprocess/bloom_blur.hlsl").isReady();
 }
 
 // Bloom with autoexposure, controlled by the bloom properties of the active camera. Runs before tonemapping, game view only.
@@ -154,7 +154,7 @@ fn bloom(ctx : Context, input : RenderBuffer) : RenderBuffer {
 	computeAvgLuminance(ctx, state, input, camera.getBloomAccomodationSpeed(), width, height);
 
 	const bloom_buffer = ctx.createRenderTarget(width / 2, height / 2, .RGBA16F);
-	const extract = ctx.loadShader("engine/shaders/bloom_extract.hlsl");
+	const extract = ctx.loadShader("engine/shaders/postprocess/bloom_extract.hlsl");
 	ctx.dispatch(extract, ExtractUniform {
 		camera.getBloomAvgBloomMultiplier(),
 		ctx.bindlessStorage(state.luminance),
@@ -189,7 +189,7 @@ fn bloom(ctx : Context, input : RenderBuffer) : RenderBuffer {
 	ctx.releaseBuffer(bloom8);
 	ctx.releaseBuffer(bloom16);
 
-	const composite = ctx.loadShader("engine/shaders/bloom.hlsl");
+	const composite = ctx.loadShader("engine/shaders/postprocess/bloom.hlsl");
 	ctx.dispatch(composite, CompositeUniform {ctx.bindless(bloom_buffer), ctx.rwBindless(input)}, groups(width), groups(height), 1);
 	ctx.releaseBuffer(bloom_buffer);
 	ctx.endBlock();
@@ -217,7 +217,7 @@ fn bloomTonemap(ctx : Context, input : RenderBuffer) : RenderBuffer {
 	const width = ctx.width();
 	const height = ctx.height();
 	const output = ctx.createRenderTarget(width, height, .RGBA8);
-	const shader = ctx.loadShader("engine/shaders/bloom_tonemap.hlsl");
+	const shader = ctx.loadShader("engine/shaders/postprocess/bloom_tonemap.hlsl");
 	ctx.dispatch(shader, TonemapUniform {
 		camera.getBloomExposure(),
 		ctx.bindless(input),

@@ -172,7 +172,7 @@ static u32 acquireVariant(GPUSceneRegistry& res, u32 model_id, const Model& mode
 	if (group_id == GPUSceneConst::INVALID_GROUP) return GPUSceneConst::INVALID_VARIANT;
 
 	// meshes with clusters share the variant of their group; its index count is not used by the draws (every selected cluster has its own command with its own
-	// index count, gpu_scene_variants.hlsl)
+	// index count, scene_variants.hlsl)
 	const Mesh* mesh_key = lod ? &mesh : nullptr;
 	const u32 index_count = lod ? (u32)mesh.indices_count : 0;
 	const u64 hash = hashMix(hashMix(hashBegin(), group_id), (u64)(uintptr)mesh_key);
@@ -435,9 +435,9 @@ void flushGPUSceneRegistry(GPUSceneRegistry& res) {
 		}
 	}
 
-	const bool any = !res.lod.pool_copies.empty() || res.clusters.model_table.any_dirty || res.clusters.mesh_table.any_dirty || res.lod.model_table.any_dirty
+	const bool any = !res.lod.pool_copies.empty() || res.clusters.model_table.any_dirty || res.lod.model_table.any_dirty
 		|| res.set_table.any_dirty || res.variant_table.any_dirty
-		|| !res.clusters.model_table.buffer || !res.clusters.mesh_table.buffer || !res.lod.model_table.buffer || !res.set_table.buffer || !res.variant_table.buffer;
+		|| !res.clusters.model_table.buffer || !res.lod.model_table.buffer || !res.set_table.buffer || !res.variant_table.buffer;
 	if (!any) return;
 	PROFILE_FUNCTION();
 

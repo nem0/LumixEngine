@@ -113,7 +113,7 @@ fn gbuffer(ctx : Context) : GBuffer {
 	return GBuffer {ctx.gbufferA(), ctx.gbufferB(), ctx.gbufferC(), ctx.gbufferD(), ctx.depth()};
 }
 
-// Loaded once and cached, `path` is relative to the project, e.g. "engine/shaders/film_grain.hlsl".
+// Loaded once and cached, `path` is relative to the project, e.g. "engine/shaders/postprocess/film_grain.hlsl".
 extern fn loadShader(ctx : Context, path : []const u8) : Shader;
 extern fn isReady(shader : Shader) : bool;
 

@@ -23,7 +23,7 @@ struct CubemapSky : public RenderPlugin {
 
 	void init() {
 		ResourceManagerHub& rm = m_renderer.getEngine().getResourceManager();
-		m_shader = rm.load<Shader>(Path("engine/shaders/cubemap_sky.hlsl"));
+		m_shader = rm.load<Shader>(Path("engine/shaders/atmosphere/cubemap_sky.hlsl"));
 	}
 
 	RenderBufferHandle renderBeforeTransparent(const GBuffer& gbuffer, RenderBufferHandle input, Pipeline& pipeline) override {
@@ -77,7 +77,7 @@ struct TDAO : public RenderPlugin {
 
 	void init() {
 		ResourceManagerHub& rm = m_renderer.getEngine().getResourceManager();
-		m_shader = rm.load<Shader>(Path("engine/shaders/tdao.hlsl"));
+		m_shader = rm.load<Shader>(Path("engine/shaders/postprocess/tdao.hlsl"));
 	}
 
 	void debugUI(Pipeline& pipeline) override {

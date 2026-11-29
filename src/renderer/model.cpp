@@ -622,7 +622,7 @@ static bool loadPageFrom(ClusterStreamer& streamer, ClusterStream& stream, u32 p
 //   if mesh_count > 0:
 //     u32 cluster_count, leaf_cluster_count, node_count, root_count, tree_depth,
 //     stream_size, vertex_stride, VertexDecl, AttributeSemantic[VertexDecl::MAX_ATTRIBUTES],
-//     MeshClusterGPU[cluster_count], MeshNodeGPU[node_count], u32 roots[root_count], MeshClusterVertexGPU headers[cluster_count],
+//     MeshClusterGPU[cluster_count], MeshNodeGPU[node_count] (the roots are the last root_count), MeshClusterVertexGPU headers[cluster_count],
 //     for each mesh in [0, mesh_count): u32 cpu_vertex_count, u32 cpu_index_count, Vec3 vertices[cpu_vertex_count], u32 indices[cpu_index_count],
 //     u32 group_count, MeshGroupGPU[group_count], u32 page_count, root_bytes, edge_count, MeshPageFile[page_count], u32 parents[edge_count], u32 children[edge_count],
 //     then the payloads of the permanent pages (see MeshPageFile).
@@ -662,9 +662,9 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 		}
 
 		const u64 clusters_size = u64(mc.cluster_count) * sizeof(MeshClusterGPU);
-		const u64 nodes_size = u64(mc.node_count) * sizeof(MeshNodeGPU) + u64(mc.root_count) * sizeof(u32);
+		const u64 nodes_size = u64(mc.node_count) * sizeof(MeshNodeGPU);
 		const u64 header_bytes = u64(mc.cluster_count) * sizeof(MeshClusterVertexGPU);
-		if (file.hasOverflow() || mc.cluster_count == 0 || mc.node_count == 0 || mc.root_count == 0 || stream_size > 0x7fffFFFF
+		if (file.hasOverflow() || mc.cluster_count == 0 || mc.node_count == 0 || mc.root_count == 0 || mc.root_count > mc.node_count || stream_size > 0x7fffFFFF
 			|| clusters_size + nodes_size + header_bytes > file.remaining()) return false;
 		const void* clusters = file.skip(clusters_size);
 		const void* nodes = file.skip(nodes_size);
@@ -774,7 +774,7 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 			}
 		}
 
-		// The clusters, the nodes (with `unrefined` of the pages that are loaded) and the roots follow each other in the range of the table (the shaders find the nodes by the end of the
+		// The clusters, the nodes (with `unrefined` of the pages that are loaded) follow each other in the range of the table (the shaders find the nodes by the end of the
 		// clusters), then the headers of the clusters (16 byte aligned), so that everything that is read for a cluster before its data is in one range
 		ASSERT((const u8*)clusters + clusters_size == nodes);
 		const u64 headers_at = (clusters_size + nodes_size + 15) & ~u64(15);
@@ -786,7 +786,6 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 			memset(table.begin(), 0, table.byte_size());
 			memcpy(table.begin(), clusters, clusters_size);
 			memcpy(table.begin() + clusters_size, stream->nodes.begin(), u64(mc.node_count) * sizeof(MeshNodeGPU));
-			memcpy(table.begin() + clusters_size + u64(mc.node_count) * sizeof(MeshNodeGPU), (const u8*)nodes + u64(mc.node_count) * sizeof(MeshNodeGPU), u64(mc.root_count) * sizeof(u32));
 			memcpy(table.begin() + headers_at, headers, header_bytes);
 			tables_uploaded = streamer.allocData(table.begin(), (u32)table_size, mc.table_offset);
 			if (tables_uploaded) {

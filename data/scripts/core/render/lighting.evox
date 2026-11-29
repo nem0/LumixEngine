@@ -3,7 +3,7 @@ import "core:renderer/pipelinetype"
 import "core:renderer/gpu/textureformat"
 import "core:postprocess/atmo" as atmo
 
-// Layout of `Textures` in engine/shaders/lighting.hlsl
+// Layout of `Textures` in engine/shaders/lighting/lighting.hlsl
 struct LightingUniform {
 	gbuffer0 : u32;
 	gbuffer1 : u32;
@@ -18,7 +18,7 @@ struct LightingUniform {
 
 // Lights the G-buffer (and applies atmospheric scattering/fog + sky in the same render pass). Returns the HDR image.
 fn lightPass(ctx : Context, gbuffer : GBuffer, shadowmap : RenderBuffer) : RenderBuffer {
-	const shader = ctx.loadShader("engine/shaders/lighting.hlsl");
+	const shader = ctx.loadShader("engine/shaders/lighting/lighting.hlsl");
 	ctx.beginBlock("light pass_evox");
 	const atmo_data = atmo.prepareAtmo(ctx);
 
