@@ -141,15 +141,13 @@ struct LUMIX_RENDERER_API Mesh {
 	struct MeshClusterData {
 		ClusterStream* stream = nullptr;
 		u32 table_offset = 0;		// MeshClusterGPU[cluster_count]
-		u32 node_table_offset = 0;	// MeshNodeGPU[node_count], then root_count u32 indices of roots, right after the clusters
-		u32 table_size = 0;			// range containing clusters, nodes, roots and (16-byte aligned) vertex headers
+		u32 lod_table_offset = 0;	// MeshLodGPU[lod_count], right after the clusters
+		u32 table_size = 0;			// range containing clusters, levels and (16-byte aligned) vertex headers
 		u32 header_offset = 0;		// MeshClusterVertexGPU[cluster_count]
-		u32 group_offset = 0;		// MeshGroupAddressGPU[], a range of its own
+		u32 group_offset = 0;		// MeshGroupGPU[], a range of its own
 		u32 group_size = 0;
 		u32 cluster_count = 0;
-		u32 node_count = 0;
-		u32 root_count = 0;
-		u32 tree_depth = 0;			// levels of the deepest tree, a leaf node is the last one
+		u32 lod_count = 0;			// levels of the DAG
 		u32 leaf_cluster_count = 0;	// the finest clusters, no selection has more clusters than that
 		u32 voxel_cluster_count = 0;
 		u32 voxel_brick_count = 0;
@@ -169,18 +167,12 @@ struct LODMeshIndices
 struct LUMIX_RENDERER_API Model final : Resource {
 	using BoneMap = HashMap<BoneNameHash, int>;
 
-	// The version of the file format. Increase it whenever the format changes, models of other versions are rejected (see doLoad).
-	// The numbers up to 15 were used by older formats, they must not be used again.
 	enum class FileVersion : u32 {
-		FIRST_SUPPORTED = 19, // the roots of the trees of nodes are the last root_count nodes, there is no array of roots
+		FIRST_SUPPORTED = 23,
 
 		LATEST
 	};
 
-	// The file is read in parts (see doLoad): the header, then `resident_size` bytes that are read with the model (meshes, skeleton, LODs, the tables of clusters and the payloads
-	// of the pages that are never unloaded), the rest is the payload of the other pages of clusters, it is read when the renderer needs it (requestClusterPage).
-	// Offsets in the file (ClusterStream::Page::file_offset) are from the start of the header, after the compiled resource header. The file is not compressed.
-	
 #pragma pack(1)
 	struct FileHeader {
 		static constexpr u32 MAGIC = 0x5f4c4d4f;

@@ -620,11 +620,11 @@ static bool loadPageFrom(ClusterStreamer& streamer, ClusterStream& stream, u32 p
 // Combined cluster DAG of the meshes of the first LOD, baked by the model importer (see ModelImporter::writeClusters):
 //   u32 mesh_count - meshes [0, mesh_count) share one combined cluster DAG stored on m_meshes[0].clusters, 0 if the model has none
 //   if mesh_count > 0:
-//     u32 cluster_count, leaf_cluster_count, node_count, root_count, tree_depth,
+//     u32 cluster_count, leaf_cluster_count, lod_count, MeshClusters::LAYOUT_MARKER,
 //     stream_size, vertex_stride, VertexDecl, AttributeSemantic[VertexDecl::MAX_ATTRIBUTES],
-//     MeshClusterGPU[cluster_count], MeshNodeGPU[node_count] (the roots are the last root_count), MeshClusterVertexGPU headers[cluster_count],
+//     MeshClusterGPU[cluster_count], MeshLodGPU[lod_count], MeshClusterVertexGPU headers[cluster_count],
 //     for each mesh in [0, mesh_count): u32 cpu_vertex_count, u32 cpu_index_count, Vec3 vertices[cpu_vertex_count], u32 indices[cpu_index_count],
-//     u32 group_count, MeshGroupGPU[group_count], u32 page_count, root_bytes, edge_count, MeshPageFile[page_count], u32 parents[edge_count], u32 children[edge_count],
+//     u32 group_count, MeshGroupFile[group_count], u32 page_count, root_bytes, edge_count, MeshPageFile[page_count], u32 parents[edge_count], u32 children[edge_count],
 //     then the payloads of the permanent pages (see MeshPageFile).
 // That is all that is read with the model (FileHeader::resident_size). The payloads of the other pages follow it in the file, they are read when they are needed.
 bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
@@ -645,9 +645,9 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 		u32 stream_size;
 		file.read(mc.cluster_count);
 		file.read(mc.leaf_cluster_count);
-		file.read(mc.node_count);
-		file.read(mc.root_count);
-		file.read(mc.tree_depth);
+		file.read(mc.lod_count);
+		u32 layout_marker = 0;
+		file.read(layout_marker);
 		file.read(stream_size);
 		file.read(root_mesh.vb_stride);
 		file.read(root_mesh.vertex_decl);
@@ -656,18 +656,22 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 		bool valid_semantics = root_mesh.vertex_decl.isValid();
 		// unused entries of the array are NONE
 		for (AttributeSemantic semantic : root_mesh.attributes_semantic) valid_semantics = valid_semantics && ((u32)semantic < (u32)AttributeSemantic::COUNT || semantic == AttributeSemantic::NONE);
-		if (file.hasOverflow() || !valid_semantics || mc.leaf_cluster_count > mc.cluster_count || mc.tree_depth > 64) {
+		if (layout_marker != MeshClusters::LAYOUT_MARKER) {
+			logError(m_path, ": the clusters have an old layout, the model has to be compiled again");
+			return false;
+		}
+		if (file.hasOverflow() || !valid_semantics || mc.leaf_cluster_count > mc.cluster_count) {
 			logError(m_path, ": invalid clusters");
 			return false;
 		}
 
 		const u64 clusters_size = u64(mc.cluster_count) * sizeof(MeshClusterGPU);
-		const u64 nodes_size = u64(mc.node_count) * sizeof(MeshNodeGPU);
+		const u64 lods_size = u64(mc.lod_count) * sizeof(MeshLodGPU);
 		const u64 header_bytes = u64(mc.cluster_count) * sizeof(MeshClusterVertexGPU);
-		if (file.hasOverflow() || mc.cluster_count == 0 || mc.node_count == 0 || mc.root_count == 0 || mc.root_count > mc.node_count || stream_size > 0x7fffFFFF
-			|| clusters_size + nodes_size + header_bytes > file.remaining()) return false;
+		if (file.hasOverflow() || mc.cluster_count == 0 || mc.lod_count == 0 || stream_size > 0x7fffFFFF
+			|| clusters_size + lods_size + header_bytes > file.remaining()) return false;
 		const void* clusters = file.skip(clusters_size);
-		const void* nodes = file.skip(nodes_size);
+		const void* lods = file.skip(lods_size);
 		const void* headers = file.skip(header_bytes);
 
 		root_mesh.semantics_defines = m_renderer.getSemanticDefines(Span(root_mesh.attributes_semantic), root_mesh.vertex_decl, root_mesh.vb_stride);
@@ -692,16 +696,16 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 			mesh.index_type = gpu::DataType::U32;
 		}
 
-		// the table of groups (streaming units, see MeshGroupGPU)
+		// the table of groups (streaming units, see MeshGroupFile)
 		u32 group_count = 0;
 		file.read(group_count);
-		if (file.hasOverflow() || group_count == 0 || group_count > mc.cluster_count || u64(group_count) * sizeof(MeshGroupGPU) > file.remaining()) {
+		if (file.hasOverflow() || group_count == 0 || group_count > mc.cluster_count || u64(group_count) * sizeof(MeshGroupFile) > file.remaining()) {
 			logError(m_path, ": invalid groups of clusters");
 			return false;
 		}
-		Array<MeshGroupGPU> groups(m_allocator);
+		Array<MeshGroupFile> groups(m_allocator);
 		groups.resize(group_count);
-		memcpy(groups.begin(), file.skip(u64(group_count) * sizeof(MeshGroupGPU)), groups.byte_size());
+		memcpy(groups.begin(), file.skip(u64(group_count) * sizeof(MeshGroupFile)), groups.byte_size());
 
 		mc.voxel_cluster_count = 0;
 		mc.voxel_brick_count = 0;
@@ -711,7 +715,7 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 			const MeshClusterGPU* cl = (const MeshClusterGPU*)clusters;
 			const MeshVoxelClusterHeaderGPU* hdr = (const MeshVoxelClusterHeaderGPU*)headers;
 			for (u32 g = 0; g < group_count; ++g) {
-				const MeshGroupGPU& grp = groups[g];
+				const MeshGroupFile& grp = groups[g];
 				u32 grp_bricks = 0;
 				u32 grp_voxel_clusters = 0;
 				for (u32 k = 0; k < grp.cluster_count; ++k) {
@@ -756,7 +760,7 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 		// The stream is registered when it is complete, the streamer streams the registered ones.
 		ClusterStream* stream = LUMIX_NEW(m_allocator, ClusterStream)(m_allocator);
 		mc.stream = stream;
-		if (!stream->init((const MeshClusterGPU*)clusters, mc.cluster_count, (const MeshNodeGPU*)nodes, mc.node_count, groups.begin(), group_count
+		if (!stream->init((const MeshClusterGPU*)clusters, mc.cluster_count, (const MeshLodGPU*)lods, mc.lod_count, groups.begin(), group_count
 			, page_data, stream_size, streamer))
 		{
 			logError(m_path, ": invalid groups of clusters");
@@ -774,10 +778,10 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 			}
 		}
 
-		// The clusters, the nodes (with `unrefined` of the pages that are loaded) follow each other in the range of the table (the shaders find the nodes by the end of the
+		// The clusters, the levels (with the unrefined flag of the pages that are loaded) follow each other in the range of the table (the shaders find the levels by the end of the
 		// clusters), then the headers of the clusters (16 byte aligned), so that everything that is read for a cluster before its data is in one range
-		ASSERT((const u8*)clusters + clusters_size == nodes);
-		const u64 headers_at = (clusters_size + nodes_size + 15) & ~u64(15);
+		ASSERT((const u8*)clusters + clusters_size == lods);
+		const u64 headers_at = (clusters_size + lods_size + 15) & ~u64(15);
 		const u64 table_size = headers_at + header_bytes;
 		bool tables_uploaded = false;
 		if (table_size <= 0x7fffFFFF) {
@@ -785,20 +789,20 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 			table.resize((u32)table_size);
 			memset(table.begin(), 0, table.byte_size());
 			memcpy(table.begin(), clusters, clusters_size);
-			memcpy(table.begin() + clusters_size, stream->nodes.begin(), u64(mc.node_count) * sizeof(MeshNodeGPU));
+			memcpy(table.begin() + clusters_size, stream->lods.begin(), u64(mc.lod_count) * sizeof(MeshLodGPU));
 			memcpy(table.begin() + headers_at, headers, header_bytes);
 			tables_uploaded = streamer.allocData(table.begin(), (u32)table_size, mc.table_offset);
 			if (tables_uploaded) {
 				mc.table_size = (u32)table_size;
-				mc.node_table_offset = mc.table_offset + (u32)clusters_size;
+				mc.lod_table_offset = mc.table_offset + (u32)clusters_size;
 				mc.header_offset = mc.table_offset + (u32)headers_at;
-				stream->node_table_offset = mc.node_table_offset;
+				stream->lod_table_offset = mc.lod_table_offset;
 			}
 		}
 		// where the data of each group is, shaders find the vertices and the indices of a cluster by its group (the table is updated when pages are loaded and unloaded)
 		bool groups_uploaded = false;
 		if (tables_uploaded) {
-			const u32 addresses_size = group_count * (u32)sizeof(MeshGroupAddressGPU);
+			const u32 addresses_size = group_count * (u32)sizeof(MeshGroupGPU);
 			groups_uploaded = streamer.allocData(stream->addresses.begin(), addresses_size, mc.group_offset);
 			if (groups_uploaded) {
 				mc.group_size = addresses_size;

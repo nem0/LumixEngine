@@ -124,7 +124,7 @@ void partitionMaterialSlice(DagCluster* clusters, u32 cluster_count, u32 base_of
 		cluster_part.data(), cluster_indices.data(), cluster_indices.size(), cluster_counts.data(), cluster_counts.size(),
 		&positions[0].x, remap.size(), sizeof(Vec3), PARTITION_SIZE));
 
-	// sort partitions spatially so neighbouring clusters stay close in the output (buildNodes relies on this)
+	// sort partitions spatially so neighbouring clusters stay close in the output
 	Array<Vec3> partition_point(allocator);
 	partition_point.resize(partition_count);
 	for (u32 i = 0; i < cluster_count; ++i) {
@@ -407,105 +407,83 @@ ClusterSphere unionSpheres(const ClusterSphere* spheres, u32 count) {
 	return res;
 }
 
-void buildNodes(MeshClusters& out, u32 first, u32 count) {
-	if (count == 0) return;
-	constexpr u32 FANOUT = MeshClusters::NODE_FANOUT;
+static u32 checkedStreamSize(u64 bytes) {
+	ASSERT(bytes <= MeshGroupFile::MAX_STREAM_SIZE);
+	return u32(bytes);
+}
+
+// Fills what the culling tests for each group of the level (MeshGroupFile::center and the rest) and adds the record of the level (MeshLodGPU). The clusters of the level are
+// [first, first + count). A group is the run of consecutive clusters of one group (the groups of a level are emitted one after another, see beginClusterGroup), so all the clusters
+// of a group have the same parent error and the error bounds of the group are exact. The groups of a level have consecutive numbers (the record has the first one and the count).
+static bool buildLod(MeshClusters& out, u32 first, u32 count) {
+	if (count == 0) return true;
 	constexpr float NO_PARENT = FLT_MAX * 0.5f;
 
-	u32 level_first = out.nodes.size();
-	for (u32 c = 0; c < count; c += FANOUT) {
-		const u32 n = minimum(FANOUT, count - c);
-		ClusterSphere bounds[FANOUT];
-		ClusterSphere lods[FANOUT * 2];
+	u32 first_group = MeshClusters::NO_GROUP;
+	u32 group_count = 0;
+	Array<ClusterSphere> group_bounds(out.lods.getAllocator());
+	Array<ClusterSphere> group_lods(out.lods.getAllocator());
+	float level_min_error = FLT_MAX;
+	float level_max_parent_error = 0;
+	for (u32 c = 0, n = 0; c < count; c += n) {
+		const u32 group_id = out.clusters[first + c].group;
+		n = 1;
+		while (c + n < count && out.clusters[first + c + n].group == group_id) ++n;
+		MeshGroupFile& group = out.groups[group_id];
+		if (group.first_cluster != first + c || group.cluster_count != n || (first_group != MeshClusters::NO_GROUP && group_id != first_group + group_count)) {
+			logError("The groups of a level of clusters are not consecutive: group ", group_id, " has ", n, " clusters from ", first + c);
+			return false;
+		}
+		if (first_group == MeshClusters::NO_GROUP) first_group = group_id;
+		++group_count;
+
+		ClusterSphere bounds[MeshGroupFile::MAX_CLUSTERS];
+		ClusterSphere lods[MeshGroupFile::MAX_CLUSTERS * 2];
 		u32 lod_count = 0;
-		MeshNodeGPU node;
-		memset(&node, 0, sizeof(node));
-		node.min_error = FLT_MAX;
-		node.max_parent_error = 0;
+		float min_error = FLT_MAX;
 		for (u32 i = 0; i < n; ++i) {
 			const MeshClusterGPU& cl = out.clusters[first + c + i];
 			bounds[i] = { cl.center, cl.radius };
-			lods[lod_count++] = { cl.lod_center, cl.lod_radius };
-			if (cl.parent_error < NO_PARENT) lods[lod_count++] = { cl.parent_center, cl.parent_radius };
-			node.min_error = minimum(node.min_error, cl.error);
-			node.max_parent_error = maximum(node.max_parent_error, cl.parent_error);
+			// the error of a cluster and the sphere that it is projected from are the parent error and sphere of the group that it was refined from (the finest clusters: 0, their own sphere)
+			float cl_error = 0;
+			if (cl.refined_group != MeshClusters::NO_GROUP) {
+				const MeshGroupFile& refined = out.groups[cl.refined_group];
+				lods[lod_count++] = { refined.parent_center, refined.parent_radius };
+				cl_error = refined.parent_error;
+			}
+			else {
+				lods[lod_count++] = { cl.center, cl.radius };
+			}
+			if (group.parent_error < NO_PARENT) lods[lod_count++] = { group.parent_center, group.parent_radius };
+			min_error = minimum(min_error, cl_error);
 		}
 		const ClusterSphere b = unionSpheres(bounds, n);
 		const ClusterSphere l = unionSpheres(lods, lod_count);
-		node.center = b.center;
-		node.radius = b.radius;
-		node.lod_center = l.center;
-		node.lod_radius = l.radius;
-		node.first = first + c;
-		node.count_and_flags = n | MeshClusters::LEAF_FLAG;
-		out.nodes.push(node);
+		group.center = b.center;
+		group.radius = b.radius;
+		group.lod_center = l.center;
+		group.lod_radius = l.radius;
+		group.min_error = min_error;
+		group_bounds.push(b);
+		group_lods.push(l);
+		level_min_error = minimum(level_min_error, min_error);
+		level_max_parent_error = maximum(level_max_parent_error, group.parent_error);
 	}
-	u32 level_count = out.nodes.size() - level_first;
-	while (level_count > 1) {
-		const u32 next_first = out.nodes.size();
-		for (u32 c = 0; c < level_count; c += FANOUT) {
-			const u32 n = minimum(FANOUT, level_count - c);
-			ClusterSphere bounds[FANOUT];
-			ClusterSphere lods[FANOUT];
-			MeshNodeGPU node;
-			memset(&node, 0, sizeof(node));
-			node.min_error = FLT_MAX;
-			node.max_parent_error = 0;
-			for (u32 i = 0; i < n; ++i) {
-				const MeshNodeGPU& child = out.nodes[level_first + c + i];
-				bounds[i] = { child.center, child.radius };
-				lods[i] = { child.lod_center, child.lod_radius };
-				node.min_error = minimum(node.min_error, child.min_error);
-				node.max_parent_error = maximum(node.max_parent_error, child.max_parent_error);
-			}
-			const ClusterSphere b = unionSpheres(bounds, n);
-			const ClusterSphere l = unionSpheres(lods, n);
-			node.center = b.center;
-			node.radius = b.radius;
-			node.lod_center = l.center;
-			node.lod_radius = l.radius;
-			node.first = level_first + c;
-			node.count_and_flags = n;
-			out.nodes.push(node);
-		}
-		level_first = next_first;
-		level_count = out.nodes.size() - level_first;
-	}
-	out.roots.push(level_first);
-}
 
-// The roots go after all the other nodes, so that they are consecutive: the roots of a mesh are its last root_count nodes. The children of a node still have lower
-// numbers than the node (ClusterStream::refreshNodes relies on it): a root is nobody's child and a run of children does not contain a root.
-static void moveRootsToEnd(MeshClusters& out, IAllocator& allocator) {
-	const u32 node_count = out.nodes.size();
-	const u32 root_count = out.roots.size();
-	if (root_count == 0) return;
-	Array<u32> remap(allocator);	// the new index of each node
-	remap.resize(node_count);
-	u32 next_root = 0;
-	for (u32 i = 0; i < node_count; ++i) {
-		if (next_root < root_count && out.roots[next_root] == i) {
-			remap[i] = node_count - root_count + next_root;
-			++next_root;
-		}
-		else {
-			remap[i] = i - next_root;
-		}
-	}
-	ASSERT(next_root == root_count);
-	Array<MeshNodeGPU> moved(allocator);
-	moved.resize(node_count);
-	for (u32 i = 0; i < node_count; ++i) {
-		MeshNodeGPU node = out.nodes[i];
-		if (!(node.count_and_flags & MeshClusters::LEAF_FLAG)) {
-			const u32 count = node.count_and_flags & 0x7fffFFFFu;
-			ASSERT(remap[node.first + count - 1] == remap[node.first] + count - 1);
-			node.first = remap[node.first];
-		}
-		moved[remap[i]] = node;
-	}
-	out.nodes.swap(moved);
-	for (u32 i = 0; i < root_count; ++i) out.roots[i] = node_count - root_count + i;
+	const ClusterSphere b = unionSpheres(group_bounds.begin(), group_count);
+	const ClusterSphere l = unionSpheres(group_lods.begin(), group_count);
+	MeshLodGPU lod;
+	memset(&lod, 0, sizeof(lod));
+	lod.center = b.center;
+	lod.radius = b.radius;
+	lod.lod_center = l.center;
+	lod.lod_radius = l.radius;
+	lod.min_error = level_min_error;
+	lod.max_parent_error = level_max_parent_error;
+	lod.first_group = first_group;
+	lod.count_and_flags = group_count;
+	out.lods.push(lod);
+	return true;
 }
 
 struct GroupResult {
@@ -532,11 +510,11 @@ int emitTriangleGroup(ClusterBuildContext& ctx, const DagCluster* group, u32 cou
 	beginClusterGroup(ctx, count, group_depth);
 	for (u32 i = 0; i < count; ++i) {
 		const DagCluster& c = group[i];
-		ASSERT(c.index_count <= CLUSTER_INDEX_COUNT_MASK && c.material <= 0xffffu);
+		ASSERT(c.index_count <= CLUSTER_INDEX_COUNT_MASK && c.material <= (0xffffffffu >> CLUSTER_MATERIAL_SHIFT));
 		MeshClusterGPU cluster;
 		memset(&cluster, 0, sizeof(cluster));
 		cluster.first_index = ctx.out.indices.size();
-		cluster.index_count = c.index_count | (c.material << CLUSTER_MATERIAL_SHIFT);
+		cluster.index_count_material = c.index_count | (c.material << CLUSTER_MATERIAL_SHIFT);
 		cluster.group = ctx.group_id_counter;
 		cluster.refined_group = c.refined >= 0 ? (u32)c.refined : MeshClusters::NO_GROUP;
 		const u32* src_indices = cluster_indices.data() + c.index_offset;
@@ -547,15 +525,9 @@ int emitTriangleGroup(ClusterBuildContext& ctx, const DagCluster* group, u32 cou
 		const ClusterSphere bounds = computeBounds(ctx.positions, &ctx.out.indices[cluster.first_index], c.index_count);
 		cluster.center = bounds.center;
 		cluster.radius = bounds.radius;
-		const DagBounds lod = c.refined >= 0 ? ctx.group_bounds[c.refined] : c.bounds;
-		cluster.lod_center = lod.center;
-		cluster.lod_radius = lod.radius;
-		cluster.error = lod.error;
-		cluster.parent_center = simplified.center;
-		cluster.parent_radius = simplified.radius;
-		cluster.parent_error = simplified.error;
 		ctx.out.clusters.push(cluster);
 	}
+	setGroupParent(ctx.out.groups.back(), simplified);
 	ctx.group_bounds.push(simplified);
 	return (int)ctx.group_id_counter++;
 }
@@ -641,11 +613,20 @@ void closeClusterLevel(ClusterBuildContext& ctx) {
 }
 
 void beginClusterGroup(ClusterBuildContext& ctx, u32 count, int group_depth) {
-	MeshGroupGPU group_entry;
+	MeshGroupFile group_entry;
 	group_entry.first_cluster = ctx.out.clusters.size();
+	ASSERT(count <= MeshGroupFile::MAX_CLUSTERS);
 	group_entry.cluster_count = count;
 	group_entry.stream_offset = 0;
 	group_entry.stream_size = 0;
+	group_entry.parent_center = Vec3(0);
+	group_entry.parent_radius = 0;
+	group_entry.parent_error = 0;
+	group_entry.center = Vec3(0);
+	group_entry.radius = 0;
+	group_entry.lod_center = Vec3(0);
+	group_entry.lod_radius = 0;
+	group_entry.min_error = 0;
 	ctx.out.groups.push(group_entry);
 	if (group_depth != ctx.level) {
 		if (ctx.level == 0) {
@@ -813,10 +794,11 @@ bool buildMeshClusters(Span<const Vec3> positions, Span<const Vec3> normals, Spa
 	}
 	closeClusterLevel(ctx);
 	{
-		PROFILE_BLOCK("build cluster nodes");
-		buildNodes(out, 0, out.leaf_cluster_count);
-		for (u32 i = 0; i + 1 < (u32)ctx.level_ranges.size(); i += 2) buildNodes(out, ctx.level_ranges[i], ctx.level_ranges[i + 1]);
-		moveRootsToEnd(out, allocator);
+		PROFILE_BLOCK("build cluster levels");
+		if (!buildLod(out, 0, out.leaf_cluster_count)) return false;
+		for (u32 i = 0; i + 1 < (u32)ctx.level_ranges.size(); i += 2) {
+			if (!buildLod(out, ctx.level_ranges[i], ctx.level_ranges[i + 1])) return false;
+		}
 	}
 
 	return true;
@@ -969,7 +951,7 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 		}
 		if (cluster.group != current_group) {
 			align_cursor();
-			if (current_group != MeshClusters::NO_GROUP) out.groups[current_group].stream_size = u32(bit_cursor / 8 - out.groups[current_group].stream_offset);
+			if (current_group != MeshClusters::NO_GROUP) out.groups[current_group].stream_size = checkedStreamSize(bit_cursor / 8 - out.groups[current_group].stream_offset);
 			current_group = cluster.group;
 			group_start_bit = bit_cursor;
 			out.groups[current_group].stream_offset = (u32)(bit_cursor / 8);
@@ -1096,7 +1078,7 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 	// shaders read two words at any bit
 	const u32 words = (u32)((bit_cursor + 31) >> 5) + 2;
 	while ((u32)out.vertex_words.size() < words) out.vertex_words.push(0);
-	if (current_group != MeshClusters::NO_GROUP) out.groups[current_group].stream_size = words * 4 - out.groups[current_group].stream_offset;
+	if (current_group != MeshClusters::NO_GROUP) out.groups[current_group].stream_size = checkedStreamSize(u64(words) * 4 - out.groups[current_group].stream_offset);
 
 	return true;
 }

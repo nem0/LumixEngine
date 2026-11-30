@@ -12,6 +12,13 @@ REM
 REM Two more launches measure the voxel levels: tree_plain_big seen from far away with a fixed camera at 1080p (results tree_plain_big_voxels_far_a.csv and
 REM tree_plain_big_voxels_far_b.csv). The scenes above have almost no voxel bricks, these have 250k-590k in the main view.
 REM
+REM One more launch is a dense forest: 30 x 30 instances of tree_plain_big 4 m apart, the camera is fixed (-bench_still) inside the crown of a tree in the middle of it (result tree_plain_big_dense.csv, 4K). Nearly everything
+REM is close to the camera, so the trees of nodes are traversed deep and the cull passes have a lot of work.
+REM
+REM Another one is a single tree_plain_big that the camera sees only half of: the camera is 12 m from the trunk, 6 m up (the tree is about 12 m tall), turned by half of the horizontal
+REM field of view (91.5 degrees at 16:9, 60 degrees vertical) so the trunk is on the edge of the view and the other half of the crown is outside of the frustum (result
+REM tree_plain_big_half.csv, 4K, fixed camera, 200 frames because a single tree is a very short frame).
+REM
 REM With -counters, extra launches record one hardware counter at a time (NVIDIA only, Nsight Perf SDK, see src\renderer\gpu\gpu_nvperf.h) for every profile
 REM block of a fixed scene, they are separate launches because recording stalls the app. Results: counters_<scene>_<metric>.csv (path of the block, value).
 REM Counters need profiling permissions: admin rights or "Allow access to the GPU performance counters to all users" in the NVIDIA Control Panel
@@ -121,6 +128,8 @@ REM voxel scenes: tree_plain_big seen from far away, where the coarse levels of 
 REM (-bench_still), at 1080p. Results: tree_plain_big_voxels_far_a.csv and tree_plain_big_voxels_far_b.csv. Compare "voxel bricks", "geom pass" and "frame".
 call :run_voxels voxels_far_a "0 25 650 0 -4"
 call :run_voxels voxels_far_b "0 80 600 0 -12"
+call :run_dense
+call :run_half
 if defined counters_on call :run_all_counters
 
 echo.
@@ -147,13 +156,29 @@ for %%N in (voxels_far_a voxels_far_b) do (
   )
 )
 
+echo.
+echo --- tree_plain_big, half ---
+if exist "%out_dir%\tree_plain_big_half.csv" (
+  findstr /i /b /c:"info," /c:"gpu_ms,frame" /c:"gpu_ms,geom pass" /c:"gpu_ms,scene instance cull" /c:"gpu_ms,cluster cull" /c:"gpu_ms,group cull" /c:"gpu_ms,leaf cull" /c:"counter_avg,GPU triangles: " /c:"counter_avg,Selected clusters" /c:"counter_avg,Leaf cull candidates" /c:"counter_avg,Group ranges" "%out_dir%\tree_plain_big_half.csv"
+) else (
+  echo no result
+)
+
+echo.
+echo --- tree_plain_big, dense ---
+if exist "%out_dir%\tree_plain_big_dense.csv" (
+  findstr /i /b /c:"info," /c:"frame_ms" /c:"gpu_ms,frame" /c:"gpu_ms,geom pass" /c:"gpu_ms,shadow pass" /c:"gpu_ms,scene instance cull" /c:"gpu_ms,cluster cull" /c:"gpu_ms,group cull" /c:"gpu_ms,leaf cull" /c:"counter_avg,GPU triangles: " /c:"counter_avg,Selected clusters" /c:"counter_avg,Leaf cull candidates" /c:"counter_avg,Group ranges" "%out_dir%\tree_plain_big_dense.csv"
+) else (
+  echo no result
+)
+
 if defined counters_on (
   echo.
   echo ==== GPU counters ^(%out_dir%^) ====
   for %%F in ("%out_dir%\counters_*.csv") do (
     echo.
     echo --- %%~nxF ---
-    findstr /i /c:"metric," /c:"geom pass" /c:"shadow pass" /c:"scene instance cull" /c:"cluster cull" /c:"fill clusters" /c:"voxel bricks" /c:"voxel draw" "%%F"
+    findstr /i /c:"metric," /c:"geom pass" /c:"shadow pass" /c:"scene instance cull" /c:"cluster cull" /c:"group cull" /c:"leaf cull" /c:"fill clusters" /c:"voxel bricks" /c:"voxel draw" "%%F"
   )
 )
 
@@ -177,6 +202,7 @@ set counters_failed=
 for %%M in (%counters%) do (
   if not defined counters_failed call :run_counters rock "-bench_spawn rock 30 30 2.5 -bench_still" 3840 2160 %%M
   if not defined counters_failed call :run_counters tree_plain_big_voxels_far_a "-bench_spawn tree_plain_big 100 100 8 -bench_cam 0 25 650 0 -4 -bench_still" 1920 1080 %%M
+  if not defined counters_failed call :run_counters tree_plain_big_dense "-bench_spawn tree_plain_big 30 30 4 -bench_cam 3.5 6 2 0 0 -bench_still" 3840 2160 %%M
 )
 exit /b 0
 
@@ -194,6 +220,34 @@ if not exist "%cout%" (
   echo "%~1 / %~5" produced no result. See %bin%\lumix_app.log ^(profiling permissions? a profiler attached? Debug build?^)
   set failed=1
   set counters_failed=1
+)
+exit /b 0
+
+REM one launch, 30 x 30 instances of tree_plain_big 4 m apart at 4K, the camera is inside the crown of the tree at (2, 0, 2), the middle of the grid (-bench_cam 3.5 6 2: 1.5 m from its trunk, 6 m up), and does not move (-bench_still), writes tree_plain_big_dense.csv
+:run_dense
+if exist "%out_dir%\tree_plain_big_dense.csv" del "%out_dir%\tree_plain_big_dense.csv"
+echo.
+echo Running "dense" at 3840x2160 (tree_plain_big 30 x 30, 4 m apart, fixed camera inside a tree in the middle)...
+pushd "%~dp0..\data"
+"%app%" -window -data_dir "%~dp0..\demo" -bench "nanite_bench/tree_plain_big_dense.csv" -bench_spawn tree_plain_big 30 30 4 -bench_cam 3.5 6 2 0 0 -bench_still %extra% -no_vsync -hidden -resolution 3840 2160 -bench_warmup 100 -bench_frames 50
+popd
+if not exist "%out_dir%\tree_plain_big_dense.csv" (
+  echo "tree_plain_big_dense" produced no result. See %bin%\lumix_app.log
+  set failed=1
+)
+exit /b 0
+
+REM one launch, one tree_plain_big at the origin, seen from 12 m away with half of the crown outside of the view, writes tree_plain_big_half.csv
+:run_half
+if exist "%out_dir%\tree_plain_big_half.csv" del "%out_dir%\tree_plain_big_half.csv"
+echo.
+echo Running "half" at 3840x2160 (one tree_plain_big, half of it in the view)...
+pushd "%~dp0..\data"
+"%app%" -window -data_dir "%~dp0..\demo" -bench "nanite_bench/tree_plain_big_half.csv" -bench_spawn tree_plain_big 1 1 1 -bench_cam 0 6 12 45.8 0 -bench_still -bench_frames 200 %extra% -no_vsync -hidden -resolution 3840 2160 -bench_warmup 100
+popd
+if not exist "%out_dir%\tree_plain_big_half.csv" (
+  echo "tree_plain_big_half" produced no result. See %bin%\lumix_app.log
+  set failed=1
 )
 exit /b 0
 

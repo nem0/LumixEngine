@@ -332,20 +332,14 @@ int emitVoxelGroup(ClusterBuildContext& ctx, const VoxelLevel& voxel_level, u32 
 		MeshClusterGPU cluster;
 		memset(&cluster, 0, sizeof(cluster));
 		cluster.first_index = packVoxelCluster(ctx.out, voxel_level.voxels.begin() + c.first, c.count, origin, size);
-		cluster.index_count = 0;
+		cluster.index_count_material = 0;
 		cluster.group = ctx.group_id_counter;
 		cluster.refined_group = (u32)c.refined;
 		cluster.center = c.bounds.center;
 		cluster.radius = c.bounds.radius;
-		const DagBounds lod = ctx.group_bounds[c.refined];
-		cluster.lod_center = lod.center;
-		cluster.lod_radius = lod.radius;
-		cluster.error = lod.error;
-		cluster.parent_center = simplified.center;
-		cluster.parent_radius = simplified.radius;
-		cluster.parent_error = simplified.error;
 		ctx.out.clusters.push(cluster);
 	}
+	setGroupParent(ctx.out.groups.back(), simplified);
 	ctx.group_bounds.push(simplified);
 	return (int)ctx.group_id_counter++;
 }
@@ -451,10 +445,7 @@ void ClusterVoxelBuilder::voxelizeGroup(ClusterBuildContext& ctx, const u32* tri
 	}
 	else {
 		ctx.group_bounds[refined].error = FLT_MAX;
-		const MeshGroupGPU& g = ctx.out.groups[refined];
-		for (u32 ci = 0; ci < g.cluster_count; ++ci) {
-			ctx.out.clusters[g.first_cluster + ci].parent_error = FLT_MAX;
-		}
+		ctx.out.groups[refined].parent_error = FLT_MAX;
 	}
 }
 

@@ -286,7 +286,7 @@ struct JobsGroup {
 // One instance for each read, it deletes itself in the callback, which runs on the render thread (with an empty span if the read failed).
 struct SceneStatsRead {
 	enum Kind : u32 { SELECTED, OCCLUDED, CULL, VOXELS, VOXEL_POOL, VOXEL_CULL };			// what is read: selected count, occluded count, the counters of the cull (COUNTER_* of scene_layout.hlsli), the bricks of voxels of a view, the end of the pool of bricks
-	enum Stat : u32 { STAT_SELECTED, STAT_OCCLUDED, STAT_CHUNKS, STAT_VOXEL_BRICKS, STAT_VOXEL_TESTED, STAT_VOXEL_FRUSTUM, STAT_VOXEL_HZB, STAT_COUNT };
+	enum Stat : u32 { STAT_SELECTED, STAT_OCCLUDED, STAT_CHUNKS, STAT_VOXEL_BRICKS, STAT_VOXEL_TESTED, STAT_VOXEL_FRUSTUM, STAT_VOXEL_HZB, STAT_CANDIDATES, STAT_GROUP_ENTRIES, STAT_COUNT };
 	enum View : u32 { VIEW_MAIN, VIEW_SHADOW, VIEW_SHADOW_0, VIEW_SHADOW_3 = VIEW_SHADOW_0 + 3, VIEW_MAIN_POST, VIEW_COUNT };
 
 	static View getView(bool post, bool is_shadow, i32 shadow_slice) {
@@ -299,7 +299,7 @@ struct SceneStatsRead {
 	static void pushStat(Stat stat, View view, u32 value) {
 		#define VIEW_NAMES(p) { p " (main)", p " (shadow)", p " (shadow 0)", p " (shadow 1)", p " (shadow 2)", p " (shadow 3)", p " (main post)" }
 		static const char* const names[STAT_COUNT][VIEW_COUNT] = {
-			VIEW_NAMES("Selected clusters"), VIEW_NAMES("Occluded clusters"), VIEW_NAMES("Chunk items"), VIEW_NAMES("Voxel bricks"), VIEW_NAMES("Voxel bricks in selected clusters"), VIEW_NAMES("Voxel bricks outside frustum"), VIEW_NAMES("Voxel bricks hidden by HZB")
+			VIEW_NAMES("Selected clusters"), VIEW_NAMES("Occluded clusters"), VIEW_NAMES("Chunk items"), VIEW_NAMES("Voxel bricks"), VIEW_NAMES("Voxel bricks in selected clusters"), VIEW_NAMES("Voxel bricks outside frustum"), VIEW_NAMES("Voxel bricks hidden by HZB"), VIEW_NAMES("Leaf cull candidates"), VIEW_NAMES("Group ranges")
 		};
 		#undef VIEW_NAMES
 		static u32 ids[STAT_COUNT][VIEW_COUNT];
@@ -326,9 +326,9 @@ struct SceneStatsRead {
 	}
 
 	void onRead(Span<const u8> data) {
-		const u32 words = kind == VOXEL_POOL ? 5 : kind == VOXEL_CULL ? 3 : kind == CULL ? 2 : 1;
+		const u32 words = kind == VOXEL_POOL ? 5 : kind == VOXEL_CULL ? 3 : kind == CULL ? 8 : 1;
 		if (data.length() >= words * sizeof(u32)) {
-			u32 v[5];
+			u32 v[8];
 			memcpy(v, data.begin(), words * sizeof(u32));
 			switch (kind) {
 				case SELECTED:
@@ -354,6 +354,8 @@ struct SceneStatsRead {
 				case CULL:
 					pushStat(STAT_CHUNKS, view, v[1]);			// COUNTER_CHUNK
 					pushOverflow("Chunk items overflow", v[1], capacity1);
+					pushStat(STAT_GROUP_ENTRIES, view, v[4]);	// COUNTER_GROUP_ENTRIES: the ranges of groups of the needed levels
+					pushStat(STAT_CANDIDATES, view, v[7]);		// COUNTER_CANDIDATES: the clusters that LEAF_CULL tests
 					break;
 			}
 		}
@@ -518,6 +520,7 @@ struct PipelineImpl final : Pipeline {
 	static constexpr u32 ARGS_BIN = 48;
 	static constexpr u32 ARGS_CHUNK_INSTANCES = 64;
 	static constexpr u32 ARGS_LEAVES = 80;
+	static constexpr u32 ARGS_GROUPS = 96;
 	static constexpr u32 VOXEL_ARGS_EXPAND = 0;
 	static constexpr u32 VOXEL_ARGS_RETEST = 16;
 
@@ -551,13 +554,13 @@ struct PipelineImpl final : Pipeline {
 		gpu::BindlessHandle models;		// GPUClusterModel[]
 		gpu::BindlessHandle instances;	// the model instances of the GPU scene
 		gpu::BindlessHandle chunks;		// the chunks of instanced models
-		gpu::BindlessHandle cluster_data;	// the buffer with clusters and nodes of all meshes
+		gpu::BindlessHandle cluster_data;	// the buffer with clusters, levels and groups of all meshes
 		gpu::RWBindlessHandle counts;
 		gpu::RWBindlessHandle feedback;	// streaming of clusters, see ClusterStreamer::getFeedbackBuffer
 		gpu::RWBindlessHandle occluded;	// clusters hidden by pass 1 HZB, re-tested by POST_OCCLUDED
 		u32 feedback_capacity;			// page ids (bits) in the feedback, 0: no feedback
 		u32 occluded_capacity;			// entries of occluded
-		gpu::RWBindlessHandle args;		// indirect dispatch args, ARGS_LEAVES (LEAF_ARGS) and ARGS_POST (POST_ARGS)
+		gpu::RWBindlessHandle args;		// indirect dispatch args, ARGS_GROUPS (GROUP_ARGS), ARGS_LEAVES (LEAF_ARGS) and ARGS_POST (POST_ARGS)
 		gpu::RWBindlessHandle voxel_clusters;	// selected voxel clusters (index_count == 0)
 		HZBUniforms hzb;
 	};
@@ -2311,11 +2314,11 @@ struct PipelineImpl final : Pipeline {
 		streamer.getScratchBuffer();
 		streamer.getCommandsBuffer();
 
-		// the counters of the work items and of the persistent threads (COUNTER_COUNT u32s of scene_layout.hlsli)
+		// the counters of the work items and of the group cull (COUNTER_COUNT u32s of scene_layout.hlsli)
 		const Renderer::MemRef counter_mem = { 64, nullptr, false };
 		m_scene_cull_counter = m_renderer.createBuffer(counter_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cull counter");
-		// the groups of the indirect dispatches: model instances (0), flat items (16), variants (48), instances of chunks (64), leaf clusters (80)
-		const Renderer::MemRef args_mem = { 96, nullptr, false };
+		// the groups of the indirect dispatches: model instances (0), flat items (16), variants (48), instances of chunks (64), candidate clusters (80), ranges of groups (96)
+		const Renderer::MemRef args_mem = { 112, nullptr, false };
 		m_scene_cull_args = m_renderer.createBuffer(args_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cull args");
 	}
 
@@ -2739,7 +2742,7 @@ struct PipelineImpl final : Pipeline {
 		cu.lod_k = clusterLodK(ctx);
 		cu.is_ortho = ctx.cull_cp.projection.columns[3].w == 1.f ? 1 : 0;
 		cu.scratch = gpu::getRWBindlessHandle(ctx.cluster_scratch);
-		const u32 tree_depth = getMaxTreeDepth(ctx.res.clusters);
+		const bool has_clusters = hasClusterModels(ctx.res.clusters);
 		memcpy(cu.cam_p, ctx.cull_view.cam_p, sizeof(cu.cam_p));
 		memcpy(cu.cam_frac, ctx.cull_view.cam_frac, sizeof(cu.cam_frac));
 		cu.selected_capacity = m_scene_selected_capacity;
@@ -2802,19 +2805,24 @@ struct PipelineImpl final : Pipeline {
 			cu.items = gpu::getBindlessHandle(m_scene_tree_items);
 			const TransientSlice cu_slice = alloc(m_renderer.getUniformPool(), &cu, sizeof(cu));
 
-			if (tree_depth > 0) {
-				// the instance cull appended the first entries (the children of the needed roots), a fixed number of groups traverses the rest
-				const u32 persistent_groups = 384;
+			if (has_clusters) {
+				// the instance cull appended the ranges of groups of the needed levels, a thread group tests the groups of a range
+				// the args buffer is in the indirect state while it is bound, it is written as a UAV by GROUP_ARGS and LEAF_ARGS
+				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
 				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_slice.buffer, cu_slice.offset, sizeof(cu));
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("PERSISTENT_CULL")));
-				stream.beginProfileBlock(makeSceneScopeName(ctx, "persistent cull"), 0, false);
-				stream.dispatch(persistent_groups, 1, 1);
+				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_ARGS")));
+				stream.dispatch(1, 1, 1);
+				stream.memoryBarrier(m_scene_cull_args);
+				stream.bindIndirectBuffer(m_scene_cull_args);
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_CULL")));
+				stream.beginProfileBlock(makeSceneScopeName(ctx, "group cull"), 0, false);
+				stream.dispatchIndirect(ARGS_GROUPS);
 				stream.endProfileBlock();
 				stream.memoryBarrier(m_scene_cull_counter);
 				stream.memoryBarrier(ctx.cluster_scratch);
 
-				// the clusters of the leaves that the persistent groups found, 1 thread each
-				// the args buffer is in the indirect state while it is bound, it is written as a UAV by LEAF_ARGS
+				// the clusters of the groups that were found, 1 thread each
 				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
 				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
 				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_ARGS")));
@@ -2848,7 +2856,7 @@ struct PipelineImpl final : Pipeline {
 			ctx.stream.readBuffer(buffer, 0, words * sizeof(u32), makeDelegate<&SceneStatsRead::onRead>(r));
 		};
 		read_stat(SceneStatsRead::SELECTED, m_scene_selected, 1, m_scene_selected_capacity, 0);
-		if (!ctx.post) read_stat(SceneStatsRead::CULL, m_scene_cull_counter, 2, m_scene_work_items, m_scene_chunk_capacity);
+		if (!ctx.post) read_stat(SceneStatsRead::CULL, m_scene_cull_counter, 8, m_scene_work_items, m_scene_chunk_capacity);
 		if (ctx.clear_occluded) read_stat(SceneStatsRead::OCCLUDED, m_scene_occluded, 1, m_scene_selected_capacity, 0);
 	}
 

@@ -8,79 +8,82 @@
 
 namespace Lumix {
 
-// One node of a mesh's cluster DAG, also the GPU layout (72 bytes), read by data/shaders/cluster_cull.hlsl.
-// Clusters of all DAG levels reference the vertices of the original mesh, so no new vertices are created.
-//
-// A cluster is drawn if its `error` is small enough on the screen and the `error` of its parent is not.
-// All clusters with the same parent share `parent_center`, `parent_radius` and `parent_error`, so they
-// always make the same decision about the parent and the chosen cut has no holes and no overlaps.
 struct MeshClusterGPU {
-	Vec3 center;			// bounding sphere of the cluster geometry, used for culling
+	Vec3 center;
 	float radius;
-	Vec3 lod_center;		// bounding sphere used to project `error`
-	float lod_radius;
-	Vec3 parent_center;		// same for `parent_error`
-	float parent_radius;
-	float error;			// object space geometric error of this cluster
-	float parent_error;		// FLT_MAX if the cluster has no parent
-	u32 first_index;		// into MeshClusters::indices while building; group-relative index offset in the model file and on the GPU
-	u32 index_count;		// lower 16 bits: index count (0 for a voxel cluster); upper 16 bits: sub-mesh / material index in the model
-	// Clusters are streamed in groups (MeshGroupGPU). A group is the set of sibling clusters, the ones that share their parent.
-	u32 group;				// the group of this cluster, an index into MeshClusters::groups
-	u32 refined_group;		// the group of clusters that were simplified to make this cluster (the finer ones, "children"), MeshClusters::NO_GROUP for the finest clusters
+	u32 first_index;
+	u32 index_count_material;	// lower 9 bits: index count (0 for a voxel cluster); upper 23 bits: sub-mesh / material index in the model
+	u32 group;					// the group of this cluster, an index into MeshClusters::groups
+	u32 refined_group;			// the group of clusters that were simplified to make this cluster (the finer ones, "children"), MeshClusters::NO_GROUP for the finest clusters
 };
-static_assert(sizeof(MeshClusterGPU) == 72);
+static_assert(sizeof(MeshClusterGPU) == 32);
 
-constexpr u32 CLUSTER_INDEX_COUNT_MASK = 0xffffu;
-constexpr u32 CLUSTER_MATERIAL_SHIFT = 16;
-inline u32 clusterIndexCount(const MeshClusterGPU& c) { return c.index_count & CLUSTER_INDEX_COUNT_MASK; }
-inline u32 clusterMaterial(const MeshClusterGPU& c) { return c.index_count >> CLUSTER_MATERIAL_SHIFT; }
+constexpr u32 CLUSTER_INDEX_COUNT_MASK = 0x1ffu;
+constexpr u32 CLUSTER_MATERIAL_SHIFT = 9;
+inline u32 clusterIndexCount(const MeshClusterGPU& c) { return c.index_count_material & CLUSTER_INDEX_COUNT_MASK; }
+inline u32 clusterMaterial(const MeshClusterGPU& c) { return c.index_count_material >> CLUSTER_MATERIAL_SHIFT; }
 
-// A group of sibling clusters, they are consecutive in MeshClusters::clusters. The unit of streaming: the vertex stream and the indices of the clusters of a group
-// are contiguous. A group may be streamed in only after the group of its parent (the coarser clusters). Pages and the groups that are never streamed out are decided
-// when the model is loaded, see ClusterStream.
-struct MeshGroupGPU {
+struct MeshGroupFile {
+	static constexpr u32 MAX_CLUSTERS = 255;
+	static constexpr u32 MAX_STREAM_SIZE = (1u << 24) - 1;
 	u32 first_cluster;
-	u32 cluster_count;
 	u32 stream_offset;		// byte offset of the part of the vertex stream of the group, from the start of the stream (4 byte aligned, the stream has no headers)
-	u32 stream_size;		// bytes of it (the last group has some bytes of padding more, shaders read two words at any bit)
+	u32 cluster_count : 8;
+	u32 stream_size : 24;	// bytes of it (the last group has some bytes of padding more, shaders read two words at any bit)
+	Vec3 parent_center;		// bounding sphere used to project `parent_error`, the same for all clusters of the group
+	float parent_radius;
+	float parent_error;		// the error of the parent of the clusters of the group, FLT_MAX if they have no parent
+	// what the culling tests before the clusters of the group, see MeshGroupGPU
+	Vec3 center;			// sphere around the clusters of the group, for the frustum
+	float radius;
+	Vec3 lod_center;		// sphere around the spheres of lod and parent bounds of the clusters, the distance to the group is measured from it
+	float lod_radius;
+	float min_error;		// the smallest error of a cluster of the group
 };
-static_assert(sizeof(MeshGroupGPU) == 16);
+static_assert(sizeof(MeshGroupFile) == 68);
 
-// What the shaders know of a group (the group table of a mesh in the buffer of cluster data, indexed by MeshClusterGPU::group). The addresses are bytes from the start of
-// the buffer, so that the data of a group can be anywhere in it.
-struct MeshGroupAddressGPU {
+// A row of the table of groups in the GPU cluster data buffer (80 bytes, read by data/shaders/gpu_scene: the first 32 bytes by the tests of the clusters and by the draws, the
+// rest by GROUP_CULL of cluster_cull.hlsl). A group is the unit of streaming (MeshGroupFile) and also what the culling tests before its clusters: the shader skips the group, with
+// all its clusters, if none of them can be selected: its smallest error is too large for the distance, or the error of its parent is small enough to be drawn instead of any of them.
+struct MeshGroupGPU {
 	enum Flags : u32 {
-		LOADED = 1 << 0,		// the data of the group is in the buffer, the clusters of a group that is not loaded are not drawn (the parents are, see cluster_cull.hlsl)
-		PERMANENT = 1 << 1		// never unloaded
+		LOADED = 1 << 0,
+		UNREFINED = 1 << 1	// a cluster of the group has children that are not loaded: the group can not be skipped because its clusters are too coarse for the distance (set by the streaming)
 	};
 	u32 stream_address;		// of the vertex stream of the group, positions and attributes of its clusters, see MeshClusterVertexGPU::pos_bit_offset
 	u32 index_address;		// byte address of the u16 indices of the group, a cluster's indices are at index_address + its first_index * 2
-	u32 first_cluster;
 	u32 flags;
-};
-static_assert(sizeof(MeshGroupAddressGPU) == 16);
-
-// A node of the tree over the clusters of a mesh (52 bytes, the GPU layout, read by data/shaders/cluster_cull.hlsl). The clusters of every level of the
-// DAG have their own tree, the trees are built over runs of consecutive clusters. The shader walks the trees from the roots and skips a node,
-// with everything under it, if no cluster of it can be selected: its smallest error is too large for the distance, or the largest error of the
-// parents of its clusters is small enough to be drawn instead of any of them. So the clusters of the levels that are not near the cut are never tested.
-struct MeshNodeGPU {
-	Vec3 center;			// sphere around the clusters of the node, for the frustum
+	Vec3 parent_center;
+	float parent_radius;
+	float parent_error;
+	Vec3 center;			// sphere around the clusters of the group, for the frustum
 	float radius;
-	Vec3 lod_center;		// sphere around the spheres of lod and parent bounds of the clusters, the distance to the node is measured from it
+	Vec3 lod_center;		// sphere around the spheres of lod and parent bounds of the clusters, the distance to the group is measured from it
 	float lod_radius;
-	float min_error;		// the smallest error of a cluster of the node
-	float max_parent_error;	// the largest error of a parent of a cluster of the node, FLT_MAX if a cluster has no parent
-	u32 first;				// of a leaf: the first cluster of a run of consecutive ones. Otherwise the first child node, children are consecutive
-	u32 count_and_flags;	// number of clusters or children, LEAF_FLAG is set in leaves
-	u32 unrefined;			// 1 if a cluster of the node (or under it) has children that are not loaded: the node can not be skipped because its clusters are too coarse for the distance, see MeshGroupAddressGPU::LOADED
+	float min_error;		// the smallest error of a cluster of the group (the parent_error of the groups that the clusters were refined from)
+	u32 first_cluster;		// the clusters of the group are consecutive
+	u32 cluster_count;
+	u32 padding;
 };
-static_assert(sizeof(MeshNodeGPU) == 52);
+static_assert(sizeof(MeshGroupGPU) == 80);
+
+// A level of the DAG of a mesh (48 bytes, the GPU layout, read by data/shaders/gpu_scene/scene_cull.hlsl): its groups are consecutive in the table of groups. The instance cull skips
+// the level, with all its groups, if no cluster of it can be selected. The records are in the order of the levels, the finest first.
+struct MeshLodGPU {
+	Vec3 center;			// sphere around the clusters of the level, for the frustum
+	float radius;
+	Vec3 lod_center;		// sphere around the spheres of lod and parent bounds of the clusters, the distance to the level is measured from it
+	float lod_radius;
+	float min_error;		// the smallest error of a cluster of the level
+	float max_parent_error;	// the largest error of a parent of a cluster of the level, FLT_MAX if a cluster has no parent
+	u32 first_group;
+	u32 count_and_flags;	// number of groups (COUNT_MASK), UNREFINED_FLAG if a group of the level is unrefined (MeshGroupGPU::UNREFINED)
+};
+static_assert(sizeof(MeshLodGPU) == 48);
 
 // Vertices of clusters are not shared between clusters, each cluster has its own (at most MeshClusters::MAX_CLUSTER_VERTICES), so that they can be
-// packed relative to the cluster. The header of a cluster (48 bytes, the GPU layout, read by vertex_pulling.hlsli) says where they are.
-// Vertices are interleaved in one bit stream, in a piece for each group (MeshGroupGPU, a piece starts at a 32 bit boundary), the headers are separate, a vertex is
+// packed relative to the cluster. The header of a cluster (44 bytes, the GPU layout, read by vertex_pulling.hlsli) says where they are.
+// Vertices are interleaved in one bit stream, in a piece for each group (MeshGroupFile, a piece starts at a 32 bit boundary), the headers are separate, a vertex is
 //   - its position: integers of a lattice of the whole mesh (position = integer * pos_step), the same for every cluster, so that a vertex that is
 //     in more clusters is at the same place in all of them. A cluster stores `integer - pos_start` with pos_bits bits per axis, bit packed,
 //   - then its attributes, not aligned: the frame (normal and tangent, 32 bits), the UV (uv_bits per axis), AO (8 bits) and color (32 bits), if the mesh has them
@@ -150,25 +153,27 @@ struct MeshVoxelCluster {
 
 struct MeshClusters {
 	explicit MeshClusters(IAllocator& allocator)
-		: clusters(allocator), groups(allocator), indices(allocator), index_positions(allocator), nodes(allocator), roots(allocator)
+		: clusters(allocator), groups(allocator), indices(allocator), index_positions(allocator), lods(allocator)
 		, vertex_headers(allocator), local_indices(allocator), vertex_words(allocator), voxel_clusters(allocator), voxel_words(allocator)
 	{}
 
 	static constexpr u32 VOXEL_BRICK_SIZE = 4;
 	static constexpr u32 MAX_VOXEL_BRICK_COORD = 1023;
 
-	static constexpr u32 LEAF_FLAG = 0x80000000u;
-	static constexpr u32 NODE_FANOUT = 8;
+	static constexpr u32 UNREFINED_FLAG = 0x40000000u;	// set by the streaming, see MeshLodGPU::count_and_flags
+	static constexpr u32 COUNT_MASK = 0x3fffFFFFu;
+	// stored in the compiled model: the groups have the data that the culling tests (MeshGroupFile) and the levels have records (MeshLodGPU). A model without it has an older layout, it
+	// has to be compiled again
+	static constexpr u32 LAYOUT_MARKER = 0x200;
 	static constexpr u32 MAX_CLUSTER_VERTICES = 256;
 	static constexpr u32 MAX_POSITION_BITS = 25;	// per axis of a cluster
 	static constexpr u32 NO_GROUP = 0xffffFFFFu;
 
 	Array<MeshClusterGPU> clusters;
-	Array<MeshGroupGPU> groups;	// by MeshClusterGPU::group, filled by buildMeshClusters
+	Array<MeshGroupFile> groups;	// by MeshClusterGPU::group, filled by buildMeshClusters
 	Array<u32> indices;			// indices of vertices of the mesh, used while the clusters are built. See local_indices
 	Array<Vec3> index_positions;	// if the borders of the clusters are dilated (see buildMeshClusters): the position that the vertex of each entry of `indices` has in its cluster, otherwise empty
-	Array<MeshNodeGPU> nodes;
-	Array<u32> roots;			// indices of the roots of the trees (one for each level), the last nodes (moveRootsToEnd)
+	Array<MeshLodGPU> lods;		// one for each level of the DAG, the finest first, filled by buildMeshClusters
 	u32 leaf_index_count = 0; // the first leaf_index_count indices are the finest clusters, they contain every triangle once
 	u32 leaf_cluster_count = 0; // the finest clusters are the first ones, a selection can not have more clusters than that
 
@@ -237,7 +242,7 @@ struct MeshPagesView {
 	u32 root_bytes = 0;
 };
 
-// The residency of the groups of one mesh with clusters. The tables (clusters, nodes, headers, the table of group addresses) of a mesh are always in the buffer of cluster data, the
+// The residency of the groups of one mesh with clusters. The tables (clusters, levels, headers, the table of groups) of a mesh are always in the buffer of cluster data, the
 // payload of the groups (vertex stream and indices) is loaded and unloaded in pages (ClusterStream::Page) while the game runs. The GPU says which ones it needs (see cluster_cull.hlsl and
 // Renderer::getClusterFeedbackBuffer), the renderer reads them from the model file (Model::requestClusterPage, the payload is not kept in memory) and uploads them when they
 // arrive (RendererImpl::updateClusterStreaming).
@@ -295,7 +300,7 @@ struct ClusterStream {
 
 	// Copies everything that is needed to load pages, nothing is loaded. Allocates the ids of the pages in the feedback buffer (`global_base` is the first, or NONE).
 	// The pages are not checked, the importer made them. `stream_size` is the size of the vertex streams of all groups (in the pages).
-	bool init(const MeshClusterGPU* cluster_array, u32 clusters, const MeshNodeGPU* node_array, u32 nodes_count, const MeshGroupGPU* group_array, u32 group_count
+	bool init(const MeshClusterGPU* cluster_array, u32 clusters, const MeshLodGPU* lod_array, u32 lods_count, const MeshGroupFile* group_array, u32 group_count
 		, const MeshPagesView& page_data, u32 stream_size, ClusterStreamer& streamer);
 	PageLayout pageLayout(u32 page) const;
 	// bytes of the range of a page in the model file (u8 indices)
@@ -317,29 +322,31 @@ struct ClusterStream {
 	void evictPage(ClusterStreamer& streamer, u32 page, bool immediate = false);
 	// frees everything that is loaded and the payloads that were read
 	void release(ClusterStreamer& streamer);
-	// recomputes MeshNodeGPU::unrefined and uploads the nodes that changed (if the nodes are uploaded: node_table_offset)
-	void refreshNodes(ClusterStreamer& streamer);
+	// recomputes MeshGroupGPU::UNREFINED and MeshLodGPU::UNREFINED_FLAG and uploads the rows and records that changed (if the tables are uploaded: group_table_offset, lod_table_offset)
+	void refreshUnrefined(ClusterStreamer& streamer);
 	bool isGroupLoaded(u32 group) const { return pages[group_page[group]].isLoaded(); }
+	// a cluster of the group has children (the group it was refined from) that are not loaded
+	bool isGroupUnrefined(u32 group) const;
 	u32 addressFlags(u32 group) const;
 
 	IAllocator& allocator;
-	Array<MeshGroupGPU> groups;
+	Array<MeshGroupFile> groups;
 	Array<u32> group_page;							// of each group, its index in `pages`
 	Array<u32> group_index_count;					// exact tightly-packed index count of each group (no degenerate padding)
 	// of each page, the other pages that have a group with a cluster refined from a group of the page (the coarser ones) and the pages of the groups that its clusters are
 	// refined from (the finer ones), without duplicates (lists, made from MeshPages in ClusterStream::init)
 	Array<u32> page_parents, page_children;
 	Array<Page> pages;
-	Array<MeshGroupAddressGPU> addresses;			// the table of the GPU, uploaded to group_table_offset
-	Array<MeshNodeGPU> nodes;
+	Array<MeshGroupGPU> addresses;					// the table of groups of the GPU, uploaded to group_table_offset
+	Array<MeshLodGPU> lods;
 	Array<u32> cluster_refined;						// MeshClusterGPU::refined_group of each cluster
 	u32 cluster_count = 0;
-	u32 node_count = 0;
+	u32 lod_count = 0;
 	u32 global_base = NONE;
 	u64 generation = 0;								// unique among all registered streams (set by ClusterStreamer::registerStream), tells a stream from another one that has the same address
 	u32 feedback_from = 0;						// the feedback is ignored before this frame stamp: ids are reused, the bits of the stream that had them before can still be in the buffer or in a readback that is on its way
 	u32 group_table_offset = NONE;					// in the buffer of cluster data, NONE until the table is uploaded (0 is a valid offset)
-	u32 node_table_offset = NONE;					// the same for the nodes
+	u32 lod_table_offset = NONE;					// the same for the levels
 	u32 streamed_bytes = 0;							// of the loaded pages that are not permanent
 	u32 staged_bytes = 0;							// of the payloads that were read and are not uploaded yet (Page::read_data)
 	Model* owner = nullptr;							// reads the pages from its file, set when the stream is complete

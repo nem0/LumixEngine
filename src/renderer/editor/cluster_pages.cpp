@@ -22,7 +22,7 @@ static void buildAdjacency(const Array<u32>& key, const Array<u32>& value, u32 k
 	}
 }
 
-bool buildMeshPages(const MeshClusterGPU* clusters, u32 cluster_count, const MeshGroupGPU* groups, u32 group_count, MeshPages& out, IAllocator& allocator) {
+bool buildMeshPages(const MeshClusterGPU* clusters, u32 cluster_count, const MeshGroupFile* groups, u32 group_count, MeshPages& out, IAllocator& allocator) {
 	PROFILE_FUNCTION();
 	out.pages.clear();
 	out.parents.clear();
@@ -47,8 +47,8 @@ bool buildMeshPages(const MeshClusterGPU* clusters, u32 cluster_count, const Mes
 	Array<u8> permanent(allocator);
 	permanent.resize(group_count);
 	for (u8& p : permanent) p = 0;
-	for (u32 i = 0; i < cluster_count; ++i) {
-		if (clusters[i].parent_error >= 1e30f) permanent[clusters[i].group] = 1;
+	for (u32 g = 0; g < group_count; ++g) {
+		if (groups[g].parent_error >= 1e30f) permanent[g] = 1;
 	}
 	u64 permanent_bytes = 0;
 	for (u32 g = 0; g < group_count; ++g) {
@@ -84,10 +84,10 @@ bool buildMeshPages(const MeshClusterGPU* clusters, u32 cluster_count, const Mes
 	Array<float> page_error(allocator);
 	page_error.resize((u32)out.pages.size());
 	for (float& e : page_error) e = 0;
-	for (u32 i = 0; i < cluster_count; ++i) {
-		const float e = clusters[i].parent_error;
+	for (u32 g = 0; g < group_count; ++g) {
+		const float e = groups[g].parent_error;
 		if (e >= 1e30f || !(e > 0)) continue;
-		float& page_max = page_error[group_page[clusters[i].group]];
+		float& page_max = page_error[group_page[g]];
 		page_max = maximum(page_max, e);
 	}
 	for (u32 p = 0; p < (u32)out.pages.size(); ++p) {

@@ -29,7 +29,7 @@ struct UniformData {
 	BufferHandle	chunks;				// GPUSceneChunk[], 32 bytes: int3 p, model, instance buffer, first instance, instance count, float instance radius
 	uint			chunk_slots;		// the chunks the tables have
 	RWBufferHandle	voxel_clusters;		// list of selected voxel clusters written by cluster_cull.hlsl
-	// the tests of the roots of the trees of clusters (cluster_tree.hlsli), the same as the ones of cluster_cull.hlsl
+	// the tests of the levels of the DAG of clusters (cluster_tree.hlsli), the same as the ones of cluster_cull.hlsl
 	float			lod_k;				// a cluster is accurate enough if error <= lod_k * distance
 	uint			is_ortho;
 	BufferHandle	cluster_data;		// the clusters and nodes of all meshes
@@ -89,44 +89,62 @@ void emitTree(RWByteAddressBuffer counter, uint model, uint slot, uint instance)
 		tree_item.instance = instance;
 		tree_item.padding = 0;
 		bindless_rw_buffers[u.tree_items].Store<ChunkTreeItem>(at * CHUNK_TREE_ITEM_STRIDE, tree_item);
-		item = PERSIST_ITEM_CHUNK | at;
+		item = ITEM_CHUNK | at;
 		loadChunkInstanceTransform(u.chunks, u.cam_p, u.cam_frac, slot, instance, r.instance.rot, r.instance.pos, r.instance.scale);
 	}
 	r.desc = loadSceneDesc(model);
 	r.max_scale = max(r.instance.scale.x, max(r.instance.scale.y, r.instance.scale.z));
 
-	ByteAddressBuffer nodes = bindless_buffers[u.cluster_data];
-	// The persistent threads test the children of the needed roots, a needed root that is a leaf goes to the list of leaves (LEAF_CULL of cluster_cull.hlsl) directly.
-	// The roots (one per level of the DAG) are tested in chunks of 32, the ones of a chunk are appended with one reservation of the ring and one of the list of
-	// leaves: an append per root, with the atomics returning one after another, was measured 15-30% slower (scene instance cull).
+	ByteAddressBuffer lods = bindless_buffers[u.cluster_data];
+	// The records of the levels of the DAG are tested here, the groups of a needed level are tested by GROUP_CULL of cluster_cull.hlsl: they go to the list of ranges of groups,
+	// GROUP_ENTRY_SIZE of them in an entry. The clusters of a needed level that has one group (the coarsest levels, the ones that the instances far away need) go to the list of
+	// candidates (LEAF_CULL of cluster_cull.hlsl) directly: the test of the level is the test of its group, and an entry for it would take a thread group to test one group.
+	// The levels are tested in chunks of 32, the ones of a chunk are appended with one reservation of the list of ranges and one of the list of candidates: an append per level,
+	// with the atomics returning one after another, was measured 15-30% slower (scene instance cull).
 	RWByteAddressBuffer scratch = bindless_rw_buffers[u.scratch];
-	for (uint chunk = r.desc.first_root; chunk < r.desc.node_count; chunk += 32) {
-		const uint chunk_count = min(32, r.desc.node_count - chunk);
-		uint ring_mask = 0;
-		uint leaf_mask = 0;
+	for (uint chunk = 0; chunk < r.desc.lod_count; chunk += 32) {
+		const uint chunk_count = min(32, r.desc.lod_count - chunk);
+		uint needed_mask = 0;
 		for (uint i = 0; i < chunk_count; ++i) {
-			const MeshNode node = nodes.Load<MeshNode>(r.desc.nodes + (chunk + i) * NODE_STRIDE);
-			if (isNodeNeeded(node, r.instance, r.max_scale)) {
-				if (node.count_and_flags & NODE_LEAF_BIT) leaf_mask |= 1u << i;
-				else ring_mask |= 1u << i;
-			}
+			const MeshLod lod = lods.Load<MeshLod>(r.desc.lods + (chunk + i) * LOD_STRIDE);
+			if (isLodNeeded(lod, r.instance, r.max_scale)) needed_mask |= 1u << i;
 		}
 
-		uint at;
-		bool ok;
-		RESERVE_RING(counter, countbits(ring_mask), at, ok)
-		if (ok) {
-			for (uint m = ring_mask; m != 0; m &= m - 1) {
-				const uint2 node = nodes.Load2(r.desc.nodes + (chunk + firstbitlow(m)) * NODE_STRIDE + NODE_FIRST_OFFSET);	// first, count_and_flags
-				scratch.Store2(ringAddress(at), uint2(item + 1, persistEntry(node.x, node.y)));
-				++at;
+		uint entries = 0;
+		uint single_mask = 0;			// the needed levels that have one group
+		uint single_clusters = 0;
+		for (uint cm = needed_mask; cm != 0; cm &= cm - 1) {
+			const uint2 lod = lods.Load2(r.desc.lods + (chunk + firstbitlow(cm)) * LOD_STRIDE + LOD_FIRST_OFFSET);	// first_group, count_and_flags
+			const uint group_count = lod.y & LOD_COUNT_MASK;
+			if (group_count == 1) {
+				single_mask |= 1u << firstbitlow(cm);
+				single_clusters += lods.Load(r.desc.groups + lod.x * GROUP_STRIDE + GROUP_FIRST_CLUSTER + 4);	// cluster_count
+			}
+			else {
+				entries += (group_count + GROUP_ENTRY_SIZE - 1) / GROUP_ENTRY_SIZE;
 			}
 		}
-		uint leaf_at = waveAppend(counter, COUNTER_PERSIST_LEAVES, countbits(leaf_mask));
-		for (uint m = leaf_mask; m != 0; m &= m - 1) {
-			const uint2 node = nodes.Load2(r.desc.nodes + (chunk + firstbitlow(m)) * NODE_STRIDE + NODE_FIRST_OFFSET);	// first, count_and_flags
-			if (leaf_at < LEAF_LIST_CAP) scratch.Store2(leaf_at * 8, uint2(item, node.x | (((node.y & NODE_COUNT_MASK) - 1) << LEAF_ENTRY_COUNT_SHIFT)));
-			++leaf_at;
+		uint at;
+		bool ok;
+		RESERVE_GROUP_ENTRIES(counter, entries, at, ok)
+		if (ok) {
+			for (uint m = needed_mask & ~single_mask; m != 0; m &= m - 1) {
+				const uint2 lod = lods.Load2(r.desc.lods + (chunk + firstbitlow(m)) * LOD_STRIDE + LOD_FIRST_OFFSET);	// first_group, count_and_flags
+				const uint group_count = lod.y & LOD_COUNT_MASK;
+				for (uint k = 0; k < group_count; k += GROUP_ENTRY_SIZE) {
+					scratch.Store2(groupEntryAddress(at), uint2(item + 1, groupEntry(lod.x + k, min((uint)GROUP_ENTRY_SIZE, group_count - k))));
+					++at;
+				}
+			}
+		}
+		uint candidate_at = waveAppend(counter, COUNTER_CANDIDATES, single_clusters);
+		for (uint sm = single_mask; sm != 0; sm &= sm - 1) {
+			const uint first_group = lods.Load(r.desc.lods + (chunk + firstbitlow(sm)) * LOD_STRIDE + LOD_FIRST_OFFSET);
+			const uint2 group = lods.Load2(r.desc.groups + first_group * GROUP_STRIDE + GROUP_FIRST_CLUSTER);	// first_cluster, cluster_count
+			for (uint k = 0; k < group.y; ++k) {
+				if (candidate_at < CANDIDATE_LIST_CAP) scratch.Store2(candidate_at * 8, uint2(item, group.x + k));
+				++candidate_at;
+			}
 		}
 	}
 }

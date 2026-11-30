@@ -9,7 +9,7 @@ Data layouts are in [mesh_clusters.h](../../src/renderer/mesh_clusters.h), they 
 ```
 import:   mesh -> clusters -> DAG -> groups -> pages           (cluster_builder.cpp, cluster_pages.cpp)
 load:     tables in GPU cluster data buffer, pages streamed     (cluster_streaming.cpp)
-per view: instance cull -> tree traversal -> cluster cull -> sort into draws -> indirect draw
+per view: instance cull -> group cull -> cluster cull -> sort into draws -> indirect draw
 ```
 
 ## Import
@@ -24,19 +24,19 @@ The model importer builds the clusters ([cluster_builder.h](../../src/renderer/e
 
 Simplification doesn't create new vertices, only the borders of clusters in a level may be dilated (`dilate_borders`).
 
-Sibling clusters (the ones with the same parent) form a **group**, and groups are packed into **pages** (~128 KB, the unit of streaming). Pages are written to the compiled model. Changing the constants requires reimporting models.
+Sibling clusters (the ones with the same parent) form a **group**, and groups are packed into **pages** (~128 KB, the unit of streaming). Pages are written to the compiled model. Changing the constants requires reimporting models, and so does changing the layout of the groups and levels: the compiled model has `MeshClusters::LAYOUT_MARKER`, a model without it is rejected with a message to compile it again.
 
 ## Selecting clusters
 
 A cluster is drawn if its error projected on the screen is small enough and the error of its parent is not (`error * scale <= lod_k * distance`).
 
-Evaluating that for every cluster would be too slow, so there are trees of nodes (`MeshNodeGPU`) over runs of consecutive clusters of each DAG level. A node stores the smallest error of its clusters and the largest error of their parents, so a whole subtree can be skipped if no cluster in it can be selected, or if the parents are already good enough.
+Evaluating that for every cluster would be too slow, so the culling tests groups and levels first. All the clusters of a group share the parent error. A row of the table of groups (`MeshGroupGPU`) has, besides the addresses of the group, a bounding sphere, a sphere to measure the distance from, and the smallest error of its clusters. Each level of the DAG has a record (`MeshLodGPU`) with the same data for the whole level, the groups of a level are consecutive. A group or a level is skipped, with all its clusters, if no cluster in it can be selected: the smallest error is too large for the distance, or the largest error of the parents (the error of the parent of the group) is small enough to be drawn instead. There is nothing between a level and its groups, the groups of a needed level are tested one by one.
 
 Passes ([scene_cull.hlsl](../../data/shaders/gpu_scene/scene_cull.hlsl), [cluster_cull.hlsl](../../data/shaders/gpu_scene/cluster_cull.hlsl), [cluster_tree.hlsli](../../data/shaders/gpu_scene/cluster_tree.hlsli)):
 
-1. **Instance cull** - frustum test of each model instance (and chunk instance of instanced models). Visible instances test the roots of their tree (the last nodes of the model). The needed roots go to a ring of (item, node) entries in the scratch buffer.
-2. **Tree traversal** - persistent threads consume the ring, test the children of each node (frustum + error bounds) and push the needed ones, so the ring only holds needed nodes. Needed leaf nodes are appended to a list instead.
-3. **Cluster cull** (`LEAF_CULL`) - one thread per cluster: error test, frustum test and occlusion test. Selected clusters are appended to `selected` (voxel clusters to a separate list).
+1. **Instance cull** - frustum test of each model instance (and chunk instance of instanced models). Visible instances test the records of their levels (`MeshLodGPU`, after the clusters of the model). The groups of a needed level go to a list of entries (item, a range of up to 64 groups) in the scratch buffer. A level that has one group (the coarsest levels, the ones that instances far away need) skips the next step: its clusters go to the list of candidates directly, the test of the level is the test of its group.
+2. **Group cull** (`GROUP_CULL`, its indirect arguments are written by `GROUP_ARGS`) - a thread group for each entry of the list, a thread for each group of the range (frustum + error bounds). The clusters of the needed groups are appended to a list of candidates, one entry (instance, cluster) each.
+3. **Cluster cull** (`LEAF_CULL`) - one thread per candidate cluster: error test, frustum test and occlusion test. Selected clusters are appended to `selected` (voxel clusters to a separate list).
 4. **Variants** ([scene_variants.hlsl](../../data/shaders/gpu_scene/scene_variants.hlsl)) - selected clusters are counted and sorted into variants (clusters with the same material program), and one indirect draw command per variant is written. Draw instance entries point to the cluster and the instance, vertex shaders pull transforms and vertices directly ([vertex_pulling.hlsli](../../data/shaders/gpu_scene/vertex_pulling.hlsli)).
 
 Models without clusters are in the same scene but use discrete LODs ([gpu_lod_models.h](../../src/renderer/gpu_lod_models.h)); they skip steps 2 and 3.
@@ -53,10 +53,10 @@ Two passes, for the main camera, see `cullOcclusion` and `buildHZB` in [render.e
 
 ([cluster_streaming.h](../../src/renderer/cluster_streaming.h), `ClusterStreamer` and `ClusterStream`)
 
-- Tables of a mesh (clusters, nodes, vertex headers, group table) are always resident in one big GPU buffer of cluster data (256 MB pool). Only the payload of groups (vertex stream and indices) is paged in and out.
+- Tables of a mesh (clusters, levels, vertex headers, group table) are always resident in one big GPU buffer of cluster data (256 MB pool). Only the payload of groups (vertex stream and indices) is paged in and out.
 - Pages with no parent group (the coarsest clusters) and small coarse pages (16 KB) are **permanent**, so every mesh can always be drawn, however coarse.
 - The culling shader writes a **feedback** bit for each page that was used or that is needed because a cluster is not accurate enough and its children aren't loaded. The renderer reads it back, reads the pages from the model file asynchronously, and uploads up to 16 pages per frame.
-- A cluster whose children are not loaded is drawn as if it was accurate enough (unless its parent is drawn instead). Because of that, the invariant is that **a group is loaded only if the groups it is refined from are loaded**. Parents are loaded first and evicted last, `MeshNodeGPU::unrefined` tells the traversal not to skip such nodes.
+- A cluster whose children are not loaded is drawn as if it was accurate enough (unless its parent is drawn instead). Because of that, the invariant is that **a group is loaded only if the groups it is refined from are loaded**. Parents are loaded first and evicted last, `MeshGroupGPU::UNREFINED` (and `MeshLodGPU::UNREFINED_FLAG` for a level) tells the culling not to skip such groups.
 - When the pool is full, least recently used pages are evicted (with a minimum residency of 30 frames, priority is the error the page removes).
 
 ## Debugging

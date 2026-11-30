@@ -42,27 +42,31 @@ ClusterStream::ClusterStream(IAllocator& allocator)
 	, page_children(allocator)
 	, pages(allocator)
 	, addresses(allocator)
-	, nodes(allocator)
+	, lods(allocator)
 	, cluster_refined(allocator)
 {}
 
-bool ClusterStream::init(const MeshClusterGPU* cluster_array, u32 clusters, const MeshNodeGPU* node_array, u32 nodes_count, const MeshGroupGPU* group_array, u32 group_count
+bool ClusterStream::init(const MeshClusterGPU* cluster_array, u32 clusters, const MeshLodGPU* lod_array, u32 lods_count, const MeshGroupFile* group_array, u32 group_count
 	, const MeshPagesView& page_data, u32 stream_size, ClusterStreamer& streamer)
 {
 	cluster_count = clusters;
-	node_count = nodes_count;
+	lod_count = lods_count;
 
 	groups.resize(group_count);
 	group_page.resize(group_count);
 	group_index_count.resize(group_count);
 	for (u32& c : group_index_count) c = 0;
-	memcpy(groups.begin(), group_array, u64(group_count) * sizeof(MeshGroupGPU));
-	for (const MeshGroupGPU& g : groups) {
+	memcpy(groups.begin(), group_array, u64(group_count) * sizeof(MeshGroupFile));
+	for (const MeshGroupFile& g : groups) {
 		if (g.cluster_count == 0 || u64(g.first_cluster) + g.cluster_count > cluster_count || u64(g.stream_offset) + g.stream_size > stream_size || (g.stream_offset & 3) != 0) return false;
 	}
 
-	nodes.resize(node_count);
-	memcpy(nodes.begin(), node_array, u64(node_count) * sizeof(MeshNodeGPU));
+	lods.resize(lod_count);
+	memcpy(lods.begin(), lod_array, u64(lod_count) * sizeof(MeshLodGPU));
+	for (const MeshLodGPU& lod : lods) {
+		const u32 count = lod.count_and_flags & MeshClusters::COUNT_MASK;
+		if (count == 0 || u64(lod.first_group) + count > group_count) return false;
+	}
 	cluster_refined.resize(cluster_count);
 	for (u32 i = 0; i < cluster_count; ++i) {
 		cluster_refined[i] = cluster_array[i].refined_group;
@@ -87,8 +91,8 @@ bool ClusterStream::init(const MeshClusterGPU* cluster_array, u32 clusters, cons
 		page.child_count = file_page.child_count;
 		page.file_offset = file_page.file_offset;
 		page.priority = file_page.priority;
-		const MeshGroupGPU& first_g = groups[page.first_group];
-		const MeshGroupGPU& last_g = groups[page.first_group + page.group_count - 1];
+		const MeshGroupFile& first_g = groups[page.first_group];
+		const MeshGroupFile& last_g = groups[page.first_group + page.group_count - 1];
 		page.stream_bytes = last_g.stream_offset + last_g.stream_size - first_g.stream_offset;
 		page.index_count = 0;
 		for (u32 g = page.first_group; g < page.first_group + page.group_count; ++g) {
@@ -112,16 +116,35 @@ bool ClusterStream::init(const MeshClusterGPU* cluster_array, u32 clusters, cons
 	for (u32 g = 0; g < group_count; ++g) {
 		addresses[g].stream_address = 0;
 		addresses[g].index_address = 0;
-		addresses[g].first_cluster = groups[g].first_cluster;
 		addresses[g].flags = addressFlags(g);
+		addresses[g].parent_center = groups[g].parent_center;
+		addresses[g].parent_radius = groups[g].parent_radius;
+		addresses[g].parent_error = groups[g].parent_error;
+		addresses[g].center = groups[g].center;
+		addresses[g].radius = groups[g].radius;
+		addresses[g].lod_center = groups[g].lod_center;
+		addresses[g].lod_radius = groups[g].lod_radius;
+		addresses[g].min_error = groups[g].min_error;
+		addresses[g].first_cluster = groups[g].first_cluster;
+		addresses[g].cluster_count = groups[g].cluster_count;
+		addresses[g].padding = 0;
 	}
 	return true;
 }
 
+bool ClusterStream::isGroupUnrefined(u32 g) const {
+	const MeshGroupFile& group = groups[g];
+	for (u32 c = group.first_cluster; c < group.first_cluster + group.cluster_count; ++c) {
+		const u32 refined = cluster_refined[c];
+		if (refined != MeshClusters::NO_GROUP && (refined >= (u32)groups.size() || !isGroupLoaded(refined))) return true;
+	}
+	return false;
+}
+
 u32 ClusterStream::addressFlags(u32 g) const {
 	u32 flags = 0;
-	if (isGroupLoaded(g)) flags |= MeshGroupAddressGPU::LOADED;
-	if (pages[group_page[g]].permanent) flags |= MeshGroupAddressGPU::PERMANENT;
+	if (isGroupLoaded(g)) flags |= MeshGroupGPU::LOADED;
+	if (isGroupUnrefined(g)) flags |= MeshGroupGPU::UNREFINED;
 	// the id of the page of the group in the feedback buffer, shaders ignore ids that are out of the buffer
 	const u32 id = global_base == NONE ? 0xffFFffu : minimum(global_base + group_page[g], 0xffFFffu);
 	return flags | (id << 8);
@@ -175,7 +198,7 @@ bool ClusterStream::loadPage(ClusterStreamer& streamer, u32 page_index, u32 stam
 	ASSERT(data);
 	ASSERT(!page.isLoaded());
 	ASSERT(firstMissingParentPage(page_index) == NONE);
-	const MeshGroupGPU& first = groups[page.first_group];
+	const MeshGroupFile& first = groups[page.first_group];
 	const PageLayout layout = pageLayout(page_index);
 	u32 offset;
 	if (!streamer.allocRange(layout.gpu_bytes, 16, offset, can_reclaim)) return false;
@@ -204,8 +227,8 @@ bool ClusterStream::loadPage(ClusterStreamer& streamer, u32 page_index, u32 stam
 	}
 	if (!page.permanent) streamed_bytes += layout.gpu_bytes;
 	// the table of the GPU after the payload: both are copies in the stream of the frame, in this order
-	if (group_table_offset != NONE) streamer.updateData(group_table_offset + page.first_group * (u32)sizeof(MeshGroupAddressGPU), &addresses[page.first_group], page.group_count * (u32)sizeof(MeshGroupAddressGPU));
-	refreshNodes(streamer);
+	if (group_table_offset != NONE) streamer.updateData(group_table_offset + page.first_group * (u32)sizeof(MeshGroupGPU), &addresses[page.first_group], page.group_count * (u32)sizeof(MeshGroupGPU));
+	refreshUnrefined(streamer);
 	return true;
 }
 
@@ -226,9 +249,9 @@ void ClusterStream::evictPage(ClusterStreamer& streamer, u32 page_index, bool im
 		addresses[g].flags = addressFlags(g);
 	}
 	// the groups are not loaded for the GPU before the range is freed (the range is reused after the frames in flight, see ClusterStreamer::freeData)
-	if (group_table_offset != NONE) streamer.updateData(group_table_offset + page.first_group * (u32)sizeof(MeshGroupAddressGPU), &addresses[page.first_group], page.group_count * (u32)sizeof(MeshGroupAddressGPU));
+	if (group_table_offset != NONE) streamer.updateData(group_table_offset + page.first_group * (u32)sizeof(MeshGroupGPU), &addresses[page.first_group], page.group_count * (u32)sizeof(MeshGroupGPU));
 	streamed_bytes -= page.pool_size;
-	refreshNodes(streamer);
+	refreshUnrefined(streamer);
 	streamer.freeData(page.pool_offset, page.pool_size, immediate);
 	page.pool_offset = 0;
 	page.pool_size = 0;
@@ -249,32 +272,35 @@ void ClusterStream::release(ClusterStreamer& streamer) {
 	staged_bytes = 0;
 }
 
-void ClusterStream::refreshNodes(ClusterStreamer& streamer) {
+void ClusterStream::refreshUnrefined(ClusterStreamer& streamer) {
+	// the groups: the flag of a group changes when a group that its clusters were refined from is loaded or unloaded
+	u32 first_group_changed = NONE, last_group_changed = 0;
+	for (u32 g = 0; g < (u32)groups.size(); ++g) {
+		const u32 value = isGroupUnrefined(g) ? MeshGroupGPU::UNREFINED : 0;
+		if ((addresses[g].flags & MeshGroupGPU::UNREFINED) == value) continue;
+		addresses[g].flags = (addresses[g].flags & ~MeshGroupGPU::UNREFINED) | value;
+		if (first_group_changed == NONE) first_group_changed = g;
+		last_group_changed = g;
+	}
+	if (first_group_changed != NONE && group_table_offset != NONE) {
+		streamer.updateData(group_table_offset + first_group_changed * (u32)sizeof(MeshGroupGPU), &addresses[first_group_changed], (last_group_changed - first_group_changed + 1) * (u32)sizeof(MeshGroupGPU));
+	}
+
+	// the levels: unrefined if a group of the level is
 	u32 first_changed = NONE, last_changed = 0;
-	for (u32 n = 0; n < node_count; ++n) {
-		MeshNodeGPU& node = nodes[n];
-		const u32 count = node.count_and_flags & 0x7fffFFFFu;
-		// the children of a node have lower numbers than the node (see buildNodes)
+	for (u32 n = 0; n < lod_count; ++n) {
+		MeshLodGPU& lod = lods[n];
+		const u32 count = lod.count_and_flags & MeshClusters::COUNT_MASK;
 		bool unrefined = false;
-		for (u32 k = 0; k < count && !unrefined; ++k) {
-			if (node.count_and_flags & MeshClusters::LEAF_FLAG) {
-				const u32 c = node.first + k;
-				const u32 refined = c < cluster_count ? cluster_refined[c] : NONE;
-				unrefined = refined != MeshClusters::NO_GROUP && (refined >= (u32)groups.size() || !isGroupLoaded(refined));
-			}
-			else {
-				const u32 child = node.first + k;
-				unrefined = child >= n || nodes[child].unrefined != 0;
-			}
-		}
-		const u32 value = unrefined ? 1 : 0;
-		if (node.unrefined == value) continue;
-		node.unrefined = value;
+		for (u32 k = 0; k < count && !unrefined; ++k) unrefined = (addresses[lod.first_group + k].flags & MeshGroupGPU::UNREFINED) != 0;
+		const u32 value = unrefined ? MeshClusters::UNREFINED_FLAG : 0;
+		if ((lod.count_and_flags & MeshClusters::UNREFINED_FLAG) == value) continue;
+		lod.count_and_flags = (lod.count_and_flags & ~MeshClusters::UNREFINED_FLAG) | value;
 		if (first_changed == NONE) first_changed = n;
 		last_changed = n;
 	}
-	if (first_changed != NONE && node_table_offset != NONE) {
-		streamer.updateData(node_table_offset + first_changed * (u32)sizeof(MeshNodeGPU), &nodes[first_changed], (last_changed - first_changed + 1) * (u32)sizeof(MeshNodeGPU));
+	if (first_changed != NONE && lod_table_offset != NONE) {
+		streamer.updateData(lod_table_offset + first_changed * (u32)sizeof(MeshLodGPU), &lods[first_changed], (last_changed - first_changed + 1) * (u32)sizeof(MeshLodGPU));
 	}
 }
 

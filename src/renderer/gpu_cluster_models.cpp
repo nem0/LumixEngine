@@ -9,7 +9,7 @@
 namespace Lumix {
 
 static_assert(CLUSTER_GPU_SIZE == sizeof(MeshClusterGPU));
-static_assert(CLUSTER_NODE_GPU_SIZE == sizeof(MeshNodeGPU));
+static_assert(CLUSTER_LOD_GPU_SIZE == sizeof(MeshLodGPU));
 static_assert(CLUSTER_HEADER_GPU_SIZE == sizeof(MeshClusterVertexGPU));
 
 GPUClusterModels::GPUClusterModels(IAllocator& allocator)
@@ -17,24 +17,10 @@ GPUClusterModels::GPUClusterModels(IAllocator& allocator)
 	, free_entries(allocator)
 	, map(allocator)
 	, model_table(allocator, "gpu scene cluster models")
-	, depth_counts(allocator)
 {}
 
-u32 getMaxTreeDepth(const GPUClusterModels& models) {
-	for (i32 depth = models.depth_counts.size() - 1; depth > 0; --depth) {
-		if (models.depth_counts[depth] > 0) return (u32)depth;
-	}
-	return 0;
-}
-
-static void addDepth(GPUClusterModels& models, u32 depth, i32 delta) {
-	if (depth >= (u32)models.depth_counts.size()) {
-		const u32 old = models.depth_counts.size();
-		models.depth_counts.resize(depth + 1);
-		for (u32 i = old; i <= depth; ++i) models.depth_counts[i] = 0;
-	}
-	ASSERT(delta > 0 || models.depth_counts[depth] > 0);
-	models.depth_counts[depth] += delta;
+bool hasClusterModels(const GPUClusterModels& models) {
+	return models.built_count > 0;
 }
 
 bool isClusterMeshDrawn(const Model& model, u32 mesh_index) {
@@ -65,14 +51,12 @@ static void buildClusterModel(GPUSceneRegistry& res, u32 id) {
 	m.clusters = mc.table_offset;
 	m.group_table = mc.group_offset;
 	m.cluster_count = mc.cluster_count;
-	m.node_count = mc.node_count;
-	m.root_count = mc.root_count;
+	m.lod_count = mc.lod_count;
 	m.material_entry = res.sets[entry.default_set].first;
 	// the shaders derive these
-	ASSERT(clusterNodesOffset(m) == mc.node_table_offset);
+	ASSERT(clusterLodsOffset(m) == mc.lod_table_offset);
 	ASSERT(clusterHeadersOffset(m) == mc.header_offset);
-	entry.tree_depth = mc.tree_depth;
-	addDepth(models, entry.tree_depth, 1);
+	++models.built_count;
 }
 
 u32 addClusterModel(GPUSceneRegistry& res, const Model& model) {
@@ -104,7 +88,8 @@ void releaseClusterModel(GPUSceneRegistry& res, u32 id) {
 	if (--entry.refs > 0) return;
 
 	if (entry.default_set != GPUSceneConst::INVALID_SET) {	// the model was built
-		addDepth(models, entry.tree_depth, -1);
+		ASSERT(models.built_count > 0);
+		--models.built_count;
 		releaseGPUMaterialSet(res, entry.default_set);
 	}
 	memset(mirrorWrite(models.model_table, id * sizeof(GPUClusterModel), sizeof(GPUClusterModel)), 0, sizeof(GPUClusterModel));

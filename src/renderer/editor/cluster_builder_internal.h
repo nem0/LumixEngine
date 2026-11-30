@@ -12,6 +12,12 @@ struct DagBounds {
 	float error;
 };
 
+inline void setGroupParent(MeshGroupFile& group, const DagBounds& parent) {
+	group.parent_center = parent.center;
+	group.parent_radius = parent.radius;
+	group.parent_error = parent.error;
+}
+
 struct DagCluster {
 	u32 index_offset;
 	u32 index_count;

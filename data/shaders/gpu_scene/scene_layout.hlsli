@@ -75,13 +75,8 @@
 #define SELECTED_CLUSTER_MASK 0x07ffffffu
 #define SELECTED_DEPTH_BIN_SHIFT 27
 
-// An entry of the list of occluded clusters (cluster_cull.hlsl, pass 1 -> POST_OCCLUDED) is a leaf of a tree of clusters:
-// (slot, model | mask << OCCLUDED_MASK_SHIFT, first cluster, instance), the bit c of the mask is set if the cluster first + c is occluded
-#define OCCLUDED_MASK_SHIFT 24
-#define OCCLUDED_MODEL_MASK 0x00ffffffu
-// an entry of the list of leaves of the persistent threads: (item, first cluster | (cluster count - 1) << LEAF_ENTRY_COUNT_SHIFT)
-#define LEAF_ENTRY_COUNT_SHIFT 29
-#define LEAF_ENTRY_FIRST_MASK 0x1fffffffu
+// An entry of the list of occluded clusters (cluster_cull.hlsl, pass 1 -> POST_OCCLUDED) is one cluster: (slot, model, cluster, instance)
+// an entry of the list of candidate clusters (8 bytes): (item, cluster)
 
 // voxel brick pool / counters layout (voxel_bricks.hlsl, voxels.hlsl)
 #define VOXEL_BRICK_STRIDE 16
@@ -102,37 +97,34 @@
 #define COUNTER_CHUNK 4
 #define COUNTER_CHUNK_TREE 8
 // (offset 12 is not used)
-#define COUNTER_PERSIST_NODE_WRITE 16
-#define COUNTER_PERSIST_NODE_READ 20
-#define COUNTER_PERSIST_NODE_PENDING 24			// entries of the ring that are not done, also the entries that are written (or being written) and not consumed yet, for the overflow guard
-#define COUNTER_PERSIST_LEAVES 28				// entries of the list of leaves (at the start of scratch), written by the persistent threads, tested by LEAF_CULL of cluster_cull.hlsl
+#define COUNTER_GROUP_ENTRIES 16				// entries of the list of group ranges (GROUP_ENTRY_BASE in scratch), written by scene_cull.hlsl, read by GROUP_CULL of cluster_cull.hlsl
+// (offsets 20 and 24 are not used)
+#define COUNTER_CANDIDATES 28					// entries of the list of candidate clusters (at the start of scratch): the clusters of the needed groups, written by GROUP_CULL, tested by LEAF_CULL of cluster_cull.hlsl
 #define COUNTER_COUNT 8
 
-// the list of the needed leaf nodes, at the start of u.scratch, in its lower 8 MB (it is free while the clusters are culled, scene_variants.hlsl writes what it reads).
-// 8 bytes, see LEAF_ENTRY_COUNT_SHIFT
-#define LEAF_LIST_CAP (1u << 20)
+// the list of the candidate clusters (one for each cluster of a needed group, a group has any number of clusters), at the start of u.scratch, in its lower
+// 8 MB (it is free while the clusters are culled, scene_variants.hlsl writes what it reads). 8 bytes: (item, cluster). The ones that do not fit are dropped.
+#define CANDIDATE_LIST_CAP (1u << 20)
 
-// persistent-threads ring buffer in the upper 8 MB of u.scratch (lower 8 MB is used by scene_variants.hlsl). An entry is uint2(item_key + 1, node | flags),
-// 0 is an empty entry: the scratch buffer is created zeroed and every consumer clears the entry it read, so the ring is empty again after each dispatch.
-#define PERSIST_NODE_RING_BASE (8 * 1024 * 1024)
-#define PERSIST_NODE_RING_CAP (1u << 19)			// 524,288 nodes (4 MB)
-#define PERSIST_NODE_RING_MASK (PERSIST_NODE_RING_CAP - 1u)
-#define PERSIST_RING_LIMIT (PERSIST_NODE_RING_CAP / 2)	// entries in flight above this are dropped, the rest of the ring is a margin for the indices claimed ahead
-// .y of a ring entry is a needed node, as the range of its children (the consumer does not load the node): first | (count - 1) << PERSIST_ENTRY_COUNT_SHIFT,
-// the nodes of the ring are not leaves, see persistEntry
-#define PERSIST_ENTRY_VALID 0x80000000u				// .y, so that both words of an entry are non-zero
-#define PERSIST_ENTRY_COUNT_SHIFT 27
-#define PERSIST_ENTRY_FIRST_MASK 0x07ffffffu
-// the item of a ring entry (.x - 1): the slot of a model instance or, with PERSIST_ITEM_CHUNK, the index
+// the list of ranges of groups in the upper 8 MB of u.scratch (the lower 8 MB are used by scene_variants.hlsl), written by scene_cull.hlsl for each needed level, read by
+// GROUP_CULL of cluster_cull.hlsl, a thread group an entry. An entry is uint2(item_key + 1, first | (count - 1) << GROUP_ENTRY_COUNT_SHIFT): `count` groups from the group `first`.
+// The entries are valid up to the counter, the list is not cleared.
+#define GROUP_ENTRY_BASE (8 * 1024 * 1024)
+#define GROUP_ENTRY_CAP (1u << 19)					// 524,288 entries (4 MB), the ones that do not fit are dropped
+#define GROUP_ENTRY_SIZE 64							// the most groups in an entry, the threads of a thread group of GROUP_CULL
+#define GROUP_ENTRY_COUNT_SHIFT 26
+#define GROUP_ENTRY_FIRST_MASK 0x03ffffffu
+// the item of an entry (.x - 1): the slot of a model instance or, with ITEM_CHUNK, the index
 // of a chunk instance in the list of chunk tree items (see cluster_tree.hlsli)
-#define PERSIST_ITEM_CHUNK 0x40000000u
-#define PERSIST_ITEM_INDEX_MASK 0x3fffffffu
+#define ITEM_CHUNK 0x40000000u
+#define ITEM_INDEX_MASK 0x1fffffffu
 // u_args of scene_cull.hlsl and scene_variants.hlsl, 16 bytes each
 #define ARGS_MODEL_INSTANCES 0
 #define ARGS_POST 16
 #define ARGS_CHUNK_INSTANCES 64
 #define ARGS_BIN 48
 #define ARGS_LEAVES 80
+#define ARGS_GROUPS 96
 
 // u_group_base entries (u32 per draw group): NO_COMMAND_GROUP if not drawn in the view, otherwise:
 //   bits 0..15:  first command in this view
@@ -177,25 +169,29 @@
 #define VARIANT_GROUP_MASK 0xffff
 #define VARIANT_INDEX_SHIFT 16
 
-// the clusters and nodes of meshes, MeshClusterGPU, MeshNodeGPU, MeshGroupAddressGPU in mesh_clusters.h
-#define CLUSTER_STRIDE 72
+// the clusters, levels and groups of meshes, MeshClusterGPU, MeshLodGPU, MeshGroupGPU in mesh_clusters.h
+#define CLUSTER_STRIDE 32
 #define CLUSTER_BOUNDS 0
-#define CLUSTER_FIRST_INDEX 56
-#define CLUSTER_INDEX_COUNT 60
-#define CLUSTER_INDEX_COUNT_MASK 0xffff
-#define CLUSTER_MATERIAL_SHIFT 16
-#define CLUSTER_GROUPS 64				// the group of the cluster, the group of its children
-#define CLUSTER_GROUP 64
+#define CLUSTER_FIRST_INDEX 16
+#define CLUSTER_INDEX_COUNT 20
+#define CLUSTER_INDEX_COUNT_MASK 0x1ff
+#define CLUSTER_MATERIAL_SHIFT 9
+#define CLUSTER_GROUPS 24				// the group of the cluster, the group of its children
+#define CLUSTER_GROUP 24
 
-#define NODE_STRIDE 52
-#define NODE_FIRST_OFFSET 40	// of MeshNode::first, count_and_flags follows it
-#define NODE_FANOUT 8			// MeshClusters::NODE_FANOUT, the most children (or clusters) of a node
-#define NODE_LEAF_BIT 0x80000000
-#define NODE_COUNT_MASK 0x7fffffff
+#define LOD_STRIDE 48
+#define LOD_FIRST_OFFSET 40		// of MeshLod::first_group, count_and_flags follows it
+#define LOD_COUNT_MASK 0x1fffffff
+#define LOD_UNREFINED_BIT 0x40000000
 
-#define GROUP_STRIDE 16
-#define GROUP_FLAGS 12
+#define GROUP_STRIDE 80
+#define GROUP_FLAGS 8
+#define GROUP_PARENT_ERROR 28	// of MeshGroupAddress
+#define GROUP_NODE_OFFSET 32	// the part of the row that is MeshGroupNode, after MeshGroupAddress
+#define GROUP_FIRST_CLUSTER 68	// of MeshGroupNode::first_cluster, cluster_count follows it
+
 #define GROUP_FLAG_LOADED 1
+#define GROUP_FLAG_UNREFINED 2
 #define GROUP_PAGE_SHIFT 8				// the page of a group is in the bits above the flags
 
 // the records at INSTANCE_*, CHUNK_*, LOD_MODEL_* and CLUSTER_MODEL_* offsets as structs, for Load<>. GPUSceneInstance is read in two halves: the previous
@@ -255,34 +251,48 @@ struct ClusterModel {		// GPUClusterModel
 	uint clusters;
 	uint group_table;
 	uint cluster_count;
-	uint node_count;
-	uint root_count;
+	uint lod_count;
 	uint padding0;
-	uint material_entry;
 	uint padding1;
+	uint material_entry;
+	uint padding2;
 };
 
-// the records at CLUSTER_* and NODE_* offsets as structs, for Load<>: MeshClusterGPU and MeshNodeGPU (members are read one after another without padding, as in C++)
+// the records at CLUSTER_* and LOD_* offsets and the rows of the table of groups as structs, for Load<>: MeshClusterGPU, MeshLodGPU and MeshGroupGPU (members are read one after another without padding, as in C++)
 struct MeshCluster {
 	float4 bounds;				// center, radius
-	float4 lod_bounds;
-	float4 parent_bounds;
-	float error;
-	float parent_error;
 	uint first_index;
-	uint index_count;			// 0 for a voxel cluster
+	uint index_count_material;	// lower 9 bits: index count (0 for a voxel cluster), upper 23 bits: material
 	uint group;
 	uint refined_group;			// NO_GROUP for the finest clusters
 };
 
-struct MeshNode {
+
+struct MeshGroupAddress {		// the first 32 bytes of MeshGroupGPU, a row of the table of groups (GROUP_STRIDE bytes)
+	uint stream_address;
+	uint index_address;
+	uint flags;
+	float3 parent_center;
+	float parent_radius;
+	float parent_error;
+};
+
+struct MeshGroupNode {			// the rest of MeshGroupGPU, at GROUP_NODE_OFFSET of the row: what GROUP_CULL tests before the clusters of the group
+	float4 bounds;				// center, radius
+	float4 lod_bounds;
+	float min_error;
+	uint first_cluster;
+	uint cluster_count;
+	uint padding;
+};
+
+struct MeshLod {				// MeshLodGPU
 	float4 bounds;
 	float4 lod_bounds;
 	float min_error;
 	float max_parent_error;
-	uint first;
-	uint count_and_flags;		// NODE_LEAF_BIT, NODE_COUNT_MASK
-	uint unrefined;
+	uint first_group;
+	uint count_and_flags;		// LOD_UNREFINED_BIT, LOD_COUNT_MASK
 };
 
 struct VoxelClusterHeader {		// MeshVoxelClusterHeaderGPU, 48 bytes (same slot size as MeshClusterVertexGPU)
@@ -300,7 +310,7 @@ struct VoxelClusterHeader {		// MeshVoxelClusterHeaderGPU, 48 bytes (same slot s
 #define CLUSTER_ALIGNMENT_MASK 15
 
 uint clusterHeadersOffset(ClusterModel cm) {
-	return cm.clusters + ((cm.cluster_count * CLUSTER_STRIDE + cm.node_count * NODE_STRIDE + CLUSTER_ALIGNMENT_MASK) & ~(uint)CLUSTER_ALIGNMENT_MASK);
+	return cm.clusters + ((cm.cluster_count * CLUSTER_STRIDE + cm.lod_count * LOD_STRIDE + CLUSTER_ALIGNMENT_MASK) & ~(uint)CLUSTER_ALIGNMENT_MASK);
 }
 
 // The groups of an indirect dispatch of `count` thread groups (split into rows of MAX_GROUPS_X).

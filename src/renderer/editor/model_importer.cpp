@@ -1954,7 +1954,7 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 		group_packed_offset.resize(clusters->groups.size());
 		group_packed_count.resize(clusters->groups.size());
 		for (u32 g = 0; g < (u32)clusters->groups.size(); ++g) {
-			const MeshGroupGPU& grp = clusters->groups[g];
+			const MeshGroupFile& grp = clusters->groups[g];
 			group_packed_offset[g] = (u32)packed_indices.size();
 			u32 rel = 0;
 			for (u32 c = grp.first_cluster; c < grp.first_cluster + grp.cluster_count; ++c) {
@@ -1972,26 +1972,17 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 		}
 		profiler::endBlock();
 
-		// the trees are balanced (see buildNodes), the first child leads to a leaf as deep as any
-		u32 tree_depth = 0;
-		for (u32 root : clusters->roots) {
-			u32 depth = 1;
-			for (u32 node_index = root; !(clusters->nodes[node_index].count_and_flags & MeshClusters::LEAF_FLAG); ++depth) node_index = clusters->nodes[node_index].first;
-			tree_depth = maximum(tree_depth, depth);
-		}
-
 		const u32 vertex_data_size = u32(u64(cluster_count) * sizeof(MeshClusterVertexGPU) + clusters->vertex_words.byte_size());
 		write(cluster_count);
 		write(clusters->leaf_cluster_count);
-		write((u32)clusters->nodes.size());
-		write((u32)clusters->roots.size());
-		write(tree_depth);
+		write((u32)clusters->lods.size());
+		write(MeshClusters::LAYOUT_MARKER);
 		write((u32)clusters->vertex_words.byte_size());	// the size of the stream of vertices, it is in the payloads of pages
 		write(clusters->attribute_stride);
 		write(decl);
 		write(semantics, sizeof(semantics));
 		write(clusters->clusters.begin(), clusters->clusters.byte_size());
-		write(clusters->nodes.begin(), clusters->nodes.byte_size());
+		write(clusters->lods.begin(), clusters->lods.byte_size());
 		// the headers of the vertices are in the tables, the interleaved positions and attributes and the indices are in the payloads of pages
 		write(clusters->vertex_headers.begin(), clusters->vertex_headers.byte_size());
 		for (u32 i = 0; i < mesh_count; ++i) {
@@ -2000,7 +1991,7 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 			write(cpu_vertices[i].begin(), cpu_vertices[i].byte_size());
 			write(cpu_indices[i].begin(), cpu_indices[i].byte_size());
 		}
-		// the groups of clusters (streaming units), see MeshGroupGPU
+		// the groups of clusters (streaming units), see MeshGroupFile
 		write((u32)clusters->groups.size());
 		write(clusters->groups.begin(), clusters->groups.byte_size());
 		// the pages (streaming units made of groups), see MeshPages
@@ -2023,8 +2014,8 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 		for (u32 p = 0; p < (u32)page_data->pages.size(); ++p) {
 			const MeshPageFile& page = page_data->pages[p];
 			const u32 last_g = page.first_group + page.group_count - 1;
-			const MeshGroupGPU& first = clusters->groups[page.first_group];
-			const MeshGroupGPU& last = clusters->groups[last_g];
+			const MeshGroupFile& first = clusters->groups[page.first_group];
+			const MeshGroupFile& last = clusters->groups[last_g];
 			const u32 stream_bytes = last.stream_offset + last.stream_size - first.stream_offset;
 			const u32 first_idx = group_packed_offset[page.first_group];
 			const u32 index_bytes = group_packed_offset[last_g] + group_packed_count[last_g] - first_idx;
