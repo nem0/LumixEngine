@@ -4,28 +4,11 @@
 // Shared HZB sphere occlusion culling helpers used by cluster_cull.hlsl and voxel_bricks.hlsl (expects common.hlsli included first).
 // The pyramid has no level 0 (hzb.hlsl): its first level is half of the size of the depth buffer, so clusters/bricks whose rectangle
 // is 4 pixels or smaller are tested at level 1 (a texel is 2 x 2 pixels).
-#define HZB_DETAIL_LEVELS 2
 #define HZB_MIN_MIP 1
+#define HZB_MIP_OFFSET 2
 
-// True if the projected sphere (with precomputed clip position and row_scale = float2(length(vp[0].xyz), length(vp[1].xyz)) * radius)
-// is certainly behind what `hzb_tex` has: every pixel it can cover has a nearer depth than the nearest point of the sphere.
-// `coarse_first`: test a coarse level first (the result is the same), it pays off where most of the tested spheres are hidden; the voxel bricks, which are
-// mostly visible, measured 5-10% slower with it, the clusters of a dense forest 25% faster.
-bool isOccludedClip(float4 clip, float radius, float2 row_scale, uint hzb_tex, float2 hzb_size, uint hzb_mips, bool coarse_first = true) {
-	const float w_near = clip.w - radius;
-	if (w_near <= 1e-4) return false; // may touch the near plane
-	const float w_far = clip.w + radius;
-	const float2 n_max = clip.xy + row_scale;
-	const float2 n_min = clip.xy - row_scale;
-	const float2 ndc_max = n_max / float2(n_max.x > 0 ? w_near : w_far, n_max.y > 0 ? w_near : w_far);
-	const float2 ndc_min = n_min / float2(n_min.x < 0 ? w_near : w_far, n_min.y < 0 ? w_near : w_far);
-	// reversed depth: larger is nearer
-	const float nearest = clip.z / w_near;
-	const float2 uv_a = toScreenUV(ndc_min * 0.5 + 0.5);
-	const float2 uv_b = toScreenUV(ndc_max * 0.5 + 0.5);
-	const float2 mn = saturate(min(uv_a, uv_b));
-	const float2 mx = saturate(max(uv_a, uv_b));
-
+// True if everything that covers the rectangle [mn, mx] (in uv) of the pyramid is nearer than `nearest` (reversed depth, larger is nearer), see isOccludedClip
+bool isOccludedRect(float2 mn, float2 mx, float nearest, uint hzb_tex, float2 hzb_size, uint hzb_mips, bool coarse_first) {
 	const float2 size_px = (mx - mn) * hzb_size;
 	const float size_log = ceil(log2(max(max(size_px.x, size_px.y), 1.0)));
 	Texture2D<float4> hzb = bindless_textures[hzb_tex];
@@ -35,7 +18,7 @@ bool isOccludedClip(float4 clip, float radius, float2 row_scale, uint hzb_tex, f
 	// most of the hidden spheres are decided with fewer loads.
 	const uint coarse_mip = min((uint)max(size_log, HZB_MIN_MIP), hzb_mips - 1);
 	// Then the level where the rectangle covers 2 to 4 texels in a row (at most 5), avoiding coarse-mip over-conservatism.
-	const uint mip = min((uint)max(size_log - HZB_DETAIL_LEVELS, HZB_MIN_MIP), hzb_mips - 1);
+	const uint mip = min((uint)max(size_log - HZB_MIP_OFFSET, HZB_MIN_MIP), hzb_mips - 1);
 	if (coarse_first && coarse_mip > mip) {
 		const int2 coarse_size = max(int2(hzb_size) >> coarse_mip, 1);
 		const int2 c0 = min(int2(mn * hzb_size) >> coarse_mip, coarse_size - 1);
@@ -76,6 +59,28 @@ bool isOccludedClip(float4 clip, float radius, float2 row_scale, uint hzb_tex, f
 	}
 	// Margin for rounding and 24-bit depth buffer precision
 	return farthest > nearest * 1.0005 + 1e-6;
+}
+
+// True if the projected sphere (with precomputed clip position and row_scale = float2(length(vp[0].xyz), length(vp[1].xyz)) * radius)
+// is certainly behind what `hzb_tex` has: every pixel it can cover has a nearer depth than the nearest point of the sphere.
+// `coarse_first`: test a coarse level first (the result is the same), it pays off where most of the tested spheres are hidden; the voxel bricks, which are
+// mostly visible, measured 5-10% slower with it, the clusters of a dense forest 25% faster.
+bool isOccludedClip(float4 clip, float radius, float2 row_scale, uint hzb_tex, float2 hzb_size, uint hzb_mips, bool coarse_first = true) {
+	const float w_near = clip.w - radius;
+	if (w_near <= 1e-4) return false; // may touch the near plane
+	const float w_far = clip.w + radius;
+	const float2 n_max = clip.xy + row_scale;
+	const float2 n_min = clip.xy - row_scale;
+	const float2 ndc_max = n_max / float2(n_max.x > 0 ? w_near : w_far, n_max.y > 0 ? w_near : w_far);
+	const float2 ndc_min = n_min / float2(n_min.x < 0 ? w_near : w_far, n_min.y < 0 ? w_near : w_far);
+	// reversed depth: larger is nearer
+	const float nearest = clip.z / w_near;
+	const float2 uv_a = toScreenUV(ndc_min * 0.5 + 0.5);
+	const float2 uv_b = toScreenUV(ndc_max * 0.5 + 0.5);
+	const float2 mn = saturate(min(uv_a, uv_b));
+	const float2 mx = saturate(max(uv_a, uv_b));
+
+	return isOccludedRect(mn, mx, nearest, hzb_tex, hzb_size, hzb_mips, coarse_first);
 }
 
 struct HZBUniforms {

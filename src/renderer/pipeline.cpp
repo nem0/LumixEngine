@@ -286,7 +286,7 @@ struct JobsGroup {
 // One instance for each read, it deletes itself in the callback, which runs on the render thread (with an empty span if the read failed).
 struct SceneStatsRead {
 	enum Kind : u32 { SELECTED, OCCLUDED, CULL, VOXELS, VOXEL_POOL, VOXEL_CULL };			// what is read: selected count, occluded count, the counters of the cull (COUNTER_* of scene_layout.hlsli), the bricks of voxels of a view, the end of the pool of bricks
-	enum Stat : u32 { STAT_SELECTED, STAT_OCCLUDED, STAT_CHUNKS, STAT_VOXEL_BRICKS, STAT_VOXEL_TESTED, STAT_VOXEL_FRUSTUM, STAT_VOXEL_HZB, STAT_CANDIDATES, STAT_GROUP_ENTRIES, STAT_COUNT };
+	enum Stat : u32 { STAT_SELECTED, STAT_OCCLUDED, STAT_CHUNKS, STAT_VOXEL_BRICKS, STAT_VOXEL_TESTED, STAT_VOXEL_FRUSTUM, STAT_VOXEL_HZB, STAT_CANDIDATES, STAT_GROUP_ENTRIES, STAT_GROUPS_OCCLUDED, STAT_GROUP_CLUSTERS_OCCLUDED, STAT_COUNT };
 	enum View : u32 { VIEW_MAIN, VIEW_SHADOW, VIEW_SHADOW_0, VIEW_SHADOW_3 = VIEW_SHADOW_0 + 3, VIEW_MAIN_POST, VIEW_COUNT };
 
 	static View getView(bool post, bool is_shadow, i32 shadow_slice) {
@@ -299,7 +299,7 @@ struct SceneStatsRead {
 	static void pushStat(Stat stat, View view, u32 value) {
 		#define VIEW_NAMES(p) { p " (main)", p " (shadow)", p " (shadow 0)", p " (shadow 1)", p " (shadow 2)", p " (shadow 3)", p " (main post)" }
 		static const char* const names[STAT_COUNT][VIEW_COUNT] = {
-			VIEW_NAMES("Selected clusters"), VIEW_NAMES("Occluded clusters"), VIEW_NAMES("Chunk items"), VIEW_NAMES("Voxel bricks"), VIEW_NAMES("Voxel bricks in selected clusters"), VIEW_NAMES("Voxel bricks outside frustum"), VIEW_NAMES("Voxel bricks hidden by HZB"), VIEW_NAMES("Leaf cull candidates"), VIEW_NAMES("Group ranges")
+			VIEW_NAMES("Selected clusters"), VIEW_NAMES("Occluded clusters"), VIEW_NAMES("Chunk items"), VIEW_NAMES("Voxel bricks"), VIEW_NAMES("Voxel bricks in selected clusters"), VIEW_NAMES("Voxel bricks outside frustum"), VIEW_NAMES("Voxel bricks hidden by HZB"), VIEW_NAMES("Leaf cull candidates"), VIEW_NAMES("Group ranges"), VIEW_NAMES("Groups hidden by HZB"), VIEW_NAMES("Clusters in groups hidden by HZB")
 		};
 		#undef VIEW_NAMES
 		static u32 ids[STAT_COUNT][VIEW_COUNT];
@@ -356,6 +356,8 @@ struct SceneStatsRead {
 					pushOverflow("Chunk items overflow", v[1], capacity1);
 					pushStat(STAT_GROUP_ENTRIES, view, v[4]);	// COUNTER_GROUP_ENTRIES: the ranges of groups of the needed levels
 					pushStat(STAT_CANDIDATES, view, v[7]);		// COUNTER_CANDIDATES: the clusters that LEAF_CULL tests
+					pushStat(STAT_GROUPS_OCCLUDED, view, v[5]);	// COUNTER_GROUPS_OCCLUDED
+					pushStat(STAT_GROUP_CLUSTERS_OCCLUDED, view, v[6]);	// COUNTER_GROUP_CLUSTERS_OCCLUDED
 					break;
 			}
 		}
@@ -545,11 +547,10 @@ struct PipelineImpl final : Pipeline {
 		float lod_k;
 		u32 is_ortho;
 		gpu::BindlessHandle items;
-		u32 padding_items;
-		i32 cam_p[3];			// the camera in the fixed point of the GPU scene
 		u32 selected_capacity;
-		float cam_frac[3];
+		i32 cam_p[3];			// the camera in the fixed point of the GPU scene
 		gpu::RWBindlessHandle scratch;
+		float cam_frac[3];
 		gpu::RWBindlessHandle selected;
 		gpu::BindlessHandle models;		// GPUClusterModel[]
 		gpu::BindlessHandle instances;	// the model instances of the GPU scene
@@ -558,13 +559,16 @@ struct PipelineImpl final : Pipeline {
 		gpu::RWBindlessHandle counts;
 		gpu::RWBindlessHandle feedback;	// streaming of clusters, see ClusterStreamer::getFeedbackBuffer
 		gpu::RWBindlessHandle occluded;	// clusters hidden by pass 1 HZB, re-tested by POST_OCCLUDED
-		u32 feedback_capacity;			// page ids (bits) in the feedback, 0: no feedback
-		u32 occluded_capacity;			// entries of occluded
 		gpu::RWBindlessHandle args;		// indirect dispatch args, ARGS_GROUPS (GROUP_ARGS), ARGS_LEAVES (LEAF_ARGS) and ARGS_POST (POST_ARGS)
 		gpu::RWBindlessHandle voxel_clusters;	// selected voxel clusters (index_count == 0)
+		gpu::BindlessHandle occluded_ro;	// read-only view of occluded, for POST_OCCLUDED
+		u32 feedback_capacity;			// page ids (bits) in the feedback, 0: no feedback
+		u32 occluded_capacity;			// entries of occluded
+		gpu::BindlessHandle bounds;		// GPUSceneBounds[] of the model instances, for the instances that POST_OCCLUDED tests
+		u32 padding[3];
 		HZBUniforms hzb;
 	};
-	static_assert(sizeof(ClusterViewUniforms) == 384);
+	static_assert(sizeof(ClusterViewUniforms) == 400);
 
 	struct View {
 		View(ArenaAllocator& allocator, PageAllocator& page_allocator) 
@@ -2335,7 +2339,8 @@ struct PipelineImpl final : Pipeline {
 		m_scene_chunk_capacity = large ? SCENE_CHUNK_ITEMS : SCENE_CHUNK_ITEMS_SMALL;
 		const Renderer::MemRef chunk_items_mem = { m_scene_chunk_capacity * 16, nullptr, false };
 		m_scene_chunk_items = m_renderer.createBuffer(chunk_items_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene chunk items");
-		const Renderer::MemRef selected_mem = { 16 + m_scene_selected_capacity * 16, nullptr, false };
+		// padded by one group (64 entries of cluster_cull.hlsl GROUP_SIZE) so POST_OCCLUDED can read the entry of every thread before checking the count
+		const Renderer::MemRef selected_mem = { 16 + (m_scene_selected_capacity + 64) * 16, nullptr, false };
 		m_scene_selected = m_renderer.createBuffer(selected_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene selected clusters");
 		m_scene_occluded = m_renderer.createBuffer(selected_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene occluded clusters");
 		const Renderer::MemRef counters_mem = { 64 + GPUSceneConst::MAX_VARIANTS * 12 + 256 * 32 * 12, nullptr, false };
@@ -2564,6 +2569,25 @@ struct PipelineImpl final : Pipeline {
 		return 1ull << m_renderer.getShaderDefineIdx(name);
 	}
 
+	// the HZB block of the uniforms of the culling: mode 1 in the main view (the HZB of the previous frame), 2 in the post pass (the one of this frame), 0 without occlusion culling
+	void fillHZBUniforms(const SceneCullContext& ctx, HZBUniforms& hzb) {
+		if (!ctx.occlusion_view || (!ctx.post && ctx.view_cp.is_shadow)) return;
+		DrawStream& stream = ctx.stream;
+		View& view = *ctx.view_ptr;
+		hzb.mode = ctx.post ? 2 : 1;
+		const Matrix cur_vp = ctx.cull_cp.projection * ctx.cull_cp.view;
+		setMatrixRows(cur_vp, hzb.cur_vp);
+		for (u32 i = 0; i < 4; ++i) hzb.prev_vp[i] = view.hzb_prev_vp[i];
+		hzb.prev_delta = Vec4(Vec3(ctx.cull_cp.pos - view.hzb_prev_pos), 0);
+		hzb.prev = gpu::getBindlessHandle(view.hzb_prev);
+		hzb.cur = gpu::getBindlessHandle(view.hzb_cur);
+		hzb.mips = view.hzb_mips;
+		hzb.size[0] = (float)view.hzb_size.x;
+		hzb.size[1] = (float)view.hzb_size.y;
+		if (!ctx.post) stream.barrier(view.hzb_prev, gpu::BarrierType::READ);
+		if (ctx.post) stream.barrier(view.hzb_cur, gpu::BarrierType::READ);
+	}
+
 	void cullSceneInstances(const SceneCullContext& ctx) {
 		DrawStream& stream = ctx.stream;
 		if (ctx.post) {
@@ -2573,9 +2597,11 @@ struct PipelineImpl final : Pipeline {
 			for (const GPUSceneInstanceBuffer& b : ctx.scene_chunks.instance_buffers) stream.barrier(b.buffer, gpu::BarrierType::READ);
 			stream.barrier(ctx.model_table, gpu::BarrierType::READ);
 			stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
+			stream.barrier(m_scene_cull_counter, gpu::BarrierType::WRITE);
 			stream.barrier(m_scene_selected, gpu::BarrierType::WRITE);
 			if (!ctx.entities && m_voxel_clusters) stream.barrier(m_voxel_clusters, gpu::BarrierType::WRITE);
 			stream.barrier(m_scene_occluded, gpu::BarrierType::WRITE);
+			stream.barrier(ctx.scene.bounds, gpu::BarrierType::READ);
 			return;
 		}
 
@@ -2611,8 +2637,9 @@ struct PipelineImpl final : Pipeline {
 			u32 is_ortho;
 			gpu::BindlessHandle cluster_data;
 			gpu::RWBindlessHandle scratch;
+			HZBUniforms hzb;
 		};
-		static_assert(sizeof(Uniforms) == 240);
+		static_assert(sizeof(Uniforms) == 416);
 		Uniforms ub;
 		memset(&ub, 0, sizeof(ub));
 		toPlanes(ctx.cull_cp, Span(ub.planes));
@@ -2642,6 +2669,7 @@ struct PipelineImpl final : Pipeline {
 		ub.is_ortho = ctx.cull_cp.projection.columns[3].w == 1.f ? 1 : 0;
 		ub.cluster_data = gpu::getBindlessHandle(ctx.streamer.getDataBuffer());
 		ub.scratch = gpu::getRWBindlessHandle(ctx.cluster_scratch);
+		fillHZBUniforms(ctx, ub.hzb);
 		if (ctx.entities) {
 			ub.filter = gpu::getBindlessHandle(ctx.entities->filter.buffer);
 			ub.filter_offset = ctx.entities->filter.offset;
@@ -2680,7 +2708,8 @@ struct PipelineImpl final : Pipeline {
 		stream.memoryBarrier(m_scene_selected);
 		if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
 		if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
-		stream.useProgram(m_scene_cull_shader->getProgram(ctx.entities ? sceneDefine("FILTER") : 0));
+		const u64 occlusion_define = ctx.clear_occluded ? sceneDefine("INSTANCE_OCCLUSION") : 0;
+		stream.useProgram(m_scene_cull_shader->getProgram(occlusion_define | (ctx.entities ? sceneDefine("FILTER") : 0)));
 		stream.bindIndirectBuffer(m_scene_cull_args);
 		stream.dispatchIndirect(ARGS_MODEL_INSTANCES);
 		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
@@ -2688,6 +2717,7 @@ struct PipelineImpl final : Pipeline {
 		stream.memoryBarrier(m_scene_tree_items);
 		stream.memoryBarrier(m_scene_chunk_items);
 		stream.memoryBarrier(m_scene_selected);
+		if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
 		stream.memoryBarrier(ctx.cluster_scratch);
 
 		if (!ctx.entities && ctx.scene_chunks.next_slot > 0) {
@@ -2703,13 +2733,14 @@ struct PipelineImpl final : Pipeline {
 			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_INSTANCE_ARGS")));
 			stream.dispatch(1, 1, 1);
 			stream.memoryBarrier(m_scene_cull_args);
-			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_INSTANCE_CULL")));
+			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_INSTANCE_CULL") | occlusion_define));
 			stream.bindIndirectBuffer(m_scene_cull_args);
 			stream.dispatchIndirect(ARGS_CHUNK_INSTANCES);
 			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
 			stream.memoryBarrier(m_scene_cull_counter);
 			stream.memoryBarrier(m_scene_tree_items);
 			stream.memoryBarrier(m_scene_selected);
+			if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
 			stream.memoryBarrier(ctx.cluster_scratch);
 		}
 
@@ -2752,7 +2783,9 @@ struct PipelineImpl final : Pipeline {
 		cu.selected = gpu::getRWBindlessHandle(m_scene_selected);
 		if (!ctx.entities && m_voxel_clusters) cu.voxel_clusters = gpu::getRWBindlessHandle(m_voxel_clusters);
 		cu.occluded = gpu::getRWBindlessHandle(m_scene_occluded);
+		cu.occluded_ro = gpu::getBindlessHandle(m_scene_occluded);
 		cu.occluded_capacity = m_scene_selected_capacity;
+		cu.bounds = gpu::getBindlessHandle(ctx.scene.bounds);
 		cu.args = gpu::getRWBindlessHandle(m_scene_cull_args);
 		cu.counts = gpu::getRWBindlessHandle(m_scene_cull_counter);
 		cu.cluster_data = gpu::getBindlessHandle(ctx.streamer.getDataBuffer());
@@ -2763,21 +2796,7 @@ struct PipelineImpl final : Pipeline {
 			stream.barrier(feedback, gpu::BarrierType::WRITE);
 		}
 
-		if (ctx.occlusion_view && (ctx.post || !ctx.view_cp.is_shadow)) {
-			View& view = *ctx.view_ptr;
-			cu.hzb.mode = ctx.post ? 2 : 1;
-			const Matrix cur_vp = ctx.cull_cp.projection * ctx.cull_cp.view;
-			setMatrixRows(cur_vp, cu.hzb.cur_vp);
-			for (u32 i = 0; i < 4; ++i) cu.hzb.prev_vp[i] = view.hzb_prev_vp[i];
-			cu.hzb.prev_delta = Vec4(Vec3(ctx.cull_cp.pos - view.hzb_prev_pos), 0);
-			cu.hzb.prev = gpu::getBindlessHandle(view.hzb_prev);
-			cu.hzb.cur = gpu::getBindlessHandle(view.hzb_cur);
-			cu.hzb.mips = view.hzb_mips;
-			cu.hzb.size[0] = (float)view.hzb_size.x;
-			cu.hzb.size[1] = (float)view.hzb_size.y;
-			if (!ctx.post) stream.barrier(view.hzb_prev, gpu::BarrierType::READ);
-			if (ctx.post) stream.barrier(view.hzb_cur, gpu::BarrierType::READ);
-		}
+		fillHZBUniforms(ctx, cu.hzb);
 
 		stream.barrier(ctx.streamer.getDataBuffer(), gpu::BarrierType::READ);
 		if (ctx.post) {
@@ -2787,14 +2806,45 @@ struct PipelineImpl final : Pipeline {
 			stream.dispatch(1, 1, 1);
 			stream.memoryBarrier(m_scene_selected);
 			if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
+			stream.memoryBarrier(m_scene_cull_counter);
 			stream.memoryBarrier(m_scene_cull_args);
 
+			stream.barrier(ctx.cluster_scratch, gpu::BarrierType::WRITE);
+			stream.barrier(m_scene_occluded, gpu::BarrierType::READ);
 			stream.bindIndirectBuffer(m_scene_cull_args);
 			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("POST_OCCLUDED")));
 			stream.dispatchIndirect(ARGS_POST);
 			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
 			stream.memoryBarrier(m_scene_selected);
 			if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
+
+			if (has_clusters) {
+				// the instances that pass 1 found hidden and POST_OCCLUDED found visible added the ranges of the groups of their levels, the groups are tested with the HZB of this frame
+				stream.memoryBarrier(m_scene_cull_counter);
+				stream.memoryBarrier(ctx.cluster_scratch);
+				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_ARGS")));
+				stream.dispatch(1, 1, 1);
+				stream.memoryBarrier(m_scene_cull_args);
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_CULL_POST")));
+				stream.bindIndirectBuffer(m_scene_cull_args);
+				stream.dispatchIndirect(ARGS_GROUPS);
+				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+
+				// the clusters of the groups that pass 1 found hidden and POST_OCCLUDED found visible, and of the groups above, tested with the HZB of this frame
+				stream.memoryBarrier(m_scene_cull_counter);
+				stream.memoryBarrier(ctx.cluster_scratch);
+				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_ARGS")));
+				stream.dispatch(1, 1, 1);
+				stream.memoryBarrier(m_scene_cull_args);
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_CULL_POST")));
+				stream.bindIndirectBuffer(m_scene_cull_args);
+				stream.dispatchIndirect(ARGS_LEAVES);
+				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+				stream.memoryBarrier(m_scene_selected);
+				if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
+			}
 		}
 		else {
 			stream.barrier(m_scene_tree_items, gpu::BarrierType::READ);
@@ -2820,6 +2870,7 @@ struct PipelineImpl final : Pipeline {
 				stream.dispatchIndirect(ARGS_GROUPS);
 				stream.endProfileBlock();
 				stream.memoryBarrier(m_scene_cull_counter);
+				if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
 				stream.memoryBarrier(ctx.cluster_scratch);
 
 				// the clusters of the groups that were found, 1 thread each

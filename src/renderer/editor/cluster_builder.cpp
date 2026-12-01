@@ -421,7 +421,6 @@ static bool buildLod(MeshClusters& out, u32 first, u32 count) {
 
 	u32 first_group = MeshClusters::NO_GROUP;
 	u32 group_count = 0;
-	Array<ClusterSphere> group_bounds(out.lods.getAllocator());
 	Array<ClusterSphere> group_lods(out.lods.getAllocator());
 	float level_min_error = FLT_MAX;
 	float level_max_parent_error = 0;
@@ -464,18 +463,14 @@ static bool buildLod(MeshClusters& out, u32 first, u32 count) {
 		group.lod_center = l.center;
 		group.lod_radius = l.radius;
 		group.min_error = min_error;
-		group_bounds.push(b);
 		group_lods.push(l);
 		level_min_error = minimum(level_min_error, min_error);
 		level_max_parent_error = maximum(level_max_parent_error, group.parent_error);
 	}
 
-	const ClusterSphere b = unionSpheres(group_bounds.begin(), group_count);
 	const ClusterSphere l = unionSpheres(group_lods.begin(), group_count);
 	MeshLodGPU lod;
 	memset(&lod, 0, sizeof(lod));
-	lod.center = b.center;
-	lod.radius = b.radius;
 	lod.lod_center = l.center;
 	lod.lod_radius = l.radius;
 	lod.min_error = level_min_error;

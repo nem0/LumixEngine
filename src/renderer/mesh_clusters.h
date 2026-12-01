@@ -42,9 +42,6 @@ struct MeshGroupFile {
 };
 static_assert(sizeof(MeshGroupFile) == 68);
 
-// A row of the table of groups in the GPU cluster data buffer (80 bytes, read by data/shaders/gpu_scene: the first 32 bytes by the tests of the clusters and by the draws, the
-// rest by GROUP_CULL of cluster_cull.hlsl). A group is the unit of streaming (MeshGroupFile) and also what the culling tests before its clusters: the shader skips the group, with
-// all its clusters, if none of them can be selected: its smallest error is too large for the distance, or the error of its parent is small enough to be drawn instead of any of them.
 struct MeshGroupGPU {
 	enum Flags : u32 {
 		LOADED = 1 << 0,
@@ -52,9 +49,9 @@ struct MeshGroupGPU {
 	};
 	u32 stream_address;		// of the vertex stream of the group, positions and attributes of its clusters, see MeshClusterVertexGPU::pos_bit_offset
 	u32 index_address;		// byte address of the u16 indices of the group, a cluster's indices are at index_address + its first_index * 2
-	u32 flags;
 	Vec3 parent_center;
 	float parent_radius;
+	u32 flags;
 	float parent_error;
 	Vec3 center;			// sphere around the clusters of the group, for the frustum
 	float radius;
@@ -67,11 +64,7 @@ struct MeshGroupGPU {
 };
 static_assert(sizeof(MeshGroupGPU) == 80);
 
-// A level of the DAG of a mesh (48 bytes, the GPU layout, read by data/shaders/gpu_scene/scene_cull.hlsl): its groups are consecutive in the table of groups. The instance cull skips
-// the level, with all its groups, if no cluster of it can be selected. The records are in the order of the levels, the finest first.
 struct MeshLodGPU {
-	Vec3 center;			// sphere around the clusters of the level, for the frustum
-	float radius;
 	Vec3 lod_center;		// sphere around the spheres of lod and parent bounds of the clusters, the distance to the level is measured from it
 	float lod_radius;
 	float min_error;		// the smallest error of a cluster of the level
@@ -79,7 +72,7 @@ struct MeshLodGPU {
 	u32 first_group;
 	u32 count_and_flags;	// number of groups (COUNT_MASK), UNREFINED_FLAG if a group of the level is unrefined (MeshGroupGPU::UNREFINED)
 };
-static_assert(sizeof(MeshLodGPU) == 48);
+static_assert(sizeof(MeshLodGPU) == 32);
 
 // Vertices of clusters are not shared between clusters, each cluster has its own (at most MeshClusters::MAX_CLUSTER_VERTICES), so that they can be
 // packed relative to the cluster. The header of a cluster (44 bytes, the GPU layout, read by vertex_pulling.hlsli) says where they are.
@@ -164,7 +157,7 @@ struct MeshClusters {
 	static constexpr u32 COUNT_MASK = 0x3fffFFFFu;
 	// stored in the compiled model: the groups have the data that the culling tests (MeshGroupFile) and the levels have records (MeshLodGPU). A model without it has an older layout, it
 	// has to be compiled again
-	static constexpr u32 LAYOUT_MARKER = 0x200;
+	static constexpr u32 LAYOUT_MARKER = 0x201;
 	static constexpr u32 MAX_CLUSTER_VERTICES = 256;
 	static constexpr u32 MAX_POSITION_BITS = 25;	// per axis of a cluster
 	static constexpr u32 NO_GROUP = 0xffffFFFFu;

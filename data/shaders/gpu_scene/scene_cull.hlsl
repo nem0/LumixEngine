@@ -1,5 +1,6 @@
 #include "engine/shaders/common/common.hlsli"
 #include "engine/shaders/gpu_scene/scene_layout.hlsli"
+#include "engine/shaders/gpu_scene/hzb_common.hlsli"
 
 struct UniformData {
 	float4			planes[6];
@@ -34,6 +35,7 @@ struct UniformData {
 	uint			is_ortho;
 	BufferHandle	cluster_data;		// the clusters and nodes of all meshes
 	RWBufferHandle	scratch;			// the ring of (item, node) entries and the cull records of cluster_cull.hlsl
+	HZBUniforms		hzb;				// INSTANCE_OCCLUSION tests against the previous frame's HZB
 };
 ConstantBuffer<UniformData> u : register(b4);
 
@@ -71,91 +73,46 @@ void emitLod(uint model, uint slot, float3 center, uint flags, uint instance) {
 	}
 }
 
-void emitTree(RWByteAddressBuffer counter, uint model, uint slot, uint instance) {
-	uint item;
-	TreeItem r;
-	if (instance == 0) {
-		item = slot;
-		loadModelInstanceTransform(u.instances, u.cam_p, u.cam_frac, slot, r.instance.rot, r.instance.pos, r.instance.scale);
-	}
-	else {
-		uint at;
-		counter.InterlockedAdd(COUNTER_CHUNK_TREE, 1, at);
-		if (at >= (u.item_capacity >> 1)) return;
-	
-		ChunkTreeItem tree_item;
-		tree_item.model = model;
-		tree_item.slot = slot;
-		tree_item.instance = instance;
-		tree_item.padding = 0;
-		bindless_rw_buffers[u.tree_items].Store<ChunkTreeItem>(at * CHUNK_TREE_ITEM_STRIDE, tree_item);
-		item = ITEM_CHUNK | at;
-		loadChunkInstanceTransform(u.chunks, u.cam_p, u.cam_frac, slot, instance, r.instance.rot, r.instance.pos, r.instance.scale);
-	}
-	r.desc = loadSceneDesc(model);
-	r.max_scale = max(r.instance.scale.x, max(r.instance.scale.y, r.instance.scale.z));
-
-	ByteAddressBuffer lods = bindless_buffers[u.cluster_data];
-	// The records of the levels of the DAG are tested here, the groups of a needed level are tested by GROUP_CULL of cluster_cull.hlsl: they go to the list of ranges of groups,
-	// GROUP_ENTRY_SIZE of them in an entry. The clusters of a needed level that has one group (the coarsest levels, the ones that the instances far away need) go to the list of
-	// candidates (LEAF_CULL of cluster_cull.hlsl) directly: the test of the level is the test of its group, and an entry for it would take a thread group to test one group.
-	// The levels are tested in chunks of 32, the ones of a chunk are appended with one reservation of the list of ranges and one of the list of candidates: an append per level,
-	// with the atomics returning one after another, was measured 15-30% slower (scene instance cull).
-	RWByteAddressBuffer scratch = bindless_rw_buffers[u.scratch];
-	for (uint chunk = 0; chunk < r.desc.lod_count; chunk += 32) {
-		const uint chunk_count = min(32, r.desc.lod_count - chunk);
-		uint needed_mask = 0;
-		for (uint i = 0; i < chunk_count; ++i) {
-			const MeshLod lod = lods.Load<MeshLod>(r.desc.lods + (chunk + i) * LOD_STRIDE);
-			if (isLodNeeded(lod, r.instance, r.max_scale)) needed_mask |= 1u << i;
-		}
-
-		uint entries = 0;
-		uint single_mask = 0;			// the needed levels that have one group
-		uint single_clusters = 0;
-		for (uint cm = needed_mask; cm != 0; cm &= cm - 1) {
-			const uint2 lod = lods.Load2(r.desc.lods + (chunk + firstbitlow(cm)) * LOD_STRIDE + LOD_FIRST_OFFSET);	// first_group, count_and_flags
-			const uint group_count = lod.y & LOD_COUNT_MASK;
-			if (group_count == 1) {
-				single_mask |= 1u << firstbitlow(cm);
-				single_clusters += lods.Load(r.desc.groups + lod.x * GROUP_STRIDE + GROUP_FIRST_CLUSTER + 4);	// cluster_count
-			}
-			else {
-				entries += (group_count + GROUP_ENTRY_SIZE - 1) / GROUP_ENTRY_SIZE;
-			}
-		}
-		uint at;
-		bool ok;
-		RESERVE_GROUP_ENTRIES(counter, entries, at, ok)
-		if (ok) {
-			for (uint m = needed_mask & ~single_mask; m != 0; m &= m - 1) {
-				const uint2 lod = lods.Load2(r.desc.lods + (chunk + firstbitlow(m)) * LOD_STRIDE + LOD_FIRST_OFFSET);	// first_group, count_and_flags
-				const uint group_count = lod.y & LOD_COUNT_MASK;
-				for (uint k = 0; k < group_count; k += GROUP_ENTRY_SIZE) {
-					scratch.Store2(groupEntryAddress(at), uint2(item + 1, groupEntry(lod.x + k, min((uint)GROUP_ENTRY_SIZE, group_count - k))));
-					++at;
-				}
-			}
-		}
-		uint candidate_at = waveAppend(counter, COUNTER_CANDIDATES, single_clusters);
-		for (uint sm = single_mask; sm != 0; sm &= sm - 1) {
-			const uint first_group = lods.Load(r.desc.lods + (chunk + firstbitlow(sm)) * LOD_STRIDE + LOD_FIRST_OFFSET);
-			const uint2 group = lods.Load2(r.desc.groups + first_group * GROUP_STRIDE + GROUP_FIRST_CLUSTER);	// first_cluster, cluster_count
-			for (uint k = 0; k < group.y; ++k) {
-				if (candidate_at < CANDIDATE_LIST_CAP) scratch.Store2(candidate_at * 8, uint2(item, group.x + k));
-				++candidate_at;
-			}
-		}
-	}
-}
-
-void emit(RWByteAddressBuffer counter, uint model, uint slot, float3 center, uint flags, uint instance) {
+void emit(RWByteAddressBuffer counter, uint model, uint slot, float3 center, float radius, uint flags, uint instance) {
 	if ((model & MODEL_LOD_BIT) != 0) {
 		const uint index = model & ~MODEL_LOD_BIT;
 		emitLod(index, slot, center, flags, instance);
 	}
 	else {
-		emitTree(counter, model, slot, instance);
+		#ifdef INSTANCE_OCCLUSION
+			const bool occluded = isOccludedHZB(u.hzb, center, radius, true);
+			RWByteAddressBuffer occluded_list = bindless_rw_buffers[u.occluded];
+			const uint at = waveAppend(occluded_list, SELECTED_COUNT, occluded ? 1 : 0);
+			if (occluded) {
+				if (at < u.selected_capacity) occluded_list.Store4(SELECTED_HEADER + at * SELECTED_STRIDE, uint4(slot, model, OCCLUDED_INSTANCE_FLAG, instance));
+				return;
+			}
+		#endif
+
+		uint item;
+		TreeItem r;
+		if (instance == 0) {
+			item = slot;
+			loadModelInstanceTransform(u.instances, u.cam_p, u.cam_frac, slot, r.instance.rot, r.instance.pos, r.instance.scale);
+		}
+		else {
+			uint at;
+			counter.InterlockedAdd(COUNTER_CHUNK_TREE, 1, at);
+			if (at >= (u.item_capacity >> 1)) return;
+
+			ChunkTreeItem tree_item;
+			tree_item.model = model;
+			tree_item.slot = slot;
+			tree_item.instance = instance;
+			tree_item.padding = 0;
+			bindless_rw_buffers[u.tree_items].Store<ChunkTreeItem>(at * CHUNK_TREE_ITEM_STRIDE, tree_item);
+			item = ITEM_CHUNK | at;
+			loadChunkInstanceTransform(u.chunks, u.cam_p, u.cam_frac, slot, instance, r.instance.rot, r.instance.pos, r.instance.scale);
+		}
+		r.desc = loadSceneDesc(model);
+		r.max_scale = max(r.instance.scale.x, max(r.instance.scale.y, r.instance.scale.z));
+
+		emitClusterCullWorkForLevels(counter, r, item);
 	}
 }
 
@@ -215,7 +172,7 @@ void main(uint3 thread_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, ui
 		const float3 center = float3(chunk.p - u.cam_p) * u.unit - u.cam_frac + pos_scale.xyz;
 		if (!insideFrustum(u.planes, center, chunk.instance_radius * pos_scale.w)) return;
 
-		emit(counter, chunk.model, slot, center, 0, instance + 1);
+		emit(counter, chunk.model, slot, center, chunk.instance_radius * pos_scale.w, 0, instance + 1);
 	#else // cull model instances
 		const uint slot = thread_id.y * MAX_GROUPS_X * GROUP_THREADS + thread_id.x;
 		if (slot >= u.capacity) return;
@@ -233,6 +190,6 @@ void main(uint3 thread_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, ui
 
 		ByteAddressBuffer instances = bindless_buffers[u.instances];
 		const uint2 model_flags = instances.Load2(slot * INSTANCE_STRIDE + INSTANCE_MODEL);
-		emit(counter, model_flags.x, slot, center, model_flags.y, 0);
+		emit(counter, model_flags.x, slot, center, radius, model_flags.y, 0);
 	#endif
 }

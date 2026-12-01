@@ -32,7 +32,7 @@ struct GPUClusterModel {
 static_assert(sizeof(GPUClusterModel) == 32);
 
 constexpr u32 CLUSTER_GPU_SIZE = 32;		// sizeof(MeshClusterGPU)
-constexpr u32 CLUSTER_LOD_GPU_SIZE = 48;	// sizeof(MeshLodGPU)
+constexpr u32 CLUSTER_LOD_GPU_SIZE = 32;	// sizeof(MeshLodGPU)
 constexpr u32 CLUSTER_HEADER_GPU_SIZE = 48;	// sizeof(MeshClusterVertexGPU)
 
 inline u32 clusterLodsOffset(const GPUClusterModel& m) { return m.clusters + m.cluster_count * CLUSTER_GPU_SIZE; }

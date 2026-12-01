@@ -98,7 +98,8 @@
 #define COUNTER_CHUNK_TREE 8
 // (offset 12 is not used)
 #define COUNTER_GROUP_ENTRIES 16				// entries of the list of group ranges (GROUP_ENTRY_BASE in scratch), written by scene_cull.hlsl, read by GROUP_CULL of cluster_cull.hlsl
-// (offsets 20 and 24 are not used)
+#define COUNTER_GROUPS_OCCLUDED 20				// experiment: needed groups that the HZB of the previous frame hides (GROUP_CULL, main view with HZB mode 1)
+#define COUNTER_GROUP_CLUSTERS_OCCLUDED 24		// experiment: the clusters in those groups (candidates that are dropped by the HZB test of groups)
 #define COUNTER_CANDIDATES 28					// entries of the list of candidate clusters (at the start of scratch): the clusters of the needed groups, written by GROUP_CULL, tested by LEAF_CULL of cluster_cull.hlsl
 #define COUNTER_COUNT 8
 
@@ -110,7 +111,7 @@
 // GROUP_CULL of cluster_cull.hlsl, a thread group an entry. An entry is uint2(item_key + 1, first | (count - 1) << GROUP_ENTRY_COUNT_SHIFT): `count` groups from the group `first`.
 // The entries are valid up to the counter, the list is not cleared.
 #define GROUP_ENTRY_BASE (8 * 1024 * 1024)
-#define GROUP_ENTRY_CAP (1u << 19)					// 524,288 entries (4 MB), the ones that do not fit are dropped
+#define GROUP_ENTRY_CAP (8 * MAX_GROUPS_X)			// 524,280 entries (< 4 MB, multiple of MAX_GROUPS_X so a 2D dispatch of GROUP_CULL stays in bounds), the ones that do not fit are dropped
 #define GROUP_ENTRY_SIZE 64							// the most groups in an entry, the threads of a thread group of GROUP_CULL
 #define GROUP_ENTRY_COUNT_SHIFT 26
 #define GROUP_ENTRY_FIRST_MASK 0x03ffffffu
@@ -118,6 +119,10 @@
 // of a chunk instance in the list of chunk tree items (see cluster_tree.hlsli)
 #define ITEM_CHUNK 0x40000000u
 #define ITEM_INDEX_MASK 0x1fffffffu
+// the cluster of an entry of the list of occluded entries (u.occluded of cluster_cull.hlsl): a cluster, or with these bits an instance (its model and slot, instance_ref in the entry) or a
+// group (its index in the table of groups of the mesh) that the HZB of the previous frame hides, they are tested again with the HZB of this frame
+#define OCCLUDED_INSTANCE_FLAG 0x40000000u
+#define OCCLUDED_GROUP_FLAG 0x80000000u
 // u_args of scene_cull.hlsl and scene_variants.hlsl, 16 bytes each
 #define ARGS_MODEL_INSTANCES 0
 #define ARGS_POST 16
@@ -179,14 +184,13 @@
 #define CLUSTER_GROUPS 24				// the group of the cluster, the group of its children
 #define CLUSTER_GROUP 24
 
-#define LOD_STRIDE 48
-#define LOD_FIRST_OFFSET 40		// of MeshLod::first_group, count_and_flags follows it
+#define LOD_STRIDE 32
+#define LOD_FIRST_OFFSET 24	// of MeshLod::first_group, count_and_flags follows it
 #define LOD_COUNT_MASK 0x1fffffff
 #define LOD_UNREFINED_BIT 0x40000000
 
 #define GROUP_STRIDE 80
-#define GROUP_FLAGS 8
-#define GROUP_PARENT_ERROR 28	// of MeshGroupAddress
+#define GROUP_FLAGS 24
 #define GROUP_NODE_OFFSET 32	// the part of the row that is MeshGroupNode, after MeshGroupAddress
 #define GROUP_FIRST_CLUSTER 68	// of MeshGroupNode::first_cluster, cluster_count follows it
 
@@ -271,9 +275,9 @@ struct MeshCluster {
 struct MeshGroupAddress {		// the first 32 bytes of MeshGroupGPU, a row of the table of groups (GROUP_STRIDE bytes)
 	uint stream_address;
 	uint index_address;
-	uint flags;
 	float3 parent_center;
 	float parent_radius;
+	uint flags;
 	float parent_error;
 };
 
@@ -286,8 +290,13 @@ struct MeshGroupNode {			// the rest of MeshGroupGPU, at GROUP_NODE_OFFSET of th
 	uint padding;
 };
 
+struct MeshGroupCull {
+	uint flags;
+	float parent_error;
+	MeshGroupNode node;
+};
+
 struct MeshLod {				// MeshLodGPU
-	float4 bounds;
 	float4 lod_bounds;
 	float min_error;
 	float max_parent_error;

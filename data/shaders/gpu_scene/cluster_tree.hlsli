@@ -47,10 +47,10 @@ struct TreeItem {
 	float max_scale;
 };
 
-// false if no cluster of a level or of a group can be selected, then the level or the group is skipped with all its clusters. `bounds` is the sphere around the clusters, `lod_bounds`
-// the sphere that the distance is measured from: the spheres of lod and parent bounds of the clusters, which are inside it. `unrefined`: a cluster has children that are not loaded.
-bool isNeeded(float4 bounds, float4 lod_bounds, float min_error, float max_parent_error, bool unrefined, Instance instance, float max_scale) {
-	float3 center = instance.pos + rotateByQuat(instance.rot, bounds.xyz * instance.scale);
+// false if no cluster of a level or of a group can be selected by the error, then the level or the group is skipped with all its clusters. `lod_bounds` is the sphere that the distance
+// is measured from: the spheres of lod and parent bounds of the clusters, which are inside it. `unrefined`: a cluster has children that are not loaded.
+bool isErrorNeeded(float4 lod_bounds, float min_error, float max_parent_error, bool unrefined, Instance instance, float max_scale) {
+	bool needed = true;
 
 	// The distance of a cluster is measured from the sphere of its lod bounds (or the one of its parent), which is inside the lod sphere:
 	// it is not nearer than the nearest point of the sphere and not farther than the farthest one.
@@ -59,7 +59,6 @@ bool isNeeded(float4 bounds, float4 lod_bounds, float min_error, float max_paren
 	float to_center = length(lod_center);
 	float near_dist = u.is_ortho ? 1 : max(to_center - lod_radius, 1e-4);
 	float far_dist = u.is_ortho ? 1 : to_center + lod_radius;
-	bool needed = insideFrustum(u.planes, center, bounds.w * max_scale);
 	// none of the clusters is accurate enough (not if a cluster has no loaded children: it is drawn however coarse it is)
 	if (!unrefined && min_error * max_scale > u.lod_k * far_dist) needed = false;
 	// the parents of all the clusters are accurate enough, they are drawn instead (clusters without a parent have FLT_MAX)
@@ -67,17 +66,11 @@ bool isNeeded(float4 bounds, float4 lod_bounds, float min_error, float max_paren
 	return needed;
 }
 
-bool isLodNeeded(MeshLod lod, Instance instance, float max_scale) {
-	return isNeeded(lod.bounds, lod.lod_bounds, lod.min_error, lod.max_parent_error, (lod.count_and_flags & LOD_UNREFINED_BIT) != 0, instance, max_scale);
-}
-
 // the node is the part of the row of the group that follows MeshGroupAddress, `address_flags` and `parent_error` are of the first part
 bool isGroupNeeded(MeshGroupNode node, uint address_flags, float parent_error, Instance instance, float max_scale) {
-	return isNeeded(node.bounds, node.lod_bounds, node.min_error, parent_error, (address_flags & GROUP_FLAG_UNREFINED) != 0, instance, max_scale);
-}
-
-uint groupEntryAddress(uint index) {
-	return GROUP_ENTRY_BASE + index * 8;
+	const float3 center = instance.pos + rotateByQuat(instance.rot, node.bounds.xyz * instance.scale);
+	if (!insideFrustum(u.planes, center, node.bounds.w * max_scale)) return false;
+	return isErrorNeeded(node.lod_bounds, node.min_error, parent_error, (address_flags & GROUP_FLAG_UNREFINED) != 0, instance, max_scale);
 }
 
 // the .y of an entry of the list of ranges of groups: `count` groups from `first`
@@ -85,23 +78,42 @@ uint groupEntry(uint first, uint count) {
 	return ((count - 1) << GROUP_ENTRY_COUNT_SHIFT) | first;
 }
 
-// Reserves n entries of the list for this thread (all threads of the wave that are here): `ok` is false if they do not fit, then they are dropped (a part of the mesh is
-// missing in this frame, which is better than a hang), else they are at the indices from `at`. The counter does not go over the capacity: the reservation that does not fit
-// gives its entries back, so the entries up to the counter are all written.
-#define RESERVE_GROUP_ENTRIES(counter, n, at, ok) { \
-	const uint total_ = WaveActiveSum(n); \
-	uint base_ = 0; \
-	uint ok_ = total_ > 0 ? 1 : 0; \
-	if (WaveIsFirstLane() && total_ > 0) { \
-		counter.InterlockedAdd(COUNTER_GROUP_ENTRIES, total_, base_); \
-		if (base_ + total_ > GROUP_ENTRY_CAP) { \
-			uint over_; \
-			counter.InterlockedAdd(COUNTER_GROUP_ENTRIES, 0u - total_, over_); \
-			ok_ = 0; \
-		} \
-	} \
-	ok = WaveReadLaneFirst(ok_) != 0; \
-	at = WaveReadLaneFirst(base_) + WavePrefixSum(n); \
+// The levels of the DAG of an item that can be selected: their groups go to the list of ranges of groups, the clusters of a needed level with one group to the list of candidates
+// (the first part of the culling of an instance, scene_cull.hlsl, and the retest of an instance that was hidden in pass 1, cluster_cull.hlsl). `item` is what the entries of the lists
+// have as the item, see LEAF_CULL and GROUP_CULL. `counter` has the counters of scene_layout.hlsli.
+void emitClusterCullWorkForLevels(RWByteAddressBuffer counter, TreeItem r, uint item) {
+	ByteAddressBuffer data = bindless_buffers[u.cluster_data];
+	RWByteAddressBuffer scratch = bindless_rw_buffers[u.scratch];
+
+	for (uint i = 0; i < r.desc.lod_count; ++i) {
+		const MeshLod lod = data.Load<MeshLod>(r.desc.lods + i * LOD_STRIDE);
+		const bool unrefined = (lod.count_and_flags & LOD_UNREFINED_BIT) != 0;
+		if (!isErrorNeeded(lod.lod_bounds, lod.min_error, lod.max_parent_error, unrefined, r.instance, r.max_scale)) continue;
+
+		const uint group_count = lod.count_and_flags & LOD_COUNT_MASK;
+		if (group_count == 1) {
+			const uint2 group = data.Load2(r.desc.groups + lod.first_group * GROUP_STRIDE + GROUP_FIRST_CLUSTER);
+			uint at;
+			counter.InterlockedAdd(COUNTER_CANDIDATES, group.y, at);
+			if (at < CANDIDATE_LIST_CAP) {
+				const uint count = min(group.y, CANDIDATE_LIST_CAP - at);
+				for (uint k = 0; k < count; ++k) {
+					scratch.Store2((at + k) * 8, uint2(item, group.x + k));
+				}
+			}
+		}
+		else if (group_count > 1) {
+			const uint entries = (group_count + GROUP_ENTRY_SIZE - 1) / GROUP_ENTRY_SIZE;
+			uint at;
+			counter.InterlockedAdd(COUNTER_GROUP_ENTRIES, entries, at);
+			if (at < GROUP_ENTRY_CAP) {
+				for (uint k = 0; k < group_count && at < GROUP_ENTRY_CAP; k += GROUP_ENTRY_SIZE) {
+					scratch.Store2(GROUP_ENTRY_BASE + at * 8, uint2(item + 1, groupEntry(lod.first_group + k, min((uint)GROUP_ENTRY_SIZE, group_count - k))));
+					++at;
+				}
+			}
+		}
+	}
 }
 
 #endif

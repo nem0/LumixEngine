@@ -4,6 +4,10 @@
 //   app.exe -window -data_dir <demo dir> -world maps/demo/demo.unv -bench nanite/bench.csv
 //           [-bench_warmup 300] [-bench_frames 600] [-bench_cam x y z yaw_deg pitch_deg]
 //           [-bench_spawn <rock|coil|terrain|tree_plain|tree_plain_big> <count_x> <count_z> <spacing>]
+//           [-bench_plane <x> <y> <z> <half_x> <half_y> <half_z>]
+//
+// -bench_plane adds a box (engine/models/cube.fbx, centered at x y z, half_x half_y half_z m in each direction) to every scene, an occluder: e.g. a thin wall 8 m in front of the
+// camera that hides the whole grid behind it.
 //
 // -bench_spawn adds a sun with shadows and a grid of count_x * count_z instances of one of the high poly meshes of
 // models/bench/ (rock.lpg, coil.lpg, terrain.lpg) and models/trees/tree_plain.lpg, centered at the origin, every instance with its own yaw.
@@ -222,6 +226,23 @@ fn spawn(world : World, path : []const u8, count_x : i32, count_z : i32, spacing
 	return first;
 }
 
+// A box that hides what is behind it from the camera: centered at (x, y, z), with the half sizes hx, hy, hz.
+fn spawnPlane(world : World, x : f64, y : f64, z : f64, hx : f64, hy : f64, hz : f64) : void {
+	const e = world.createEntity();
+	e.setName("Benchmark occluder");
+	e.setPosition(DVec3{x, y, z});
+	e.setScale(Vec3{hx as f32, hy as f32, hz as f32});
+	if g_entity_count < 1024 {
+		g_entities[g_entity_count] = e;
+		g_entity_count += 1;
+	}
+	if const created = e.createModelInstance() {
+		var mi = created;
+		mi.setPath("engine/models/cube.fbx");
+		waitForModel(mi);
+	}
+}
+
 // Yields until the model of the instance is loaded (or failed to load, or it takes too long).
 fn waitForModel(mi : ModelInstance) : void {
 	var frames : i32 = 0;
@@ -367,6 +388,9 @@ fn runScene(engine : Engine, world : World, camera : Entity, flag : []const u8, 
 				waitForModel(first);
 			}
 		}
+		if spawned and commandline.isFlagOn("-bench_plane") {
+			spawnPlane(world, commandline.flagNumber("-bench_plane", 1, 0.0), commandline.flagNumber("-bench_plane", 2, 8.0), commandline.flagNumber("-bench_plane", 3, -92.0), commandline.flagNumber("-bench_plane", 4, 50.0), commandline.flagNumber("-bench_plane", 5, 50.0), commandline.flagNumber("-bench_plane", 6, 0.1));
+		}
 		var count_text : [64]u8 = undefined;
 		logInfo("Benchmark spawned ", formatFloat(count_text[0:], g_spawned as f64, 0), " instances");
 	}
@@ -383,6 +407,8 @@ fn runScene(engine : Engine, world : World, camera : Entity, flag : []const u8, 
 		yaw0 = (commandline.flagNumber("-bench_cam", 4, 0.0) * 0.017453292519943295) as f32;
 		pitch = (commandline.flagNumber("-bench_cam", 5, 0.0) * 0.017453292519943295) as f32;
 		camera.setPosition(DVec3{x, y, z});
+		// the rotation is set before the warmup too, otherwise the first measured frame is a camera cut (the pyramid of the previous frame is of another view, nothing is occluded in it)
+		camera.setRotation(quat.makeQuatFromYaw(yaw0) * quat.makeQuatFromPitch(pitch));
 	}
 
 	logInfo("Benchmark started");

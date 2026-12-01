@@ -19,6 +19,11 @@ REM Another one is a single tree_plain_big that the camera sees only half of: th
 REM field of view (91.5 degrees at 16:9, 60 degrees vertical) so the trunk is on the edge of the view and the other half of the crown is outside of the frustum (result
 REM tree_plain_big_half.csv, 4K, fixed camera, 200 frames because a single tree is a very short frame).
 REM
+REM The fully hidden scene uses the same dense forest: the camera is 100 m from the middle of the forest (looking at it along +z, fixed) and a 100 x 100 m wall (-bench_plane)
+REM is 8 m in front of the camera, so the whole forest is in the view and behind the wall (result tree_plain_big_hidden.csv, 4K). It measures what the culling saves when everything is occluded.
+REM
+REM The half-occluded scene uses a 300 x 300 forest with 4 m spacing. A wall 8 m ahead of the fixed camera covers the left half of the 4K view (result tree_plain_big_half_occluded.csv).
+REM
 REM With -counters, extra launches record one hardware counter at a time (NVIDIA only, Nsight Perf SDK, see src\renderer\gpu\gpu_nvperf.h) for every profile
 REM block of a fixed scene, they are separate launches because recording stalls the app. Results: counters_<scene>_<metric>.csv (path of the block, value).
 REM Counters need profiling permissions: admin rights or "Allow access to the GPU performance counters to all users" in the NVIDIA Control Panel
@@ -129,6 +134,8 @@ REM (-bench_still), at 1080p. Results: tree_plain_big_voxels_far_a.csv and tree_
 call :run_voxels voxels_far_a "0 25 650 0 -4"
 call :run_voxels voxels_far_b "0 80 600 0 -12"
 call :run_dense
+call :run_hidden
+call :run_half_occluded
 call :run_half
 if defined counters_on call :run_all_counters
 
@@ -170,6 +177,16 @@ if exist "%out_dir%\tree_plain_big_dense.csv" (
   findstr /i /b /c:"info," /c:"frame_ms" /c:"gpu_ms,frame" /c:"gpu_ms,geom pass" /c:"gpu_ms,shadow pass" /c:"gpu_ms,scene instance cull" /c:"gpu_ms,cluster cull" /c:"gpu_ms,group cull" /c:"gpu_ms,leaf cull" /c:"counter_avg,GPU triangles: " /c:"counter_avg,Selected clusters" /c:"counter_avg,Leaf cull candidates" /c:"counter_avg,Group ranges" "%out_dir%\tree_plain_big_dense.csv"
 ) else (
   echo no result
+)
+
+for %%N in (hidden half_occluded) do (
+  echo.
+  echo --- tree_plain_big, %%N ---
+  if exist "%out_dir%\tree_plain_big_%%N.csv" (
+    findstr /i /b /c:"info," /c:"frame_ms" /c:"gpu_ms,frame" /c:"gpu_ms,geom pass" /c:"gpu_ms,shadow pass" /c:"gpu_ms,scene instance cull" /c:"gpu_ms,cluster cull" /c:"gpu_ms,group cull" /c:"gpu_ms,leaf cull" /c:"counter_avg,GPU triangles: " /c:"counter_avg,Selected clusters" /c:"counter_avg,Occluded clusters" /c:"counter_avg,Leaf cull candidates" /c:"counter_avg,Group ranges" /c:"counter_avg,Groups hidden by HZB" "%out_dir%\tree_plain_big_%%N.csv"
+  ) else (
+    echo no result
+  )
 )
 
 if defined counters_on (
@@ -233,6 +250,34 @@ pushd "%~dp0..\data"
 popd
 if not exist "%out_dir%\tree_plain_big_dense.csv" (
   echo "tree_plain_big_dense" produced no result. See %bin%\lumix_app.log
+  set failed=1
+)
+exit /b 0
+
+REM one launch, the dense forest (30 x 30 tree_plain_big, 4 m apart) behind a 100 x 100 m wall 8 m in front of the camera, which is 100 m away from the middle of the forest and fixed, writes tree_plain_big_hidden.csv
+:run_hidden
+if exist "%out_dir%\tree_plain_big_hidden.csv" del "%out_dir%\tree_plain_big_hidden.csv"
+echo.
+echo Running "hidden" at 3840x2160 (tree_plain_big 30 x 30 hidden behind a wall)...
+pushd "%~dp0..\data"
+"%app%" -window -data_dir "%~dp0..\demo" -bench "nanite_bench/tree_plain_big_hidden.csv" -bench_spawn tree_plain_big 30 30 4 -bench_plane 0 8 -92 50 50 0.1 -bench_cam 0 8 -100 180 0 -bench_still %extra% -no_vsync -hidden -resolution 3840 2160 -bench_warmup 100 -bench_frames 50
+popd
+if not exist "%out_dir%\tree_plain_big_hidden.csv" (
+  echo "tree_plain_big_hidden" produced no result. See %bin%\lumix_app.log
+  set failed=1
+)
+exit /b 0
+
+REM The wall ends at x = 0, on the fixed camera's centerline. The nearest row of trees is at z = -598, behind the wall at z = -607.
+:run_half_occluded
+if exist "%out_dir%\tree_plain_big_half_occluded.csv" del "%out_dir%\tree_plain_big_half_occluded.csv"
+echo.
+echo Running "half_occluded" at 3840x2160 (tree_plain_big 300 x 300, wall covering half the view)...
+pushd "%~dp0..\data"
+"%app%" -window -data_dir "%~dp0..\demo" -bench "nanite_bench/tree_plain_big_half_occluded.csv" -bench_spawn tree_plain_big 300 300 4 -bench_plane 15 7 -607 15 15 0.1 -bench_cam 0 7 -615 180 0 -bench_still %extra% -no_vsync -hidden -resolution 3840 2160 -bench_warmup 100 -bench_frames 50
+popd
+if not exist "%out_dir%\tree_plain_big_half_occluded.csv" (
+  echo "tree_plain_big_half_occluded" produced no result. See %bin%\lumix_app.log
   set failed=1
 )
 exit /b 0
