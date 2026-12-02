@@ -189,10 +189,6 @@ float3 rotateByQuat(float4 rot, float3 pos) {
 	return pos + uv + uuv;
 }
 
-float unpackEmission(float emission) {
-	return (exp2(emission) - 1) * 64;
-}
-
 float packEmission(float emission) {
 	return log2(1 + emission / 64.0);
 }
@@ -257,27 +253,6 @@ float3 getPositionWS(TextureHandle depth_buffer, float2 screen_uv, out float ndc
 	float4 pos_ws = mul(pos_ndc, Global_ndc_to_ws);
 	ndc_depth = z;
 	return pos_ws.xyz / pos_ws.w;
-}
-
-Surface unpackSurface(float2 uv, TextureHandle gbuffer0, TextureHandle gbuffer1, TextureHandle gbuffer2, TextureHandle gbuffer3, TextureHandle gbuffer_depth, out float ndc_depth) {
-	float4 gb0 = sampleBindless(LinearSamplerClamp, gbuffer0, uv);
-	float4 gb1 = sampleBindless(LinearSamplerClamp, gbuffer1, uv);
-	float4 gb2 = sampleBindless(LinearSamplerClamp, gbuffer2, uv);
-	float4 gb3 = sampleBindless(LinearSamplerClamp, gbuffer3, uv);
-
-	Surface surface;
-	surface.albedo = gb0.rgb;
-	surface.N = gb1.rgb * 2 - 1;
-	surface.roughness = gb0.a;
-	surface.metallic = gb2.z;
-	surface.emission = unpackEmission(gb2.x);
-	surface.pos_ws = getPositionWS(gbuffer_depth, uv, ndc_depth);
-	surface.V = normalize(-surface.pos_ws);
-	surface.translucency = gb2.y;
-	surface.ao = gb1.w;
-	surface.shadow = gb2.w;
-	surface.motion = gb3.xy;
-	return surface;
 }
 
 GBufferOutput packSurface(Surface surface) {
@@ -374,39 +349,6 @@ Cluster getCluster(float ndc_depth, uint2 frag_coord, out uint3 cluster_coord) {
 	uint idx = cluster.x + cluster.y * tiles.x + cluster.z * tiles.x * tiles.y;
 	cluster_coord = cluster;
 	return b_clusters[idx];
-}
-
-#define GLYPH_WIDTH 4
-#define GLYPH_HEIGHT 6
-
-// https://www.shadertoy.com/view/MfsBWf
-// mask for single digit
-int getGlyphMask(int2 pos, int glyph) {
-	if (pos.x >= 0 && pos.x < GLYPH_WIDTH && pos.y >= 0 && pos.y < GLYPH_HEIGHT) {
-		glyph >>= GLYPH_WIDTH * (GLYPH_HEIGHT - 1 - pos.y) + GLYPH_WIDTH - 1 - pos.x;
-		return glyph & 1;
-	}
-	return 0;
-}
-
-// mask for whole number
-int getNumberMask(int2 pos, uint number) {
-	static const int char_spacing = 1;
-	static const int glyphs[] = { 6920598, 2499111, 6885967, 6889878, 1268209, 16310678, 6875542, 15803460, 6908310, 6919958 };
-	uint num_digits = uint(log10(number)) + 1;
-	uint index = pos.x / (GLYPH_WIDTH + char_spacing);
-	pos.x -= index * (GLYPH_WIDTH + char_spacing);
-
-	if (index >= num_digits) return 0;
-	int glyph = (number / pow(10, num_digits - index - 1)) % 10;
-	if (index == 0 && glyph == 0) return 0;
-	return getGlyphMask(pos, glyphs[glyph]);
-}
-
-// use this to print numbers in a shader
-// usage: color = computeColor(frag_coord); print(color, frag_coord - number_origin, number_to_print);
-void print(in out float3 color, int2 pos_glyph_space, uint number) {
-	if (getNumberMask(pos_glyph_space, number)) color = 1;
 }
 
 float hash(float3 seed) {
@@ -511,14 +453,6 @@ float getShadowAtlasResolution(int idx) {
 
 // https://knarkowicz.wordpress.com/2014/04/16/octahedron-normal-vector-encoding/
 // https://x.com/Stubbesaurus/status/937994790553227264
-float3 fromOctahedral(float2 f) {
-	f = f * 2.0 - 1.0;
-	float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-	float t = saturate(-n.z);
-	n.xy += select(n.xy >= 0.0, float2(-t, -t), float2(t, t));
-	return normalize(n);
-}
-
 float2 toOctahedral(float3 n)
 {
 	n /= (abs(n.x) + abs(n.y) + abs(n.z));
@@ -772,18 +706,4 @@ float2 cameraReproject(float2 uv, float ndc_depth) {
 	float4 v = transformPosition(float3(toScreenUV(uv) * 2 - 1, ndc_depth), Global_reprojection);
 	float2 res = (v.xy / v.w) * 0.5 + 0.5;
 	return toScreenUV(res);
-}
-
-float D_GGX(float ndoth, float roughness) {
-	float a = roughness * roughness;
-	float a2 = a * a;
-	float f = max(1e-5, (ndoth * ndoth) * (a2 - 1) + 1);
-	return a2 / (f * f * M_PI);
-}
-
-bool ditherLOD(float lod, float2 frag_coord){
-	// interleaved gradient noise by Jorge Jimenez
-	float s = frac(52.9829189 * frac(0.06711056 * frag_coord.x + 0.00583715 * frag_coord.y));
-	float ret = lod < 0.0 ? step(s, lod + 1.0) : step(lod, s);
-	return ret < 1e-3;
 }

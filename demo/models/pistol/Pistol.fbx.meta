@@ -1,5 +1,3 @@
-create_impostor = false
-bake_impostor_normals = false
 use_mikktspace = false
 force_skin = false
 physics = "none"

@@ -164,11 +164,10 @@ struct TDAO : public RenderPlugin {
 			pipeline.viewport(0, 0, 512, 512);
 			pipeline.pass(cp);
 
-			BucketDesc buckets[] = {{.layer = "default", .define = "DEPTH"}, {.layer = "impostor", .define = "DEPTH"}};
+			BucketDesc buckets[] = {{.layer = "default", .define = "DEPTH"}};
 
 			u32 view_id = pipeline.cull(cp, buckets);
 			pipeline.renderBucket(view_id, 0);
-			pipeline.renderBucket(view_id, 1);
 		}
 
 		struct {

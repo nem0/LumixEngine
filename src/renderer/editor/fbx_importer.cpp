@@ -114,7 +114,6 @@ struct FBXImporter : ModelImporter {
 	~FBXImporter()
 	{
 		if (m_scene) ufbx_free_scene(m_scene);
-		if (m_impostor_shadow_shader) m_impostor_shadow_shader->decRefCount();
 	}
 
 	static StringView toStringView(ufbx_string str) {

@@ -98,10 +98,8 @@
 #define COUNTER_CHUNK_TREE 8
 // (offset 12 is not used)
 #define COUNTER_GROUP_ENTRIES 16				// entries of the list of group ranges (GROUP_ENTRY_BASE in scratch), written by scene_cull.hlsl, read by GROUP_CULL of cluster_cull.hlsl
-#define COUNTER_GROUPS_OCCLUDED 20				// experiment: needed groups that the HZB of the previous frame hides (GROUP_CULL, main view with HZB mode 1)
-#define COUNTER_GROUP_CLUSTERS_OCCLUDED 24		// experiment: the clusters in those groups (candidates that are dropped by the HZB test of groups)
-#define COUNTER_CANDIDATES 28					// entries of the list of candidate clusters (at the start of scratch): the clusters of the needed groups, written by GROUP_CULL, tested by LEAF_CULL of cluster_cull.hlsl
-#define COUNTER_COUNT 8
+#define COUNTER_CANDIDATES 20					// entries of the list of candidate clusters (at the start of scratch): the clusters of the needed groups, written by GROUP_CULL, tested by LEAF_CULL of cluster_cull.hlsl
+#define COUNTER_COUNT 6
 
 // the list of the candidate clusters (one for each cluster of a needed group, a group has any number of clusters), at the start of u.scratch, in its lower
 // 8 MB (it is free while the clusters are culled, scene_variants.hlsl writes what it reads). 8 bytes: (item, cluster). The ones that do not fit are dropped.
@@ -191,8 +189,7 @@
 
 #define GROUP_STRIDE 80
 #define GROUP_FLAGS 24
-#define GROUP_NODE_OFFSET 32	// the part of the row that is MeshGroupNode, after MeshGroupAddress
-#define GROUP_FIRST_CLUSTER 68	// of MeshGroupNode::first_cluster, cluster_count follows it
+#define GROUP_FIRST_CLUSTER 68	// row offset of MeshGroupCull::first_cluster, cluster_count follows it
 
 #define GROUP_FLAG_LOADED 1
 #define GROUP_FLAG_UNREFINED 2
@@ -216,22 +213,6 @@ struct SceneInstancePrevious {	// GPUSceneInstance, the last 48 bytes (INSTANCE_
 	uint moved_frame;
 };
 
-struct SceneChunk {			// GPUSceneChunk
-	int3 p;
-	uint model;
-	uint instance_buffer;
-	uint first_instance;
-	uint instance_count;
-	float instance_radius;
-};
-
-struct ChunkItem {			// a visible chunk, the work of CHUNK_INSTANCE_CULL: GROUP_THREADS instances of it at most (ITEM_STRIDE bytes)
-	uint slot;				// of the chunk
-	uint first_instance;
-	uint count;
-	uint padding;
-};
-
 struct ChunkTreeItem {		// a visible chunk instance whose tree is traversed by cluster_cull.hlsl (CHUNK_TREE_ITEM_STRIDE bytes)
 	uint model;
 	uint slot;				// of the chunk
@@ -242,13 +223,6 @@ struct ChunkTreeItem {		// a visible chunk instance whose tree is traversed by c
 struct SceneChunkInstance {	// an instance of a chunk, CHUNK_INSTANCE_STRIDE bytes
 	float4 rot_lod;			// rotation xyz and lod
 	float4 pos_scale;		// position relative to the chunk and uniform scale
-};
-
-struct LodModel {			// GPULodModel
-	uint first_set;
-	uint far_range;
-	uint4 lods;
-	float4 distances;
 };
 
 struct ClusterModel {		// GPUClusterModel
@@ -263,39 +237,6 @@ struct ClusterModel {		// GPUClusterModel
 };
 
 // the records at CLUSTER_* and LOD_* offsets and the rows of the table of groups as structs, for Load<>: MeshClusterGPU, MeshLodGPU and MeshGroupGPU (members are read one after another without padding, as in C++)
-struct MeshCluster {
-	float4 bounds;				// center, radius
-	uint first_index;
-	uint index_count_material;	// lower 9 bits: index count (0 for a voxel cluster), upper 23 bits: material
-	uint group;
-	uint refined_group;			// NO_GROUP for the finest clusters
-};
-
-
-struct MeshGroupAddress {		// the first 32 bytes of MeshGroupGPU, a row of the table of groups (GROUP_STRIDE bytes)
-	uint stream_address;
-	uint index_address;
-	float3 parent_center;
-	float parent_radius;
-	uint flags;
-	float parent_error;
-};
-
-struct MeshGroupNode {			// the rest of MeshGroupGPU, at GROUP_NODE_OFFSET of the row: what GROUP_CULL tests before the clusters of the group
-	float4 bounds;				// center, radius
-	float4 lod_bounds;
-	float min_error;
-	uint first_cluster;
-	uint cluster_count;
-	uint padding;
-};
-
-struct MeshGroupCull {
-	uint flags;
-	float parent_error;
-	MeshGroupNode node;
-};
-
 struct MeshLod {				// MeshLodGPU
 	float4 lod_bounds;
 	float min_error;
@@ -398,18 +339,4 @@ void unpackClusterFrame(uint packed, out float3 normal, out float3 tangent) {
 // +1 on the counter at `address`, which can be different in each thread. Returns the previous value of the counter for this thread, as InterlockedAdd.
 // If all threads have the same address (the usual case, the entries of a wave are mostly of one instance) they share one atomic, otherwise each does its own.
 // Not a loop over the distinct addresses (WaveReadLaneFirst(address) == address until all are done): that hung the GPU (TDR) on NVIDIA, though its DXIL was right.
-uint waveIncrement(RWByteAddressBuffer buffer, uint address) {
-	uint result = 0;
-	if (WaveActiveAllEqual(address)) {
-		const uint total = WaveActiveCountBits(true);
-		uint base = 0;
-		if (WaveIsFirstLane()) buffer.InterlockedAdd(address, total, base);
-		result = WaveReadLaneFirst(base) + WavePrefixCountBits(true);
-	}
-	else {
-		buffer.InterlockedAdd(address, 1, result);
-	}
-	return result;
-}
-
 #endif

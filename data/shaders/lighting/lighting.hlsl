@@ -2,6 +2,31 @@
 #include "engine/shaders/common/common.hlsli"
 #include "engine/shaders/atmosphere/atmo_common.hlsli"
 
+float unpackEmission(float emission) {
+	return (exp2(emission) - 1) * 64;
+}
+
+Surface unpackSurface(float2 uv, TextureHandle gbuffer0, TextureHandle gbuffer1, TextureHandle gbuffer2, TextureHandle gbuffer3, TextureHandle gbuffer_depth, out float ndc_depth) {
+	float4 gb0 = sampleBindless(LinearSamplerClamp, gbuffer0, uv);
+	float4 gb1 = sampleBindless(LinearSamplerClamp, gbuffer1, uv);
+	float4 gb2 = sampleBindless(LinearSamplerClamp, gbuffer2, uv);
+	float4 gb3 = sampleBindless(LinearSamplerClamp, gbuffer3, uv);
+
+	Surface surface;
+	surface.albedo = gb0.rgb;
+	surface.N = gb1.rgb * 2 - 1;
+	surface.roughness = gb0.a;
+	surface.metallic = gb2.z;
+	surface.emission = unpackEmission(gb2.x);
+	surface.pos_ws = getPositionWS(gbuffer_depth, uv, ndc_depth);
+	surface.V = normalize(-surface.pos_ws);
+	surface.translucency = gb2.y;
+	surface.ao = gb1.w;
+	surface.shadow = gb2.w;
+	surface.motion = gb3.xy;
+	return surface;
+}
+
 struct VSOutput {
 	float2 uv : TEXCOORD0;
 	float4 position : SV_POSITION;

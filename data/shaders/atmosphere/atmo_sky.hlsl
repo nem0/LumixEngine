@@ -2,6 +2,15 @@
 #include "engine/shaders/common/common.hlsli"
 #include "engine/shaders/atmosphere/atmo_common.hlsli"
 
+float phase(float alpha, float g) {
+	float a = 3.0 * (1.0 - g * g);
+	float b = 2.0 * (2.0 + g * g);
+	float c = 1.0 + alpha * alpha;
+	float x = abs(1.0 + g * g - 2.0 * g * alpha);
+	float d = x * sqrt(x);
+	return (a / b) * (c / d);
+}
+
 // Sky pixel shader drawn in light_pass with hardware stencil test (stencil == 0),
 // avoiding depth reads, HDR read-modify-write, and UAV transitions.
 

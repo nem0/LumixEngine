@@ -30,9 +30,6 @@
 
 namespace Lumix {
 
-static constexpr u32 IMPOSTOR_TILE_SIZE = 512;
-static constexpr u32 IMPOSTOR_COLS = 9;
-
 namespace {
 
 // the colors of a 4x4 block of BC1, `four_colors` is true for the color block of BC3, which never has the 3 colors + transparent mode
@@ -410,45 +407,6 @@ static bool areIndices16Bit(const ModelImporter::ImportGeometry& mesh) {
 	return mesh.vertex_buffer.size() / vertex_size < (1 << 16);
 }
 
-static Vec3 impostorToWorld(Vec2 uv) {
-	uv = uv * 2 - 1;
-	Vec3 position= Vec3(
-		uv.x + uv.y,
-		0.f,
-		uv.x - uv.y
-	) * 0.5f;
-
-	position.y = -(1.f - fabsf(position.x) - fabsf(position.z));
-	return position;
-};
-
-static Vec2 computeBoundingCylinder(const Model& model, Vec3 center) {
-	center.x = 0;
-	center.z = 0;
-	i32 mesh_count = model.getMeshCount();
-	Vec2 bcylinder(0);
-	for (i32 mesh_idx = 0; mesh_idx < mesh_count; ++mesh_idx) {
-		const Mesh& mesh = model.getMesh(mesh_idx);
-		if (mesh.lod != 0) continue;
-		i32 vertex_count = mesh.vertices.size();
-		for (i32 i = 0; i < vertex_count; ++i) {
-			const Vec3 p = mesh.vertices[i] - center;
-			bcylinder.x = maximum(bcylinder.x, p.x * p.x + p.z * p.z);
-			bcylinder.y = maximum(bcylinder.y, fabsf(p.y));
-		}
-	}
-
-	bcylinder.x = sqrtf(bcylinder.x);
-	return bcylinder;
-}
-
-static Vec2 computeImpostorHalfExtents(Vec2 bounding_cylinder) {
-	return {
-		bounding_cylinder.x,
-		sqrtf(bounding_cylinder.x * bounding_cylinder.x + bounding_cylinder.y * bounding_cylinder.y)
-	};
-}
-
 ModelImporter::ModelImporter(struct StudioApp& app)
 	: m_app(app)
 	, m_allocator(app.getAllocator())
@@ -651,206 +609,6 @@ bool ModelImporter::writeSubmodels(const Path& src, const ModelMeta& meta) {
 	return true;
 }
 
-// TODO move this to the constructor?
-void ModelImporter::init() {
-	m_impostor_shadow_shader = m_app.getEngine().getResourceManager().load<Shader>(Path("engine/shaders/materials/impostor_shadow.hlsl"));
-}
-
-void ModelImporter::createImpostorTextures(Model* model, ImpostorTexturesContext& ctx, bool bake_normals)
-{
-	ASSERT(model->isReady());
-	ASSERT(m_impostor_shadow_shader->isReady());
-
-	ctx.path = model->getPath();
-	Engine& engine = m_app.getEngine();
-	Renderer* renderer = (Renderer*)engine.getSystemManager().getSystem("renderer");
-	ASSERT(renderer);
-
-	const u64 capture_define = 1ull << renderer->getShaderDefineIdx("DEFERRED");
-	const u64 bake_normals_define = 1ull << renderer->getShaderDefineIdx("BAKE_NORMALS");
-	Array<u32> depth_tmp(m_allocator);
-
-	renderer->pushJob("create impostor textures", [&](DrawStream& stream) {
-		const AABB& aabb = model->getAABB();
-		Vec3 center = (aabb.max + aabb.min) * 0.5f;
-		center.x = center.z = 0;
-		const float radius = model->getCenterBoundingRadius();
-
-		const Vec2 bounding_cylinder = computeBoundingCylinder(*model, center);
-		Vec2 min, max;
-		const Vec2 half_extents = computeImpostorHalfExtents(bounding_cylinder);
-		min = -half_extents;
-		max = half_extents;
-
-		gpu::TextureHandle gbs[] = {gpu::allocTextureHandle(), gpu::allocTextureHandle(), gpu::allocTextureHandle()};
-
-		const Vec2 padding = Vec2(1.f) / Vec2(IMPOSTOR_TILE_SIZE) * (max - min);
-		min += -padding;
-		max += padding;
-		const Vec2 size = max - min;
-
-		IVec2& tile_size = ctx.tile_size;
-		tile_size = IVec2(int(IMPOSTOR_TILE_SIZE * size.x / size.y), IMPOSTOR_TILE_SIZE);
-		tile_size.x = (tile_size.x + 3) & ~3;
-		tile_size.y = (tile_size.y + 3) & ~3;
-		const IVec2 texture_size = tile_size * IMPOSTOR_COLS;
-		stream.beginProfileBlock("create impostor textures", 0, false);
-		stream.createTexture(gbs[0], texture_size.x, texture_size.y, 1, gpu::TextureFormat::SRGBA, gpu::TextureFlags::NO_MIPS | gpu::TextureFlags::RENDER_TARGET, "impostor_gb0");
-		stream.createTexture(gbs[1], texture_size.x, texture_size.y, 1, gpu::TextureFormat::RGBA8, gpu::TextureFlags::NO_MIPS | gpu::TextureFlags::RENDER_TARGET, "impostor_gb1");
-		stream.createTexture(gbs[2], texture_size.x, texture_size.y, 1, gpu::TextureFormat::D32, gpu::TextureFlags::NO_MIPS | gpu::TextureFlags::RENDER_TARGET, "impostor_gbd");
-
-		stream.setFramebuffer(gbs, 2, gbs[2], gpu::FramebufferFlags::SRGB);
-		const float color[] = {0, 0, 0, 0};
-		stream.clear(gpu::ClearFlags::COLOR | gpu::ClearFlags::DEPTH | gpu::ClearFlags::STENCIL, color, 0);
-
-		PassState pass_state;
-		pass_state.view = Matrix::IDENTITY;
-		pass_state.projection.setOrtho(min.x, max.x, min.y, max.y, 0, 2.02f * radius, true);
-		pass_state.inv_projection = pass_state.projection.inverted();
-		pass_state.inv_view = pass_state.view.fastInverted();
-		pass_state.view_projection = pass_state.projection * pass_state.view;
-		pass_state.inv_view_projection = pass_state.view_projection.inverted();
-		pass_state.view_dir = Vec4(pass_state.view.inverted().transformVector(Vec3(0, 0, -1)), 0);
-		pass_state.camera_up = Vec4(pass_state.view.inverted().transformVector(Vec3(0, 1, 0)), 0);
-		UniformPool& uniform_pool = renderer->getUniformPool();
-		const TransientSlice pass_buf = alloc(uniform_pool, &pass_state, sizeof(pass_state));
-		stream.bindUniformBuffer(UniformBuffer::PASS, pass_buf.buffer, pass_buf.offset, pass_buf.size);
-
-		for (u32 j = 0; j < IMPOSTOR_COLS; ++j) {
-			for (u32 col = 0; col < IMPOSTOR_COLS; ++col) {
-				if (gpu::isOriginBottomLeft()) {
-					stream.viewport(col * tile_size.x, j * tile_size.y, tile_size.x, tile_size.y);
-				} else {
-					stream.viewport(col * tile_size.x, (IMPOSTOR_COLS - j - 1) * tile_size.y, tile_size.x, tile_size.y);
-				}
-				const Vec3 v = normalize(impostorToWorld({col / (float)(IMPOSTOR_COLS - 1), j / (float)(IMPOSTOR_COLS - 1)}));
-
-				Matrix model_mtx;
-				Vec3 up = Vec3(0, 1, 0);
-				if (col == IMPOSTOR_COLS >> 1 && j == IMPOSTOR_COLS >> 1) up = Vec3(1, 0, 0);
-				model_mtx.lookAt(center - v * 1.01f * radius, center, up);
-				const TransientSlice ub = alloc(uniform_pool, &model_mtx, sizeof(model_mtx));
-				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-
-				for (u32 i = 0; i <= (u32)model->getLODIndices()[0].to; ++i) {
-					const MeshMaterial& mesh_mat = model->getMeshMaterial(i);
-					const Mesh& mesh = model->getMesh(i);
-					const Material* material = mesh_mat.material;
-					Shader* shader = material->getShader();
-					const gpu::StateFlags state = gpu::StateFlags::DEPTH_FN_GREATER | gpu::StateFlags::DEPTH_WRITE | material->m_render_states;
-					const gpu::ProgramHandle program = shader->getProgram(state, mesh.primitive_type, capture_define | material->getDefineMask(), mesh.semantics_defines);
-
-					ASSERT(false);
-					// TODO
-					// material->bind(stream);
-					stream.useProgram(program);
-					stream.bindIndexBuffer(mesh.index_buffer_handle);
-					bindPulledBuffers(stream, uniform_pool, mesh.vertex_buffer_handle);
-					stream.drawIndexed(0, mesh.indices_count, mesh.index_type);
-				}
-			}
-		}
-
-		stream.setFramebuffer(nullptr, 0, gpu::INVALID_TEXTURE, gpu::FramebufferFlags::NONE);
-
-		gpu::TextureHandle shadow = gpu::allocTextureHandle();
-		stream.createTexture(shadow, texture_size.x, texture_size.y, 1, gpu::TextureFormat::RGBA8, gpu::TextureFlags::NO_MIPS | gpu::TextureFlags::COMPUTE_WRITE, "impostor_shadow");
-		gpu::ProgramHandle shadow_program = m_impostor_shadow_shader->getProgram(bake_normals ? bake_normals_define : 0);
-		stream.useProgram(shadow_program);
-		// stream.bindImageTexture(shadow, 0);
-		// stream.bindTextures(&gbs[1], 1, 2);
-		struct {
-			Matrix projection;
-			Matrix proj_to_model;
-			Matrix inv_view;
-			Vec4 center;
-			IVec2 tile;
-			IVec2 tile_size;
-			int size;
-			float radius;
-			gpu::BindlessHandle depth;
-			gpu::BindlessHandle normalmap;
-			gpu::RWBindlessHandle output;
-		} data;
-		for (u32 j = 0; j < IMPOSTOR_COLS; ++j) {
-			for (u32 i = 0; i < IMPOSTOR_COLS; ++i) {
-				Matrix view, projection;
-				const Vec3 v = normalize(impostorToWorld({i / (float)(IMPOSTOR_COLS - 1), j / (float)(IMPOSTOR_COLS - 1)}));
-				Vec3 up = Vec3(0, 1, 0);
-				if (i == IMPOSTOR_COLS >> 1 && j == IMPOSTOR_COLS >> 1) up = Vec3(1, 0, 0);
-				view.lookAt(center - v * 1.01f * radius, center, up);
-				projection.setOrtho(min.x, max.x, min.y, max.y, 0, 2.02f * radius, true);
-				data = {
-					.projection = projection,
-					.proj_to_model = (projection * view).inverted(),
-					.inv_view = view.inverted(),
-					.center = Vec4(center, 1),
-					.tile = IVec2(i, j),
-					.tile_size = tile_size,
-					.size = IMPOSTOR_COLS,
-					.radius = radius,
-					.depth = gpu::getBindlessHandle(gbs[2]),
-					.normalmap = gpu::getBindlessHandle(gbs[1]),
-					.output = gpu::getRWBindlessHandle(shadow),
-				};
-				const TransientSlice ub = alloc(uniform_pool, &data, sizeof(data));
-				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-				stream.dispatch((tile_size.x + 15) / 16, (tile_size.y + 15) / 16, 1);
-			}
-		}
-
-		ctx.start();
-		stream.readTexture(gbs[0], makeDelegate<&ImpostorTexturesContext::readCallback0>(&ctx));
-		stream.readTexture(gbs[1], makeDelegate<&ImpostorTexturesContext::readCallback1>(&ctx));
-		stream.readTexture(gbs[2], makeDelegate<&ImpostorTexturesContext::readCallback2>(&ctx));
-		stream.readTexture(shadow, makeDelegate<&ImpostorTexturesContext::readCallback3>(&ctx));
-		stream.destroy(shadow);
-		stream.destroy(gbs[0]);
-		stream.destroy(gbs[1]);
-		stream.destroy(gbs[2]);
-		stream.endProfileBlock();
-	});
-
-	renderer->frame();
-	renderer->waitForRender();
-
-	const PathInfo src_info(model->getPath());
-	const Path mat_src(src_info.dir, src_info.basename, "_impostor.mat");
-	os::OutputFile f;
-	FileSystem& filesystem = m_app.getEngine().getFileSystem(); 
-	if (!filesystem.fileExists(mat_src)) {
-		if (!filesystem.open(mat_src, f)) {
-			logError("Failed to create ", mat_src);
-		}
-		else {
-			const AABB& aabb = model->getAABB();
-			const Vec3 center = (aabb.max + aabb.min) * 0.5f;
-			f << "shader \"/shaders/impostor.hlsl\"\n";
-			f << "texture \"" << src_info.basename << "_impostor0.tga\"\n";
-			f << "texture \"" << src_info.basename << "_impostor1.tga\"\n";
-			f << "texture \"" << src_info.basename << "_impostor2.tga\"\n";
-			f << "texture \"" << src_info.basename << "_impostor_depth.raw\"\n";
-			f << "define \"ALPHA_CUTOUT\"\n";
-			f << "layer \"impostor\"\n";
-			f << "backface_culling false \n";
-			f << "uniform \"Center\", { 0, " << center.y << ", 0 }\n";
-			f << "uniform \"Radius\", " << model->getCenterBoundingRadius() << "\n";
-			f.close();
-		}
-	}
-	
-	const Path albedo_meta(src_info.dir, src_info.basename, "_impostor0.tga.meta");
-	if (!filesystem.fileExists(albedo_meta)) {
-		if (!filesystem.open(albedo_meta, f)) {
-			logError("Failed to create ", albedo_meta);
-		}
-		else {
-			f << "srgb = true";
-			f.close();
-		}
-	}
-}
-
 bool ModelImporter::write(const Path& src, const ModelMeta& meta) {
 	const Path filepath = Path(ResourcePath::getResource(src));
 	if (meta.split) {
@@ -970,32 +728,6 @@ bool ModelImporter::findTexture(StringView src_dir, StringView ext, ModelImporte
 
 	tex.src = "";
 	return false;
-}
-
-void ModelImporter::writeImpostorVertices(float center_y, Vec2 bounding_cylinder) {
-	struct Vertex {
-		Vec3 pos;
-		Vec2 uv;
-	};
-
-	Vec2 min, max;
-	const Vec2 half_extents = computeImpostorHalfExtents(bounding_cylinder);
-	min = -half_extents;
-	max = half_extents;
-
-	const Vertex vertices[] = {
-		{{ min.x, center_y + min.y, 0}, {0, 0}},
-		{{ min.x, center_y + max.y, 0}, {0, 1}},
-		{{ max.x, center_y + max.y, 0}, {1, 1}},
-		{{ max.x, center_y + min.y, 0}, {1, 0}}
-	};
-
-	const u32 vertex_data_size = sizeof(vertices);
-	write(vertex_data_size);
-	for (const Vertex& vertex : vertices) {
-		write(vertex.pos);
-		write(vertex.uv);
-	}
 }
 
 void ModelImporter::writeGeometry(u32 geom_idx, const ModelMeta& meta) {
@@ -1197,9 +929,7 @@ void ModelImporter::writeGeometry(const ModelMeta& meta) {
 	PROFILE_FUNCTION();
 	float center_radius_squared = 0;
 
-	Vec2 bounding_cylinder = Vec2(0);
-	
-	for (u32 lod = 0; lod < meta.lod_count - (meta.create_impostor ? 1 : 0); ++lod) {
+	for (u32 lod = 0; lod < meta.lod_count; ++lod) {
 		for (const ImportMesh& import_mesh : m_meshes) {
 			const ImportGeometry& geom = m_geometries[import_mesh.geometry_idx];
 			const bool are_indices_16_bit = areIndices16Bit(geom);
@@ -1249,21 +979,12 @@ void ModelImporter::writeGeometry(const ModelMeta& meta) {
 		}
 	}
 
-	if (meta.create_impostor) {
-		const int index_size = sizeof(u16);
-		write(index_size);
-		const u16 indices[] = {0, 1, 2, 0, 2, 3};
-		const u32 len = lengthOf(indices);
-		write(len);
-		write(indices, sizeof(indices));
-	}
-
 	float origin_radius_squared = 0;
 	AABB aabb = { {FLT_MAX, FLT_MAX, FLT_MAX}, {-FLT_MAX, -FLT_MAX, -FLT_MAX} };
 
 	const u64 output_vertex_data_offset = m_out_file.size();
 	m_vertex_data_offset = output_vertex_data_offset;
-	for (u32 lod = 0; lod < meta.lod_count - (meta.create_impostor ? 1 : 0); ++lod) {
+	for (u32 lod = 0; lod < meta.lod_count; ++lod) {
 		for (const ImportMesh& import_mesh : m_meshes) {
 			if (!((import_mesh.lod == lod && !hasAutoLOD(meta, lod)) || (import_mesh.lod == 0 && hasAutoLOD(meta, lod)))) continue;
 			
@@ -1320,11 +1041,10 @@ void ModelImporter::writeGeometry(const ModelMeta& meta) {
 	}
 
 	Vec3 center = (aabb.min + aabb.max) * 0.5f;
-	Vec3 center_xz0(0, center.y, 0);
 
 	if (meta.origin != ModelMeta::Origin::SOURCE) {
 		u8* out = m_out_file.getMutableData() + output_vertex_data_offset;
-		for (u32 lod = 0; lod < meta.lod_count - (meta.create_impostor ? 1 : 0); ++lod) {
+		for (u32 lod = 0; lod < meta.lod_count; ++lod) {
 			for (const ImportMesh& import_mesh : m_meshes) {
 				if (!((import_mesh.lod == lod && !hasAutoLOD(meta, lod)) || (import_mesh.lod == 0 && hasAutoLOD(meta, lod)))) continue;
 				
@@ -1362,11 +1082,10 @@ void ModelImporter::writeGeometry(const ModelMeta& meta) {
 			aabb.max.y -= bottom_offset;
 		}
 		center = (aabb.min + aabb.max) * 0.5f;
-		center_xz0 = Vec3(0, center.y, 0);
 	}
 
 	const u8* out = m_out_file.getMutableData() + output_vertex_data_offset;
-	for (u32 lod = 0; lod < meta.lod_count - (meta.create_impostor ? 1 : 0); ++lod) {
+	for (u32 lod = 0; lod < meta.lod_count; ++lod) {
 		for (const ImportMesh& import_mesh : m_meshes) {
 			if (!((import_mesh.lod == lod && !hasAutoLOD(meta, lod)) || (import_mesh.lod == 0 && hasAutoLOD(meta, lod)))) continue;
 			
@@ -1381,19 +1100,10 @@ void ModelImporter::writeGeometry(const ModelMeta& meta) {
 
 				float d = squaredLength(p - center);
 				center_radius_squared = maximum(d, center_radius_squared);
-
-				p -= center_xz0;
-				float xz_squared = p.x * p.x + p.z * p.z;
-				bounding_cylinder.x = maximum(bounding_cylinder.x, xz_squared);
-				bounding_cylinder.y = maximum(bounding_cylinder.y, fabsf(p.y));
 			}
 			out += geom.vertex_buffer.size();
 		}
 	}
-	bounding_cylinder.x = sqrtf(bounding_cylinder.x);
-
-	if (meta.create_impostor) writeImpostorVertices((aabb.max.y + aabb.min.y) * 0.5f, bounding_cylinder);
-
 	if (m_meshes.empty()) {
 		for (const Bone& bone : m_bones) {
 			const Vec3 p = bone.bind_pose_matrix.getTranslation();
@@ -1406,32 +1116,6 @@ void ModelImporter::writeGeometry(const ModelMeta& meta) {
 	write(sqrtf(origin_radius_squared) * meta.culling_scale);
 	write(sqrtf(center_radius_squared) * meta.culling_scale);
 	write(aabb * meta.culling_scale);
-}
-
-
-void ModelImporter::writeImpostorMesh(StringView dir, StringView model_name)
-{
-	const i32 attribute_count = 2;
-	write(attribute_count);
-
-	write(AttributeSemantic::POSITION);
-	write(AttributeType::FLOAT);
-	write((u8)3);
-
-	write(AttributeSemantic::TEXCOORD0);
-	write(AttributeType::FLOAT);
-	write((u8)2);
-
-	const Path material_name(dir, model_name, "_impostor.mat");
-	u32 length = material_name.length();
-	write(length);
-	write(material_name.c_str(), length);
-
-	const char* mesh_name = "impostor";
-	length = stringLength(mesh_name);
-	write(length);
-	write(mesh_name, length);
-	write((u32)(sizeof(Vec3) + sizeof(Vec2))); // position and uv, see writeImpostorVertices
 }
 
 
@@ -1465,13 +1149,12 @@ void ModelImporter::writeMeshes(const Path& src, const ModelMeta& meta) {
 	const PathInfo src_info(src);
 	i32 mesh_count = 0;
 	for (ImportMesh& mesh : m_meshes) {
-		if (mesh.lod >= meta.lod_count - (meta.create_impostor ? 1 : 0)) continue;
+		if (mesh.lod >= meta.lod_count) continue;
 		if (mesh.lod == 0 || !hasAutoLOD(meta, mesh.lod)) ++mesh_count;
-		for (u32 i = 1; i < meta.lod_count - (meta.create_impostor ? 1 : 0); ++i) {
+		for (u32 i = 1; i < meta.lod_count; ++i) {
 			if (mesh.lod == 0 && hasAutoLOD(meta, i)) ++mesh_count;
 		}
 	}
-	if (meta.create_impostor) ++mesh_count;
 	write(mesh_count);
 	
 	auto writeMesh = [&](const ImportMesh& mesh ) {
@@ -1495,15 +1178,11 @@ void ModelImporter::writeMeshes(const Path& src, const ModelMeta& meta) {
 		write((u32)geom.vertex_size);
 	};
 
-	for (u32 lod = 0; lod < meta.lod_count - (meta.create_impostor ? 1 : 0); ++lod) {
+	for (u32 lod = 0; lod < meta.lod_count; ++lod) {
 		for (ImportMesh& import_mesh : m_meshes) {
 			if (import_mesh.lod == lod && !hasAutoLOD(meta, lod)) writeMesh(import_mesh);
 			else if (import_mesh.lod == 0 && hasAutoLOD(meta, lod)) writeMesh(import_mesh);
 		}
-	}
-
-	if (meta.create_impostor) {
-		writeImpostorMesh(src_info.dir, src_info.basename);
 	}
 }
 
@@ -1537,20 +1216,16 @@ void ModelImporter::writeSkeleton(const ModelMeta& meta) {
 void ModelImporter::writeLODs(const ModelMeta& meta) {
 	i32 lods[4] = {};
 	for (auto& mesh : m_meshes) {
-		if (mesh.lod >= meta.lod_count - (meta.create_impostor ? 1 : 0)) continue;
+		if (mesh.lod >= meta.lod_count) continue;
 
 		if (mesh.lod == 0 || !hasAutoLOD(meta, mesh.lod)) {
 			++lods[mesh.lod];
 		}
-		for (u32 i = 1; i < meta.lod_count - (meta.create_impostor ? 1 : 0); ++i) {
+		for (u32 i = 1; i < meta.lod_count; ++i) {
 			if (mesh.lod == 0 && hasAutoLOD(meta, i)) {
 				++lods[i];
 			}
 		}
-	}
-
-	if (meta.create_impostor) {
-		lods[meta.lod_count - 1] = 1;
 	}
 
 	write(meta.lod_count);
@@ -1567,7 +1242,7 @@ void ModelImporter::writeLODs(const ModelMeta& meta) {
 
 bool ModelImporter::shouldBakeClusters(const ModelMeta& meta) const {
 	// skinned models can't use clusters
-	if (!meta.create_clusters || meta.create_impostor) return false;
+	if (!meta.create_clusters) return false;
 
 	u32 triangles = 0;
 	for (const ImportMesh& mesh : m_meshes) {

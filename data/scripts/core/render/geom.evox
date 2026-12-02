@@ -2,7 +2,7 @@ import "core:render"
 import "core:renderer/gpu/textureformat"
 
 // G-buffer and its depth/stencil, port of Pipeline::geomPass. Returns the G-buffer and the culled view.
-// Stencil 1 marks pixels of regular geometry and impostors, 2 terrain; the light pass shades the pixels with a non-zero stencil.
+// Stencil 1 marks pixels of regular geometry, 2 terrain; the light pass shades the pixels with a non-zero stencil.
 fn geomPass(ctx : Context) : GeomResult {
 	ctx.beginStatsBlock("geom pass_evox");
 	const width = ctx.width();
@@ -36,7 +36,6 @@ fn geomPass(ctx : Context) : GeomResult {
 	ctx.addBucket("water", "", .DEPTH, depth_test);
 	ctx.addBucket("transparent", "", .DEPTH, depth_test | blend);
 	ctx.addBucket("decal", "", .DEFAULT, depth_test | blend);
-	ctx.addBucket("impostor", "DEFERRED", .DEFAULT, default_state);
 	// occlusion culling in two passes: this pass draws what the depth of the previous frame does not hide, then the pyramid of the depth that it made is
 	// used to draw what was skipped and is visible, and the final depth is the pyramid for the next frame
 	const view = ctx.cullOcclusion(camera);
@@ -44,7 +43,6 @@ fn geomPass(ctx : Context) : GeomResult {
 	const terrain_state = depth_write | stencilState(255, .ALWAYS, 2, 255, .KEEP, .KEEP, write_stencil);
 	ctx.renderTerrains(camera, terrain_state, "DEFERRED");
 	ctx.renderBucket(view, 0);
-	ctx.renderBucket(view, 4);
 	ctx.renderGrass(camera, default_state, "");
 	ctx.renderOpaquePlugins();
 

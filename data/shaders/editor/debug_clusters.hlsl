@@ -1,5 +1,38 @@
 #include "engine/shaders/common/common.hlsli"
 
+#define GLYPH_WIDTH 4
+#define GLYPH_HEIGHT 6
+
+// https://www.shadertoy.com/view/MfsBWf
+// mask for single digit
+int getGlyphMask(int2 pos, int glyph) {
+	if (pos.x >= 0 && pos.x < GLYPH_WIDTH && pos.y >= 0 && pos.y < GLYPH_HEIGHT) {
+		glyph >>= GLYPH_WIDTH * (GLYPH_HEIGHT - 1 - pos.y) + GLYPH_WIDTH - 1 - pos.x;
+		return glyph & 1;
+	}
+	return 0;
+}
+
+// mask for whole number
+int getNumberMask(int2 pos, uint number) {
+	static const int char_spacing = 1;
+	static const int glyphs[] = { 6920598, 2499111, 6885967, 6889878, 1268209, 16310678, 6875542, 15803460, 6908310, 6919958 };
+	uint num_digits = uint(log10(number)) + 1;
+	uint index = pos.x / (GLYPH_WIDTH + char_spacing);
+	pos.x -= index * (GLYPH_WIDTH + char_spacing);
+
+	if (index >= num_digits) return 0;
+	int glyph = (number / pow(10, num_digits - index - 1)) % 10;
+	if (index == 0 && glyph == 0) return 0;
+	return getGlyphMask(pos, glyphs[glyph]);
+}
+
+// use this to print numbers in a shader
+// usage: color = computeColor(frag_coord); print(color, frag_coord - number_origin, number_to_print);
+void print(in out float3 color, int2 pos_glyph_space, uint number) {
+	if (getNumberMask(pos_glyph_space, number)) color = 1;
+}
+
 cbuffer Data : register(b4) {
 	TextureHandle u_deptbuffer;
 	RWTextureHandle u_output;

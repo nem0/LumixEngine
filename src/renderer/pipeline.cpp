@@ -286,8 +286,9 @@ struct JobsGroup {
 // One instance for each read, it deletes itself in the callback, which runs on the render thread (with an empty span if the read failed).
 struct SceneStatsRead {
 	enum Kind : u32 { SELECTED, OCCLUDED, CULL, VOXELS, VOXEL_POOL, VOXEL_CULL };			// what is read: selected count, occluded count, the counters of the cull (COUNTER_* of scene_layout.hlsli), the bricks of voxels of a view, the end of the pool of bricks
-	enum Stat : u32 { STAT_SELECTED, STAT_OCCLUDED, STAT_CHUNKS, STAT_VOXEL_BRICKS, STAT_VOXEL_TESTED, STAT_VOXEL_FRUSTUM, STAT_VOXEL_HZB, STAT_CANDIDATES, STAT_GROUP_ENTRIES, STAT_GROUPS_OCCLUDED, STAT_GROUP_CLUSTERS_OCCLUDED, STAT_COUNT };
+	enum Stat : u32 { STAT_SELECTED, STAT_OCCLUDED, STAT_CHUNKS, STAT_VOXEL_BRICKS, STAT_VOXEL_TESTED, STAT_VOXEL_FRUSTUM, STAT_VOXEL_HZB, STAT_CANDIDATES, STAT_GROUP_ENTRIES, STAT_COUNT };
 	enum View : u32 { VIEW_MAIN, VIEW_SHADOW, VIEW_SHADOW_0, VIEW_SHADOW_3 = VIEW_SHADOW_0 + 3, VIEW_MAIN_POST, VIEW_COUNT };
+	static constexpr u32 CULL_WORDS = 6; // COUNTER_COUNT in scene_layout.hlsli
 
 	static View getView(bool post, bool is_shadow, i32 shadow_slice) {
 		if (post) return VIEW_MAIN_POST;
@@ -299,7 +300,7 @@ struct SceneStatsRead {
 	static void pushStat(Stat stat, View view, u32 value) {
 		#define VIEW_NAMES(p) { p " (main)", p " (shadow)", p " (shadow 0)", p " (shadow 1)", p " (shadow 2)", p " (shadow 3)", p " (main post)" }
 		static const char* const names[STAT_COUNT][VIEW_COUNT] = {
-			VIEW_NAMES("Selected clusters"), VIEW_NAMES("Occluded clusters"), VIEW_NAMES("Chunk items"), VIEW_NAMES("Voxel bricks"), VIEW_NAMES("Voxel bricks in selected clusters"), VIEW_NAMES("Voxel bricks outside frustum"), VIEW_NAMES("Voxel bricks hidden by HZB"), VIEW_NAMES("Leaf cull candidates"), VIEW_NAMES("Group ranges"), VIEW_NAMES("Groups hidden by HZB"), VIEW_NAMES("Clusters in groups hidden by HZB")
+			VIEW_NAMES("Selected clusters"), VIEW_NAMES("Occluded clusters"), VIEW_NAMES("Chunk items"), VIEW_NAMES("Voxel bricks"), VIEW_NAMES("Voxel bricks in selected clusters"), VIEW_NAMES("Voxel bricks outside frustum"), VIEW_NAMES("Voxel bricks hidden by HZB"), VIEW_NAMES("Leaf cull candidates"), VIEW_NAMES("Group ranges")
 		};
 		#undef VIEW_NAMES
 		static u32 ids[STAT_COUNT][VIEW_COUNT];
@@ -326,9 +327,9 @@ struct SceneStatsRead {
 	}
 
 	void onRead(Span<const u8> data) {
-		const u32 words = kind == VOXEL_POOL ? 5 : kind == VOXEL_CULL ? 3 : kind == CULL ? 8 : 1;
+		const u32 words = kind == VOXEL_POOL ? 5 : kind == VOXEL_CULL ? 3 : kind == CULL ? CULL_WORDS : 1;
 		if (data.length() >= words * sizeof(u32)) {
-			u32 v[8];
+			u32 v[CULL_WORDS];
 			memcpy(v, data.begin(), words * sizeof(u32));
 			switch (kind) {
 				case SELECTED:
@@ -355,9 +356,7 @@ struct SceneStatsRead {
 					pushStat(STAT_CHUNKS, view, v[1]);			// COUNTER_CHUNK
 					pushOverflow("Chunk items overflow", v[1], capacity1);
 					pushStat(STAT_GROUP_ENTRIES, view, v[4]);	// COUNTER_GROUP_ENTRIES: the ranges of groups of the needed levels
-					pushStat(STAT_CANDIDATES, view, v[7]);		// COUNTER_CANDIDATES: the clusters that LEAF_CULL tests
-					pushStat(STAT_GROUPS_OCCLUDED, view, v[5]);	// COUNTER_GROUPS_OCCLUDED
-					pushStat(STAT_GROUP_CLUSTERS_OCCLUDED, view, v[6]);	// COUNTER_GROUP_CLUSTERS_OCCLUDED
+					pushStat(STAT_CANDIDATES, view, v[5]);		// COUNTER_CANDIDATES: the clusters that LEAF_CULL tests
 					break;
 			}
 		}
@@ -2865,7 +2864,9 @@ struct PipelineImpl final : Pipeline {
 				stream.dispatch(1, 1, 1);
 				stream.memoryBarrier(m_scene_cull_args);
 				stream.bindIndirectBuffer(m_scene_cull_args);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_CULL")));
+				// the HZB of the previous frame is tested (hzb.mode == 1) exactly when the occluded list is cleared and filled
+				const u64 hzb_define = ctx.clear_occluded ? sceneDefine("HZB_OCCLUSION") : 0;
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_CULL") | hzb_define));
 				stream.beginProfileBlock(makeSceneScopeName(ctx, "group cull"), 0, false);
 				stream.dispatchIndirect(ARGS_GROUPS);
 				stream.endProfileBlock();
@@ -2879,7 +2880,7 @@ struct PipelineImpl final : Pipeline {
 				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_ARGS")));
 				stream.dispatch(1, 1, 1);
 				stream.memoryBarrier(m_scene_cull_args);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_CULL")));
+				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_CULL") | hzb_define));
 				stream.bindIndirectBuffer(m_scene_cull_args);
 				stream.beginProfileBlock(makeSceneScopeName(ctx, "leaf cull"), 0, false);
 				stream.dispatchIndirect(ARGS_LEAVES);
@@ -2907,7 +2908,7 @@ struct PipelineImpl final : Pipeline {
 			ctx.stream.readBuffer(buffer, 0, words * sizeof(u32), makeDelegate<&SceneStatsRead::onRead>(r));
 		};
 		read_stat(SceneStatsRead::SELECTED, m_scene_selected, 1, m_scene_selected_capacity, 0);
-		if (!ctx.post) read_stat(SceneStatsRead::CULL, m_scene_cull_counter, 8, m_scene_work_items, m_scene_chunk_capacity);
+		if (!ctx.post) read_stat(SceneStatsRead::CULL, m_scene_cull_counter, SceneStatsRead::CULL_WORDS, m_scene_work_items, m_scene_chunk_capacity);
 		if (ctx.clear_occluded) read_stat(SceneStatsRead::OCCLUDED, m_scene_occluded, 1, m_scene_selected_capacity, 0);
 	}
 
@@ -2965,10 +2966,8 @@ struct PipelineImpl final : Pipeline {
 		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, draw_ub_slice.buffer, draw_ub_slice.offset, sizeof(draw_ub));
 
 		stream.useProgram(program("CLEAR"));
-		stream.dispatch(1, 1, 1);
+		stream.dispatch(1, 1, 1);	// also the dispatch args of COUNT and SCATTER
 		stream.memoryBarrier(m_scene_counters);
-		stream.useProgram(program("BIN_ARGS"));
-		stream.dispatch(1, 1, 1);
 		stream.memoryBarrier(m_scene_cull_args);
 
 		stream.useProgram(program("COUNT"));
@@ -2979,7 +2978,7 @@ struct PipelineImpl final : Pipeline {
 		stream.memoryBarrier(ctx.cluster_scratch);
 
 		stream.useProgram(program("SCAN"));
-		stream.dispatch(1, 1, 1);
+		stream.dispatch((draw_ub.variant_count + 63) / 64, 1, 1);	// a thread for each variant, GROUP_SIZE of scene_variants.hlsl
 		stream.memoryBarrier(m_scene_counters);
 		stream.memoryBarrier(m_scene_commands);
 

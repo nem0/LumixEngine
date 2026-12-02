@@ -1,5 +1,13 @@
 #include "engine/shaders/common/common.hlsli"
 
+float3 fromOctahedral(float2 f) {
+	f = f * 2.0 - 1.0;
+	float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+	float t = saturate(-n.z);
+	n.xy += select(n.xy >= 0.0, float2(-t, -t), float2(t, t));
+	return normalize(n);
+}
+
 cbuffer Drawcall : register(b4) {
 	uint u_x;
 	uint u_y;

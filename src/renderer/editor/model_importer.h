@@ -10,7 +10,6 @@
 
 namespace Lumix {
 
-struct ImpostorTexturesContext;
 struct ModelMeta;
 
 enum class AttributeSemantic : u8;
@@ -110,7 +109,6 @@ struct ModelImporter {
 		Matrix bind_pose_matrix;
 	};
 
-	void init(); // TODO get rid of this?
 
 	// simple parsing - you can get only the list of objects (mesh, materials, animations, etc.),
 	// but not their content (geometry, embedded textures, etc.)
@@ -126,7 +124,6 @@ struct ModelImporter {
 	bool write(const Path& src, const ModelMeta& meta);
 	bool writeMaterials(const Path& src, const ModelMeta& meta, bool force);
 	bool writePrefab(const Path& src, const ModelMeta& meta);
-	void createImpostorTextures(struct Model* model, ImpostorTexturesContext& ctx, bool bake_normals);
 	
 	const Array<ImportGeometry>& getGeometries() const { return m_geometries; }
 	const Array<ImportMesh>& getMeshes() const { return m_meshes; }
@@ -152,8 +149,6 @@ protected:
 
 	// TODO cleanup
 	void writeModelHeader();
-	void writeImpostorVertices(float center_y, Vec2 bounding_cylinder);
-	void writeImpostorMesh(StringView dir, StringView model_name);
 	void writeSubmesh(const Path& src, i32 geom_idx, const ModelMeta& meta);
 	void writeMeshes(const Path& src, const ModelMeta& meta);
 	void writeLODs(const ModelMeta& meta);
@@ -192,7 +187,6 @@ protected:
 	bool m_bake_clusters = false;
 	u64 m_vertex_data_offset = 0; // where the vertex buffers of meshes are in m_out_file, set by writeGeometry
 	u64 m_resident_end = 0; // where the payloads of streamed pages of clusters start in m_out_file (the end of the file if there are none), set by writeClusters
-	struct Shader* m_impostor_shadow_shader = nullptr;
 
 	// importers must fill these members
 	Array<Bone> m_bones; // parent must be before children
@@ -202,18 +196,6 @@ protected:
 	Array<ImportGeometry> m_geometries;
 	Array<ImportAnimation> m_animations;
 	Array<DVec3> m_lights;
-};
-
-struct ImpostorTexturesContext {
-	virtual ~ImpostorTexturesContext() {}
-	virtual void readCallback0(Span<const u8> data) = 0;
-	virtual void readCallback1(Span<const u8> data) = 0;
-	virtual void readCallback2(Span<const u8> data) = 0;
-	virtual void readCallback3(Span<const u8> data) = 0;
-	virtual void start() = 0;
-
-	IVec2 tile_size;
-	Path path;
 };
 
 } // namespace Lumix

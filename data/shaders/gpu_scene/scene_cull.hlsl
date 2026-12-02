@@ -41,6 +41,29 @@ ConstantBuffer<UniformData> u : register(b4);
 
 #include "engine/shaders/gpu_scene/cluster_tree.hlsli"
 
+struct SceneChunk {			// GPUSceneChunk
+	int3 p;
+	uint model;
+	uint instance_buffer;
+	uint first_instance;
+	uint instance_count;
+	float instance_radius;
+};
+
+struct ChunkItem {			// a visible chunk, the work of CHUNK_INSTANCE_CULL: GROUP_THREADS instances of it at most (ITEM_STRIDE bytes)
+	uint slot;				// of the chunk
+	uint first_instance;
+	uint count;
+	uint padding;
+};
+
+struct LodModel {			// GPULodModel
+	uint first_set;
+	uint far_range;
+	uint4 lods;
+	float4 distances;
+};
+
 #define GROUP_THREADS 64
 
 void emitLod(uint model, uint slot, float3 center, uint flags, uint instance) {

@@ -66,13 +66,6 @@ bool isErrorNeeded(float4 lod_bounds, float min_error, float max_parent_error, b
 	return needed;
 }
 
-// the node is the part of the row of the group that follows MeshGroupAddress, `address_flags` and `parent_error` are of the first part
-bool isGroupNeeded(MeshGroupNode node, uint address_flags, float parent_error, Instance instance, float max_scale) {
-	const float3 center = instance.pos + rotateByQuat(instance.rot, node.bounds.xyz * instance.scale);
-	if (!insideFrustum(u.planes, center, node.bounds.w * max_scale)) return false;
-	return isErrorNeeded(node.lod_bounds, node.min_error, parent_error, (address_flags & GROUP_FLAG_UNREFINED) != 0, instance, max_scale);
-}
-
 // the .y of an entry of the list of ranges of groups: `count` groups from `first`
 uint groupEntry(uint first, uint count) {
 	return ((count - 1) << GROUP_ENTRY_COUNT_SHIFT) | first;

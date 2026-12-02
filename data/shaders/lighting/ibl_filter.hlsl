@@ -2,6 +2,13 @@
 
 #include "engine/shaders/common/common.hlsli"
 
+float D_GGX(float ndoth, float roughness) {
+	float a = roughness * roughness;
+	float a2 = a * a;
+	float f = max(1e-5, (ndoth * ndoth) * (a2 - 1) + 1);
+	return a2 / (f * f * M_PI);
+}
+
 cbuffer Drawcall : register(b4) {
 	float u_filter_roughness;
 	int u_face;

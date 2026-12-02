@@ -34,15 +34,6 @@ float rayleighPhase(float cos_theta) {
 	return 3 / (16.0 * M_PI) * (1 + cos_theta * cos_theta);
 }
 
-float phase(float alpha, float g) {
-	float a = 3.0 * (1.0 - g * g);
-	float b = 2.0 * (2.0 + g * g);
-	float c = 1.0 + alpha * alpha;
-	float x = abs(1.0 + g * g - 2.0 * g * alpha);
-	float d = x * sqrt(x);
-	return (a / b) * (c / d);
-}
-
 // Evaluates volumetric fog along [Global_camera_world_pos, Global_camera_world_pos + eyedir * dist].
 // Returns transmittance in `out_transmittance` and adds fog inscatter into `inout_atmo`.
 void applyAtmoFog(

@@ -97,7 +97,6 @@ struct ModelMeta {
 			if ((id) != (default_value)) { blob << "\n" << #id << " = " << id; }
 		
 		WRITE_BOOL(create_prefab_with_physics, false);
-		WRITE_BOOL(create_impostor, false);
 		WRITE_BOOL(create_clusters, true);
 		WRITE_BOOL(cluster_dilate_borders, false);
 		WRITE_BOOL(cluster_voxels, false);
@@ -113,7 +112,6 @@ struct ModelMeta {
 		WRITE_BOOL(force_recompute_tangents, false);
 		WRITE_BOOL(force_skin, false);
 		WRITE_BOOL(bake_vertex_ao, false);
-		WRITE_BOOL(bake_impostor_normals, false);
 		WRITE_BOOL(split, false);
 		WRITE_BOOL(import_all_objects, false);
 		WRITE_BOOL(use_specular_as_roughness, true);
@@ -197,10 +195,8 @@ struct ModelMeta {
 			{ "culling_scale", &culling_scale },
 			{ "split", &split },
 			{ "import_all_objects", &import_all_objects },
-			{ "bake_impostor_normals", &bake_impostor_normals },
 			{ "bake_vertex_ao", &bake_vertex_ao },
 			{ "min_bake_vertex_ao", &min_bake_vertex_ao },
-			{ "create_impostor", &create_impostor },
 			{ "create_clusters", &create_clusters },
 			{ "cluster_dilate_borders", &cluster_dilate_borders },
 			{ "cluster_voxels", &cluster_voxels },
@@ -393,7 +389,6 @@ struct ModelMeta {
 	bool use_specular_as_roughness = true;
 	bool use_specular_as_metallic = false;
 	bool vertex_color_is_ao = false;
-	bool create_impostor = false;
 	bool create_clusters = true; // bake cluster DAGs of the first LOD for GPU driven LOD, see mesh_clusters.h
 	bool cluster_dilate_borders = false; // coarser levels of clusters grow their open borders to keep the area of the surface, for foliage, see buildMeshClusters
 	bool cluster_voxels = false; // the coarsest levels of clusters are voxels instead of triangles, for foliage and thin geometry, see buildMeshClusters
@@ -419,7 +414,6 @@ struct ModelMeta {
 	Array<MaterialRemap> material_remap;
 	String root_motion_bone;
 
-	bool bake_impostor_normals = false;
 	bool split = false;
 	bool import_all_objects = false;
 	bool force_skin = false;

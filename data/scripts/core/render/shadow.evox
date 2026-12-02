@@ -26,10 +26,8 @@ fn shadowPass(ctx : Context) : RenderBuffer {
 		ctx.pass(camera);
 
 		ctx.addBucket("default", "DEPTH", .DEFAULT, bucket_state);
-		ctx.addBucket("impostor", "DEPTH", .DEFAULT, bucket_state);
 		const view = ctx.cull(camera);
 		ctx.renderBucket(view, 0);
-		ctx.renderBucket(view, 1);
 
 		ctx.renderGrass(camera, shadow_state, "GRASS DEPTH");
 		ctx.renderTerrains(camera, shadow_state, "DEPTH");

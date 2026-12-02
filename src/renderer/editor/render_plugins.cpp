@@ -1785,245 +1785,6 @@ struct ModelPropertiesPlugin final : PropertyGrid::IPlugin {
 	StudioApp& m_app;
 };
 
-static void postprocessImpostor(Array<u32>& gb0, Array<u32>& gb1, Array<u32>& shadow, const IVec2& tile_size, IAllocator& allocator) {
-	struct Cell {
-		i16 x, y;
-	};
-	const IVec2 size = tile_size * 9;
-	Array<Cell> cells(allocator);
-	cells.resize(gb0.size());
-	const u32* data = gb0.begin();
-	for (i32 j = 0; j < size.y; ++j) {
-		for (i32 i = 0; i < size.x; ++i) {
-			const u32 idx = i + j * size.x;
-			if (data[idx] & 0xff000000) {
-				cells[i].x = i;
-				cells[i].y = j;
-			}
-			else {
-				cells[i].x = -3 * size.x;
-				cells[i].y = -3 * size.y;
-			}
-		}
-	}
-
-	auto pow2 = [](i32 v){
-		return v * v;
-	};
-
-	for (i32 j = 0; j < size.y; ++j) {
-		for (i32 i = 0; i < size.x; ++i) {
-			const u32 idx = i + j * size.x;
-			if (data[idx] & 0xff000000) {
-				cells[idx].x = i;
-				cells[idx].y = j;
-			}
-			else {
-				if(i > 0) {
-					const u32 dist_0 = pow2(cells[idx].x - i) + pow2(cells[idx].y - j);
-					const u32 dist_x = pow2(cells[idx - 1].x - i) + pow2(cells[idx - 1].y - j);
-					if(dist_x < dist_0) {
-						cells[idx] = cells[idx - 1];
-					}
-				}					
-				if(j > 0) {
-					const u32 dist_0 = pow2(cells[idx].x - i) + pow2(cells[idx].y - j);
-					const u32 dist_y = pow2(cells[idx - size.x].x - i) + pow2(cells[idx - size.x].y - j);
-					if(dist_y < dist_0) {
-						cells[idx] = cells[idx - size.x];
-					}
-				}					
-			}
-		}
-	}
-
-	for (i32 j = size.y - 1; j >= 0; --j) {
-		for (i32 i = size.x - 1; i>= 0; --i) {
-			const u32 idx = i + j * size.x;
-			if (data[idx] & 0xff000000) {
-				cells[idx].x = i;
-				cells[idx].y = j;
-			}
-			else {
-				if(i < size.x - 1) {
-					const u32 dist_0 = pow2(cells[idx].x - i) + pow2(cells[idx].y - j);
-					const u32 dist_x = pow2(cells[idx + 1].x - i) + pow2(cells[idx + 1].y - j);
-					if(dist_x < dist_0) {
-						cells[idx] = cells[idx + 1];
-					}
-				}					
-				if(j < size.y - 1) {
-					const u32 dist_0 = pow2(cells[idx].x - i) + pow2(cells[idx].y - j);
-					const u32 dist_y = pow2(cells[idx + size.x].x - i) + pow2(cells[idx + size.x].y - j);
-					if(dist_y < dist_0) {
-						cells[idx] = cells[idx + size.x];
-					}
-				}					
-			}
-		}
-	}
-
-	Array<u32> tmp(allocator);
-	tmp.resize(gb0.size());
-	if (cells[0].x >= 0) {
-		for (i32 j = 0; j < size.y; ++j) {
-			for (i32 i = 0; i < size.x; ++i) {
-				const u32 idx = i + j * size.x;
-				const u8 alpha = data[idx] >> 24;
-				tmp[idx] = data[cells[idx].x + cells[idx].y * size.x];
-				tmp[idx] = (alpha << 24) | (tmp[idx] & 0xffFFff);
-			}
-		}
-		memcpy(gb0.begin(), tmp.begin(), tmp.byte_size());
-
-		const u32* gb1_data = gb1.begin();
-		for (i32 j = 0; j < size.y; ++j) {
-			for (i32 i = 0; i < size.x; ++i) {
-				const u32 idx = i + j * size.x;
-				tmp[idx] = gb1_data[cells[idx].x + cells[idx].y * size.x];
-			}
-		}
-		memcpy(gb1.begin(), tmp.begin(), tmp.byte_size());
-
-		const u32* shadow_data = shadow.begin();
-		for (i32 j = 0; j < size.y; ++j) {
-			for (i32 i = 0; i < size.x; ++i) {
-				const u32 idx = i + j * size.x;
-				tmp[idx] = shadow_data[cells[idx].x + cells[idx].y * size.x];
-			}
-		}
-		memcpy(shadow.begin(), tmp.begin(), tmp.byte_size());
-	}
-	else {
-		// nothing was rendered
-		memset(gb0.begin(), 0xff, gb0.byte_size());
-		memset(gb1.begin(), 0xff, gb1.byte_size());
-	}
-}
-
-struct ImpostorTexturesContextImpl final : public ImpostorTexturesContext {
-	ImpostorTexturesContextImpl(StudioApp& app, IAllocator& allocator)
-		: allocator(allocator)
-		, app(app)
-		, gb0_rgba(allocator)
-		, gb1_rgba(allocator)
-		, gb_depth(allocator)
-		, shadow_data(allocator)
-	{}
-
-	void onRead() {
-		--to_read;
-		if (to_read == 0) {
-			if (failed) {
-				logError("Failed to read back impostor textures");
-				failed = false;
-				return;
-			}
-			postprocessImpostor(gb0_rgba, gb1_rgba, shadow_data, tile_size, allocator);
-			const PathInfo fi(path);
-			Path img_path(fi.dir, fi.basename, "_impostor0.tga");
-			ASSERT(gb0_rgba.size() == tile_size.x * 9 * tile_size.y * 9);
-
-			os::OutputFile file;
-			FileSystem& fs = app.getEngine().getFileSystem();
-			if (fs.open(img_path, file)) {
-				Texture::saveTGA(&file, tile_size.x * 9, tile_size.y * 9, gpu::TextureFormat::RGBA8, (const u8*)gb0_rgba.begin(), gpu::isOriginBottomLeft(), Path(img_path), allocator);
-				file.close();
-			}
-			else {
-				logError("Failed to open ", img_path);
-			}
-
-			img_path = Path(fi.dir, fi.basename, "_impostor1.tga");
-			if (fs.open(img_path, file)) {
-				Texture::saveTGA(&file, tile_size.x * 9, tile_size.y * 9, gpu::TextureFormat::RGBA8, (const u8*)gb1_rgba.begin(), gpu::isOriginBottomLeft(), Path(img_path), allocator);
-				file.close();
-			}
-			else {
-				logError("Failed to open ", img_path);
-			}
-
-			img_path = Path(fi.dir, fi.basename, "_impostor_depth.raw");
-			if (fs.open(img_path, file)) {
-				RawTextureHeader header;
-				header.width = tile_size.x * 9;
-				header.height = tile_size.y * 9;
-				header.depth = 1;
-				header.channel_type = RawTextureHeader::ChannelType::U16;
-				header.channels_count = 1;
-				bool res = file.write(header);
-				if (gpu::isOriginBottomLeft()) {
-					res = file.write(gb_depth.begin(), gb_depth.byte_size()) && res;
-				} else {
-					// TODO flip inplace?
-					Array<u16> flipped_depth(app.getAllocator());
-					flipped_depth.resize(gb_depth.size());
-					for (u32 j = 0; j < header.height; ++j) {
-						for (u32 i = 0; i < header.width; ++i) {
-							flipped_depth[i + j * header.width] = gb_depth[i + (header.height - j - 1) * header.width];
-						}
-					}
-					res = file.write(flipped_depth.begin(), flipped_depth.byte_size()) && res;
-				}
-				if (!res) logError("Failed to write ", img_path);
-				file.close();
-			}
-			else {
-				logError("Failed to open ", img_path);
-			}
-
-			img_path = Path(fi.dir, fi.basename, "_impostor2.tga");
-			if (fs.open(img_path, file)) {
-				Texture::saveTGA(&file, tile_size.x * 9, tile_size.y * 9, gpu::TextureFormat::RGBA8, (const u8*)shadow_data.begin(), gpu::isOriginBottomLeft(), Path(img_path), allocator);
-				file.close();
-			}
-			else {
-				logError("Failed to open ", img_path);
-			}
-		}
-	}
-
-	void start() override {
-		ASSERT(to_read == 0);
-		to_read = 4;
-	}
-
-	void readCallback0(Span<const u8> data) override {
-		if (data.length() == 0) failed = true;
-		gb0_rgba.resize(data.length() / sizeof(u32));
-		memcpy(gb0_rgba.begin(), data.begin(), data.length());
-		onRead();
-	}
-	void readCallback1(Span<const u8> data) override {
-		if (data.length() == 0) failed = true;
-		gb1_rgba.resize(data.length() / sizeof(u32));
-		memcpy(gb1_rgba.begin(), data.begin(), data.length());
-		onRead();
-	}
-	void readCallback2(Span<const u8> data) override {
-		if (data.length() == 0) failed = true;
-		gb_depth.resize(data.length() / sizeof(u16));
-		memcpy(gb_depth.begin(), data.begin(), data.length());
-		onRead();
-	}
-	void readCallback3(Span<const u8> data) override {
-		if (data.length() == 0) failed = true;
-		shadow_data.resize(data.length() / sizeof(u32));
-		memcpy(shadow_data.begin(), data.begin(), data.length());
-		onRead();
-	}
-	
-	IAllocator& allocator;
-	StudioApp& app;
-	u32 to_read = 0;
-	bool failed = false;
-	jobs::Signal done_signal; // set to green when we have all data in memory (gb0_rgba...)
-	Array<u32> gb0_rgba;
-	Array<u32> gb1_rgba;
-	Array<u16> gb_depth; // TODO check original, might need to 0xffff - x - it
-	Array<u32> shadow_data;
-};
-
 struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 	struct EditorWindow : AssetEditorWindow, SimpleUndoRedo {
 		EditorWindow(const Path& path, ModelPlugin& plugin, StudioApp& app, IAllocator& allocator)
@@ -2034,7 +1795,6 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 			, m_plugin(plugin)
 			, m_meta(allocator)
 			, m_viewer(app)
-			, m_impostor_texture_context(app, allocator)
 		{
 			Engine& engine = app.getEngine();
 			m_resource = engine.getResourceManager().load<Model>(path);
@@ -2138,7 +1898,7 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 				ImGuiEx::Label("Create clusters (?)");
 				if (ImGui::IsItemHovered()) {
 					ImGui::SetTooltip("%s", "Bakes clusters, so that instanced models can use continuous GPU driven LOD instead of LOD meshes."
-						"\nNot used by skinned models, models with an impostor and models with less than 4096 triangles."
+						"\nNot used by skinned models and models with less than 4096 triangles."
 						"\nClusters need additional memory.");
 				}
 				saveUndo(ImGui::Checkbox("##creclusters", &m_meta.create_clusters));
@@ -2186,24 +1946,6 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 							m_meta.cluster_voxel_max_resolution = (u32)clamp(max_res, 64, 4000);
 							saveUndo(true);
 						}
-					}
-				}
-				ImGuiEx::Label("Create impostor mesh");
-				saveUndo(ImGui::Checkbox("##creimp", &m_meta.create_impostor));
-				if (m_meta.create_impostor) {
-					ImGuiEx::Label("Bake impostor normals");
-					saveUndo(ImGui::Checkbox("##impnrm", &m_meta.bake_impostor_normals));
-					ImGui::TextDisabled("(?)");
-					if (ImGui::IsItemHovered()) {
-						ImGui::SetTooltip("%s", "To use impostors, check `Create impostor mesh` and press this button. "
-						"When the mesh changes, you need to regenerate the impostor texture by pressing this button again.");
-					}
-					ImGui::SameLine();
-					if (ImGui::Button("Create impostor texture")) {
-						ModelImporter* importer = createFBXImporter(m_app, m_app.getAllocator());
-						importer->init();
-						importer->createImpostorTextures(m_resource, m_impostor_texture_context, m_meta.bake_impostor_normals);
-						destroyFBXImporter(*importer);
 					}
 				}
 				ImGuiEx::Label("Scene scale");
@@ -2319,12 +2061,7 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 						ImGui::PushID(i);
 					
 						ImGui::TableNextColumn();
-						if (m_meta.create_impostor && i == m_meta.lod_count - 1) {
-							ImGui::TextUnformatted("Impostor");
-						}
-						else {
-							ImGui::Text("%d", i);
-						}
+						ImGui::Text("%d", i);
 
 						ImGui::TableNextColumn();
 						ImGui::SetNextItemWidth(-1);
@@ -2338,17 +2075,15 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 
 						ImGui::TableNextColumn();
 						bool autolod = m_meta.autolod_mask & (1 << i);
-						if (!m_meta.create_impostor || i < m_meta.lod_count - 1) {
-							ImGui::SetNextItemWidth(-1);
-							if (ImGui::Checkbox("##auto_lod", &autolod)) {
-								m_meta.autolod_mask &= ~(1 << i);
-								if (autolod) m_meta.autolod_mask |= 1 << i;
-								saveUndo(true);
-							}
+						ImGui::SetNextItemWidth(-1);
+						if (ImGui::Checkbox("##auto_lod", &autolod)) {
+							m_meta.autolod_mask &= ~(1 << i);
+							if (autolod) m_meta.autolod_mask |= 1 << i;
+							saveUndo(true);
 						}
 
 						ImGui::TableNextColumn();
-						if ((!m_meta.create_impostor || i < m_meta.lod_count - 1) && autolod) {
+						if (autolod) {
 							ImGui::SetNextItemWidth(-1);
 							float f = m_meta.autolod_coefs[i] * 100;
 							if (ImGui::DragFloat("##lodcoef", &f, 1, 0, 100, "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
@@ -2759,7 +2494,6 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 		bool m_has_meshes = true;
 		bool m_show_skeleton = true;
 		FileSystem::AsyncHandle m_fbx_async_handle = FileSystem::AsyncHandle::invalid();
-		ImpostorTexturesContextImpl m_impostor_texture_context;
 	};
 
 	explicit ModelPlugin(StudioApp& app)
@@ -5826,7 +5560,6 @@ struct StudioAppPlugin : StudioApp::IPlugin
 		, m_procedural_geom_plugin(app)
 	{
 		m_scene_view.setGameView(m_game_view);
-		m_fbx_importer = createFBXImporter(app, app.getAllocator());
 	}
 
 	void update(float time_delta) override {
@@ -5843,7 +5576,6 @@ struct StudioAppPlugin : StudioApp::IPlugin
 	void init() override
 	{
 		PROFILE_FUNCTION();
-		m_fbx_importer->init();
 		registerGPUCountersUI(m_app);
 
 		IAllocator& allocator = m_app.getAllocator();
@@ -6105,7 +5837,6 @@ struct StudioAppPlugin : StudioApp::IPlugin
 	~StudioAppPlugin()
 	{
 		unregisterGPUCountersUI(m_app);
-		destroyFBXImporter(*m_fbx_importer);
 		m_procedural_mesh_editor.reset();
 
 		AssetBrowser& asset_browser = m_app.getAssetBrowser();
@@ -6142,7 +5873,6 @@ struct StudioAppPlugin : StudioApp::IPlugin
 	}
 
 	StudioApp& m_app;
-	ModelImporter* m_fbx_importer = nullptr; // only for preloading impostor shadow shader // TODO do this in a better way
 	Local<Action> m_renderdoc_capture_action;
 	UniquePtr<ParticleEditor> m_particle_editor;
 	UniquePtr<ProceduralMeshEditor> m_procedural_mesh_editor;
