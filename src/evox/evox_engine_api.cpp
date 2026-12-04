@@ -38,6 +38,14 @@ void writeResult(ex_runtime*, ex_call_frame& frame, const ExEntity& value) {
 namespace {
 
 using NativeFunctionMap = HashMap<NativeFunctionKey, ex_native_fn, NativeFunctionKeyHash>;
+using NativeSignatureMap = HashMap<NativeFunctionKey, NativeFunctionSignature, NativeFunctionKeyHash>;
+
+template <auto fn>
+static void registerWrapped(NativeFunctionMap& functions, NativeSignatureMap& signatures, StringView unit, StringView name) {
+	const NativeFunctionKey key{unit, name};
+	functions.insert(key, &wrap<fn>);
+	signatures.insert(key, NativeFunctionSignature{wrappedParamSize(fn), wrappedReturnSize(fn)});
+}
 
 static void panic(ex_call_frame& frame, const char* message) {
 	*frame.panic = {message, (i64)strlen(message)};
@@ -973,19 +981,19 @@ static float evox_profiler_counterValue(u32 index) {
 	return index < n ? counters[index].last_value : 0;
 }
 
-void registerImguiModule(NativeFunctionMap& functions) {
-	functions.insert({"core:imgui", "begin"}, &wrap<imguiBegin>);
-	functions.insert({"core:imgui", "textUnformatted"}, &wrap<imguiTextUnformatted>);
-	functions.insert({"core:imgui", "button"}, &wrap<imguiButton>);
-	functions.insert({"core:imgui", "end"}, &wrap<imguiEnd>);
-	functions.insert({"core:imgui", "checkbox"}, &wrap<imguiCheckbox>);
-	functions.insert({"core:imgui", "radioButton"}, &wrap<imguiRadioButton>);
-	functions.insert({"core:imgui", "dragFloat"}, &wrap<imguiDragFloat>);
-	functions.insert({"core:imgui", "dragInt"}, &wrap<imguiDragInt>);
-	functions.insert({"core:imgui", "beginMenu"}, &wrap<imguiBeginMenu>);
-	functions.insert({"core:imgui", "endMenu"}, &wrap<imguiEndMenu>);
-	functions.insert({"core:imgui", "sameLine"}, &wrap<imguiSameLine>);
-	functions.insert({"core:imgui", "separator"}, &wrap<imguiSeparator>);
+void registerImguiModule(NativeFunctionMap& functions, NativeSignatureMap& signatures) {
+	registerWrapped<imguiBegin>(functions, signatures, "core:imgui", "begin");
+	registerWrapped<imguiTextUnformatted>(functions, signatures, "core:imgui", "textUnformatted");
+	registerWrapped<imguiButton>(functions, signatures, "core:imgui", "button");
+	registerWrapped<imguiEnd>(functions, signatures, "core:imgui", "end");
+	registerWrapped<imguiCheckbox>(functions, signatures, "core:imgui", "checkbox");
+	registerWrapped<imguiRadioButton>(functions, signatures, "core:imgui", "radioButton");
+	registerWrapped<imguiDragFloat>(functions, signatures, "core:imgui", "dragFloat");
+	registerWrapped<imguiDragInt>(functions, signatures, "core:imgui", "dragInt");
+	registerWrapped<imguiBeginMenu>(functions, signatures, "core:imgui", "beginMenu");
+	registerWrapped<imguiEndMenu>(functions, signatures, "core:imgui", "endMenu");
+	registerWrapped<imguiSameLine>(functions, signatures, "core:imgui", "sameLine");
+	registerWrapped<imguiSeparator>(functions, signatures, "core:imgui", "separator");
 }
 
 } // namespace
@@ -995,9 +1003,9 @@ void closeScriptProfilerBlocks() {
 	for (; s_script_open_blocks > 0; --s_script_open_blocks) profiler::endBlock();
 }
 
-void gatherCoreFunctions(NativeFunctionMap& functions) {
+void gatherCoreFunctions(NativeFunctionMap& functions, NativeSignatureMap& signatures) {
 	generated::registerGeneratedEngineImport(functions);
-	registerImguiModule(functions);
+	registerImguiModule(functions, signatures);
 	registerRenderFunctions(functions);
 	functions.insert({"core:procedural_geom", "setMeshRaw"}, &setMesh);
 	// input
@@ -1005,34 +1013,34 @@ void gatherCoreFunctions(NativeFunctionMap& functions) {
 	functions.insert({"core:input", "getEventCount"}, &inputGetEventCount);
 	functions.insert({"core:input", "getEvent"}, &inputGetEvent);
 	// storage
-	functions.insert({"core:savedgames", "writeBlob"}, &wrap<evox_storage_writeBlob>);
+	registerWrapped<evox_storage_writeBlob>(functions, signatures, "core:savedgames", "writeBlob");
 	functions.insert({"core:savedgames", "readBlob"}, &evox_storage_readBlob);
 	functions.insert({"core:savedgames", "fullpath"}, &evox_storage_fullpath);
-	functions.insert({"core:savedgames", "size"}, &wrap<evox_storage_size>);
-	functions.insert({"core:savedgames", "exists"}, &wrap<evox_storage_exists>);
-	functions.insert({"core:savedgames", "remove"}, &wrap<evox_storage_remove>);
-	functions.insert({"core:sentry", "sendFeedback"}, &wrap<evox_sentry_sendFeedback>);
+	registerWrapped<evox_storage_size>(functions, signatures, "core:savedgames", "size");
+	registerWrapped<evox_storage_exists>(functions, signatures, "core:savedgames", "exists");
+	registerWrapped<evox_storage_remove>(functions, signatures, "core:savedgames", "remove");
+	registerWrapped<evox_sentry_sendFeedback>(functions, signatures, "core:sentry", "sendFeedback");
 	// commandline
-	functions.insert({"core:commandline", "isFlagOn"}, &wrap<evox_commandline_isFlagOn>);
-	functions.insert({"core:commandline", "flagNumber"}, &wrap<evox_commandline_flagNumber>);
-	functions.insert({"core:commandline", "flagString"}, &wrap<evox_commandline_flagString>);
+	registerWrapped<evox_commandline_isFlagOn>(functions, signatures, "core:commandline", "isFlagOn");
+	registerWrapped<evox_commandline_flagNumber>(functions, signatures, "core:commandline", "flagNumber");
+	registerWrapped<evox_commandline_flagString>(functions, signatures, "core:commandline", "flagString");
 	// profiler
-	functions.insert({"core:profiler", "gpuScopeCount"}, &wrap<evox_profiler_gpuScopeCount>);
-	functions.insert({"core:profiler", "gpuScopeName"}, &wrap<evox_profiler_gpuScopeName>);
-	functions.insert({"core:profiler", "gpuScopeTime"}, &wrap<evox_profiler_gpuScopeTime>);
-	functions.insert({"core:profiler", "counterCount"}, &wrap<evox_profiler_counterCount>);
-	functions.insert({"core:profiler", "counterName"}, &wrap<evox_profiler_counterName>);
-	functions.insert({"core:profiler", "counterValue"}, &wrap<evox_profiler_counterValue>);
+	registerWrapped<evox_profiler_gpuScopeCount>(functions, signatures, "core:profiler", "gpuScopeCount");
+	registerWrapped<evox_profiler_gpuScopeName>(functions, signatures, "core:profiler", "gpuScopeName");
+	registerWrapped<evox_profiler_gpuScopeTime>(functions, signatures, "core:profiler", "gpuScopeTime");
+	registerWrapped<evox_profiler_counterCount>(functions, signatures, "core:profiler", "counterCount");
+	registerWrapped<evox_profiler_counterName>(functions, signatures, "core:profiler", "counterName");
+	registerWrapped<evox_profiler_counterValue>(functions, signatures, "core:profiler", "counterValue");
 	// log
-	functions.insert({"core:log", "logErrorString"}, &wrap<logErrorString>);
-	functions.insert({"core:log", "logInfoString"}, &wrap<logInfoString>);
+	registerWrapped<logErrorString>(functions, signatures, "core:log", "logErrorString");
+	registerWrapped<logInfoString>(functions, signatures, "core:log", "logInfoString");
 	// profiler
-	functions.insert({"core:profiler", "beginBlock"}, &wrap<profilerBegin>);
-	functions.insert({"core:profiler", "endBlock"}, &wrap<profilerEnd>);
-	functions.insert({"core:profiler", "counter"}, &wrap<profilerCounter>);
+	registerWrapped<profilerBegin>(functions, signatures, "core:profiler", "beginBlock");
+	registerWrapped<profilerEnd>(functions, signatures, "core:profiler", "endBlock");
+	registerWrapped<profilerCounter>(functions, signatures, "core:profiler", "counter");
 	// entity
 	functions.insert({"core:entity", "destroy"}, &evox_entity_destroy);
-	functions.insert({"core:entity", "isValid"}, &wrap<evox_entity_isValid>);
+	registerWrapped<evox_entity_isValid>(functions, signatures, "core:entity", "isValid");
 	functions.insert({"core:entity", "getName"}, &evox_entity_getName);
 	functions.insert({"core:entity", "setName"}, &evox_entity_setName);
 	functions.insert({"core:entity", "getPosition"}, &evox_entity_getPosition);
@@ -1065,7 +1073,7 @@ void gatherCoreFunctions(NativeFunctionMap& functions) {
 	functions.insert({"core:world", "getStatus"}, &evox_load_getStatus);
 	functions.insert({"core:world", "getError"}, &evox_load_getError);
 	functions.insert({"core:world", "destroy"}, &evox_load_destroy);
-	functions.insert({"core:world", "hasEntity"}, &wrap<evox_world_hasEntity>);
+	registerWrapped<evox_world_hasEntity>(functions, signatures, "core:world", "hasEntity");
 	functions.insert({"core:world", "getEvoxDataRaw"}, &evox_world_getEvoxDataRaw);
 }
 

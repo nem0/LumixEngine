@@ -8,10 +8,19 @@
 
 struct Unit;
 
+inline u32 alignTo(u32 offset, u32 alignment) {
+	EX_ASSERT(alignment > 0);
+	return (offset + alignment - 1) & ~(alignment - 1);
+}
+
 u32 typeByteSize(const ResolvedType& type);
 u32 typeAlignment(const ResolvedType& type);
 u32 structFieldOffset(const StructResolvedType& type, i32 field_index);
+void cacheStructFieldOffsets(StructResolvedType& st);
 ex_type_kind toExTypeKind(ResolvedTypeKind kind);
+bool typesEqual(const ResolvedType* a, const ResolvedType* b);
+const char* primitiveTypeName(ResolvedTypeKind kind);
+i64 typeKindIndex(ResolvedTypeKind kind);
 
 struct Symbol {
 	enum CheckState {
@@ -140,7 +149,6 @@ struct Unit {
 		: module(owner)
 		, arena(module_arena)
 		, symbols(module_arena)
-		, types(module_arena)
 		, imports(module_arena)
 		, native_symbols(module_arena)
 		, anonymous_functions(module_arena)
@@ -165,7 +173,6 @@ struct Unit {
 	u32 symbol_table_capacity = 0;
 	i32 symbols_indexed = 0;
 
-	ExpArray<ResolvedType> types;
 	ExpArray<Import> imports;
 	ExpArray<Symbol*> native_symbols;
 	// Function literals not owned by a top-level symbol. They still need

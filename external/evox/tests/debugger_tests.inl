@@ -327,7 +327,8 @@ TEST(DebugSetBreakpointPatchesCode) {
 		}
 	}
 	EXPECT_TRUE(patched_offset != (u32)-1);
-	EXPECT_EQ((int)EX_OP_BREAK, (int)fn.code[patched_offset]);
+	EXPECT_EQ(1u, bytecode->breakpoint_count);
+	EXPECT_TRUE(bytecode->breakpoints[0].code == fn.code + patched_offset);
 
 	ex_bytecode_destroy(bytecode);
 	CAPI_END(module);
@@ -381,9 +382,11 @@ TEST(DebugRemoveBreakpointRestoresOriginalByte) {
 	const u8 original_byte = fn.code[patched_offset];
 
 	EXPECT_TRUE(ex_debug_set_breakpoint(bytecode, makeStringView(__func__), 4u, nullptr));
-	EXPECT_EQ((int)EX_OP_BREAK, (int)fn.code[patched_offset]);
+	EXPECT_EQ(1u, bytecode->breakpoint_count);
+	EXPECT_EQ((int)original_byte, (int)fn.code[patched_offset]);
 
 	EXPECT_TRUE(ex_debug_remove_breakpoint(bytecode, makeStringView(__func__), 4u));
+	EXPECT_EQ(0u, bytecode->breakpoint_count);
 	EXPECT_EQ((int)original_byte, (int)fn.code[patched_offset]);
 
 	ex_bytecode_destroy(bytecode);
@@ -419,10 +422,12 @@ TEST(DebugRemoveAllBreakpointsRestoresEverything) {
 
 	EXPECT_TRUE(ex_debug_set_breakpoint(bytecode, makeStringView(__func__), 3u, nullptr));
 	EXPECT_TRUE(ex_debug_set_breakpoint(bytecode, makeStringView(__func__), 4u, nullptr));
-	EXPECT_EQ((int)EX_OP_BREAK, (int)fn.code[offset_line3]);
-	EXPECT_EQ((int)EX_OP_BREAK, (int)fn.code[offset_line4]);
+	EXPECT_EQ(2u, bytecode->breakpoint_count);
+	EXPECT_EQ((int)original_line3, (int)fn.code[offset_line3]);
+	EXPECT_EQ((int)original_line4, (int)fn.code[offset_line4]);
 
 	ex_debug_remove_all_breakpoints(bytecode);
+	EXPECT_EQ(0u, bytecode->breakpoint_count);
 	EXPECT_EQ((int)original_line3, (int)fn.code[offset_line3]);
 	EXPECT_EQ((int)original_line4, (int)fn.code[offset_line4]);
 

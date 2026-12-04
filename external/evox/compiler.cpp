@@ -3,283 +3,6 @@
 #include <float.h>
 #include <cstring>
 
-struct TypeKindInfo {
-	ResolvedTypeKind kind;
-	const char* member_name;
-	const char* primitive_name;
-};
-
-static constexpr TypeKindInfo TYPE_KIND_INFOS[] = {
-	{ResolvedTypeKind::BOOL, "Bool", "bool"},
-	{ResolvedTypeKind::I8, "I8", "i8"},
-	{ResolvedTypeKind::I16, "I16", "i16"},
-	{ResolvedTypeKind::I32, "I32", "i32"},
-	{ResolvedTypeKind::I64, "I64", "i64"},
-	{ResolvedTypeKind::ISIZE, "ISize", "isize"},
-	{ResolvedTypeKind::U8, "U8", "u8"},
-	{ResolvedTypeKind::U16, "U16", "u16"},
-	{ResolvedTypeKind::U32, "U32", "u32"},
-	{ResolvedTypeKind::U64, "U64", "u64"},
-	{ResolvedTypeKind::BYTE, "Byte", "byte"},
-	{ResolvedTypeKind::ANY, "Any", "any"},
-	{ResolvedTypeKind::F32, "F32", "f32"},
-	{ResolvedTypeKind::F64, "F64", "f64"},
-	{ResolvedTypeKind::CSTR, "CStr", "cstr"},
-	{ResolvedTypeKind::CPTR, "CPtr", "cptr"},
-	{ResolvedTypeKind::VOID, "Void", "void"},
-	{ResolvedTypeKind::META, "Type", "type"},
-	{ResolvedTypeKind::NULLABLE, "Nullable", nullptr},
-	{ResolvedTypeKind::SLICE, "Slice", nullptr},
-	{ResolvedTypeKind::ARRAY, "Array", nullptr},
-	{ResolvedTypeKind::ENUM, "Enum", nullptr},
-	{ResolvedTypeKind::STRUCT, "Struct", nullptr},
-	{ResolvedTypeKind::UNION, "Union", nullptr},
-	{ResolvedTypeKind::TUPLE, "Tuple", nullptr},
-	{ResolvedTypeKind::FUNCTION, "Fn", nullptr},
-	{ResolvedTypeKind::POINTER, "Pointer", nullptr},
-};
-
-Symbol* Unit::findSymbol(ex_string_view name) {
-	syncSymbolIndex();
-	if (!symbol_table) return nullptr;
-
-	const u32 mask = symbol_table_capacity - 1;
-	u32 slot = hashName(name) & mask;
-	while (symbol_table[slot] >= 0) {
-		Symbol& sym = symbols[symbol_table[slot]];
-		if (equalStrings(sym.name, name)) return &sym;
-
-		slot = (slot + 1) & mask;
-	}
-	return nullptr;
-}
-
-u32 Unit::hashName(ex_string_view name) {
-	u32 h = 2166136261u;
-	for (i64 i = 0; i < name.length; ++i) h = (h ^ (u8)name.begin[i]) * 16777619u;
-	return h;
-}
-
-void Unit::syncSymbolIndex() {
-	const i32 count = symbols.size();
-	if (count == symbols_indexed) return;
-
-	if ((u32)count * 2 >= symbol_table_capacity) {
-		u32 capacity = symbol_table_capacity ? symbol_table_capacity : 64;
-		while ((u32)count * 2 >= capacity) capacity *= 2;
-		symbol_table = (i32*)arena.allocate(arena.user_data, sizeof(i32) * capacity, alignof(i32));
-		for (u32 i = 0; i < capacity; ++i) symbol_table[i] = -1;
-		symbol_table_capacity = capacity;
-		symbols_indexed = 0;
-	}
-
-	const u32 mask = symbol_table_capacity - 1;
-	for (i32 i = symbols_indexed; i < count; ++i) {
-		u32 slot = hashName(symbols[i].name) & mask;
-		bool duplicate = false;
-		// a later symbol with the same name (operator overloads) never shadows the first one
-		while (symbol_table[slot] >= 0) {
-			if (equalStrings(symbols[symbol_table[slot]].name, symbols[i].name)) {
-				duplicate = true;
-				break;
-			}
-			slot = (slot + 1) & mask;
-		}
-		if (!duplicate) symbol_table[slot] = i;
-	}
-	symbols_indexed = count;
-}
-
-ex_module::ex_module(ex_host* host)
-	: host(host)
-	, arena(host->arena)
-	, src_locs(arena)
-	, units(arena)
-	, union_types(arena)
-	, type_kind_decl(arena)
-{
-	for (i32 i = 0; i < (i32)ResolvedTypeKind::META; ++i)
-		primitives[i].kind = static_cast<ResolvedTypeKind>(i);
-	type_kind_decl.cached_name = makeStringView("TypeKind");
-	for (const TypeKindInfo& info : TYPE_KIND_INFOS) {
-		EnumMember& member = type_kind_decl.members.emplace_back();
-		member.name.value = makeStringView(info.member_name);
-	}
-	type_kind.kind = ResolvedTypeKind::ENUM;
-	type_kind.decl = &type_kind_decl;
-}
-
-ex_type_kind toExTypeKind(ResolvedTypeKind kind) {
-	switch (kind) {
-		case ResolvedTypeKind::INVALID: return EX_TYPE_INVALID;
-		case ResolvedTypeKind::VOID: return EX_TYPE_VOID;
-		case ResolvedTypeKind::BOOL: return EX_TYPE_BOOL;
-		case ResolvedTypeKind::I8: return EX_TYPE_I8;
-		case ResolvedTypeKind::I16: return EX_TYPE_I16;
-		case ResolvedTypeKind::I32: return EX_TYPE_I32;
-		case ResolvedTypeKind::I64: return EX_TYPE_I64;
-		case ResolvedTypeKind::U8: return EX_TYPE_U8;
-		case ResolvedTypeKind::U16: return EX_TYPE_U16;
-		case ResolvedTypeKind::U32: return EX_TYPE_U32;
-		case ResolvedTypeKind::U64: return EX_TYPE_U64;
-		case ResolvedTypeKind::ISIZE: return EX_TYPE_I64;
-		case ResolvedTypeKind::F32: return EX_TYPE_F32;
-		case ResolvedTypeKind::F64: return EX_TYPE_F64;
-		case ResolvedTypeKind::CSTR:
-		case ResolvedTypeKind::CPTR:
-		case ResolvedTypeKind::POINTER: return EX_TYPE_CPTR;
-		case ResolvedTypeKind::BYTE: return EX_TYPE_U8;
-		case ResolvedTypeKind::ANY: return EX_TYPE_ANY;
-		case ResolvedTypeKind::UNTYPED_INT: return EX_TYPE_UNTYPED_INT;
-		case ResolvedTypeKind::UNTYPED_FLOAT: return EX_TYPE_UNTYPED_FLOAT;
-		case ResolvedTypeKind::META: return EX_TYPE_INVALID;
-		case ResolvedTypeKind::ENUM: return EX_TYPE_ENUM;
-		case ResolvedTypeKind::STRUCT: return EX_TYPE_STRUCT;
-		case ResolvedTypeKind::FUNCTION: return EX_TYPE_FUNCTION;
-		case ResolvedTypeKind::ARRAY: return EX_TYPE_ARRAY;
-		case ResolvedTypeKind::SLICE: return EX_TYPE_SLICE;
-		case ResolvedTypeKind::NULLABLE: return EX_TYPE_NULLABLE;
-		case ResolvedTypeKind::UNION: return EX_TYPE_TAGGED_UNION;
-		case ResolvedTypeKind::TUPLE: return EX_TYPE_TUPLE;
-	}
-	EX_ASSERT(false);
-	return EX_TYPE_INVALID;
-}
-
-static u32 alignTo(u32 offset, u32 alignment) {
-	EX_ASSERT(alignment > 0);
-	return (offset + alignment - 1) & ~(alignment - 1);
-}
-
-u32 typeAlignment(const ResolvedType& t) {
-	switch (t.kind) {
-		case ResolvedTypeKind::VOID: return 1;
-		case ResolvedTypeKind::BOOL:
-		case ResolvedTypeKind::I8:
-		case ResolvedTypeKind::U8:
-		case ResolvedTypeKind::BYTE: return 1;
-		case ResolvedTypeKind::ANY: return 8;
-		case ResolvedTypeKind::I16:
-		case ResolvedTypeKind::U16: return 2;
-		case ResolvedTypeKind::I32:
-		case ResolvedTypeKind::U32:
-		case ResolvedTypeKind::F32:
-		case ResolvedTypeKind::FUNCTION: return 4;
-		case ResolvedTypeKind::ENUM: {
-			ResolvedType* backing = static_cast<const EnumResolvedType&>(t).backing_type;
-			return backing ? typeAlignment(*backing) : 4;
-		}
-		case ResolvedTypeKind::I64:
-		case ResolvedTypeKind::U64:
-		case ResolvedTypeKind::ISIZE:
-		case ResolvedTypeKind::F64:
-		case ResolvedTypeKind::CSTR:
-		case ResolvedTypeKind::CPTR:
-		case ResolvedTypeKind::SLICE:
-		case ResolvedTypeKind::POINTER: return 8;
-		case ResolvedTypeKind::NULLABLE: return typeAlignment(*static_cast<const NullableResolvedType&>(t).inner);
-		case ResolvedTypeKind::UNION: {
-			const UnionResolvedType& un = static_cast<const UnionResolvedType&>(t);
-			u32 alignment = 4;
-			for (ResolvedType* member : un.members) {
-				const u32 member_alignment = typeAlignment(*member);
-				if (member_alignment > alignment) alignment = member_alignment;
-			}
-			return alignment;
-		}
-		case ResolvedTypeKind::ARRAY: return typeAlignment(*static_cast<const ArrayResolvedType&>(t).element_type);
-		case ResolvedTypeKind::TUPLE: return static_cast<const TupleResolvedType&>(t).alignment;
-		case ResolvedTypeKind::STRUCT: return static_cast<const StructResolvedType&>(t).alignment;
-		case ResolvedTypeKind::UNTYPED_FLOAT:
-		case ResolvedTypeKind::UNTYPED_INT: return 8;
-		case ResolvedTypeKind::META: return static_cast<const MetaType&>(t).runtime ? 4 : alignof(ResolvedType*);
-		default: EX_ASSERT(false); return 1;
-	}
-}
-
-u32 structFieldOffset(const StructResolvedType& st, i32 field_index) {
-	EX_ASSERT(field_index >= 0 && (u32)field_index < st.fields.size());
-	return st.fields[(u32)field_index].offset;
-}
-
-void cacheStructFieldOffsets(StructResolvedType& st) {
-	for (ResolvedStructField& field : st.fields) field.offset = 0;
-	st.alignment = 1;
-	u32 size = 0;
-	for (i32 field_index = 0; field_index < st.fields.size(); ++field_index) {
-		ResolvedType* field = st.fields[field_index].type;
-		if (!field) {
-			st.fields[field_index].offset = size;
-			continue;
-		}
-		const u32 field_alignment = typeAlignment(*field);
-		if (field_alignment > st.alignment) st.alignment = field_alignment;
-		size = alignTo(size, field_alignment);
-		st.fields[field_index].offset = size;
-		size += typeByteSize(*field);
-	}
-	st.byte_size = size ? alignTo(size, st.alignment) : 1;
-}
-
-u32 typeByteSize(const ResolvedType& t) {
-	switch (t.kind) {
-		case ResolvedTypeKind::VOID: return 0;
-		case ResolvedTypeKind::BOOL:
-		case ResolvedTypeKind::I8:
-		case ResolvedTypeKind::U8:
-		case ResolvedTypeKind::BYTE:
-			return 1;
-		case ResolvedTypeKind::ANY:
-			return 16;
-		case ResolvedTypeKind::I16:
-		case ResolvedTypeKind::U16:
-			return 2;
-		case ResolvedTypeKind::I32:
-		case ResolvedTypeKind::U32:
-		case ResolvedTypeKind::F32:
-		case ResolvedTypeKind::FUNCTION:
-			return 4;
-		case ResolvedTypeKind::ENUM: {
-			ResolvedType* backing = static_cast<const EnumResolvedType&>(t).backing_type;
-			return backing ? typeByteSize(*backing) : 4;
-		}
-		case ResolvedTypeKind::I64:
-		case ResolvedTypeKind::U64:
-		case ResolvedTypeKind::ISIZE:
-		case ResolvedTypeKind::F64:
-		case ResolvedTypeKind::CSTR:
-		case ResolvedTypeKind::CPTR:
-			return 8;
-		case ResolvedTypeKind::NULLABLE: return 1 + typeByteSize(*static_cast<const NullableResolvedType&>(t).inner);
-		case ResolvedTypeKind::UNION: {
-			const UnionResolvedType& un = static_cast<const UnionResolvedType&>(t);
-			u32 max_size = 0;
-			for (ResolvedType* member : un.members) max_size = max_size > typeByteSize(*member) ? max_size : typeByteSize(*member);
-			return 4 + max_size; // i32 tag followed by the largest member payload
-		}
-		case ResolvedTypeKind::SLICE: return 16;
-		case ResolvedTypeKind::TUPLE: return static_cast<const TupleResolvedType&>(t).byte_size;
-		case ResolvedTypeKind::ARRAY: {
-			const ArrayResolvedType& arr = static_cast<const ArrayResolvedType&>(t);
-			EX_ASSERT(arr.size > 0);
-			const u32 element_size = typeByteSize(*arr.element_type);
-			if (arr.size > static_cast<i64>(0xffffffffu / element_size)) return 0xffffffffu;
-			return (u32)arr.size * element_size;
-		}
-		case ResolvedTypeKind::STRUCT:
-			return static_cast<const StructResolvedType&>(t).byte_size;
-		case ResolvedTypeKind::UNTYPED_FLOAT:
-		case ResolvedTypeKind::UNTYPED_INT:
-			return 8;
-		case ResolvedTypeKind::META:
-			return static_cast<const MetaType&>(t).runtime ? sizeof(u32) : sizeof(ResolvedType*);
-		case ResolvedTypeKind::POINTER: return 8;
-		default:
-			EX_ASSERT(false);
-			return 1;
-	}
-}
-
 static ResolvedTypeKind numericStorageKind(const ResolvedType& type) {
 	if (type.kind != ResolvedTypeKind::ENUM) return type.kind;
 	ResolvedType* backing = static_cast<const EnumResolvedType&>(type).backing_type;
@@ -417,17 +140,6 @@ struct TemplateBindings {
 
 	ExpArray<TemplateBinding> values; // TODO allocation
 };
-
-static const char* primitiveTypeName(ResolvedTypeKind kind) {
-	for (const TypeKindInfo& info : TYPE_KIND_INFOS) {
-		if (info.kind == kind) {
-			EX_ASSERT(info.primitive_name);
-			return info.primitive_name;
-		}
-	}
-	EX_ASSERT(false);
-	return "<invalid>";
-}
 
 static void appendReflectedTypeName(char*& out, char* end, const ResolvedType& type) {
 	auto text = [&out, end](const char* value) { while (*value && out < end) *out++ = *value++; };
@@ -647,54 +359,6 @@ struct Checker {
 	ResolvedType* primitiveType(ResolvedTypeKind kind) const {
 		EX_ASSERT(kind >= ResolvedTypeKind::VOID && kind < ResolvedTypeKind::META);
 		return &module.primitives[(i32)kind];
-	}
-
-	static bool typesEqual(const ResolvedType* a, const ResolvedType* b) {
-		if (a == b) return true;
-		if (!a || !b) return false;
-		if (a->kind != b->kind) return false;
-		switch (a->kind) {
-			case ResolvedTypeKind::META: return true;
-			case ResolvedTypeKind::FUNCTION: {
-				const auto* fa = static_cast<const FunctionResolvedType*>(a);
-				const auto* fb = static_cast<const FunctionResolvedType*>(b);
-				if (fa->params.size() != fb->params.size()) return false;
-				if (!typesEqual(fa->return_type, fb->return_type)) return false;
-				for (i32 i = 0; i < fa->params.size(); ++i) {
-					if (fa->params[i].is_comptime != fb->params[i].is_comptime) return false;
-					if (!typesEqual(fa->params[i].type, fb->params[i].type)) return false;
-				}
-				return true;
-			}
-			case ResolvedTypeKind::TUPLE: {
-				const auto* ta = static_cast<const TupleResolvedType*>(a); const auto* tb = static_cast<const TupleResolvedType*>(b);
-				if (ta->elements.size() != tb->elements.size()) return false;
-				for (i32 i = 0; i < ta->elements.size(); ++i) if (!typesEqual(ta->elements[i], tb->elements[i])) return false;
-				return true;
-			}
-			case ResolvedTypeKind::ARRAY: {
-				const auto* aa = static_cast<const ArrayResolvedType*>(a);
-				const auto* ab = static_cast<const ArrayResolvedType*>(b);
-				return aa->size == ab->size && typesEqual(aa->element_type, ab->element_type);
-			}
-			case ResolvedTypeKind::POINTER: {
-				const auto* pa = static_cast<const PointerResolvedType*>(a);
-				const auto* pb = static_cast<const PointerResolvedType*>(b);
-				return pa->is_const == pb->is_const && typesEqual(pa->inner, pb->inner);
-			}
-			case ResolvedTypeKind::SLICE: {
-				const auto* sa = static_cast<const SliceResolvedType*>(a);
-				const auto* sb = static_cast<const SliceResolvedType*>(b);
-				return sa->is_const == sb->is_const && typesEqual(sa->element_type, sb->element_type);
-			}
-			case ResolvedTypeKind::NULLABLE: {
-				const auto* na = static_cast<const NullableResolvedType*>(a);
-				const auto* nb = static_cast<const NullableResolvedType*>(b);
-				return typesEqual(na->inner, nb->inner);
-			}
-			// STRUCT/ENUM/UNION: canonical instances make a==b definitive.
-			default: return false;
-		}
 	}
 
 	static bool canImplicitlyConvert(const ResolvedType* src, const ResolvedType* dst) {
@@ -1097,21 +761,22 @@ struct Checker {
 	}
 
 
-	// TODO Legacy wrappers for backwards compatibility, inline and remove
 	bool evalComptimeIntValue(Unit& unit, Expression* expr, i64& out, TemplateBindings* bindings = nullptr, ComptimeFrame* frame = nullptr) {
+		u8* saved_stack_ptr = comptime_stack_ptr;
 		ComptimeValue t = evalComptime(unit, *expr, nullptr, bindings, frame);
-		if (!t) return false;
+		if (!t) { comptime_stack_ptr = saved_stack_ptr; return false; }
 		if (t.kind != ComptimeValue::VALUE) {
+			comptime_stack_ptr = saved_stack_ptr;
 			errorLine(expr->token, "Expected compile-time integer value, got type");
 			return false;
 		}
 		if (!isIntegerOrUntyped(*t.type)) {
+			comptime_stack_ptr = saved_stack_ptr;
 			errorLine(expr->token, "Expected compile-time integer value, got ", t.type);
 			return false;
 		}
-		const u32 size = typeByteSize(*t.type);
 		out = comptimeNumericToI64(t.value, t.type->kind);
-		comptime_stack_ptr -= size;
+		comptime_stack_ptr = saved_stack_ptr;
 		return true;
 	}
 
@@ -1520,12 +1185,41 @@ struct Checker {
 				StructExpression* s = static_cast<StructExpression*>(src);
 				StructExpression* st = makeType<StructExpression>(unit.arena, unit.arena);
 				st->is_extern = s->is_extern;
+				auto cloneAttrs = [&](ExpArray<Attribute>* attrs) -> ExpArray<Attribute>* {
+					if (!attrs) return nullptr;
+					ExpArray<Attribute>* cloned = makeType<ExpArray<Attribute>>(unit.arena, unit.arena);
+					for (const Attribute& attr : *attrs) {
+						Attribute& dst = cloned->emplace_back();
+						dst.token = attr.token;
+						dst.type = cloneExpression(unit, attr.type, bindings);
+						dst.value = static_cast<StructLiteralExpression*>(cloneExpression(unit, attr.value, bindings));
+					}
+					return cloned;
+				};
+				st->attributes = cloneAttrs(s->attributes);
 				for (StructFieldDecl& field : s->fields) {
 					StructFieldDecl& clone = st->fields.emplace_back();
 					clone.name = field.name;
 					clone.type_expr = cloneExpression(unit, field.type_expr, bindings);
+					clone.attributes = cloneAttrs(field.attributes);
 				}
 				out = st;
+				break;
+			}
+			case Expression::ENUM: {
+				EnumExpression* s = static_cast<EnumExpression*>(src);
+				EnumExpression* en = makeType<EnumExpression>(unit.arena, unit.arena);
+				en->backing_type_expr = cloneExpression(unit, s->backing_type_expr, bindings);
+				for (const EnumMember& m : s->members) {
+					EnumMember& dst = en->members.emplace_back();
+					dst.name = m.name;
+					dst.value = cloneExpression(unit, m.value, bindings);
+				}
+				out = en;
+				break;
+			}
+			case Expression::YIELD: {
+				out = makeType<YieldExpression>(unit.arena);
 				break;
 			}
 			default: out = makeType<Expression>(unit.arena, src->kind); break;
@@ -2372,7 +2066,13 @@ struct Checker {
 
 		// create new instance
 		TemplateFunctionInstance& instance = fn.template_function_instances.emplace_back(unit.arena);
-		for (const TemplateBinding& binding : bindings.values) instance.args.push(binding.arg);
+		for (const TemplateBinding& binding : bindings.values) {
+			ComptimeValue arg = binding.arg;
+			if (arg.kind == ComptimeValue::VALUE && arg.type && arg.value) {
+				arg = makePersistentValue(unit, arg.type, arg.value, typeByteSize(*arg.type));
+			}
+			instance.args.push(arg);
+		}
 
 		FunctionExpression* clone = makeType<FunctionExpression>(unit.arena, unit.arena);
 		clone->token = fn.token;
@@ -4986,6 +4686,9 @@ struct Checker {
 			binding.declaration_token = &var.name_token;
 			binding.is_immutable = true;
 			binding.is_comptime = true;
+			if (value.kind == ComptimeValue::VALUE && value.type && value.value) {
+				value = makePersistentValue(unit, value.type, value.value, typeByteSize(*value.type));
+			}
 			binding.comptime_value = value;
 			return true;
 		}
@@ -6219,7 +5922,15 @@ struct Checker {
 				if (!fn_type) return EX_RESULT_FAILURE;
 				for (const FunctionResolvedParam& param : fn_type->params) {
 					if (param.type->kind != ResolvedTypeKind::STRUCT) continue;
-					static_cast<StructResolvedType*>(param.type)->decl->operators.push({op, &fn});
+					StructExpression* decl = static_cast<StructResolvedType*>(param.type)->decl;
+					bool already_attached = false;
+					for (const StructOperator& existing : decl->operators) {
+						if (existing.op == op && existing.fn == &fn) {
+							already_attached = true;
+							break;
+						}
+					}
+					if (!already_attached) decl->operators.push({op, &fn});
 					break;
 				}
 			}
@@ -6241,6 +5952,14 @@ struct Checker {
 				FunctionExpression& fn = static_cast<FunctionExpression&>(*sym.expression);
 				if (!fn.is_template) continue;
 				for (TemplateFunctionInstance& instance : fn.template_function_instances) {
+					bool already_promoted = false;
+					for (i32 j = 0; j < unit.symbols.size(); ++j) {
+						if (unit.symbols[j].expression == instance.instance) {
+							already_promoted = true;
+							break;
+						}
+					}
+					if (already_promoted) continue;
 					Symbol& new_sym = unit.symbols.emplace_back();
 					new_sym.kind = EX_SYM_KIND_COMPTIME;
 					new_sym.check_state = Symbol::CHECKED;
@@ -6350,11 +6069,11 @@ struct Checker {
 		return copyComptimeValue(type, bytes, typeByteSize(*type));
 	}
 
-	ComptimeValue allocateReflectionDescriptors(SliceResolvedType* slice_type, i64 count, ex_slice& slice) {
-		slice.data = reserveComptimeBytes((u64)count * typeByteSize(*slice_type->element_type));
-		if (!slice.data) return {};
+	ComptimeValue allocateReflectionDescriptors(Unit& unit, SliceResolvedType* slice_type, i64 count, ex_slice& slice) {
+		const u64 byte_size = (u64)count * typeByteSize(*slice_type->element_type);
+		slice.data = byte_size ? static_cast<u8*>(unit.arena.allocate(unit.arena.user_data, (usize)byte_size, 8)) : nullptr;
 		slice.length = count;
-		return copyComptimeValue(slice_type, &slice, sizeof(slice));
+		return makePersistentValue(unit, slice_type, &slice, sizeof(slice));
 	}
 
 	static void writeReflectionDescriptor(u8* destination, const StructResolvedType& descriptor_type,
@@ -6848,9 +6567,14 @@ struct Checker {
 						UnionResolvedType& un = *static_cast<UnionResolvedType*>(tme.reflected_type);
 						SliceResolvedType* slice_type = static_cast<SliceResolvedType*>(expr.resolved_type);
 						ex_slice slice;
-						slice.data = (u8*)un.members.data();
-						slice.length = un.members.size();
-						expr.comptime_value = copyComptimeValue(slice_type, &slice, sizeof(slice));
+						const i32 count = un.members.size();
+						ResolvedType** flat = count > 0
+							? static_cast<ResolvedType**>(unit.arena.allocate(unit.arena.user_data, sizeof(ResolvedType*) * (u32)count, alignof(ResolvedType*)))
+							: nullptr;
+						for (i32 i = 0; i < count; ++i) flat[i] = un.members[i];
+						slice.data = (u8*)flat;
+						slice.length = count;
+						expr.comptime_value = makePersistentValue(unit, slice_type, &slice, sizeof(slice));
 						return expr.comptime_value;
 					}
 					case TypeMemberExpression::FIELDS: {
@@ -6858,7 +6582,7 @@ struct Checker {
 						SliceResolvedType* slice_type = static_cast<SliceResolvedType*>(expr.resolved_type);
 						StructResolvedType& descriptor_type = *static_cast<StructResolvedType*>(slice_type->element_type);
 						ex_slice slice;
-						expr.comptime_value = allocateReflectionDescriptors(slice_type, st.decl->fields.size(), slice);
+						expr.comptime_value = allocateReflectionDescriptors(unit, slice_type, st.decl->fields.size(), slice);
 						if (!expr.comptime_value) return {};
 
 						const u32 descriptor_size = typeByteSize(descriptor_type);
@@ -6873,7 +6597,7 @@ struct Checker {
 						SliceResolvedType* slice_type = static_cast<SliceResolvedType*>(expr.resolved_type);
 						StructResolvedType& descriptor_type = *static_cast<StructResolvedType*>(slice_type->element_type);
 						ex_slice slice;
-						expr.comptime_value = allocateReflectionDescriptors(slice_type, en.decl->members.size(), slice);
+						expr.comptime_value = allocateReflectionDescriptors(unit, slice_type, en.decl->members.size(), slice);
 						if (!expr.comptime_value) return {};
 
 						const u32 descriptor_size = typeByteSize(descriptor_type);
@@ -6889,7 +6613,7 @@ struct Checker {
 						SliceResolvedType* slice_type = static_cast<SliceResolvedType*>(expr.resolved_type);
 						StructResolvedType& descriptor_type = *static_cast<StructResolvedType*>(slice_type->element_type);
 						ex_slice slice;
-						expr.comptime_value = allocateReflectionDescriptors(slice_type, fn.params.size(), slice);
+						expr.comptime_value = allocateReflectionDescriptors(unit, slice_type, fn.params.size(), slice);
 						if (!expr.comptime_value) return {};
 
 						const u32 descriptor_size = typeByteSize(descriptor_type);
@@ -6903,10 +6627,7 @@ struct Checker {
 						ResolvedTypeKind kind_ = tme.reflected_type->kind;
 						if (kind_ == ResolvedTypeKind::UNTYPED_INT) kind_ = ResolvedTypeKind::I32;
 						if (kind_ == ResolvedTypeKind::UNTYPED_FLOAT) kind_ = ResolvedTypeKind::F64;
-						i64 idx = -1;
-						for (u32 i = 0; i < sizeof(TYPE_KIND_INFOS) / sizeof(TYPE_KIND_INFOS[0]); ++i) {
-							if (TYPE_KIND_INFOS[i].kind == kind_) { idx = i; break; }
-						}
+						const i64 idx = typeKindIndex(kind_);
 						return makeComptimeEnumResult(&module.type_kind, idx);
 					}
 					case TypeMemberExpression::CHILD: {
@@ -7436,13 +7157,13 @@ struct Checker {
 					case ResolvedTypeKind::U32: return arithmeticOp<u32>(be.op, lhs.value, rhs.value, res_bytes);
 					case ResolvedTypeKind::U64: return arithmeticOp<u64>(be.op, lhs.value, rhs.value, res_bytes);
 					case ResolvedTypeKind::UNTYPED_INT: {
-						ComptimeValue v = arithmeticOp<u64>(be.op, lhs.value, rhs.value, res_bytes);
-						v.type = primitiveType(ResolvedTypeKind::UNTYPED_INT);
+						ComptimeValue v = arithmeticOp<i64>(be.op, lhs.value, rhs.value, res_bytes);
+						if (v && v.type->kind != ResolvedTypeKind::BOOL) v.type = primitiveType(ResolvedTypeKind::UNTYPED_INT);
 						return v;
 					}
 					case ResolvedTypeKind::UNTYPED_FLOAT: {
 						ComptimeValue v = arithmeticOp<double>(be.op, lhs.value, rhs.value, res_bytes);
-						v.type = primitiveType(ResolvedTypeKind::UNTYPED_FLOAT);
+						if (v && v.type->kind != ResolvedTypeKind::BOOL) v.type = primitiveType(ResolvedTypeKind::UNTYPED_FLOAT);
 						return v;
 					}
 					default: errorLine(be.token, "Arithmetic operations are not supported for type ", lhs.type); return {};
@@ -7847,13 +7568,6 @@ template <> inline double Checker::modulo(double lhs, double rhs) {
 	(void)lhs; (void)rhs;
 	errorLine({}, "Modulo operator is not defined for floating point types");
 	return 0;
-}
-
-u64 enumMemberValue(const EnumResolvedType& en, i32 index) {
-	if (en.decl && index >= 0 && index < en.decl->cached_values.size()) {
-		return en.decl->cached_values[index];
-	}
-	return (u64)index;
 }
 
 ex_result ex_module_typecheck(ex_module* module) {

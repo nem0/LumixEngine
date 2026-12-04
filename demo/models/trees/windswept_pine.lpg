@@ -1,0 +1,228 @@
+import "core:procedural_geom"
+import "core:random" as random
+import "core:vec3" as vec3
+import "std:math" as math
+
+struct Knot {
+    p : vec3.Vec3;
+    radius : f32;
+}
+
+fn tube(wood : *Mesh, knots : []const Knot, sides : i32, spans : i32, phase : f32) : void {
+    const first = wood.vertices.size as u32;
+    const last = knots.length as i32 - 1;
+    const axis = vec3.normalize(knots[last].p - knots[0].p);
+    const ref : vec3.Vec3 = math.abs(axis.y) > 0.8 ? {1, 0, 0} : {0, 1, 0};
+    const rows = last * spans;
+    var distance : f32 = 0;
+    var previous = knots[0].p;
+    for row in 0..(rows + 1) {
+        const i = math.min(row / spans, last - 1);
+        const t = (row - i * spans) as f32 / spans as f32;
+        const a = knots[i].p;
+        const b = knots[i + 1].p;
+        const start = (b - knots[math.max(i - 1, 0)].p) * 0.5;
+        const end = (knots[math.min(i + 2, last)].p - a) * 0.5;
+        const chord = b - a;
+        const curve = chord * 3 - start * 2 - end;
+        const curl = start + end - chord * 2;
+        const center = a + (start + (curve + curl * t) * t) * t;
+        const dir = vec3.normalize(start + (curve * 2 + curl * (3 * t)) * t);
+        const side = vec3.normalize(vec3.cross(ref, dir));
+        const up = vec3.cross(dir, side);
+        const radius = knots[i].radius * (1 - t) + knots[i + 1].radius * t;
+        distance += vec3.length(center - previous);
+        previous = center;
+        for s in 0..(sides + 1) {
+            const u = s as f32 / sides as f32;
+            const angle = (s % sides) as f32 / sides as f32 * (2 * math.pi) + phase;
+            const n = side * math.cos(angle) + up * math.sin(angle);
+            const tangent = up * math.cos(angle) - side * math.sin(angle);
+            const coarse = 5 * angle + distance * 0.9;
+            const fine = 9 * angle - distance * 1.4;
+            const fissure = 19 * angle + 2.8 * distance + 1.7 * math.sin(2.4 * distance + 4 * angle);
+            const detail : f32 = sides >= 32 ? 0.019 : 0;
+            const groove = math.cos(coarse) * 0.085 + math.sin(fine) * 0.045 + math.cos(fissure) * detail;
+            const slope = -0.425 * math.sin(coarse) + 0.405 * math.cos(fine)
+                - detail * (19 + 6.8 * math.cos(2.4 * distance + 4 * angle)) * math.sin(fissure);
+            const normal = vec3.normalize(n * (1 + groove) - tangent * slope);
+            const surface_tangent = vec3.normalize(tangent * (1 + groove) + n * slope);
+            vertex(wood, center + n * (radius * (1 + groove)), normal, surface_tangent,
+                u + phase + 0.06 * math.sin(distance * 0.62), phase + distance * 0.65);
+        }
+    }
+    for row in 0..rows {
+        for s in 0..sides {
+            const a = first + (row * (sides + 1) + s) as u32;
+            const b = a + (sides + 1) as u32;
+            triangle(wood, a, a + 1, b);
+            triangle(wood, a + 1, b + 1, b);
+        }
+    }
+}
+
+fn limb(wood : *Mesh, knots : []const Knot, sides : i32, spans : i32) : void {
+    tube(wood, knots, sides, spans, random.randFloat());
+}
+
+// Two triangular rings and a shared tip form a curved, three-sided needle.
+fn needle(mesh : *Mesh, base : vec3.Vec3, dir : vec3.Vec3, outward : vec3.Vec3,
+    length : f32, radius : f32, shade : f32) : void {
+    const side = vec3.normalize(vec3.cross(outward, dir));
+    const up = vec3.cross(dir, side);
+    const first = mesh.vertices.size as u32;
+    for row in 0..2 {
+        const t = row as f32 * 0.51;
+        const center = base + (dir + outward * (0.25 * t)) * (length * t);
+        for s in 0..3 {
+            const angle = s as f32 * (2 * math.pi / 3);
+            const normal = side * math.cos(angle) + up * math.sin(angle);
+            const tangent = up * math.cos(angle) - side * math.sin(angle);
+            vertex(mesh, center + normal * (radius * (1 - 0.5 * t)), normal, tangent, shade, t);
+        }
+    }
+    const tip = base + (dir + outward * 0.25) * length;
+    vertex(mesh, tip, up, side, shade, 1);
+    for s in 0..3 {
+        const a = first + s as u32;
+        const next = first + ((s + 1) % 3) as u32;
+        triangle(mesh, a, next, a + 3);
+        triangle(mesh, next, next + 3, a + 3);
+        triangle(mesh, a + 3, next + 3, first + 6);
+    }
+}
+
+fn spray(wood : *Mesh, needles : *Mesh, base : vec3.Vec3, shoot : vec3.Vec3, length : f32) : void {
+    const dir = vec3.normalize(shoot);
+    const side = vec3.normalize(vec3.cross({0, 1, 0}, dir));
+    const up = vec3.cross(dir, side);
+    const roll = random.randFloatRange(-0.75, 0.75);
+    const bend = up * (length * 0.10);
+    const middle = base + dir * (length * 0.425) + bend * 0.25;
+    const tip = base + dir * (length * 0.85) + bend;
+    const radius = 0.008 * length + 0.003;
+    tube(wood, [{base, radius}, {middle, radius * 0.7}, {tip, 0.001}], 4, 1, roll);
+    // Paired needles spiral around the shoot and shorten toward the terminal bud.
+    for bundle in 0..12 {
+        const t = (bundle as f32 + 0.7) / 12;
+        const origin = t < 0.5 ? vec3.lerp(base, middle, t * 2) : vec3.lerp(middle, tip, t * 2 - 1);
+        const angle = roll + bundle as f32 * 2.4;
+        const variation = math.sin(angle * 2.76);
+        const run = length * ((0.43 - 0.20 * t) + 0.075 * variation);
+        const shade = 0.50 + 0.39 * math.sin(angle * 3.74);
+        for pair in 0..2 {
+            const yaw = angle + (pair as f32 - 0.5) * 0.43;
+            const outward = side * math.cos(yaw) + up * math.sin(yaw);
+            const heading = vec3.normalize(dir * (0.53 + 0.73 * t) + outward);
+            needle(needles, origin, heading, outward, run * (1 - 0.13 * pair as f32),
+                0.0045 + 0.0075 * length, shade);
+        }
+    }
+}
+
+// Each crown pad has a woody fan, then pine shoots along the outer twigs.
+fn pad(wood : *Mesh, needles : *Mesh, knots : []const Knot, reach : f32, forks : i32) : void {
+    limb(wood, knots, 36, 12);
+    const tip = knots[knots.length - 1].p;
+    const heel = knots[knots.length - 2].p;
+    const forward = vec3.normalize(tip - heel);
+    const yaw = math.atan2(forward.z, forward.x);
+    for i in 0..forks {
+        const t = i as f32 / (forks - 1) as f32;
+        const base = vec3.lerp(heel, tip, 0.18 + 0.74 * t);
+        const angle = yaw + i as f32 * 2.4 + random.randFloatRange(-0.34, 0.34);
+        const spread = vec3.Vec3 {math.cos(angle), random.randFloatRange(-0.20, 0.34), math.sin(angle)};
+        const dir = vec3.normalize(spread + forward * 0.47);
+        const run = reach * random.randFloatRange(0.52, 1.0);
+        const elbow = base + dir * (run * 0.53) + vec3.Vec3 {0, -0.10 * run, 0};
+        const end = base + dir * run + vec3.Vec3 {0, 0.27 * run, 0};
+        const radius = math.min(0.047 * run, knots[knots.length - 2].radius * 0.53);
+        limb(wood, [{base, radius}, {elbow, radius * 0.61}, {end, 0.005}], 12, 6);
+        for j in 0..7 {
+            const along = j as f32 / 7;
+            const origin = vec3.lerp(elbow, end, along);
+            const azimuth = angle + (j % 2 == 0 ? -1.02 : 1.02) + random.randFloatRange(-0.35, 0.35);
+            const lateral = vec3.Vec3 {math.cos(azimuth), random.randFloatRange(0.10, 0.60), math.sin(azimuth)};
+            const twig = lateral * random.randFloatRange(0.21, 0.49) * reach;
+            const bud = origin + twig;
+            const twig_mid = origin + twig * 0.5 - vec3.Vec3 {0, 0.018, 0};
+            limb(wood, [{origin, 0.009}, {twig_mid, 0.005}, {bud, 0.002}], 6, 2);
+            spray(wood, needles, bud, lateral + dir * 0.45, random.randFloatRange(0.38, 0.71) * reach);
+            spray(wood, needles, twig_mid, dir + vec3.Vec3 {0, 0.40, 0},
+                random.randFloatRange(0.34, 0.64) * reach);
+            const lift = vec3.Vec3 {-lateral.z, 1.1, lateral.x};
+            spray(wood, needles, bud, dir + lift, random.randFloatRange(0.24, 0.39) * reach);
+        }
+    }
+}
+
+fn main() : Mesh {
+    random.seed(197719, 318703);
+    var wood = empty();
+    var needles = empty();
+
+    // The bole forks above the clear trunk. The right leader bends back up through the crown.
+    limb(&wood, [{{0, 0, 0}, 0.85}, {{-0.09, 0.65, 0.08}, 0.68},
+        {{0.14, 2.5, 0.06}, 0.60}, {{0, 5.2, 0}, 0.52}, {{0.72, 6.9, -0.18}, 0.42},
+        {{1.02, 8.3, -0.18}, 0.35}, {{0.83, 9.9, 0.04}, 0.32},
+        {{1.55, 11.1, 0.13}, 0.29}, {{2.08, 12.5, 0.18}, 0.23},
+        {{2.02, 14.4, 0.25}, 0.19}, {{1.44, 15.6, 0.40}, 0.15},
+        {{1.49, 17.15, 0.50}, 0.09}, {{1.65, 18.3, 0.35}, 0.02}], 104, 22);
+    limb(&wood, [{{0, 5.15, 0}, 0.37}, {{-0.55, 6.45, 0.17}, 0.34},
+        {{-0.48, 8.0, 0.12}, 0.28}, {{-0.74, 9.5, 0.22}, 0.24},
+        {{-0.82, 11.1, 0.39}, 0.22}, {{-1.42, 12.3, 0.51}, 0.17},
+        {{-2.57, 13.0, 0.45}, 0.12}, {{-3.63, 14.15, 0.16}, 0.04}], 76, 17);
+
+    // Sparse low shelves and the long arm on the right, with sky between them.
+    pad(&wood, &needles, [{{0, 5.2, 0}, 0.22}, {{1.4, 5.25, 0.65}, 0.14},
+        {{2.55, 4.77, 1.04}, 0.075}, {{3.35, 4.85, 1.2}, 0.023}], 1.06, 8);
+    pad(&wood, &needles, [{{1.82, 5.12, 0.80}, 0.085}, {{2.62, 5.63, 0.34}, 0.055},
+        {{3.87, 5.82, 0.26}, 0.018}], 1.03, 7);
+    pad(&wood, &needles, [{{-0.38, 6.0, 0.13}, 0.21}, {{-1.35, 6.55, 0.37}, 0.14},
+        {{-2.60, 6.43, 0.59}, 0.082}, {{-4.12, 7.10, 0.51}, 0.024}], 1.31, 10);
+    pad(&wood, &needles, [{{0.93, 7.73, -0.16}, 0.19}, {{1.95, 8.2, -0.74}, 0.12},
+        {{3.06, 7.92, -0.98}, 0.064}, {{4.08, 8.18, -1.26}, 0.017}], 1.02, 7);
+    pad(&wood, &needles, [{{1.25, 10.68, 0.10}, 0.26}, {{2.75, 11.43, 0.52}, 0.21},
+        {{4.23, 11.10, 0.63}, 0.14}, {{5.55, 10.52, 0.96}, 0.083},
+        {{6.65, 10.45, 0.87}, 0.028}], 1.23, 9);
+    pad(&wood, &needles, [{{3.32, 11.35, 0.56}, 0.16}, {{4.55, 12.25, 0.10}, 0.13},
+        {{5.64, 13.12, -0.31}, 0.078}, {{6.92, 13.06, -0.69}, 0.025}], 1.40, 11);
+    pad(&wood, &needles, [{{4.64, 11.0, 0.79}, 0.088}, {{5.48, 11.50, 1.53}, 0.05},
+        {{6.14, 11.79, 2.30}, 0.013}], 0.87, 7);
+    pad(&wood, &needles, [{{-1.05, 11.68, 0.43}, 0.16}, {{-2.06, 12.01, 1.02}, 0.11},
+        {{-3.31, 12.65, 1.21}, 0.067}, {{-4.24, 12.74, 1.20}, 0.021}], 1.16, 8);
+    pad(&wood, &needles, [{{-2.20, 12.82, 0.51}, 0.13}, {{-3.22, 13.8, 0.14}, 0.10},
+        {{-4.28, 14.38, -0.38}, 0.067}, {{-5.41, 14.65, -0.52}, 0.019}], 1.40, 11);
+
+    // The high crown interleaves front and back scaffolds around the leader.
+    pad(&wood, &needles, [{{2.07, 13.48, 0.22}, 0.12}, {{3.12, 14.18, -0.33}, 0.092},
+        {{4.58, 14.67, -0.95}, 0.061}, {{5.27, 14.54, -1.38}, 0.019}], 1.18, 8);
+    pad(&wood, &needles, [{{1.85, 14.89, 0.31}, 0.16}, {{0.28, 15.31, 0.64}, 0.128},
+        {{-0.86, 16.36, 0.51}, 0.091}, {{-2.12, 17.40, 0.51}, 0.032}], 1.55, 13);
+    pad(&wood, &needles, [{{0.38, 15.29, 0.60}, 0.093}, {{-0.64, 15.63, -0.63}, 0.071},
+        {{-1.38, 16.18, -1.59}, 0.023}], 1.27, 9);
+    pad(&wood, &needles, [{{1.72, 15.02, 0.33}, 0.16}, {{2.85, 16.19, 0.84}, 0.116},
+        {{4.23, 17.00, 1.38}, 0.079}, {{5.36, 17.30, 1.52}, 0.027}], 1.55, 13);
+    pad(&wood, &needles, [{{3.24, 16.46, 0.98}, 0.090}, {{3.83, 16.58, 2.03}, 0.068},
+        {{4.07, 16.63, 3.08}, 0.025}], 1.24, 9);
+    pad(&wood, &needles, [{{1.51, 15.51, 0.50}, 0.14}, {{2.08, 16.41, -0.83}, 0.103},
+        {{2.58, 17.39, -2.02}, 0.069}, {{3.32, 17.83, -2.42}, 0.021}], 1.50, 11);
+    pad(&wood, &needles, [{{1.44, 16.50, 0.48}, 0.11}, {{1.02, 17.50, 0.92}, 0.078},
+        {{0.73, 18.61, 1.22}, 0.027}], 1.49, 12);
+    pad(&wood, &needles, [{{1.48, 17.01, 0.50}, 0.088}, {{2.34, 17.84, 0.27}, 0.065},
+        {{3.58, 18.51, 0.05}, 0.019}], 1.59, 12);
+
+    // Broken and bare branchlets pick out the open forks.
+    limb(&wood, [{{0.89, 9.52, 0}, 0.079}, {{0.19, 10.24, 0.43}, 0.049},
+        {{0.06, 11.33, 0.58}, 0.029}, {{0.48, 12.26, 0.73}, 0.005}], 8, 4);
+    limb(&wood, [{{0.09, 10.91, 0.55}, 0.032}, {{0.63, 11.17, 0.79}, 0.023},
+        {{0.95, 10.85, 0.91}, 0.006}], 6, 3);
+    limb(&wood, [{{0.89, 9.28, -0.06}, 0.080}, {{1.61, 9.47, 0.39}, 0.052},
+        {{2.25, 9.35, 0.62}, 0.024}, {{2.60, 9.29, 0.89}, 0.006}], 8, 4);
+    limb(&wood, [{{-0.63, 8.87, 0.16}, 0.071}, {{-1.20, 9.15, -0.15}, 0.048},
+        {{-1.50, 9.30, -0.31}, 0.024}], 8, 4);
+    limb(&wood, [{{0.10, 3.47, 0.06}, 0.11}, {{-0.45, 3.72, -0.27}, 0.074},
+        {{-0.61, 3.83, -0.31}, 0.044}], 10, 4);
+
+    return merge(withMaterial(wood, "bark"), withMaterial(needles, "needles"));
+}

@@ -232,140 +232,7 @@ static const char* evoxc_type_name(ex_type_kind kind) {
 }
 
 static const char* evoxc_opcode_name(ex_op op) {
-	static const char* const unary[] = {
-		"NEG_I8", "NEG_U8", "NEG_I16", "NEG_U16", "NEG_I32", "NEG_U32",
-		"NEG_I64", "NEG_U64", "NEG_F32", "NEG_F64"
-	};
-	static const char* const add[] = {"ADD_8", "ADD_16", "ADD_32", "ADD_64", "ADD_F32", "ADD_F64"};
-	static const char* const sub[] = {"SUB_8", "SUB_16", "SUB_32", "SUB_64", "SUB_F32", "SUB_F64"};
-	static const char* const mul[] = {"MUL_8", "MUL_16", "MUL_32", "MUL_64", "MUL_F32", "MUL_F64"};
-	static const char* const madd[] = {"MADD_F32", "MADD_F64", "MSUB_F32", "MSUB_F64", "NMADD_F32", "NMADD_F64", "NMSUB_F32", "NMSUB_F64"};
-	static const char* const div[] = {"DIV_I8", "DIV_U8", "DIV_I16", "DIV_U16", "DIV_I32", "DIV_U32", "DIV_I64", "DIV_U64", "DIV_F32", "DIV_F64"};
-	static const char* const mod[] = {"MOD_I8", "MOD_U8", "MOD_I16", "MOD_U16", "MOD_I32", "MOD_U32", "MOD_I64", "MOD_U64"};
-	static const char* const bit_ops[] = {
-		"BAND_8", "BAND_16", "BAND_32", "BAND_64", "BOR_8", "BOR_16", "BOR_32", "BOR_64",
-		"BXOR_8", "BXOR_16", "BXOR_32", "BXOR_64", "BNOT_8", "BNOT_16", "BNOT_32", "BNOT_64",
-		"SHL_8", "SHL_16", "SHL_32", "SHL_64",
-		"SHR_I8", "SHR_U8", "SHR_I16", "SHR_U16", "SHR_I32", "SHR_U32", "SHR_I64", "SHR_U64"
-	};
-	static const char* const add_imm[] = {"ADD_8_IMM", "ADD_16_IMM", "ADD_32_IMM", "ADD_64_IMM", "ADD_F32_IMM", "ADD_F64_IMM"};
-	static const char* const sub_imm[] = {"SUB_8_IMM", "SUB_16_IMM", "SUB_32_IMM", "SUB_64_IMM", "SUB_F32_IMM", "SUB_F64_IMM"};
-	static const char* const mul_imm[] = {"MUL_8_IMM", "MUL_16_IMM", "MUL_32_IMM", "MUL_64_IMM", "MUL_F32_IMM", "MUL_F64_IMM"};
-	static const char* const div_imm[] = {"DIV_I8_IMM", "DIV_U8_IMM", "DIV_I16_IMM", "DIV_U16_IMM", "DIV_I32_IMM", "DIV_U32_IMM", "DIV_I64_IMM", "DIV_U64_IMM", "DIV_F32_IMM", "DIV_F64_IMM"};
-	static const char* const mod_imm[] = {"MOD_I8_IMM", "MOD_U8_IMM", "MOD_I16_IMM", "MOD_U16_IMM", "MOD_I32_IMM", "MOD_U32_IMM", "MOD_I64_IMM", "MOD_U64_IMM"};
-	if (op >= EX_OP_NEG_I8 && op <= EX_OP_NEG_F64) return unary[(u32)op - (u32)EX_OP_NEG_I8];
-	if (op >= EX_OP_BAND_8 && op <= EX_OP_SHR_U64) return bit_ops[(u32)op - (u32)EX_OP_BAND_8];
-	if (op >= EX_OP_ADD_8 && op <= EX_OP_ADD_F64) return add[(u32)op - (u32)EX_OP_ADD_8];
-	if (op >= EX_OP_SUB_8 && op <= EX_OP_SUB_F64) return sub[(u32)op - (u32)EX_OP_SUB_8];
-	if (op >= EX_OP_MUL_8 && op <= EX_OP_MUL_F64) return mul[(u32)op - (u32)EX_OP_MUL_8];
-	if (op >= EX_OP_MADD_F32 && op <= EX_OP_NMSUB_F64) return madd[(u32)op - (u32)EX_OP_MADD_F32];
-	if (op >= EX_OP_DIV_I8 && op <= EX_OP_DIV_F64) return div[(u32)op - (u32)EX_OP_DIV_I8];
-	if (op >= EX_OP_MOD_I8 && op <= EX_OP_MOD_U64) return mod[(u32)op - (u32)EX_OP_MOD_I8];
-	if (op >= EX_OP_ADD_8_IMM && op <= EX_OP_ADD_F64_IMM) return add_imm[(u32)op - (u32)EX_OP_ADD_8_IMM];
-	if (op >= EX_OP_SUB_8_IMM && op <= EX_OP_SUB_F64_IMM) return sub_imm[(u32)op - (u32)EX_OP_SUB_8_IMM];
-	if (op >= EX_OP_MUL_8_IMM && op <= EX_OP_MUL_F64_IMM) return mul_imm[(u32)op - (u32)EX_OP_MUL_8_IMM];
-	if (op >= EX_OP_DIV_I8_IMM && op <= EX_OP_DIV_F64_IMM) return div_imm[(u32)op - (u32)EX_OP_DIV_I8_IMM];
-	if (op >= EX_OP_MOD_I8_IMM && op <= EX_OP_MOD_U64_IMM) return mod_imm[(u32)op - (u32)EX_OP_MOD_I8_IMM];
-	switch (op) {
-		case EX_OP_LOAD_CONST_1: return "LOAD_CONST_1";
-		case EX_OP_LOAD_CONST_2: return "LOAD_CONST_2";
-		case EX_OP_LOAD_CONST_4: return "LOAD_CONST_4";
-		case EX_OP_LOAD_CONST_8: return "LOAD_CONST_8";
-		case EX_OP_STRING_SLICE: return "STRING_SLICE";
-		case EX_OP_COPY: return "COPY";
-		case EX_OP_FRAME_PTR: return "FRAME_PTR";
-		case EX_OP_GLOBAL_PTR: return "GLOBAL_PTR";
-		case EX_OP_CONST_PTR: return "CONST_PTR";
-		case EX_OP_LOAD_PTR: return "LOAD_PTR";
-		case EX_OP_STORE_PTR: return "STORE_PTR";
-		case EX_OP_LOAD_INDEXED_8: return "LOAD_INDEXED_8";
-		case EX_OP_LOAD_INDEXED_16: return "LOAD_INDEXED_16";
-		case EX_OP_LOAD_INDEXED_32: return "LOAD_INDEXED_32";
-		case EX_OP_LOAD_INDEXED_64: return "LOAD_INDEXED_64";
-		case EX_OP_STORE_INDEXED_8: return "STORE_INDEXED_8";
-		case EX_OP_STORE_INDEXED_16: return "STORE_INDEXED_16";
-		case EX_OP_STORE_INDEXED_32: return "STORE_INDEXED_32";
-		case EX_OP_STORE_INDEXED_64: return "STORE_INDEXED_64";
-		case EX_OP_BOUNDS_CHECK: return "BOUNDS_CHECK";
-		case EX_OP_SLICE: return "SLICE";
-		case EX_OP_SLICE_REF: return "SLICE_REF";
-		case EX_OP_SLICE_LOAD_8: return "SLICE_LOAD_8";
-		case EX_OP_SLICE_LOAD_16: return "SLICE_LOAD_16";
-		case EX_OP_SLICE_LOAD_32: return "SLICE_LOAD_32";
-		case EX_OP_SLICE_LOAD_64: return "SLICE_LOAD_64";
-		case EX_OP_SLICE_STORE_8: return "SLICE_STORE_8";
-		case EX_OP_SLICE_STORE_16: return "SLICE_STORE_16";
-		case EX_OP_SLICE_STORE_32: return "SLICE_STORE_32";
-		case EX_OP_SLICE_STORE_64: return "SLICE_STORE_64";
-		case EX_OP_SLICE_LENGTH: return "SLICE_LENGTH";
-		case EX_OP_SLICE_EQ: return "SLICE_EQ";
-		case EX_OP_INC_I32: return "INC_I32";
-		case EX_OP_INC_I64: return "INC_I64";
-		case EX_OP_DEC_I32: return "DEC_I32";
-		case EX_OP_DEC_I64: return "DEC_I64";
-		case EX_OP_NOT: return "NOT";
-		case EX_OP_EQ: return "EQ";
-		case EX_OP_NE: return "NE";
-		case EX_OP_LT: return "LT";
-		case EX_OP_LE: return "LE";
-		case EX_OP_GT: return "GT";
-		case EX_OP_GE: return "GE";
-		#define EX_COMPARE_JUMP_NAME(TYPE) \
-			case EX_OP_JE_##TYPE: return "JE_" #TYPE; \
-			case EX_OP_JGE_##TYPE: return "JGE_" #TYPE; \
-			case EX_OP_JGT_##TYPE: return "JGT_" #TYPE; \
-			case EX_OP_JLT_##TYPE: return "JLT_" #TYPE; \
-			case EX_OP_JLE_##TYPE: return "JLE_" #TYPE; \
-			case EX_OP_JNE_##TYPE: return "JNE_" #TYPE;
-		EX_COMPARE_JUMP_NAME(I8)
-		EX_COMPARE_JUMP_NAME(U8)
-		EX_COMPARE_JUMP_NAME(I16)
-		EX_COMPARE_JUMP_NAME(U16)
-		EX_COMPARE_JUMP_NAME(I32)
-		EX_COMPARE_JUMP_NAME(U32)
-		EX_COMPARE_JUMP_NAME(I64)
-		EX_COMPARE_JUMP_NAME(U64)
-		EX_COMPARE_JUMP_NAME(F32)
-		EX_COMPARE_JUMP_NAME(F64)
-		#undef EX_COMPARE_JUMP_NAME
-		case EX_OP_JUMP: return "JUMP";
-		case EX_OP_JZ_U8: return "JZ_U8";
-		case EX_OP_JNZ_U8: return "JNZ_U8";
-		case EX_OP_JZ_I32: return "JZ_I32";
-		case EX_OP_JZ_I64: return "JZ_I64";
-		case EX_OP_JNZ_I32: return "JNZ_I32";
-		case EX_OP_JNZ_I64: return "JNZ_I64";
-		case EX_OP_JGZ_I32: return "JGZ_I32";
-		case EX_OP_JGZ_I64: return "JGZ_I64";
-		case EX_OP_JGEZ_I32: return "JGEZ_I32";
-		case EX_OP_JGEZ_I64: return "JGEZ_I64";
-		case EX_OP_JLTZ_I32: return "JLTZ_I32";
-		case EX_OP_JLTZ_I64: return "JLTZ_I64";
-		case EX_OP_JLEZ_I32: return "JLEZ_I32";
-		case EX_OP_JLEZ_I64: return "JLEZ_I64";
-		case EX_OP_CALL_DIRECT: return "CALL_DIRECT";
-		case EX_OP_CALL_NATIVE: return "CALL_NATIVE";
-		case EX_OP_CALL_INDIRECT: return "CALL_INDIRECT";
-		case EX_OP_CAST: return "CAST";
-		case EX_OP_RETURN: return "RETURN";
-		case EX_OP_RETURN_BASE: return "RETURN_BASE";
-		case EX_OP_YIELD: return "YIELD";
-		case EX_OP_PANIC: return "PANIC";
-		default: return "UNKNOWN";
-	}
-}
-
-static u32 evoxc_immediate_size(ex_op op) {
-	// Immediate widths in enum order, matching the operand sizes the runtime reads.
-	static const u32 arith_sizes[] = {1, 2, 4, 8, 4, 8}; // 8, 16, 32, 64, F32, F64
-	static const u32 div_sizes[] = {1, 1, 2, 2, 4, 4, 8, 8, 4, 8}; // I8, U8, I16, U16, I32, U32, I64, U64, F32, F64
-	static const u32 mod_sizes[] = {1, 1, 2, 2, 4, 4, 8, 8}; // I8, U8, I16, U16, I32, U32, I64, U64
-	if (op >= EX_OP_ADD_8_IMM && op <= EX_OP_ADD_F64_IMM) return arith_sizes[(u32)(op - EX_OP_ADD_8_IMM)];
-	if (op >= EX_OP_SUB_8_IMM && op <= EX_OP_SUB_F64_IMM) return arith_sizes[(u32)(op - EX_OP_SUB_8_IMM)];
-	if (op >= EX_OP_MUL_8_IMM && op <= EX_OP_MUL_F64_IMM) return arith_sizes[(u32)(op - EX_OP_MUL_8_IMM)];
-	if (op >= EX_OP_DIV_I8_IMM && op <= EX_OP_DIV_F64_IMM) return div_sizes[(u32)(op - EX_OP_DIV_I8_IMM)];
-	if (op >= EX_OP_MOD_I8_IMM && op <= EX_OP_MOD_U64_IMM) return mod_sizes[(u32)(op - EX_OP_MOD_I8_IMM)];
-	return 0;
+	return ex_op_name(op);
 }
 
 static u32 evoxc_read_u32(const u8* code, u32 size, u32* pc) {
@@ -434,164 +301,153 @@ static void evoxc_dump_bytecode(const ex_bytecode* bytecode, const char* source_
 			fn->kind == EX_FUNCTION_NATIVE ? "native" : "script",
 			fn->param_size, fn->frame_size, fn->return_size);
 
-		for (u32 pc = 0; pc < fn->code_size;) {
+		for (u32 pc = 0; pc + 4 <= fn->code_size;) {
 			char line[4096];
 			size_t line_size = 0;
 			const u32 offset = pc;
-			const ex_op op = (ex_op)fn->code[pc++];
+			const u32 insn = evoxc_read_u32(fn->code, fn->code_size, &pc);
+			const ex_op op = EX_DEC_OP(insn);
+			const u32 a = EX_DEC_A(insn);
+			const u32 b = EX_DEC_B(insn);
+			const u32 c = EX_DEC_C(insn);
 			const ex_bytecode_source_map_entry* source = evoxc_source_at(fn, offset);
 			#define printf(...) evoxc_appendf(line, &line_size, sizeof(line), __VA_ARGS__)
 			printf("  %04u: %-20s", offset, evoxc_opcode_name(op));
 			switch (op) {
-			case EX_OP_LOAD_CONST_1:
-			case EX_OP_LOAD_CONST_2:
-			case EX_OP_LOAD_CONST_4:
-			case EX_OP_LOAD_CONST_8: {
+			case EX_OP_LOAD_I16:
+			case EX_OP_LOAD_I16_64:
+				printf(" r%u = %d", a, (int)EX_DEC_S16(insn));
+				break;
+			case EX_OP_LOAD_CONST_32: {
+				const u32 val = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" r%u = 0x%08x", a, val);
+				break;
+			}
+			case EX_OP_LOAD_CONST_64: {
+				const u64 val = evoxc_read_u64(fn->code, fn->code_size, &pc);
+				printf(" r%u = 0x%016llx", a, (unsigned long long)val);
+				break;
+			}
+			case EX_OP_MOV_32:
+			case EX_OP_MOV_64:
+			case EX_OP_NEG_I32:
+			case EX_OP_NEG_I64:
+			case EX_OP_NEG_F32:
+			case EX_OP_NEG_F64:
+			case EX_OP_SQRT_F32:
+			case EX_OP_SQRT_F64:
+			case EX_OP_NOT:
+			case EX_OP_BNOT_32:
+			case EX_OP_BNOT_64:
+				printf(" r%u, r%u", a, b);
+				break;
+			case EX_OP_STRING_SLICE: {
 				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, value=", dst);
-				const u32 width = 1u << ((u32)op - (u32)EX_OP_LOAD_CONST_1);
-				for (u32 i = 0; i < width && pc + i < fn->code_size; ++i) printf(" %02x", fn->code[pc + i]);
-				pc += width;
+				const u32 str = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" dst=%u, string=%u", dst, str);
 				break;
 			}
 			case EX_OP_COPY: {
-				const u32 a = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 b = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 c = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, src=%u, size=%u", a, b, c);
-				break;
-			}
-			case EX_OP_FRAME_PTR:
-			case EX_OP_CONST_PTR:
-			case EX_OP_GLOBAL_PTR: {
 				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 off = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, offset=%u", dst, off);
+				const u32 src = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 sz = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" dst=%u, src=%u, size=%u", dst, src, sz);
 				break;
 			}
+			case EX_OP_MEMZERO: {
+				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 sz = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" dst=%u, size=%u", dst, sz);
+				break;
+			}
+			case EX_OP_LOAD_F8:
+			case EX_OP_LOAD_F16:
+			case EX_OP_LOAD_F32:
+			case EX_OP_LOAD_F64:
+				printf(" r%u = frame[%u]", a, EX_DEC_U16(insn));
+				break;
+			case EX_OP_STORE_F8:
+			case EX_OP_STORE_F16:
+			case EX_OP_STORE_F32:
+			case EX_OP_STORE_F64:
+				printf(" frame[%u] = r%u", EX_DEC_U16(insn), a);
+				break;
+			case EX_OP_FRAME_PTR:
+			case EX_OP_GLOBAL_PTR:
+			case EX_OP_CONST_PTR: {
+				const u32 off = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" r%u, offset=%u", a, off);
+				break;
+			}
+			case EX_OP_LOAD_PTR_32:
+			case EX_OP_LOAD_PTR_64:
+				printf(" r%u = *(r%u + %u)", a, b, c);
+				break;
+			case EX_OP_STORE_PTR_32:
+			case EX_OP_STORE_PTR_64:
+				printf(" *(r%u + %u) = r%u", a, c, b);
+				break;
 			case EX_OP_LOAD_PTR: {
 				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 addr = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 offset = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, addr=%u, offset=%u, size=%u", dst, addr, offset, size);
+				const u32 ptr = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 off = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 sz = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" dst=%u, ptr=%u, offset=%u, size=%u", dst, ptr, off, sz);
 				break;
 			}
 			case EX_OP_STORE_PTR: {
-				const u32 addr = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 offset = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 ptr = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 off = evoxc_read_u32(fn->code, fn->code_size, &pc);
 				const u32 src = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" addr=%u, offset=%u, src=%u, size=%u", addr, offset, src, size);
+				const u32 sz = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" ptr=%u, offset=%u, src=%u, size=%u", ptr, off, src, sz);
 				break;
 			}
-			case EX_OP_STRING_SLICE: {
-				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 string = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, string=%u", dst, string);
-				break;
-			}
-			case EX_OP_LOAD_INDEXED_8:
-			case EX_OP_LOAD_INDEXED_16:
 			case EX_OP_LOAD_INDEXED_32:
 			case EX_OP_LOAD_INDEXED_64:
-			case EX_OP_STORE_INDEXED_8:
-			case EX_OP_STORE_INDEXED_16:
 			case EX_OP_STORE_INDEXED_32:
 			case EX_OP_STORE_INDEXED_64: {
-				const u32 a = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 b = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const bool is_load = op <= EX_OP_LOAD_INDEXED_64;
-				const u64 index = is_load ? evoxc_read_u32(fn->code, fn->code_size, &pc) : b;
-				const u64 length = evoxc_read_u64(fn->code, fn->code_size, &pc);
-				const u32 size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				if (is_load) printf(" dst=%u, base=%u, index=%u, length=%llu, size=%u", a, b, (unsigned)index, (unsigned long long)length, size);
-				else {
-					const u32 src = evoxc_read_u32(fn->code, fn->code_size, &pc);
-					printf(" base=%u, index=%u, length=%llu, size=%u, src=%u", a, b, (unsigned long long)length, size, src);
-				}
+				const u32 aux = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" r%u, idx=r%u, elem=%u, base=%u, len=%u", a, b, c, aux & 0xffffu, aux >> 16);
 				break;
 			}
 			case EX_OP_BOUNDS_CHECK: {
-				const u32 index = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u8 index_kind = fn->code[pc++];
 				const u64 length = evoxc_read_u64(fn->code, fn->code_size, &pc);
-				printf(" index=%u, type=%u, length=%llu", index, index_kind, (unsigned long long)length);
-				break;
-			}
-			case EX_OP_SLICE_EQ: {
-				const u32 result = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 lhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 rhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u8 kind = fn->code[pc++];
-				printf(" dst=%u, lhs=%u, rhs=%u, size=%u, type=%u", result, lhs, rhs, size, kind);
-				break;
-			}
-			case EX_OP_SLICE_REF: {
-				const u32 a = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 b = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 c = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u8 index_type = fn->code[pc++];
-				const u32 size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, slice=%u, index=%u, index_type=%u, element_size=%u", a, b, c, index_type, size);
-				break;
-			}
-			case EX_OP_SLICE_LOAD_8:
-			case EX_OP_SLICE_LOAD_16:
-			case EX_OP_SLICE_LOAD_32:
-			case EX_OP_SLICE_LOAD_64: {
-				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 slice = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 index = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 element_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 load_offset = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 load_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, slice=%u, index=%u, element_size=%u, load_offset=%u, load_size=%u", dst, slice, index, element_size, load_offset, load_size);
-				break;
-			}
-			case EX_OP_SLICE_LENGTH:
-				printf(" dst=%u, slice=%u", evoxc_read_u32(fn->code, fn->code_size, &pc), evoxc_read_u32(fn->code, fn->code_size, &pc));
-				break;
-			case EX_OP_SLICE_STORE_8:
-			case EX_OP_SLICE_STORE_16:
-			case EX_OP_SLICE_STORE_32:
-			case EX_OP_SLICE_STORE_64: {
-				const u32 slice = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 index = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 element_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 store_offset = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 store_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 src = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" slice=%u, index=%u, element_size=%u, store_offset=%u, store_size=%u, src=%u", slice, index, element_size, store_offset, store_size, src);
+				printf(" idx=r%u, type=%s, length=%llu", a, evoxc_type_name((ex_type_kind)b), (unsigned long long)length);
 				break;
 			}
 			case EX_OP_SLICE: {
 				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 source = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 src = evoxc_read_u32(fn->code, fn->code_size, &pc);
 				const u32 begin = evoxc_read_u32(fn->code, fn->code_size, &pc);
 				const u32 end = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 element_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, source=%u, begin=%u, end=%u, element_size=%u", dst, source, begin, end, element_size);
+				const u32 elem = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" dst=%u, src=%u, begin=%u, end=%u, elem=%u", dst, src, begin, end, elem);
 				break;
 			}
-			case EX_OP_ADD_8: case EX_OP_ADD_16: case EX_OP_ADD_32: case EX_OP_ADD_64: case EX_OP_ADD_F32: case EX_OP_ADD_F64:
-			case EX_OP_SUB_8: case EX_OP_SUB_16: case EX_OP_SUB_32: case EX_OP_SUB_64: case EX_OP_SUB_F32: case EX_OP_SUB_F64:
-			case EX_OP_MUL_8: case EX_OP_MUL_16: case EX_OP_MUL_32: case EX_OP_MUL_64: case EX_OP_MUL_F32: case EX_OP_MUL_F64:
-			case EX_OP_DIV_I8: case EX_OP_DIV_U8: case EX_OP_DIV_I16: case EX_OP_DIV_U16: case EX_OP_DIV_I32: case EX_OP_DIV_U32: case EX_OP_DIV_I64: case EX_OP_DIV_U64: case EX_OP_DIV_F32: case EX_OP_DIV_F64:
-			case EX_OP_MOD_I8: case EX_OP_MOD_U8: case EX_OP_MOD_I16: case EX_OP_MOD_U16: case EX_OP_MOD_I32: case EX_OP_MOD_U32: case EX_OP_MOD_I64: case EX_OP_MOD_U64:
-			case EX_OP_BAND_8: case EX_OP_BAND_16: case EX_OP_BAND_32: case EX_OP_BAND_64:
-			case EX_OP_BOR_8: case EX_OP_BOR_16: case EX_OP_BOR_32: case EX_OP_BOR_64:
-			case EX_OP_BXOR_8: case EX_OP_BXOR_16: case EX_OP_BXOR_32: case EX_OP_BXOR_64:
-			case EX_OP_SHL_8: case EX_OP_SHL_16: case EX_OP_SHL_32: case EX_OP_SHL_64:
-			case EX_OP_SHR_I8: case EX_OP_SHR_U8: case EX_OP_SHR_I16: case EX_OP_SHR_U16:
-			case EX_OP_SHR_I32: case EX_OP_SHR_U32: case EX_OP_SHR_I64: case EX_OP_SHR_U64: {
-				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
+			case EX_OP_SLICE_REF: {
+				const u32 slice_off = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 elem = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" r%u, slice=%u, idx=r%u, type=%s, elem=%u", a, slice_off, b, evoxc_type_name((ex_type_kind)c), elem);
+				break;
+			}
+			case EX_OP_SLICE_EQ: {
 				const u32 lhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
 				const u32 rhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, lhs=%u, rhs=%u", dst, lhs, rhs);
+				const u32 elem = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" r%u, lhs=%u, rhs=%u, type=%s, elem=%u", a, lhs, rhs, evoxc_type_name((ex_type_kind)b), elem);
 				break;
 			}
+			case EX_OP_ADD_I32_S8:
+			case EX_OP_ADD_I64_S8:
+				printf(" r%u, r%u, %d", a, b, (int)EX_DEC_S8C(insn));
+				break;
+			case EX_OP_INC_I32:
+			case EX_OP_DEC_I32:
+			case EX_OP_INC_I64:
+			case EX_OP_DEC_I64:
+				printf(" r%u", a);
+				break;
 			case EX_OP_MADD_F32:
 			case EX_OP_MADD_F64:
 			case EX_OP_MSUB_F32:
@@ -600,114 +456,67 @@ static void evoxc_dump_bytecode(const ex_bytecode* bytecode, const char* source_
 			case EX_OP_NMADD_F64:
 			case EX_OP_NMSUB_F32:
 			case EX_OP_NMSUB_F64: {
-				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 lhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 rhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
 				const u32 addend = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, lhs=%u, rhs=%u, addend=%u", dst, lhs, rhs, addend);
+				printf(" r%u, r%u, r%u, r%u", a, b, c, addend);
 				break;
 			}
-			#define EX_ARITH_INT_IMM_DISASM_CASES(OP) \
-				case EX_OP_##OP##_8_IMM: case EX_OP_##OP##_16_IMM: case EX_OP_##OP##_32_IMM: case EX_OP_##OP##_64_IMM: \
-				case EX_OP_##OP##_F32_IMM: case EX_OP_##OP##_F64_IMM:
-			#define EX_ARITH_IMM_DISASM_CASES(OP) \
-				case EX_OP_##OP##_I8_IMM: case EX_OP_##OP##_U8_IMM: case EX_OP_##OP##_I16_IMM: case EX_OP_##OP##_U16_IMM: \
-				case EX_OP_##OP##_I32_IMM: case EX_OP_##OP##_U32_IMM: case EX_OP_##OP##_I64_IMM: case EX_OP_##OP##_U64_IMM: \
-				case EX_OP_##OP##_F32_IMM: case EX_OP_##OP##_F64_IMM:
-			EX_ARITH_INT_IMM_DISASM_CASES(ADD)
-			EX_ARITH_INT_IMM_DISASM_CASES(SUB)
-			EX_ARITH_INT_IMM_DISASM_CASES(MUL)
-			EX_ARITH_IMM_DISASM_CASES(DIV)
-			case EX_OP_MOD_I8_IMM: case EX_OP_MOD_U8_IMM: case EX_OP_MOD_I16_IMM: case EX_OP_MOD_U16_IMM:
-			case EX_OP_MOD_I32_IMM: case EX_OP_MOD_U32_IMM: case EX_OP_MOD_I64_IMM: case EX_OP_MOD_U64_IMM: {
-				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 lhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 size = evoxc_immediate_size(op);
-				printf(" dst=%u, lhs=%u, imm=0x", dst, lhs);
-				for (u32 i = 0; i < size; ++i) printf("%02x", fn->code[pc++]);
+			case EX_OP_ADD_I32: case EX_OP_SUB_I32: case EX_OP_MUL_I32:
+			case EX_OP_ADD_I64: case EX_OP_SUB_I64: case EX_OP_MUL_I64:
+			case EX_OP_ADD_F32: case EX_OP_SUB_F32: case EX_OP_MUL_F32: case EX_OP_DIV_F32:
+			case EX_OP_ADD_F64: case EX_OP_SUB_F64: case EX_OP_MUL_F64: case EX_OP_DIV_F64:
+			case EX_OP_DIV_I8: case EX_OP_DIV_U8: case EX_OP_DIV_I16: case EX_OP_DIV_U16:
+			case EX_OP_DIV_I32: case EX_OP_DIV_U32: case EX_OP_DIV_I64: case EX_OP_DIV_U64:
+			case EX_OP_MOD_I8: case EX_OP_MOD_U8: case EX_OP_MOD_I16: case EX_OP_MOD_U16:
+			case EX_OP_MOD_I32: case EX_OP_MOD_U32: case EX_OP_MOD_I64: case EX_OP_MOD_U64:
+			case EX_OP_BAND_32: case EX_OP_BAND_64:
+			case EX_OP_BOR_32: case EX_OP_BOR_64:
+			case EX_OP_BXOR_32: case EX_OP_BXOR_64:
+			case EX_OP_SHL_8: case EX_OP_SHL_16: case EX_OP_SHL_32: case EX_OP_SHL_64:
+			case EX_OP_SHR_I8: case EX_OP_SHR_U8: case EX_OP_SHR_I16: case EX_OP_SHR_U16:
+			case EX_OP_SHR_I32: case EX_OP_SHR_U32: case EX_OP_SHR_I64: case EX_OP_SHR_U64:
+				printf(" r%u, r%u, r%u", a, b, c);
+				break;
+			case EX_OP_EQ: case EX_OP_NE: case EX_OP_LT: case EX_OP_LE: case EX_OP_GT: case EX_OP_GE: {
+				const u32 kind = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" r%u, r%u, r%u, type=%s", a, b, c, evoxc_type_name((ex_type_kind)kind));
 				break;
 			}
-			#undef EX_ARITH_IMM_DISASM_CASES
-			#undef EX_ARITH_INT_IMM_DISASM_CASES
-			case EX_OP_INC_I32:
-			case EX_OP_INC_I64:
-			case EX_OP_DEC_I32:
-			case EX_OP_DEC_I64:
-				printf(" dst=%u", evoxc_read_u32(fn->code, fn->code_size, &pc));
-				break;
-			case EX_OP_EQ:
-			case EX_OP_NE:
-			case EX_OP_LT:
-			case EX_OP_LE:
-			case EX_OP_GT:
-			case EX_OP_GE: {
-				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 lhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 rhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const ex_type_kind kind = (ex_type_kind)fn->code[pc++];
-				printf(" dst=%u, lhs=%u, rhs=%u, type=%s", dst, lhs, rhs, evoxc_type_name(kind));
+			case EX_OP_JE_I32: case EX_OP_JNE_I32: case EX_OP_JLT_I32: case EX_OP_JLE_I32: case EX_OP_JGT_I32: case EX_OP_JGE_I32:
+			case EX_OP_JE_I64: case EX_OP_JNE_I64: case EX_OP_JLT_I64: case EX_OP_JLE_I64: case EX_OP_JGT_I64: case EX_OP_JGE_I64:
+			case EX_OP_JLT_F64: case EX_OP_JLE_F64: case EX_OP_JGT_F64: case EX_OP_JGE_F64:
+			case EX_OP_INC_JLT_I32:
+			case EX_OP_INC_JLT_I64: {
+				const i32 rel = evoxc_read_i32(fn->code, fn->code_size, &pc);
+				printf(" r%u, r%u, target=%d", a, b, (i32)pc + rel);
 				break;
 			}
-			#define EX_COMPARE_JUMP_CASES(TYPE) \
-				case EX_OP_JE_##TYPE: \
-				case EX_OP_JGE_##TYPE: \
-				case EX_OP_JGT_##TYPE: \
-				case EX_OP_JLT_##TYPE: \
-				case EX_OP_JLE_##TYPE: \
-				case EX_OP_JNE_##TYPE:
-			EX_COMPARE_JUMP_CASES(I8)
-			EX_COMPARE_JUMP_CASES(U8)
-			EX_COMPARE_JUMP_CASES(I16)
-			EX_COMPARE_JUMP_CASES(U16)
-			EX_COMPARE_JUMP_CASES(I32)
-			EX_COMPARE_JUMP_CASES(U32)
-			EX_COMPARE_JUMP_CASES(I64)
-			EX_COMPARE_JUMP_CASES(U64)
-			EX_COMPARE_JUMP_CASES(F32)
-			EX_COMPARE_JUMP_CASES(F64)
-			#undef EX_COMPARE_JUMP_CASES
-			{
-				const u32 lhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 rhs = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const i32 jump_offset = evoxc_read_i32(fn->code, fn->code_size, &pc);
-				printf(" lhs=%u, rhs=%u, offset=%d, target=%d", lhs, rhs, jump_offset, (i32)pc + jump_offset);
+			case EX_OP_JE_I32_S8: case EX_OP_JNE_I32_S8: case EX_OP_JLT_I32_S8:
+			case EX_OP_JLE_I32_S8: case EX_OP_JGT_I32_S8: case EX_OP_JGE_I32_S8: {
+				const i32 rel = evoxc_read_i32(fn->code, fn->code_size, &pc);
+				printf(" r%u, %d, target=%d", a, (int)(i8)b, (i32)pc + rel);
 				break;
 			}
 			case EX_OP_JUMP: {
-				const i32 jump_offset = evoxc_read_i32(fn->code, fn->code_size, &pc);
-				printf(" offset=%d, target=%d", jump_offset, (i32)pc + jump_offset);
+				const i32 rel = EX_DEC_S24(insn) * 4;
+				printf(" target=%d", (i32)pc + rel);
 				break;
 			}
-			case EX_OP_JZ_U8:
-			case EX_OP_JNZ_U8: {
-				const u32 condition = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const i32 jump_offset = evoxc_read_i32(fn->code, fn->code_size, &pc);
-				printf(" cond=%u, offset=%d, target=%d", condition, jump_offset, (i32)pc + jump_offset);
+			case EX_OP_JZ:
+			case EX_OP_JNZ: {
+				const i32 rel = evoxc_read_i32(fn->code, fn->code_size, &pc);
+				printf(" r%u, target=%d", a, (i32)pc + rel);
 				break;
 			}
-			case EX_OP_JZ_I32:
-			case EX_OP_JGZ_I32:
-			case EX_OP_JZ_I64:
-			case EX_OP_JNZ_I32:
-			case EX_OP_JNZ_I64:
-			case EX_OP_JGZ_I64:
-			case EX_OP_JGEZ_I32:
-			case EX_OP_JGEZ_I64:
-			case EX_OP_JLTZ_I32:
-			case EX_OP_JLTZ_I64:
-			case EX_OP_JLEZ_I32:
-			case EX_OP_JLEZ_I64: {
-				const u32 reg = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const i32 jump_offset = evoxc_read_i32(fn->code, fn->code_size, &pc);
-				printf(" reg=%u, offset=%d, target=%d", reg, jump_offset, (i32)pc + jump_offset);
+			case EX_OP_CAST: {
+				const u32 aux = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" r%u, r%u, %s -> %s", a, b, evoxc_type_name((ex_type_kind)(aux & 0xffu)), evoxc_type_name((ex_type_kind)((aux >> 8) & 0xffu)));
 				break;
 			}
-			case EX_OP_CALL_DIRECT: {
-				const u32 callee = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 arg_base = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" function=%u, arg_base=%u", callee, arg_base);
+			case EX_OP_CALL_DIRECT_S: {
+				printf(" function=%u, arg_base=%u", (u32)EX_DEC_U16(insn), a * 8u);
 				break;
 			}
+			case EX_OP_CALL_DIRECT:
 			case EX_OP_CALL_NATIVE: {
 				const u32 callee = evoxc_read_u32(fn->code, fn->code_size, &pc);
 				const u32 arg_base = evoxc_read_u32(fn->code, fn->code_size, &pc);
@@ -717,38 +526,29 @@ static void evoxc_dump_bytecode(const ex_bytecode* bytecode, const char* source_
 			case EX_OP_CALL_INDIRECT: {
 				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
 				const u32 arg_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 return_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, arg_size=%u, return_size=%u", dst, arg_size, return_size);
-				break;
-			}
-			case EX_OP_CAST: {
-				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 src = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const ex_type_kind src_kind = (ex_type_kind)fn->code[pc++];
-				const ex_type_kind dst_kind = (ex_type_kind)fn->code[pc++];
-				printf(" dst=%u, src=%u, %s -> %s", dst, src, evoxc_type_name(src_kind), evoxc_type_name(dst_kind));
+				const u32 ret_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" dst=%u, arg_size=%u, return_size=%u", dst, arg_size, ret_size);
 				break;
 			}
 			case EX_OP_RETURN: {
 				const u32 src = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 return_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" src=%u, size=%u", src, return_size);
+				const u32 ret_size = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" src=%u, size=%u", src, ret_size);
 				break;
 			}
-			case EX_OP_RETURN_BASE: {
+			case EX_OP_RETURN_BASE:
+			case EX_OP_BREAK:
+				break;
+			case EX_OP_YIELD: {
+				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 type_idx = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				const u32 sz = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" dst=%u, type=%u, size=%u", dst, type_idx, sz);
 				break;
 			}
 			case EX_OP_PANIC: {
-				const u32 message = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" message=%u", message);
-				break;
-			}
-			case EX_OP_NOT:
-			case EX_OP_BNOT_8: case EX_OP_BNOT_16: case EX_OP_BNOT_32: case EX_OP_BNOT_64:
-			case EX_OP_NEG_I8: case EX_OP_NEG_U8: case EX_OP_NEG_I16: case EX_OP_NEG_U16: case EX_OP_NEG_I32: case EX_OP_NEG_U32: case EX_OP_NEG_I64: case EX_OP_NEG_U64: case EX_OP_NEG_F32: case EX_OP_NEG_F64: {
-				const u32 dst = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				const u32 src = evoxc_read_u32(fn->code, fn->code_size, &pc);
-				printf(" dst=%u, src=%u", dst, src);
+				const u32 msg = evoxc_read_u32(fn->code, fn->code_size, &pc);
+				printf(" message=%u", msg);
 				break;
 			}
 			default:

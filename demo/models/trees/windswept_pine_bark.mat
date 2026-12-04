@@ -1,0 +1,13 @@
+shader "/engine/shaders/materials/standard.hlsl"
+backface_culling true
+layer "default"
+
+texture "windswept_pine_bark.ltct"
+texture "windswept_pine_bark_normal.ltct"
+texture ""
+texture ""
+uniform "Material color", { 1.0, 1.0, 1.0, 1.0 }
+uniform "Roughness", 0.92
+uniform "Metallic", 0.0
+uniform "Emission", 0.0
+uniform "Translucency", 0.0

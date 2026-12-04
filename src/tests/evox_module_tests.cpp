@@ -17,7 +17,12 @@ using namespace Lumix;
 namespace {
 
 struct EvoxTestHost {
-	EvoxTestHost() { ex_default_arena_create(&host.arena); }
+	EvoxTestHost() {
+		ex_default_arena_create(&host.arena);
+		host.print = [](void*, ex_string_view msg) {
+			logError("Evox: ", StringView(msg.begin, (u64)msg.length));
+		};
+	}
 	~EvoxTestHost() { ex_default_arena_destroy(&host.arena); }
 
 	ex_host host = {};
@@ -1089,6 +1094,51 @@ bool testEvoxCanvasGeometryCompiles() {
 	return true;
 }
 
+static void testHostAddNative(ex_runtime*, ex_call_frame frame) {
+	EX_ARG(frame, i32, a);
+	EX_ARG(frame, i32, b);
+	EX_RESULT(frame, a + b);
+}
+
+bool testEvoxNativeAbiValidation() {
+	const char* source = R"(
+		extern fn hostAdd(a : i32, b : i32) : i32;
+		fn run() : i32 { return hostAdd(2, 3); }
+	)";
+	const auto runCase = [&](u32 expected_param_size, u32 expected_return_size, i32* out_value) -> bool {
+		const char* static_plugins[] = {"evox"};
+		Engine::InitArgs args;
+		args.static_plugins = static_plugins;
+		args.file_system = UniquePtr<EvoxDiscoveryFileSystem>::create(getGlobalAllocator(), source).move();
+		UniquePtr<Engine> engine = Engine::create(static_cast<Engine::InitArgs&&>(args), getGlobalAllocator());
+		if (!engine) return false;
+		EvoxSystem* system = (EvoxSystem*)engine->getSystemManager().getSystem("evox_system");
+		if (!system) return false;
+		if (!system->registerNativeFunctionWithAbi("main.evox", "hostAdd", &testHostAddNative, expected_param_size, expected_return_size)) return false;
+		World& world = engine->createWorld();
+		EvoxModule* module = (EvoxModule*)world.getModule("evox");
+		engine->getFileSystem().processCallbacks();
+		bool ok = false;
+		if (module && module->isReady() && system->getTask()) {
+			const ex_call_result res = ex_call(system->getTask(), {"run", 3}, nullptr, 0);
+			if (res == EX_CALL_RESULT_OK) {
+				if (out_value) *out_value = ex_task_to_i32(system->getTask(), -1);
+				ok = true;
+			}
+		}
+		engine->destroyWorld(world);
+		return ok;
+	};
+
+	// Script signature is (i32, i32) -> i32: param_size == 8, return_size == 4.
+	i32 value = 0;
+	ASSERT_TRUE(!runCase(4, 4, &value));  // param_size mismatch rejected
+	ASSERT_TRUE(!runCase(8, 8, &value));  // return_size mismatch rejected
+	ASSERT_TRUE(runCase(8, 4, &value));   // exact ABI match accepted
+	ASSERT_EQ(5, value);
+	return true;
+}
+
 } // namespace
 
 void runEvoxModuleTests() {
@@ -1105,4 +1155,5 @@ void runEvoxModuleTests() {
 	RUN_TEST(testEvoxModuleSameNamedTypes);
 	RUN_TEST(testEvoxRenderDefaults);
 	RUN_TEST(testEvoxCanvasGeometryCompiles);
+	RUN_TEST(testEvoxNativeAbiValidation);
 }

@@ -1,0 +1,12 @@
+import "models/trees/windswept_pine_bark_surface" as bark
+import "core:texture_recipe"
+import "core:vec4"
+
+fn main() : Texture2D {
+    const height = create(bark.SIZE, bark.SIZE, 1);
+    mapWith(height, bark.fields(),
+        fn(x : u32, y : u32, value : Vec4, fields : bark.Fields) : Vec4 {
+            return bark.surface(x, y, fields);
+        });
+    return texture2D(normalmap(height, 2.4));
+}

@@ -43,7 +43,6 @@ enum class ResolvedTypeKind {
 struct ResolvedType {
 	explicit ResolvedType(ResolvedTypeKind kind) : kind(kind) {}
 	ResolvedType() = default;
-	virtual ~ResolvedType() = default;
 
 	ResolvedTypeKind kind = ResolvedTypeKind::INVALID;
 };

@@ -1,0 +1,13 @@
+import "models/trees/windswept_pine_bark_surface" as bark
+import "core:texture_recipe"
+import "core:vec4"
+
+fn main() : Texture2D {
+    const albedo = create(bark.SIZE, bark.SIZE, 4);
+    mapWith(albedo, bark.fields(),
+        fn(x : u32, y : u32, value : Vec4, fields : bark.Fields) : Vec4 {
+            const s = bark.surface(x, y, fields);
+            return Vec4 {s.y, s.z, s.w, 1};
+        });
+    return texture2D(albedo);
+}

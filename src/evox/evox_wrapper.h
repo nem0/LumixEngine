@@ -51,6 +51,21 @@ static void callImpl(ex_runtime* runtime, ex_call_frame& frame, R (*f)(Args...))
 	}
 }
 
+template <typename T> constexpr u32 abiByteSize() { return (u32)sizeof(T); }
+template <> constexpr u32 abiByteSize<bool>() { return 1u; }
+template <> constexpr u32 abiByteSize<ex_string_view>() { return (u32)sizeof(ex_slice); }
+template <> constexpr u32 abiByteSize<void>() { return 0u; }
+
+template <typename R, typename... Args>
+constexpr u32 wrappedParamSize(R (*)(Args...)) {
+	return (0u + ... + abiByteSize<RemoveCVR<Args>>());
+}
+
+template <typename R, typename... Args>
+constexpr u32 wrappedReturnSize(R (*)(Args...)) {
+	return abiByteSize<RemoveCVR<R>>();
+}
+
 template <auto f> static void wrap(ex_runtime* runtime, ex_call_frame frame) {
 	callImpl(runtime, frame, f);
 }

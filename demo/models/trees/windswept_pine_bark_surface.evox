@@ -1,0 +1,29 @@
+import "models/trees/tree_bark_surface" as bark
+import "core:texture_recipe"
+import "core:vec4"
+import "std:math" as math
+
+comptime SIZE = 512;
+
+struct Fields {
+    warp : bark.Noise;
+    scales : Image;
+    grain : bark.Noise;
+}
+
+fn fields() : Fields {
+    return {bark.makeNoise(15, 8, 201), bark.makeSites(28, 13, 405), bark.makeNoise(169, 87, 107)};
+}
+
+fn surface(x : u32, y : u32, f : Fields) : Vec4 {
+    const u = (x as f32 + 0.5) / SIZE as f32;
+    const v = (y as f32 + 0.5) / SIZE as f32;
+    const warp = bark.noise2(f.warp, u, v);
+    const plates = bark.plate(f.scales, u + 0.055 * (warp - 0.5), v + 0.075 * (warp - 0.5));
+    const grain = bark.noise2(f.grain, u, v);
+    const ridge = bark.smooth(0.025, 0.27, plates.x + 0.085 * (grain - 0.5));
+    const height = ridge * (0.56 + 0.21 * plates.z + 0.13 * plates.y) + 0.09 * grain;
+    const ash = bark.smooth(0.40, 0.80, 0.58 * warp + 0.42 * plates.y);
+    const tone = 0.22 + 0.29 * height + 0.065 * grain;
+    return Vec4 {height, tone + 0.073 - 0.092 * ash, tone - 0.037 - 0.018 * ash, tone - 0.119 + 0.035 * ash};
+}

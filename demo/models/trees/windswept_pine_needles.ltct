@@ -1,0 +1,16 @@
+import "core:texture_recipe"
+import "core:vec4"
+import "std:math" as math
+
+fn main() : Texture2D {
+    const albedo = create(128, 128, 4);
+    map(albedo, fn(x : u32, y : u32, value : Vec4) : Vec4 {
+        const shade = x as f32 / 127;
+        const along = y as f32 / 127;
+        const wax = 0.012 * math.sin(along * 17 + 3 * shade);
+        const tint = along * 0.055 + wax;
+        return Vec4 {0.17 + 0.20 * shade + tint, 0.25 + 0.23 * shade + tint,
+            0.11 + 0.14 * shade + tint, 1};
+    });
+    return texture2D(albedo);
+}

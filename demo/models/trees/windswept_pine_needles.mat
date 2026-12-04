@@ -1,0 +1,12 @@
+shader "/engine/shaders/materials/standard.hlsl"
+backface_culling true
+layer "default"
+texture "windswept_pine_needles.ltct"
+texture ""
+texture ""
+texture ""
+uniform "Material color", { 1.0, 1.0, 1.0, 1.0 }
+uniform "Roughness", 0.85
+uniform "Metallic", 0.0
+uniform "Emission", 0.0
+uniform "Translucency", 0.55

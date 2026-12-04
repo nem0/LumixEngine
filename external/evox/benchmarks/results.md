@@ -16,25 +16,25 @@ Ports of the [bolt benchmarks](https://github.com/Beariish/bolt/tree/main/benchm
 - Lua: 5.4.2 (interpreter, built from lua.org source with `cl /O2` into `../build/lua`)
 - C: MSVC 19.51, `cl /O2`
 
-Measured 2026-08-24. Times are the minimum of 5 runs.
+Measured 2026-08-24 (evoxc updated 2026-12-04). Times are the minimum of 5 runs.
 
 ## Results
 
 | Benchmark | Workload | Result | evoxc | lua 5.4 | node --jitless | node | C /O2 |
 |---|---|---|---:|---:|---:|---:|---:|
-| recursion | fib(30) | 832040 | 24.92 ms | 31 ms | 43.40 ms | 5.06 ms | 2.63 ms |
-| mandel | 256x256, 255 iters | 1694719 | 36.92 ms | 96 ms | 129.08 ms | 6.24 ms | 3.82 ms |
-| fannkuch | n=9 | 30 | 161.90 ms | 179 ms | 257.76 ms | 17.41 ms | 17.48 ms |
-| nbodies | 500k steps | -0.169097 | 550.55 ms | 916 ms | 1237.79 ms | 33.02 ms | 19.58 ms |
+| recursion | fib(30) | 832040 | 16.68 ms | 31 ms | 43.40 ms | 5.06 ms | 2.63 ms |
+| mandel | 256x256, 255 iters | 1694719 | 25.21 ms | 96 ms | 129.08 ms | 6.24 ms | 3.82 ms |
+| fannkuch | n=9 | 30 | 95.08 ms | 179 ms | 257.76 ms | 17.41 ms | 17.48 ms |
+| nbodies | 500k steps | -0.169097 | 269.31 ms | 916 ms | 1237.79 ms | 33.02 ms | 19.58 ms |
 
 Relative to evoxc (higher = faster than evoxc):
 
 | Benchmark | lua 5.4 | node --jitless | node | C /O2 |
 |---|---:|---:|---:|---:|
-| recursion | 0.8x | 0.6x | 4.9x | 9.5x |
-| mandel | 0.4x | 0.3x | 5.9x | 9.7x |
-| fannkuch | 0.9x | 0.6x | 9.3x | 9.3x |
-| nbodies | 0.6x | 0.4x | 16.7x | 28.1x |
+| recursion | 0.5x | 0.4x | 3.3x | 6.3x |
+| mandel | 0.3x | 0.2x | 4.0x | 6.6x |
+| fannkuch | 0.5x | 0.4x | 5.5x | 5.4x |
+| nbodies | 0.3x | 0.2x | 8.2x | 13.8x |
 
 ## Bytecode instruction counts
 
@@ -42,10 +42,10 @@ Counts from disassembly of the benchmark programs:
 
 | Benchmark | Evox | Lua 5.4 | Node.js V8 |
 |---|---:|---:|---:|
-| recursion | 16 | 44 | 73 |
-| mandel | 68 | 124 | 165 |
-| fannkuch | 81 | 147 | 207 |
-| nbodies | 319 | 471 | 628 |
+| recursion | 13 | 44 | 73 |
+| mandel | 75 | 124 | 165 |
+| fannkuch | 75 | 147 | 207 |
+| nbodies | 372 | 471 | 628 |
 
 Evox counts are executable instructions from `evoxc --dump-bytecode`; Lua
 counts are instructions from `luac -l`. Node.js counts include the benchmark's
@@ -63,7 +63,7 @@ xychart-beta
     title "recursion: fib(30)"
     x-axis [evoxc, lua, jitless, node, C]
     y-axis "milliseconds" 0 --> 50
-    bar [25, 31, 43, 5.1, 2.6]
+    bar [17, 31, 43, 5.1, 2.6]
 ```
 
 ```mermaid
@@ -71,7 +71,7 @@ xychart-beta
     title "mandel"
     x-axis [evoxc, lua, jitless, node, C]
     y-axis "milliseconds" 0 --> 160
-    bar [37, 96, 129, 6.2, 3.8]
+    bar [25, 96, 129, 6.2, 3.8]
 ```
 
 ```mermaid
@@ -79,7 +79,7 @@ xychart-beta
     title "fannkuch"
     x-axis [evoxc, lua, jitless, node, C]
     y-axis "milliseconds" 0 --> 300
-    bar [162, 179, 258, 17.4, 17.5]
+    bar [95, 179, 258, 17.4, 17.5]
 ```
 
 ```mermaid
@@ -87,7 +87,7 @@ xychart-beta
     title "nbodies"
     x-axis [evoxc, lua, jitless, node, C]
     y-axis "milliseconds" 0 --> 1300
-    bar [551, 916, 1238, 33.0, 19.6]
+    bar [269, 916, 1238, 33.0, 19.6]
 ```
 
 ## Reproducing

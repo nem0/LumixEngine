@@ -91,29 +91,19 @@ del /q /f "%SCRIPT_DIR%*.obj" >nul 2>&1
 del /q /f "%SCRIPT_DIR%..\*.obj" >nul 2>&1
 
 if /I "%TARGET%"=="tests" (
-	%COMPILER% %CXXFLAGS% /c "%SCRIPT_DIR%tests/main.cpp" "%SCRIPT_DIR%parser.cpp" "%SCRIPT_DIR%formatter.cpp" "%SCRIPT_DIR%compiler.cpp" "%SCRIPT_DIR%ir.cpp" "%SCRIPT_DIR%capi.cpp" "%SCRIPT_DIR%platform.cpp"
+	%COMPILER% %CXXFLAGS% /c "%SCRIPT_DIR%tests/main.cpp" "%SCRIPT_DIR%parser.cpp" "%SCRIPT_DIR%formatter.cpp" "%SCRIPT_DIR%types.cpp" "%SCRIPT_DIR%compiler.cpp" "%SCRIPT_DIR%ir.cpp" "%SCRIPT_DIR%ssa_verify.cpp" "%SCRIPT_DIR%ssa_lower.cpp" "%SCRIPT_DIR%ssa_opt.cpp" "%SCRIPT_DIR%ssa_emit_bc.cpp" "%SCRIPT_DIR%capi.cpp" "%SCRIPT_DIR%platform.cpp"
 	if errorlevel 1 exit /b !errorlevel!
 	%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%runtime.c" "%SCRIPT_DIR%debugger.c"
 	if errorlevel 1 exit /b !errorlevel!
-	%COMPILER% "main.obj" "parser.obj" "formatter.obj" "compiler.obj" "ir.obj" "runtime.obj" "debugger.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
+	%COMPILER% "main.obj" "parser.obj" "formatter.obj" "types.obj" "compiler.obj" "ir.obj" "ssa_verify.obj" "ssa_lower.obj" "ssa_opt.obj" "ssa_emit_bc.obj" "runtime.obj" "debugger.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
 ) else (
-	if /I "%USE_CLANG%"=="1" (
-		%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%evoxc.c"
-		if errorlevel 1 exit /b !errorlevel!
-        %COMPILER% %CXXFLAGS% /c "%SCRIPT_DIR%parser.cpp" "%SCRIPT_DIR%formatter.cpp" "%SCRIPT_DIR%compiler.cpp" "%SCRIPT_DIR%ir.cpp" "%SCRIPT_DIR%capi.cpp" "%SCRIPT_DIR%platform.cpp"
-		if errorlevel 1 exit /b !errorlevel!
-		%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%runtime.c" "%SCRIPT_DIR%debugger.c"
-		if errorlevel 1 exit /b !errorlevel!
-        %COMPILER% "evoxc.obj" "parser.obj" "formatter.obj" "compiler.obj" "ir.obj" "runtime.obj" "debugger.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
-	) else (
-		%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%evoxc.c"
-		if errorlevel 1 exit /b !errorlevel!
-        %COMPILER% %CXXFLAGS% /c "%SCRIPT_DIR%parser.cpp" "%SCRIPT_DIR%formatter.cpp" "%SCRIPT_DIR%compiler.cpp" "%SCRIPT_DIR%ir.cpp" "%SCRIPT_DIR%capi.cpp" "%SCRIPT_DIR%platform.cpp"
-		if errorlevel 1 exit /b !errorlevel!
-		%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%runtime.c" "%SCRIPT_DIR%debugger.c"
-		if errorlevel 1 exit /b !errorlevel!
-        %COMPILER% "evoxc.obj" "parser.obj" "formatter.obj" "compiler.obj" "ir.obj" "runtime.obj" "debugger.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
-	)
+	%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%evoxc.c"
+	if errorlevel 1 exit /b !errorlevel!
+	%COMPILER% %CXXFLAGS% /c "%SCRIPT_DIR%parser.cpp" "%SCRIPT_DIR%formatter.cpp" "%SCRIPT_DIR%types.cpp" "%SCRIPT_DIR%compiler.cpp" "%SCRIPT_DIR%ir.cpp" "%SCRIPT_DIR%ssa_verify.cpp" "%SCRIPT_DIR%ssa_lower.cpp" "%SCRIPT_DIR%ssa_opt.cpp" "%SCRIPT_DIR%ssa_emit_bc.cpp" "%SCRIPT_DIR%capi.cpp" "%SCRIPT_DIR%platform.cpp"
+	if errorlevel 1 exit /b !errorlevel!
+	%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%runtime.c" "%SCRIPT_DIR%debugger.c"
+	if errorlevel 1 exit /b !errorlevel!
+	%COMPILER% "evoxc.obj" "parser.obj" "formatter.obj" "types.obj" "compiler.obj" "ir.obj" "ssa_verify.obj" "ssa_lower.obj" "ssa_opt.obj" "ssa_emit_bc.obj" "runtime.obj" "debugger.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
 )
 
 set RESULT=%errorlevel%
