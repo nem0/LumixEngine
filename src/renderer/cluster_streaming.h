@@ -22,7 +22,6 @@ struct LUMIX_RENDERER_API ClusterStreamer {
 	static constexpr u32 DATA_ALIGN = 16;
 	static constexpr u32 DATA_FREE_DELAY = 4;				// frames
 	static constexpr u32 SCRATCH_CAPACITY = 3 << 20;		// u32 in the scratch buffer of the culling of trees (12 MB)
-	static constexpr u32 COMMANDS_CAPACITY = 262144;		// 256K clusters per draw group * 24 B = 6 MB
 
 	static constexpr u32 STREAM_MAX_GROUPS = 1 << 20;		// pages with ids in the feedback buffer, 128 KB (1 bit each)
 	static constexpr u32 STREAM_LOADS_PER_FRAME = 16;		// pages uploaded to the buffer of cluster data in a frame
@@ -46,8 +45,6 @@ struct LUMIX_RENDERER_API ClusterStreamer {
 	gpu::BufferHandle getDataBuffer() const { return m_data_buffer; }
 	gpu::BufferHandle getScratchBuffer();
 	u32 getScratchCapacity() const { return SCRATCH_CAPACITY; }
-	gpu::BufferHandle getCommandsBuffer();
-	u32 getCommandsCapacity() const { return COMMANDS_CAPACITY; }
 
 	// Page streaming lifecycle.
 	u32 allocStreamIds(u32 count);
@@ -92,7 +89,6 @@ private:
 	jobs::Mutex m_data_mutex;
 	gpu::BufferHandle m_data_buffer = gpu::INVALID_BUFFER;
 	gpu::BufferHandle m_scratch_buffer = gpu::INVALID_BUFFER;
-	gpu::BufferHandle m_commands_buffer = gpu::INVALID_BUFFER;
 	Array<DataRange> m_data_free;
 	Array<DataRange> m_data_pending;
 

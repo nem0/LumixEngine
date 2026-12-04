@@ -923,6 +923,12 @@ struct BcEmitter {
 			}
 		}
 
+		auto reserveScratchBefore = [&](u32 next_sz) {
+			if (scratch_base == 0xffffffffu && frame_cursor + next_sz > 2016u && frame_cursor <= 2016u) {
+				scratch_base = allocFrame(32u, 8u);
+			}
+		};
+
 		// 3. Region result slots (scalars first)
 		for (i32 i = 0; i < n; ++i) {
 			const SsaInst& inst = f.insts[i];
@@ -931,7 +937,9 @@ struct BcEmitter {
 				for (u32 r = 0; r < inst.result_count; ++r) {
 					SsaTypeId rtid = f.region_result_types[(i32)(inst.result_start + r)];
 					if (ssaTypeIsScalar(mod.getType(rtid).kind)) {
-						region_res_slots.push(allocFrame(slotAllocSize(rtid), 8u));
+						u32 sz = slotAllocSize(rtid);
+						reserveScratchBefore(sz);
+						region_res_slots.push(allocFrame(sz, 8u));
 					} else {
 						region_res_slots.push(0xffffffffu); // allocated after scalars
 					}
@@ -1008,9 +1016,7 @@ struct BcEmitter {
 				val_slot[(i32)id] = scalar_pool[best].offset;
 				scalar_pool[best].end_pos = epos;
 			} else {
-				if (scratch_base == 0xffffffffu && frame_cursor + sz > 2016u && frame_cursor <= 2016u) {
-					scratch_base = allocFrame(32u, 8u);
-				}
+				reserveScratchBefore(sz);
 				u32 off = allocFrame(sz, 8u);
 				val_slot[(i32)id] = off;
 				scalar_pool.push({off, sz, epos});

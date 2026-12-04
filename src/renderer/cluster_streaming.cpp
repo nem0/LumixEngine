@@ -327,8 +327,6 @@ void ClusterStreamer::destroy(DrawStream& stream) {
 	m_data_buffer = gpu::INVALID_BUFFER;
 	if (m_scratch_buffer) stream.destroy(m_scratch_buffer);
 	m_scratch_buffer = gpu::INVALID_BUFFER;
-	if (m_commands_buffer) stream.destroy(m_commands_buffer);
-	m_commands_buffer = gpu::INVALID_BUFFER;
 	if (m_feedback_buffer) stream.destroy(m_feedback_buffer);
 	m_feedback_buffer = gpu::INVALID_BUFFER;
 }
@@ -435,13 +433,6 @@ gpu::BufferHandle ClusterStreamer::getScratchBuffer() {
 		m_scratch_buffer = m_renderer.createBuffer(mem, gpu::BufferFlags::SHADER_BUFFER, "cluster scratch");
 	}
 	return m_scratch_buffer;
-}
-
-gpu::BufferHandle ClusterStreamer::getCommandsBuffer() {
-	if (!m_commands_buffer) {
-		m_commands_buffer = m_renderer.createBuffer(Renderer::MemRef{ COMMANDS_CAPACITY * 24, nullptr, false }, gpu::BufferFlags::SHADER_BUFFER, "cluster indirect commands");
-	}
-	return m_commands_buffer;
 }
 
 u32 ClusterStreamer::allocStreamIds(u32 count) {

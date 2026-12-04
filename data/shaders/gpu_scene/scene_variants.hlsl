@@ -7,8 +7,7 @@
 //   CLEAR                   the counters of the variants and of the depth bins, and the dispatch of COUNT and SCATTER (a thread for each selected entry)
 //   COUNT                   finds the variant and the material of each entry (cached in u.scratch for SCATTER) and counts the entries of each variant and depth bin
 //   SCAN                    gives each variant (and depth bin) its range of u.out_buffer and writes the draw commands, a thread for each variant
-//   SCATTER                 writes each entry to a free slot of the range of its variant (or depth bin)
-//   EMIT_CLUSTER_COMMANDS   a draw command for each instance of a cluster draw group (the clusters are drawn by ExecuteIndirect with a count)
+//   SCATTER                 writes each entry to a free slot of the range of its variant (or depth bin), and writes DrawIndexedIndirect commands directly for clusters
 //
 // Depth bins: in the main view the clusters of a cluster draw group are sorted front to back into DEPTH_BINS bins (the bin is in the selected entry, see cluster_cull.hlsl),
 // each bin has its own range in the range of the variant (a cluster draw group has a single variant).
@@ -16,58 +15,49 @@
 #include "engine/shaders/common/common.hlsli"
 #include "engine/shaders/gpu_scene/scene_layout.hlsli"
 
-#ifdef EMIT_CLUSTER_COMMANDS
-	struct EmitClusterCommandsUniforms {
-		BufferHandle out_buffer;		// the instances of the draws, DRAW_INSTANCE_STRIDE bytes each
-		BufferHandle commands;			// the commands of the variants, see SCAN
-		uint command_offset;			// the command of the cluster draw group in commands
-		RWBufferHandle cluster_commands;	// a DrawIndexedIndirect command for each cluster, COMMAND_STRIDE bytes
-	};
-	ConstantBuffer<EmitClusterCommandsUniforms> u : register(b4);
-#else
-	struct UniformData {
-		uint selected_capacity;			// entries of selected
-		uint out_capacity;				// instances in out_buffer
-		RWBufferHandle selected;		// cluster_cull.hlsl: the count at SELECTED_COUNT, the entries (slot, model, cluster | depth bin, instance_ref) from SELECTED_HEADER
-		BufferHandle instances;			// the model instances of the GPU scene
-		RWBufferHandle counters;		// COUNTERS_*
-		RWBufferHandle commands;		// the commands of the variants, from command_base
-		BufferHandle models;			// GPUClusterModel[]
-		BufferHandle variants;			// VARIANT_STRIDE bytes each: group | index in the group << VARIANT_INDEX_SHIFT, first index, base vertex, index count
-		uint variant_count;
-		BufferHandle group_base;		// a u32 for each draw group (GROUP_BASE_*), from group_base_offset
-		uint group_base_offset;			// in bytes
-		RWBufferHandle out_buffer;		// the instances of the draws, DRAW_INSTANCE_STRIDE bytes each
-		RWBufferHandle args;			// ARGS_BIN
-		BufferHandle bone_table;		// a u32 for each slot: the byte offset of its bones (0: none), 0 if there are no bones
-		BufferHandle material_sets;		// SET_ENTRY_STRIDE bytes each: variant, material
-		BufferHandle lod_models;		// GPULodModel[]
-		uint command_base;				// byte offset of the commands of the view in commands
-		uint bone_table_offset;			// in bytes
-		BufferHandle chunks;			// GPUSceneChunk[]
-		BufferHandle cluster_data;		// the clusters and groups of all meshes (ClusterStreamer::getDataBuffer)
-		uint cluster_cmd_capacity;		// the most clusters a cluster draw group can draw (ClusterStreamer::getCommandsCapacity)
-		uint depth_bin_groups;			// cluster draw groups that are depth binned (0: none, e.g. shadow views)
-		RWBufferHandle scratch;			// uint2 for each selected entry: what COUNT found for SCATTER
-		uint padding0;
-	};
-	ConstantBuffer<UniformData> u : register(b4);
-#endif
+struct UniformData {
+	uint selected_capacity;			// entries of selected
+	uint out_capacity;				// instances in out_buffer
+	RWBufferHandle selected;		// cluster_cull.hlsl: the count at SELECTED_COUNT, the entries (slot, model, cluster | depth bin, instance_ref) from SELECTED_HEADER
+	BufferHandle instances;			// the model instances of the GPU scene
+	RWBufferHandle counters;		// COUNTERS_*
+	RWBufferHandle commands;		// the commands of the variants, from command_base
+	BufferHandle models;			// GPUClusterModel[]
+	BufferHandle variants;			// VARIANT_STRIDE bytes each: group | index in the group << VARIANT_INDEX_SHIFT, first index, base vertex, index count
+	uint variant_count;
+	BufferHandle group_base;		// a u32 for each draw group (GROUP_BASE_*), from group_base_offset
+	uint group_base_offset;			// in bytes
+	RWBufferHandle out_buffer;		// the instances of the draws, DRAW_INSTANCE_STRIDE bytes each
+	RWBufferHandle args;			// ARGS_BIN
+	BufferHandle bone_table;		// a u32 for each slot: the byte offset of its bones (0: none), 0 if there are no bones
+	BufferHandle material_sets;		// SET_ENTRY_STRIDE bytes each: variant, material
+	BufferHandle lod_models;		// GPULodModel[]
+	uint command_base;				// byte offset of the commands of the view in commands
+	uint bone_table_offset;			// in bytes
+	BufferHandle chunks;			// GPUSceneChunk[]
+	BufferHandle cluster_data;		// the clusters and groups of all meshes (ClusterStreamer::getDataBuffer)
+	uint cluster_cmd_capacity;		// commands per slice in cluster_commands
+	uint depth_bin_groups;			// cluster draw groups that are depth binned (0: none, e.g. shadow views)
+	RWBufferHandle scratch;			// uint2 for each selected entry: what COUNT found for SCATTER
+	RWBufferHandle cluster_commands;	// DrawIndexedIndirect commands for cluster draw groups (slices of cluster_cmd_capacity commands)
+	uint cluster_cmd_first_slice;	// first slice index in cluster_commands for this view's cluster draw groups
+	uint cluster_cmd_slice_mask;	// (slice count - 1), power of two
+	uint padding0;
+	uint padding1;
+};
+ConstantBuffer<UniformData> u : register(b4);
 
-// a command of an indirect draw in u.commands: draw id, index count, instance count, first index, base vertex, base instance
+// a command of an indirect draw in u.commands / u.cluster_commands: draw id, index count, instance count, first index, base vertex, base instance
 #define COMMAND_STRIDE 24
 #define COMMAND_BASE_VERTEX 16
 
-// a command of a cluster draw group in u.commands: count (for ExecuteIndirect), first instance, the dispatch args of EMIT_CLUSTER_COMMANDS
-#define EMIT_GROUP_SIZE 64
-
-// what COUNT stores in u.scratch for an entry: uint2(variant or BINNED | depth bin key, material), or NOT_DRAWN
+// what COUNT stores in u.scratch for an entry: uint2(variant | cluster_group << 16, or BINNED | depth bin key, material), or NOT_DRAWN
 #define NOT_DRAWN 0xffffffffu
 #define BINNED 0x80000000u
 
 #define NO_BIN_GROUP 0xffffffffu
 
-#define GROUP_SIZE EMIT_GROUP_SIZE
+#define GROUP_SIZE 64
 
 #if defined COUNT || defined SCATTER
 	// the depth bins of one cluster draw group (the lowest one in the thread group) are counted in groupshared memory, with a single global atomic for each bin
@@ -184,7 +174,7 @@ void count(uint index, uint lane) {
 				bin = entry.z >> SELECTED_DEPTH_BIN_SHIFT;
 				binned = (group_info & GROUP_BASE_CLUSTER_BIT) != 0 && entry.z != NO_CLUSTER && bin_group < u.depth_bin_groups && bin_group < MAX_DEPTH_BIN_GROUPS;
 				waveIncrement(counters, COUNTERS_COUNTS_AT + variant * 4);
-				cached = uint2(binned ? BINNED | (bin_group * DEPTH_BINS + bin) : variant, variant_material.y);
+				cached = uint2(binned ? (BINNED | (bin_group * DEPTH_BINS + bin)) : (variant | (bin_group << 16)), variant_material.y);
 			}
 		}
 		bindless_rw_buffers[u.scratch].Store2(index * 8, cached);
@@ -212,8 +202,9 @@ void writeMeshInstance(RWByteAddressBuffer output, uint o, uint4 entry, uint var
 	output.Store(o + DRAW_INSTANCE_BONES, bones);
 }
 
-// the addresses of the stream, the indices and the header of a cluster are resolved once here, so the vertex pulling skips the chain of loads
-void writeClusterInstance(RWByteAddressBuffer output, uint o, uint4 entry, uint material) {
+// the addresses of the stream, the indices and the header of a cluster are resolved once here, so the vertex pulling skips the chain of loads,
+// and the DrawIndexedIndirect command is written directly into the cluster draw group's slice of u.cluster_commands
+void writeClusterInstance(RWByteAddressBuffer output, uint o, uint slot, uint cluster_group, uint cmd_idx, uint4 entry, uint material) {
 	const uint cluster = entry.z & SELECTED_CLUSTER_MASK;
 	const ClusterModel cm = bindless_buffers[u.models].Load<ClusterModel>(entry.y * CLUSTER_MODEL_STRIDE);
 	ByteAddressBuffer data = bindless_buffers[u.cluster_data];
@@ -223,8 +214,15 @@ void writeClusterInstance(RWByteAddressBuffer output, uint o, uint4 entry, uint 
 	const uint2 indices = data.Load2(cluster_at + CLUSTER_FIRST_INDEX);				// first index, index count | material
 	const uint index_address = group_address.y + indices.x * 2;
 	const uint header_address = clusterHeadersOffset(cm) + cluster * CLUSTER_HEADER_STRIDE;
+	const uint index_count = indices.y & CLUSTER_INDEX_COUNT_MASK;
 	output.Store4(o + DRAW_INSTANCE_SLOT, uint4(entry.x, entry.w, material, cluster));
-	output.Store4(o + DRAW_INSTANCE_CLUSTER_DATA, uint4(group_address.x, index_address, header_address, indices.y & CLUSTER_INDEX_COUNT_MASK));
+	output.Store4(o + DRAW_INSTANCE_CLUSTER_DATA, uint4(group_address.x, index_address, header_address, index_count));
+
+	const uint slice = (u.cluster_cmd_first_slice + cluster_group) & u.cluster_cmd_slice_mask;
+	const uint cmd_at = (slice * u.cluster_cmd_capacity + cmd_idx) * COMMAND_STRIDE;
+	RWByteAddressBuffer cmds = bindless_rw_buffers[u.cluster_commands];
+	cmds.Store4(cmd_at, uint4(slot, index_count, 1u, index_address >> 1));	// draw id, index count, instance count, first index
+	cmds.Store2(cmd_at + COMMAND_BASE_VERTEX, uint2(0u, 0u));				// base vertex, base instance
 }
 
 void scatter(uint index, uint lane) {
@@ -273,23 +271,30 @@ void scatter(uint index, uint lane) {
 
 	// the next slot of the range of the depth bin or of the variant, if it is not full
 	uint slot;
+	uint cmd_idx;
+	uint cluster_group;
 	if (binned) {
 		uint rank;
 		if (in_shared_group) rank = g_bin_bases[bin] + local_rank;
 		else rank = waveIncrement(counters, COUNTERS_BIN_CURSORS_AT + key * 4);
 		if (rank >= counters.Load(COUNTERS_BIN_COUNTS_AT + key * 4)) return;	// did not fit
 		slot = counters.Load(COUNTERS_BIN_OFFSETS_AT + key * 4) + rank;
+		cmd_idx = slot - counters.Load(COUNTERS_BIN_OFFSETS_AT + (bin_group * DEPTH_BINS) * 4);
+		cluster_group = bin_group;
 	}
 	else {
+		cluster_group = key >> 16;
+		key &= 0xffffu;
 		const uint rank = waveIncrement(counters, COUNTERS_CURSORS_AT + key * 4);
 		if (rank >= counters.Load(COUNTERS_COUNTS_AT + key * 4)) return;	// did not fit
 		slot = counters.Load(COUNTERS_BASES_AT + key * 4) + rank;
+		cmd_idx = rank;
 	}
 
 	RWByteAddressBuffer output = bindless_rw_buffers[u.out_buffer];
 	const uint o = slot * DRAW_INSTANCE_STRIDE;
 	if (entry.z == NO_CLUSTER) writeMeshInstance(output, o, entry, key, material);
-	else writeClusterInstance(output, o, entry, material);
+	else writeClusterInstance(output, o, slot, cluster_group, cmd_idx, entry, material);
 }
 
 #endif // COUNT, SCATTER
@@ -371,9 +376,7 @@ void scan(uint w) {
 
 	const uint command = u.command_base + ((group_info & GROUP_BASE_COMMAND_MASK) + (v.x >> VARIANT_INDEX_SHIFT)) * COMMAND_STRIDE;
 	if (is_cluster) {
-		const uint emit_groups = (kept + EMIT_GROUP_SIZE - 1) / EMIT_GROUP_SIZE;
-		commands.Store4(command, uint4(kept, base, min(emit_groups, MAX_GROUPS_X), (emit_groups + MAX_GROUPS_X - 1) / MAX_GROUPS_X));
-		commands.Store(command + 16, 1u);
+		commands.Store(command, kept);
 	}
 	else {
 		commands.Store4(command, uint4(base, v.w, kept, v.y));				// draw id, index count, instance count, first index
@@ -381,19 +384,6 @@ void scan(uint w) {
 	}
 	counters.Store(COUNTERS_COUNTS_AT + w * 4, kept);
 	counters.Store(COUNTERS_BASES_AT + w * 4, base);
-}
-
-#elif defined EMIT_CLUSTER_COMMANDS
-
-// A thread for each instance of a cluster draw group: a DrawIndexedIndirect of the cluster on its u16 indices in the cluster data, the draw id is the slot of the instance.
-void emitClusterCommands(uint index) {
-	const uint2 count_base = bindless_buffers[u.commands].Load2(u.command_offset);
-	if (index >= count_base.x) return;
-	const uint slot = count_base.y + index;
-	const uint4 cluster = bindless_buffers[u.out_buffer].Load4(slot * DRAW_INSTANCE_STRIDE + DRAW_INSTANCE_CLUSTER_DATA);	// stream, index address, header, index count
-	RWByteAddressBuffer commands = bindless_rw_buffers[u.cluster_commands];
-	commands.Store4(index * COMMAND_STRIDE, uint4(slot, cluster.w, 1u, cluster.y >> 1));	// draw id, index count, instance count, first index
-	commands.Store2(index * COMMAND_STRIDE + COMMAND_BASE_VERTEX, uint2(0u, 0u));			// base vertex, base instance
 }
 
 #endif
@@ -411,7 +401,5 @@ void main(uint3 thread_id : SV_DispatchThreadID, uint3 group_thread_id : SV_Grou
 		scan(thread_id.x);
 	#elif defined SCATTER
 		scatter(thread_id.y * MAX_GROUPS_X * GROUP_SIZE + thread_id.x, lane);
-	#elif defined EMIT_CLUSTER_COMMANDS
-		emitClusterCommands(thread_id.y * MAX_GROUPS_X * GROUP_SIZE + thread_id.x);
 	#endif
 }
