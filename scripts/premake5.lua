@@ -6,7 +6,7 @@ local BINARY_DIR = LOCATION .. "/bin/"
 
 newoption { trigger = "dynamic-plugins", description = "Build plugins as shared libraries" }
 newoption { trigger = "no-studio", description = "Do not build Studio" }
-newoption { trigger = "with-vulkan", description = "Use the minimal Vulkan clear/present backend (always on Linux)" }
+newoption { trigger = "with-vulkan", description = "Use the Vulkan backend (always on Linux)" }
 newoption { trigger = "no-app", description = "Do not build the app (game runtime without Studio)" }
 newoption { trigger = "app-title", value = "TITLE", description = "Window title of the app (default: Game)" }
 -- PhysX is always linked statically (PX_PHYSX_STATIC_LIB), the option is kept for the scripts that pass it
@@ -22,6 +22,14 @@ end
 local dynamic_plugins = _OPTIONS["dynamic-plugins"] ~= nil
 local build_studio = _OPTIONS["no-studio"] == nil
 local build_vulkan = _OPTIONS["with-vulkan"] ~= nil or os.target() == "linux"
+
+-- both DX12 (DXIL) and Vulkan (SPIR-V) compile HLSL with DXC, loaded at runtime from the executable's directory
+function copyDXC()
+	postbuildcommands {
+		'{COPYFILE} "' .. path.getabsolute("../external/dxc/bin/x64/dxcompiler.dll") .. '" "%{cfg.targetdir}"',
+		'{COPYFILE} "' .. path.getabsolute("../external/dxc/bin/x64/dxil.dll") .. '" "%{cfg.targetdir}"'
+	}
+end
 local build_app = _OPTIONS["no-app"] == nil
 local build_tests = _OPTIONS["with-tests"] ~= nil
 
@@ -438,7 +446,7 @@ plugin_defs.renderer = function()
 	linkLib "freetype"
 
 	filter "system:linux"
-		links { "GL", "X11", "Xi", "vulkan" }
+		links { "GL", "X11", "Xi" }
 		excludes { "../src/renderer/gpu/gpu_dx12.cpp" }
 
 	filter "system:windows"
@@ -446,15 +454,7 @@ plugin_defs.renderer = function()
 	filter {}
 
 	if build_vulkan then
-		local vulkan_sdk = os.getenv("VULKAN_SDK")
-		if vulkan_sdk then
-			includedirs { vulkan_sdk .. "/Include" }
-			libdirs { vulkan_sdk .. "/Lib" }
-		else
-			printf("VULKAN_SDK is not set; install the Vulkan SDK before building with --with-vulkan")
-		end
 		filter "system:windows"
-			links { "vulkan-1" }
 			excludes { "../src/renderer/gpu/gpu_dx12.cpp" }
 		filter {}
 	else
@@ -608,11 +608,6 @@ if build_studio then
 		filter "system:windows"
 			links { "winmm", "imm32", "version", "shell32", "gdi32", "comdlg32", "advapi32", "ole32" }
 			if not dynamic_plugins then links { "psapi", "dxguid" } end
-			if build_vulkan and not dynamic_plugins then
-				links { "vulkan-1" }
-				local vulkan_sdk = os.getenv("VULKAN_SDK")
-				if vulkan_sdk then libdirs { vulkan_sdk .. "/Lib" } end
-			end
 			libdirs { "../external/pix/bin/x64" }
 			-- main.cpp defines main(), not WinMain
 			entrypoint "mainCRTStartup"
@@ -621,6 +616,7 @@ if build_studio then
 				'{COPYFILE} "' .. path.getabsolute("../external/dbghelp/dbghelp.dll") .. '" "%{cfg.targetdir}"',
 				'{COPYFILE} "' .. path.getabsolute("../external/pix/bin/x64/WinPixEventRuntime.dll") .. '" "%{cfg.targetdir}"'
 			}
+			copyDXC()
 		filter "system:linux"
 			links { "dl", "GL", "X11", "rt", "Xi", "gtk-3", "gobject-2.0" }
 		filter {}
@@ -666,18 +662,10 @@ if build_app then
 			entrypoint "mainCRTStartup"
 			libdirs { "../external/pix/bin/x64" }
 			links { "psapi", "dxguid", "winmm", "imm32", "version" }
+			copyDXC()
 		filter "system:linux"
 			links { "GL", "X11", "dl", "rt", "Xi" }
 		filter {}
-		if build_vulkan then
-			filter "system:windows"
-				local vulkan_sdk = os.getenv("VULKAN_SDK")
-				if vulkan_sdk then
-					libdirs { vulkan_sdk .. "/Lib" }
-				end
-				links { "vulkan-1" }
-			filter {}
-		end
 end
 
 -- Tests
@@ -709,8 +697,9 @@ if build_tests then
 			postbuildcommands {
 				'{COPYFILE} "' .. path.getabsolute("../external/pix/bin/x64/WinPixEventRuntime.dll") .. '" "%{cfg.targetdir}"'
 			}
+			copyDXC()
 		filter "system:linux"
-			links { "GL", "X11", "dl", "rt", "Xi", "vulkan" }
+			links { "GL", "X11", "dl", "rt", "Xi" }
 		filter {}
 end
 

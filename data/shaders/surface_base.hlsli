@@ -274,7 +274,8 @@ Surface getSurfaceEx(VSOutput input) {
 		uint u_reflection_probes;
 	};
 
-	float4 mainPS(VSOutput input, float4 frag_coord : SV_POSITION) : SV_TARGET{
+	float4 mainPS(VSOutput input) : SV_TARGET{
+		float4 frag_coord = input.position;
 		#ifdef HAS_LOD
 			if (ditherLOD(input.lod, input.position.xy)) discard;
 		#endif

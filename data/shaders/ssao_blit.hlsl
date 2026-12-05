@@ -15,8 +15,8 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 	float ssao;
 	if (u_downscale > 0) {
 		// depth-aware upscale
-		uint downscale_mask = (1 << u_downscale) - 1;
-		uint step = 1 << u_downscale;
+		uint downscale_mask = (1u << u_downscale) - 1;
+		uint step = 1u << u_downscale;
 		uint2 ij = thread_id.xy & ~downscale_mask;
 		uint2 ssao_xy = thread_id.xy >> u_downscale;
 
