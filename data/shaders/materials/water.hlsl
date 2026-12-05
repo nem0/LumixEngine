@@ -66,7 +66,7 @@ struct VSOutput {
 
 VSOutput mainVS(VSInput input) {
 	#ifdef CLUSTER_MESH
-		VSVertex vtx = pullVertex(input.vertex_id);
+		VSVertex vtx = pullVertex(input.vertex_id, input.instance_id);
 	#elif defined POOLED_VERTICES
 		VSVertex vtx = pullVertex(input.vertex_id + pullBaseVertex(input.instance_id));
 	#else

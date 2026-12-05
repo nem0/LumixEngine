@@ -6,7 +6,7 @@ local BINARY_DIR = LOCATION .. "/bin/"
 
 newoption { trigger = "dynamic-plugins", description = "Build plugins as shared libraries" }
 newoption { trigger = "no-studio", description = "Do not build Studio" }
-newoption { trigger = "with-vulkan", description = "Use the minimal Vulkan clear/present backend (always on Linux)" }
+newoption { trigger = "with-vulkan", description = "Use the Vulkan backend (always on Linux)" }
 newoption { trigger = "no-app", description = "Do not build the app (game runtime without Studio)" }
 newoption { trigger = "app-title", value = "TITLE", description = "Window title of the app (default: Game)" }
 -- PhysX is always linked statically (PX_PHYSX_STATIC_LIB), the option is kept for the scripts that pass it
@@ -448,7 +448,7 @@ plugin_defs.renderer = function()
 	linkLib "freetype"
 
 	filter "system:linux"
-		links { "GL", "X11", "Xi", "vulkan" }
+		links { "GL", "X11", "Xi" }
 		excludes { "../src/renderer/gpu/gpu_dx12.cpp" }
 
 	filter "system:windows"
@@ -456,15 +456,7 @@ plugin_defs.renderer = function()
 	filter {}
 
 	if build_vulkan then
-		local vulkan_sdk = os.getenv("VULKAN_SDK")
-		if vulkan_sdk then
-			includedirs { vulkan_sdk .. "/Include" }
-			libdirs { vulkan_sdk .. "/Lib" }
-		else
-			printf("VULKAN_SDK is not set; install the Vulkan SDK before building with --with-vulkan")
-		end
 		filter "system:windows"
-			links { "vulkan-1" }
 			excludes { "../src/renderer/gpu/gpu_dx12.cpp" }
 		filter {}
 	else
@@ -618,11 +610,6 @@ if build_studio then
 		filter "system:windows"
 			links { "winmm", "imm32", "version", "shell32", "gdi32", "comdlg32", "advapi32", "ole32" }
 			if not dynamic_plugins then links { "psapi", "dxguid" } end
-			if build_vulkan and not dynamic_plugins then
-				links { "vulkan-1" }
-				local vulkan_sdk = os.getenv("VULKAN_SDK")
-				if vulkan_sdk then libdirs { vulkan_sdk .. "/Lib" } end
-			end
 			libdirs { "../external/pix/bin/x64" }
 			-- main.cpp defines main(), not WinMain
 			entrypoint "mainCRTStartup"
@@ -688,15 +675,6 @@ if build_app then
 		filter "system:linux"
 			links { "GL", "X11", "dl", "rt", "Xi" }
 		filter {}
-		if build_vulkan then
-			filter "system:windows"
-				local vulkan_sdk = os.getenv("VULKAN_SDK")
-				if vulkan_sdk then
-					libdirs { vulkan_sdk .. "/Lib" }
-				end
-				links { "vulkan-1" }
-			filter {}
-		end
 end
 
 -- Tests
@@ -734,7 +712,7 @@ if build_tests then
 				postbuildcommands { '{COPYFILE} "' .. nvperf_dir .. '/bin/x64/nvperf_grfx_host.dll" "%{cfg.targetdir}"' }
 			end
 		filter "system:linux"
-			links { "GL", "X11", "dl", "rt", "Xi", "vulkan" }
+			links { "GL", "X11", "dl", "rt", "Xi" }
 		filter {}
 end
 

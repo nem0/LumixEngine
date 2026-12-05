@@ -214,7 +214,7 @@ VSOutput mainVS(VSInput input) {
 		Instance inst = loadInstance(input);
 	#endif
 	#ifdef CLUSTER_MESH
-		VSVertex vtx = pullVertex(input.vertex_id);
+		VSVertex vtx = pullVertex(input.vertex_id, input.instance_id);
 	#elif defined POOLED_VERTICES
 		// the vertices of the meshes are in one buffer, the vertex id of a draw does not have the base vertex of its command: it is in the instance
 		VSVertex vtx = pullVertex(input.vertex_id + inst.base_vertex);

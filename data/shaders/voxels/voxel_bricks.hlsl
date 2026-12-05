@@ -164,7 +164,7 @@ void main(uint3 thread_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, ui
 			const uint end = min(counters.Load(0), u.brick_capacity);
 			const uint begin = min(counters.Load(at), end);
 			counters.Store4(at + VOXEL_VIEW_COMMAND, uint4(begin, QUAD_INDEX_COUNT, end - begin, 0));
-			counters.Store2(at + VOXEL_VIEW_COMMAND + 16, uint2(0, 0));
+			counters.Store2(at + VOXEL_VIEW_COMMAND + 16, uint2(0, begin));
 			if (u.hzb.mode == 1) {
 				const uint occ = min(counters.Load(VOXEL_OCCLUDED_COUNT), u.occluded_capacity);
 				const uint retest_groups = (occ + GROUP_SIZE - 1) / GROUP_SIZE;

@@ -222,7 +222,7 @@ void writeClusterInstance(RWByteAddressBuffer output, uint o, uint slot, uint cl
 	const uint cmd_at = (slice * u.cluster_cmd_capacity + cmd_idx) * COMMAND_STRIDE;
 	RWByteAddressBuffer cmds = bindless_rw_buffers[u.cluster_commands];
 	cmds.Store4(cmd_at, uint4(slot, index_count, 1u, index_address >> 1));	// draw id, index count, instance count, first index
-	cmds.Store2(cmd_at + COMMAND_BASE_VERTEX, uint2(0u, 0u));				// base vertex, base instance
+	cmds.Store2(cmd_at + COMMAND_BASE_VERTEX, uint2(0u, slot));				// base vertex, base instance (= draw id for Vulkan)
 }
 
 void scatter(uint index, uint lane) {
@@ -380,7 +380,7 @@ void scan(uint w) {
 	}
 	else {
 		commands.Store4(command, uint4(base, v.w, kept, v.y));				// draw id, index count, instance count, first index
-		commands.Store2(command + COMMAND_BASE_VERTEX, uint2(v.z, 0));		// base vertex, base instance
+		commands.Store2(command + COMMAND_BASE_VERTEX, uint2(v.z, base));	// base vertex, base instance (= draw id for Vulkan)
 	}
 	counters.Store(COUNTERS_COUNTS_AT + w * 4, kept);
 	counters.Store(COUNTERS_BASES_AT + w * 4, base);

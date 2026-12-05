@@ -222,8 +222,8 @@ uint extractClusterBits128(uint4 w, uint rel_bit, uint count) {
 
 // `vertex` is SV_VertexID: the index of the vertex in its cluster, from the cluster's own u16 indices (the buffer of cluster data is the index buffer of the draw,
 // a command per cluster, see scene_variants.hlsl); `u_draw_id` is the slot of the cluster's instance data in u_instance_buffer (m_scene_out).
-VSVertex pullVertex(uint vertex) {
-	const uint instance_address = pullInstanceAddress(0, DRAW_INSTANCE_STRIDE);
+VSVertex pullVertex(uint vertex, uint instance_id = 0) {
+	const uint instance_address = pullInstanceAddress(instance_id, DRAW_INSTANCE_STRIDE);
 	// pre-resolved by scene_variants.hlsl: stream_base, index_base, header_addr, index_count (only stream_base and header_addr are used here)
 	const uint4 cluster_data = bindless_buffers[u_instance_buffer].Load4(instance_address + DRAW_INSTANCE_CLUSTER_DATA);
 	const uint base = cluster_data.x;
