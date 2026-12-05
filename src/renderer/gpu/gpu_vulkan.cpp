@@ -109,6 +109,7 @@
 	X(vkCreateGraphicsPipelines) \
 	X(vkCreateImage) \
 	X(vkCreateImageView) \
+	X(vkCreatePipelineCache) \
 	X(vkCreatePipelineLayout) \
 	X(vkCreateQueryPool) \
 	X(vkCreateSampler) \
@@ -124,6 +125,7 @@
 	X(vkDestroyImage) \
 	X(vkDestroyImageView) \
 	X(vkDestroyPipeline) \
+	X(vkDestroyPipelineCache) \
 	X(vkDestroyPipelineLayout) \
 	X(vkDestroyQueryPool) \
 	X(vkDestroySampler) \
@@ -137,6 +139,7 @@
 	X(vkGetDeviceQueue) \
 	X(vkGetFenceStatus) \
 	X(vkGetImageMemoryRequirements) \
+	X(vkGetPipelineCacheData) \
 	X(vkGetQueryPoolResults) \
 	X(vkGetSwapchainImagesKHR) \
 	X(vkMapMemory) \
@@ -801,6 +804,7 @@ struct ShaderCompiler {
 			output->Release();
 
 			m_cache.insert(hash, spirv);
+			m_dirty = true;
 			return spirv;
 		#else
 			(void)src; (void)target; (void)name; (void)entry_point;
@@ -809,9 +813,65 @@ struct ShaderCompiler {
 		#endif
 	}
 
+	void saveCache(const char* filename) {
+		MutexGuard guard(m_mutex);
+		if (!m_dirty) return;
+		const StringView dir = Path::getDir(filename);
+		if (dir.size() > 0) {
+			char dir_path[MAX_PATH];
+			copyString(Span(dir_path), dir);
+			if (!os::makePath(dir_path)) logError("Could not create directory ", dir_path);
+		}
+		os::OutputFile file;
+		if (!file.open(filename)) {
+			logError("Could not open ", filename, " for writing, shader cache not saved");
+			return;
+		}
+		const u32 version = 1; // 1 = SPIR-V (Vulkan 1.3, DXC)
+		bool success = file.write(&version, sizeof(version));
+		for (auto iter = m_cache.begin(), end = m_cache.end(); iter != end; ++iter) {
+			const StableHash hash = iter.key();
+			const Array<u8>* spirv = iter.value();
+			const u32 size = spirv ? spirv->size() : 0;
+			success = file.write(&hash, sizeof(hash)) && success;
+			success = file.write(&size, sizeof(size)) && success;
+			if (size > 0) success = file.write(spirv->begin(), size) && success;
+		}
+		if (!success) logError("Could not write ", filename);
+		file.close();
+		m_dirty = false;
+	}
+
+	void loadCache(const char* filename) {
+		PROFILE_FUNCTION();
+		MutexGuard guard(m_mutex);
+		os::InputFile file;
+		if (!file.open(filename)) return;
+		u32 version = 0;
+		if (!file.read(&version, sizeof(version)) || version != 1) {
+			file.close();
+			return;
+		}
+		StableHash hash;
+		while (file.read(&hash, sizeof(hash))) {
+			u32 size = 0;
+			if (!file.read(&size, sizeof(size))) break;
+			Array<u8>* spirv = LUMIX_NEW(m_allocator, Array<u8>)(m_allocator);
+			spirv->resize(size);
+			if (size > 0 && !file.read(spirv->begin(), size)) {
+				LUMIX_DELETE(m_allocator, spirv);
+				break;
+			}
+			m_cache.insert(hash, spirv);
+		}
+		file.close();
+	}
+
 	TagAllocator m_allocator;
 	Mutex m_mutex;
 	HashMap<StableHash, Array<u8>*> m_cache;
+	Path m_cache_path;
+	bool m_dirty = false;
 	bool m_dxc_failed = false;
 	#if defined(_WIN32)
 		HMODULE m_dxc_lib = nullptr;
@@ -967,6 +1027,8 @@ struct VKState {
 	ShaderCompiler shader_compiler;
 	BindlessAllocator bindless_alloc;
 	HashMap<StableHash, VkPipeline> pso_cache;
+	VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+	Path pipeline_cache_path;
 	u32 max_bindless = DEFAULT_MAX_BINDLESS;
 
 	Window windows[MAX_WINDOWS];
@@ -1722,7 +1784,7 @@ static VkPipeline getGraphicsPipeline(ProgramHandle prog) {
 	gpci.layout = vk->pipeline_layout;
 
 	VkPipeline pipe = VK_NULL_HANDLE;
-	if (vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) {
+	if (vkCreateGraphicsPipelines(vk->device, vk->pipeline_cache, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) {
 		logError("Failed to create Vulkan graphics pipeline for ", prog->name);
 		pipe = VK_NULL_HANDLE;
 	}
@@ -1743,7 +1805,7 @@ static VkPipeline getComputePipeline(ProgramHandle prog) {
 	cpci.layout = vk->pipeline_layout;
 
 	VkPipeline pipe = VK_NULL_HANDLE;
-	if (vkCreateComputePipelines(vk->device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe) != VK_SUCCESS) {
+	if (vkCreateComputePipelines(vk->device, vk->pipeline_cache, 1, &cpci, nullptr, &pipe) != VK_SUCCESS) {
 		logError("Failed to create Vulkan compute pipeline for ", prog->name);
 		pipe = VK_NULL_HANDLE;
 	}
@@ -2274,14 +2336,64 @@ bool init(void* window_handle, InitFlags flags) {
 	}
 	vk->current_window = &vk->windows[0];
 
+	// Load persistent SPIR-V and VkPipelineCache from next to the executable
+	{
+		char exe_path[MAX_PATH];
+		os::getExecutablePath(Span(exe_path));
+		vk->shader_compiler.m_cache_path = Path(Path::getDir(exe_path), "shader_cache_vk");
+		vk->shader_compiler.loadCache(vk->shader_compiler.m_cache_path.c_str());
+
+		vk->pipeline_cache_path = Path(Path::getDir(exe_path), "pipeline_cache_vk");
+		Array<u8> pc_data(vk->allocator);
+		os::InputFile pc_file;
+		if (pc_file.open(vk->pipeline_cache_path.c_str())) {
+			const u64 sz = pc_file.size();
+			if (sz > 0 && sz < 256 * 1024 * 1024) {
+				pc_data.resize((u32)sz);
+				if (!pc_file.read(pc_data.begin(), sz)) pc_data.clear();
+			}
+			pc_file.close();
+		}
+		VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+		pcci.initialDataSize = pc_data.size();
+		pcci.pInitialData = pc_data.empty() ? nullptr : pc_data.begin();
+		if (vkCreatePipelineCache(vk->device, &pcci, nullptr, &vk->pipeline_cache) != VK_SUCCESS) {
+			vk->pipeline_cache = VK_NULL_HANDLE;
+		}
+	}
+
 	beginFrameRecording();
 	return true;
 }
 
 void shutdown() {
 	if (!vk) return;
+	if (!vk->shader_compiler.m_cache_path.isEmpty()) {
+		vk->shader_compiler.saveCache(vk->shader_compiler.m_cache_path.c_str());
+	}
 	if (vk->device) {
 		vkDeviceWaitIdle(vk->device);
+
+		if (vk->pipeline_cache) {
+			if (!vk->pipeline_cache_path.isEmpty()) {
+				size_t data_size = 0;
+				if (vkGetPipelineCacheData(vk->device, vk->pipeline_cache, &data_size, nullptr) == VK_SUCCESS && data_size > 0) {
+					Array<u8> pc_data(vk->allocator);
+					pc_data.resize((u32)data_size);
+					if (vkGetPipelineCacheData(vk->device, vk->pipeline_cache, &data_size, pc_data.begin()) == VK_SUCCESS && data_size > 0) {
+						os::OutputFile pc_file;
+						if (pc_file.open(vk->pipeline_cache_path.c_str())) {
+							if (!pc_file.write(pc_data.begin(), data_size)) {
+								logError("Could not write ", vk->pipeline_cache_path);
+							}
+							pc_file.close();
+						}
+					}
+				}
+			}
+			vkDestroyPipelineCache(vk->device, vk->pipeline_cache, nullptr);
+			vk->pipeline_cache = VK_NULL_HANDLE;
+		}
 
 		for (auto iter = vk->pso_cache.begin(), end = vk->pso_cache.end(); iter != end; ++iter) {
 			if (iter.value()) vkDestroyPipeline(vk->device, iter.value(), nullptr);

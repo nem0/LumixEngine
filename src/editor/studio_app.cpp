@@ -3319,7 +3319,7 @@ struct StudioAppImpl final : StudioApp {
 			}
 		}
 
-		const char* bin_files[] = {"app.exe", "dbghelp.dll", "dbgcore.dll"};
+		const char* bin_files[] = {"app.exe", "dbghelp.dll", "dbgcore.dll", "dxcompiler.dll", "dxil.dll"};
 		StaticString<MAX_PATH> src_dir("bin/");
 		if (!os::fileExists("bin/app.exe")) {
 			char tmp[MAX_PATH];
