@@ -23,6 +23,12 @@ struct NativeFunctionKeyHash {
 	}
 };
 
+struct NativeFunctionSignature {
+	static constexpr u32 UNCHECKED = 0xffffffffu;
+	u32 param_size = UNCHECKED;
+	u32 return_size = UNCHECKED;
+};
+
 struct EvoxModule;
 
 struct EvoxSystem : ISystem {
@@ -32,6 +38,7 @@ struct EvoxSystem : ISystem {
 	virtual ex_native_fn getNativeFunction(StringView unit_path, StringView name) = 0;
 	virtual Engine& getEngine() = 0;
 	virtual bool registerNativeFunction(StringView unit_path, StringView name, ex_native_fn function) = 0;
+	virtual bool registerNativeFunctionWithAbi(StringView unit_path, StringView name, ex_native_fn function, u32 expected_param_size, u32 expected_return_size) = 0;
 	virtual void registerModule(EvoxModule& module) = 0;
 	virtual void unregisterModule(EvoxModule& module) = 0;
 	virtual bool isReady() const = 0;

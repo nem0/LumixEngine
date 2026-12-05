@@ -11,7 +11,7 @@
 #include "../utils.h"
 #include "../bytecode.h"
 #include "../capi.h"
-#include "../ir.h"
+#include "../ssa_ir.h"
 
 void print(const char* val) { printf("%s", val); }
 void print(int val) { printf("%d", val); }
@@ -424,6 +424,8 @@ static void nativeReenter(ex_runtime* runtime, ex_call_frame) {
 #include "bitwise_tests.inl"
 #include "compound_assignment_tests.inl"
 #include "evaluation_order_tests.inl"
+#include "ssa_regression_tests.inl"
+#include "audit_regression_tests.inl"
 
 int main(int argc, char** argv) {
 	const char* test_name = nullptr;

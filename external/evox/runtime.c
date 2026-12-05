@@ -99,19 +99,40 @@ static const ex_function_bc* runtime_find_function_by_name(const ex_bytecode* by
 	return NULL;
 }
 
-// TODO leak?
+#define EX_STRING_RING_BYTES (65536u)
+#define EX_INITIAL_CALL_STACK_CAPACITY (64u)
+
 void ex_result_string(ex_runtime* runtime, ex_call_frame* frame, ex_string_view value) {
 	static const char empty[] = "";
 	const i64 size = value.begin ? value.length : 0;
-	char* copy = (char*)runtime->arena->allocate(runtime->arena->user_data, size + 1u, 1u);
-	if (!copy) return;
-	if (size > 0) memcpy(copy, value.begin, (size_t)size);
-	copy[size] = '\0';
+	const char* result_ptr = empty;
+	if (size > 0) {
+		const u64 needed = (u64)size + 1u;
+		char* copy = NULL;
+		if (needed <= EX_STRING_RING_BYTES) {
+			if (!runtime->string_ring) {
+				runtime->string_ring = (u8*)runtime_allocate_host(runtime->host, EX_STRING_RING_BYTES, 1u);
+				runtime->string_ring_size = runtime->string_ring ? EX_STRING_RING_BYTES : 0u;
+				runtime->string_ring_cursor = 0u;
+			}
+			if (runtime->string_ring) {
+				if (runtime->string_ring_cursor + (u32)needed > runtime->string_ring_size) {
+					runtime->string_ring_cursor = 0u;
+				}
+				copy = (char*)(runtime->string_ring + runtime->string_ring_cursor);
+				runtime->string_ring_cursor += (u32)needed;
+			}
+		}
+		if (!copy) {
+			copy = (char*)runtime->arena->allocate(runtime->arena->user_data, (size_t)needed, 1u);
+			if (!copy) return;
+		}
+		memcpy(copy, value.begin, (size_t)size);
+		copy[size] = '\0';
+		result_ptr = copy;
+	}
 
-	ex_string_box* box = (ex_string_box*)runtime->arena->allocate(runtime->arena->user_data, sizeof(ex_string_box), sizeof(void*));
-	if (!box) return;
-	box->value = (ex_string_view){size > 0 ? copy : empty, size};
-	ex_runtime_slice slice = {box->value.begin, (i64)(box->value.length)};
+	ex_runtime_slice slice = {result_ptr, size};
 	memcpy(frame->result, &slice, sizeof(slice));
 	frame->result += sizeof(slice);
 }
@@ -241,20 +262,37 @@ static void runtime_bind_builtin_callbacks(ex_runtime* runtime) {
 	}
 }
 
+static bool runtime_has_source_map_offset(const ex_function_bc* fn, u32 code_offset) {
+	if (!fn) return false;
+	u32 lo = 0u;
+	u32 hi = fn->source_map_count;
+	while (lo < hi) {
+		const u32 mid = lo + ((hi - lo) >> 1);
+		const u32 off = fn->source_map[mid].code_offset;
+		if (off == code_offset) return true;
+		if (off < code_offset) lo = mid + 1u;
+		else hi = mid;
+	}
+	return false;
+}
+
 // Resolves the source location active at `code_offset` (the instruction about to
 // execute) in `fn`, for the debug event reported at a suspend point. Mirrors
 // debugger.c's runtime_source_at, which serves the same lookup for
 // ex_debug_frame_location; kept separate since the two files are independent
 // translation units and this is a handful of lines.
 static bool runtime_debug_frame_location(const ex_bytecode* bytecode, const ex_function_bc* fn, u32 code_offset, ex_debug_location* out_location) {
-	if (!fn) return false;
-	const ex_bytecode_source_map_entry* result = NULL;
-	for (u32 i = 0; i < fn->source_map_count; ++i) {
-		const ex_bytecode_source_map_entry* entry = &fn->source_map[i];
-		if (entry->code_offset > code_offset) break;
-		result = entry;
+	if (!fn || fn->source_map_count == 0u) return false;
+	u32 lo = 0u;
+	u32 hi = fn->source_map_count;
+	while (lo < hi) {
+		const u32 mid = lo + ((hi - lo) >> 1);
+		if (fn->source_map[mid].code_offset <= code_offset) lo = mid + 1u;
+		else hi = mid;
 	}
-	if (!result || !bytecode || result->location_index >= bytecode->location_count) return false;
+	if (lo == 0u) return false;
+	const ex_bytecode_source_map_entry* result = &fn->source_map[lo - 1u];
+	if (!bytecode || result->location_index >= bytecode->location_count) return false;
 	const ex_bytecode_location* loc = &bytecode->locations[result->location_index];
 	out_location->source_name = bytecode->units[loc->unit_index].source_name;
 	out_location->line = loc->line;
@@ -292,14 +330,24 @@ static const ex_bytecode_breakpoint* runtime_find_breakpoint(const ex_bytecode* 
 	return NULL;
 }
 
-// Step traps are private, short-lived patches. User breakpoints already own
-// their EX_OP_BREAK bytes and are intentionally left untouched here.
-static void runtime_clear_step_traps(ex_task* task) {
-	for (u32 i = 0; i < task->step_trap_count; ++i) {
-		const runtime_step_trap* trap = &task->step_traps[i];
-		*trap->code = trap->original_byte;
+static bool runtime_grow_call_stack(ex_task* task) {
+	const u32 max_cap = EX_MAX_CALL_DEPTH + 1u;
+	if (task->call_stack_capacity >= max_cap) return false;
+	u32 new_cap = task->call_stack_capacity == 0u ? EX_INITIAL_CALL_STACK_CAPACITY : task->call_stack_capacity * 2u;
+	if (new_cap > max_cap) new_cap = max_cap;
+	runtime_call_frame* grown = (runtime_call_frame*)runtime_allocate_host(task->host, sizeof(runtime_call_frame) * (size_t)new_cap, sizeof(void*));
+	if (!grown) return false;
+	if (task->call_stack && task->call_depth > 0u) {
+		memcpy(grown, task->call_stack, sizeof(runtime_call_frame) * (size_t)task->call_depth);
 	}
-	task->step_trap_count = 0u;
+	runtime_deallocate_host(task->host, task->call_stack);
+	task->call_stack = grown;
+	task->call_stack_capacity = new_cap;
+	return true;
+}
+
+static EX_FORCE_INLINE bool runtime_ensure_call_stack(ex_task* task) {
+	return task->call_depth < task->call_stack_capacity || runtime_grow_call_stack(task);
 }
 
 static EX_FORCE_INLINE ex_call_result runtime_enter_script_call(
@@ -311,6 +359,7 @@ static EX_FORCE_INLINE ex_call_result runtime_enter_script_call(
 	u8* caller_stack_top
 ) {
 	if (task->call_depth >= EX_MAX_CALL_DEPTH) return EX_CALL_RESULT_CALL_DEPTH;
+	if (!runtime_ensure_call_stack(task)) return EX_CALL_RESULT_OUT_OF_MEMORY;
 	u8* callee_stack_top = callee_frame + callee->frame_size;
 	if (callee_stack_top > task->stack_end) return EX_CALL_RESULT_STACK_OVERFLOW;
 
@@ -352,10 +401,41 @@ static EX_FORCE_INLINE bool runtime_invoke_native(ex_task* task, u32 function_in
 	return true;
 }
 
-// TODO memcpy? but see codegen/benchmarks
-#define runtime_read_u64() ( (ip += sizeof(u64)), *(const u64*)(ip - sizeof(u64)) )
-#define runtime_read_u32() ( (ip += sizeof(u32)), *(const u32*)(ip - sizeof(u32)) )
-#define runtime_read_i32() ( (ip += sizeof(i32)), *(const i32*)(ip - sizeof(i32)) )
+typedef union ex_reg {
+	i64 i;
+	u64 u;
+	i32 i32v;
+	u32 u32v;
+	i16 i16v;
+	u16 u16v;
+	i8 i8v;
+	u8 u8v;
+	f32 f32v;
+	f64 f64v;
+	u8* ptr;
+} ex_reg;
+
+static EX_FORCE_INLINE u64 runtime_read_u64_safe(const u8** ip_ptr) {
+	u64 v = 0;
+	memcpy(&v, *ip_ptr, sizeof(v));
+	*ip_ptr += sizeof(v);
+	return v;
+}
+static EX_FORCE_INLINE u32 runtime_read_u32_safe(const u8** ip_ptr) {
+	u32 v = 0;
+	memcpy(&v, *ip_ptr, sizeof(v));
+	*ip_ptr += sizeof(v);
+	return v;
+}
+static EX_FORCE_INLINE i32 runtime_read_i32_safe(const u8** ip_ptr) {
+	i32 v = 0;
+	memcpy(&v, *ip_ptr, sizeof(v));
+	*ip_ptr += sizeof(v);
+	return v;
+}
+#define runtime_read_u64() runtime_read_u64_safe(&ip)
+#define runtime_read_u32() runtime_read_u32_safe(&ip)
+#define runtime_read_i32() runtime_read_i32_safe(&ip)
 
 static double runtime_numeric_to_double(const u8* value, ex_type_kind kind) {
 	switch (kind) {
@@ -411,257 +491,39 @@ static u64 runtime_numeric_to_u64(const u8* value, ex_type_kind kind) {
 	}
 }
 
-#define EX_REG_BINOP(TYPE, EXPR)                     \
-	do {                                             \
-		const u32 dst__ = runtime_read_u32();        \
-		const u32 lhs_offset__ = runtime_read_u32(); \
-		const u32 rhs_offset__ = runtime_read_u32(); \
-		TYPE a = 0;                                  \
-		TYPE b = 0;                                  \
-		u8* lhs__ = frame + lhs_offset__;            \
-		u8* rhs__ = frame + rhs_offset__;            \
-		u8* out__ = frame + dst__;                   \
-		memcpy(&a, lhs__, sizeof(TYPE));             \
-		memcpy(&b, rhs__, sizeof(TYPE));             \
-		TYPE result__ = (TYPE)(EXPR);                \
-		memcpy(out__, &result__, sizeof(TYPE));      \
-	} while (0)
-
-#define EX_REG_BINOP_IMM(TYPE, EXPR)                 \
-	do {                                             \
-		const u32 dst__ = runtime_read_u32();        \
-		const u32 lhs_offset__ = runtime_read_u32(); \
-		TYPE b = 0;                                  \
-		memcpy(&b, ip, sizeof(TYPE));                \
-		ip += sizeof(TYPE);                          \
-		TYPE a = 0;                                  \
-		u8* lhs__ = frame + lhs_offset__;            \
-		u8* out__ = frame + dst__;                   \
-		memcpy(&a, lhs__, sizeof(TYPE));             \
-		TYPE result__ = (TYPE)(EXPR);                \
-		memcpy(out__, &result__, sizeof(TYPE));      \
-	} while (0)
-
-#define EX_REG_FMA(TYPE, EXPR)                     \
-	do {                                             \
-		const u32 dst__ = runtime_read_u32();        \
-		const u32 lhs_offset__ = runtime_read_u32(); \
-		const u32 rhs_offset__ = runtime_read_u32(); \
-		const u32 add_offset__ = runtime_read_u32(); \
-		TYPE a = 0;                                  \
-		TYPE b = 0;                                  \
-		TYPE c = 0;                                  \
-		memcpy(&a, frame + lhs_offset__, sizeof(TYPE)); \
-		memcpy(&b, frame + rhs_offset__, sizeof(TYPE)); \
-		memcpy(&c, frame + add_offset__, sizeof(TYPE)); \
-		TYPE result__ = (EXPR);                      \
-		memcpy(frame + dst__, &result__, sizeof(TYPE)); \
-	} while (0)
-
-#define EX_REG_DIVOP(TYPE, EXPR)                     \
-	do {                                             \
-		const u32 dst__ = runtime_read_u32();        \
-		const u32 lhs_offset__ = runtime_read_u32(); \
-		const u32 rhs_offset__ = runtime_read_u32(); \
-		TYPE a = 0;                                  \
-		TYPE b = 0;                                  \
-		u8* lhs__ = frame + lhs_offset__;            \
-		u8* rhs__ = frame + rhs_offset__;            \
-		u8* out__ = frame + dst__;                   \
-		memcpy(&a, lhs__, sizeof(TYPE));             \
-		memcpy(&b, rhs__, sizeof(TYPE));             \
-		if (!b) goto runtime_execute_function_fail;  \
-		TYPE result__ = (TYPE)(EXPR);                \
-		memcpy(out__, &result__, sizeof(TYPE));      \
-	} while (0)
-
-#define EX_REG_DIVOP_IMM(TYPE, EXPR)                 \
-	do {                                             \
-		const u32 dst__ = runtime_read_u32();        \
-		const u32 lhs_offset__ = runtime_read_u32(); \
-		TYPE b = 0;                                  \
-		memcpy(&b, ip, sizeof(TYPE));                \
-		ip += sizeof(TYPE);                          \
-		TYPE a = 0;                                  \
-		u8* lhs__ = frame + lhs_offset__;            \
-		u8* out__ = frame + dst__;                   \
-		memcpy(&a, lhs__, sizeof(TYPE));             \
-		if (!b) goto runtime_execute_function_fail;  \
-		TYPE result__ = (TYPE)(EXPR);                \
-		memcpy(out__, &result__, sizeof(TYPE));      \
-	} while (0)
-
-#define EX_REG_BNOT(TYPE)                               \
-	do {                                                \
-		const u32 dst__ = runtime_read_u32();           \
-		const u32 src__ = runtime_read_u32();           \
-		TYPE value__ = 0;                               \
-		TYPE result__ = 0;                              \
-		memcpy(&value__, frame + src__, sizeof(TYPE));  \
-		result__ = (TYPE)(~value__);                    \
-		memcpy(frame + dst__, &result__, sizeof(TYPE)); \
-	} while (0)
-
-// Shift by a u64 count held in a register. Counts >= WIDTH are well defined:
-// IN_RANGE is evaluated only when count < WIDTH, OVERWIDE gives the result otherwise.
-#define EX_REG_SHIFT(TYPE, WIDTH, IN_RANGE, OVERWIDE)      \
-	do {                                                   \
-		const u32 dst__ = runtime_read_u32();              \
-		const u32 lhs_offset__ = runtime_read_u32();       \
-		const u32 count_offset__ = runtime_read_u32();     \
-		TYPE a = 0;                                        \
-		u64 n = 0;                                         \
-		TYPE result__ = 0;                                 \
-		memcpy(&a, frame + lhs_offset__, sizeof(TYPE));    \
-		memcpy(&n, frame + count_offset__, sizeof(n));     \
-		if (n < (u64)(WIDTH)) result__ = (TYPE)(IN_RANGE); \
-		else result__ = (TYPE)(OVERWIDE);                  \
-		memcpy(frame + dst__, &result__, sizeof(TYPE));    \
-	} while (0)
-
-#define EX_REG_NEGOP(TYPE)                         \
-	do {                                           \
-		const u32 dst__ = runtime_read_u32();      \
-		const u32 src__ = runtime_read_u32();      \
-		TYPE value__ = 0;                          \
-		TYPE result__ = 0;                         \
-		u8* src_ptr__ = frame + src__;             \
-		u8* out__ = frame + dst__;                 \
-		memcpy(&value__, src_ptr__, sizeof(TYPE)); \
-		result__ = (TYPE)(0 - value__);            \
-		memcpy(out__, &result__, sizeof(TYPE));    \
-	} while (0)
-
-#define EX_REG_CMP_NUMERIC(OP)                                                                                       \
-	do {                                                                                                             \
-		const u32 dst__ = runtime_read_u32();                                                                        \
-		const u32 lhs_offset__ = runtime_read_u32();                                                                 \
-		const u32 rhs_offset__ = runtime_read_u32();                                                                 \
-		const ex_type_kind kind__ = (ex_type_kind) * ip++;                                                           \
-		u8* lhs_ptr__ = frame + lhs_offset__;                                                                        \
-		u8* rhs_ptr__ = frame + rhs_offset__;                                                                        \
-		u8* out__ = frame + dst__;                                                                                   \
-		int result__ = 0;                                                                                            \
-		if (kind__ == EX_TYPE_F32 || kind__ == EX_TYPE_F64) {                                                        \
-			result__ = runtime_numeric_to_double(lhs_ptr__, kind__) OP runtime_numeric_to_double(rhs_ptr__, kind__); \
-		} else {                                                                                                     \
-			result__ = runtime_numeric_to_i64(lhs_ptr__, kind__) OP runtime_numeric_to_i64(rhs_ptr__, kind__);       \
-		}                                                                                                            \
-		*out__ = result__ ? 1u : 0u;                                                                                 \
-	} while (0)
-
-#define EX_REG_CMP_JUMP(TYPE, OP)                            \
-	do {                                                     \
-		const u32 lhs_offset__ = runtime_read_u32();         \
-		const u32 rhs_offset__ = runtime_read_u32();         \
-		const i32 jump_offset__ = runtime_read_i32();        \
-		TYPE lhs__;                                          \
-		TYPE rhs__;                                          \
-		memcpy(&lhs__, frame + lhs_offset__, sizeof(lhs__)); \
-		memcpy(&rhs__, frame + rhs_offset__, sizeof(rhs__)); \
-		if (!(lhs__ OP rhs__)) ip += jump_offset__;          \
-	} while (0)
-
-#define EX_INDEXED_OP(OP, TYPE)                                                             \
-	case EX_OP_LOAD_INDEXED_##OP: {                                                         \
-		const u32 dst = runtime_read_u32();                                                 \
-		const u32 base_offset = runtime_read_u32();                                         \
-		const u32 index_reg = runtime_read_u32();                                           \
-		const u64 length = runtime_read_u64();                                              \
-		const u32 element_size = runtime_read_u32();                                        \
-		TYPE index = 0;                                                                     \
-		memcpy(&index, frame + index_reg, sizeof(index));                                   \
-		if (index >= length) goto runtime_execute_function_fail;                            \
-		memcpy(frame + dst, frame + base_offset + (u64)index * element_size, element_size); \
-		break;                                                                              \
-	}                                                                                       \
-	case EX_OP_STORE_INDEXED_##OP: {                                                        \
-		const u32 base_offset = runtime_read_u32();                                         \
-		const u32 index_reg = runtime_read_u32();                                           \
-		const u64 length = runtime_read_u64();                                              \
-		const u32 element_size = runtime_read_u32();                                        \
-		const u32 src = runtime_read_u32();                                                 \
-		TYPE index = 0;                                                                     \
-		memcpy(&index, frame + index_reg, sizeof(index));                                   \
-		if (index >= length) goto runtime_execute_function_fail;                            \
-		memcpy(frame + base_offset + (u64)index * element_size, frame + src, element_size); \
-		break;                                                                              \
-	}
-
-#define EX_SLICE_FIELD_OP(OP, TYPE)                                               \
-	case EX_OP_SLICE_LOAD_##OP: {                                           \
-		const u32 dst = runtime_read_u32();                                       \
-		const u32 slice_reg = runtime_read_u32();                                 \
-		const u32 index_reg = runtime_read_u32();                                 \
-		const u32 element_size = runtime_read_u32();                              \
-		const u32 field_offset = runtime_read_u32();                              \
-		const u32 field_size = runtime_read_u32();                                \
-		void* base_ptr = NULL;                                                    \
-		u64 length = 0;                                                           \
-		u8* slice = frame + slice_reg;                                            \
-		memcpy(&base_ptr, slice, sizeof(base_ptr));                               \
-		memcpy(&length, slice + sizeof(void*), sizeof(length));                   \
-		TYPE index = 0;                                                           \
-		memcpy(&index, frame + index_reg, sizeof(index));                         \
-		if ((u64)index >= length) goto runtime_execute_function_fail;             \
-		EX_ASSERT(element_size != 0);                                                \
-		u8* field_ptr = (u8*)base_ptr + (u64)index * element_size + field_offset; \
-		memmove(frame + dst, field_ptr, field_size);                              \
-		break;                                                                    \
-	}                                                                             \
-	case EX_OP_SLICE_STORE_##OP: {                                          \
-		const u32 slice_reg = runtime_read_u32();                                 \
-		const u32 index_reg = runtime_read_u32();                                 \
-		const u32 element_size = runtime_read_u32();                              \
-		const u32 field_offset = runtime_read_u32();                              \
-		const u32 field_size = runtime_read_u32();                                \
-		const u32 src = runtime_read_u32();                                       \
-		void* base_ptr = NULL;                                                    \
-		u64 length = 0;                                                           \
-		u8* slice = frame + slice_reg;                                            \
-		memcpy(&base_ptr, slice, sizeof(base_ptr));                               \
-		memcpy(&length, slice + sizeof(void*), sizeof(length));                   \
-		TYPE index = 0;                                                           \
-		memcpy(&index, frame + index_reg, sizeof(index));                         \
-		if ((u64)index >= length) goto runtime_execute_function_fail;             \
-		EX_ASSERT(element_size != 0);                                                \
-		u8* field_ptr = (u8*)base_ptr + (u64)index * element_size + field_offset; \
-		memmove(field_ptr, frame + src, field_size);                              \
-		break;                                                                    \
-	}
-
 // Runs either a fresh call to `function` or a previously suspended
 // frame. The task stack is already parked at the correct state when
 // `resume_frame` is non-NULL, so fresh-call setup is skipped in that case.
 static ex_call_result runtime_execute_function(ex_task* task, const ex_function_bc* fn, const runtime_call_frame* resume_frame) {
 	const u8* ip;
 	u8* frame = NULL;
+	ex_reg* regs = NULL;
+	u32 insn = 0;
 	ex_op op = (ex_op)0;
 	ex_string_view panic_message = {NULL, 0};
 	ex_call_result call_result = EX_CALL_RESULT_SUSPENDED;
 	ex_call_result failure_result = EX_CALL_RESULT_RUNTIME_ERROR;
-	// Restore point for the whole host call, retained across suspend/resume.
+	const ex_function_bc* const functions = task->bytecode->functions;
+	u8* const stack_end = task->stack_end;
 	runtime_restore_point* initial;
 	if (resume_frame) {
 		EX_ASSERT(fn == resume_frame->function);
 		fn = resume_frame->function;
 		ip = resume_frame->ip;
-		EX_ASSERT(task->call_start_depth > 0u);
-		initial = &task->call_starts[task->call_start_depth - 1];
-		// The interpreter's locals (`frame` and `stack_top`) no longer exist
-		// after a suspension.  Do not rely on the cached task values here:
-		// native/debugger code may have changed them while the task was
-		// parked.  The suspended frame is the authoritative resume state.
+		EX_ASSERT(task->has_call_start);
+		initial = &task->call_start;
 		task->frame = resume_frame->frame;
 		task->stack_top = resume_frame->stack_top;
 		frame = resume_frame->frame;
+		regs = (ex_reg*)frame;
 		task->is_suspended = false;
 
 		const bool resume_from_yield = task->pause_event.reason == EX_DEBUG_PAUSE_YIELD;
 		const ex_bytecode_breakpoint* breakpoint = runtime_find_breakpoint(task->bytecode, ip);
 		if (breakpoint && !resume_from_yield) {
-			op = (ex_op)breakpoint->original_byte;
-			++ip;
+			memcpy(&insn, ip, 4u);
+			op = EX_DEC_OP(insn);
+			ip += 4u;
 			goto runtime_execute_function_dispatch;
 		}
 		if (breakpoint) {
@@ -671,17 +533,12 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 		}
 	} else {
 		EX_ASSERT(fn);
-
-		// Set before the frame-size check below can jump to the fail label, so a
-		// failure there (stack overflow at call entry, before the loop starts)
-		// reports this call's own function/instruction instead of reading garbage.
 		ip = fn->code;
-
 		EX_ASSERT(task->stack_top >= task->stack + fn->param_size);
-		if (task->call_start_depth >= EX_MAX_CALL_DEPTH) return EX_CALL_RESULT_CALL_DEPTH;
+		if (task->has_call_start) return EX_CALL_RESULT_CALL_DEPTH;
 
-		initial = &task->call_starts[task->call_start_depth];
-		task->call_start_depth++;
+		initial = &task->call_start;
+		task->has_call_start = true;
 		*initial = (runtime_restore_point){ task->frame, task->stack_top, task->result_size, task->call_depth };
 
 		u8* args = task->stack_top - fn->param_size;
@@ -694,7 +551,7 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 			task->result_size = fn->return_size;
 			task->frame = initial->frame;
 			task->call_depth = initial->call_depth;
-			--task->call_start_depth;
+			task->has_call_start = false;
 			return EX_CALL_RESULT_OK;
 		}
 
@@ -705,196 +562,290 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 		task->stack_top = frame_stack_top;
 	}
 
+#define R_I32(r) (regs[(u32)(r)].i32v)
+#define R_U32(r) (regs[(u32)(r)].u32v)
+#define R_I64(r) (regs[(u32)(r)].i)
+#define R_U64(r) (regs[(u32)(r)].u)
+#define R_F32(r) (regs[(u32)(r)].f32v)
+#define R_F64(r) (regs[(u32)(r)].f64v)
+#define R_U8(r)  (regs[(u32)(r)].u8v)
+#define R_I8(r)  (regs[(u32)(r)].i8v)
+#define R_U16(r) (regs[(u32)(r)].u16v)
+#define R_I16(r) (regs[(u32)(r)].i16v)
+#define R_PTR(r) (regs[(u32)(r)].ptr)
+
+#define W_I32(r, v) (regs[(u32)(r)].i32v = (v))
+#define W_U32(r, v) (regs[(u32)(r)].u32v = (v))
+#define W_I64(r, v) (regs[(u32)(r)].i = (v))
+#define W_U64(r, v) (regs[(u32)(r)].u = (v))
+#define W_F32(r, v) (regs[(u32)(r)].f32v = (v))
+#define W_F64(r, v) (regs[(u32)(r)].f64v = (v))
+#define W_U8(r, v)  (regs[(u32)(r)].u8v = (v))
+#define W_I8(r, v)  (regs[(u32)(r)].i8v = (v))
+#define W_U16(r, v) (regs[(u32)(r)].u16v = (v))
+#define W_I16(r, v) (regs[(u32)(r)].i16v = (v))
+#define W_PTR(r, v) (regs[(u32)(r)].ptr = (v))
+
 	frame = task->frame;
+	regs = (ex_reg*)frame;
+	EX_ASSERT(((uintptr_t)frame & 7u) == 0u);
 	for (;;) {
-		op = (ex_op)*ip;
-		ip++;
+		if (task->step_action != EX_DEBUG_CONTINUE || task->bytecode->breakpoint_count != 0u) {
+			if (task->step_action != EX_DEBUG_CONTINUE) {
+				const u32 code_offset = (u32)(ip - fn->code);
+				if (runtime_has_source_map_offset(fn, code_offset)) {
+					ex_debug_location location;
+					bool pause_for_step = runtime_debug_frame_location(task->bytecode, fn, code_offset, &location);
+					if (pause_for_step && location.line == task->step_start_line && task->call_depth == task->step_start_call_depth) pause_for_step = false;
+					if (pause_for_step && task->step_action == EX_DEBUG_STEP_OVER) pause_for_step = task->call_depth <= task->step_start_call_depth;
+					else if (pause_for_step && task->step_action != EX_DEBUG_STEP_INTO) pause_for_step = task->call_depth < task->step_start_call_depth;
+					if (pause_for_step) {
+						task->pause_event.reason = EX_DEBUG_PAUSE_STEP;
+						task->pause_event.message = (ex_string_view){NULL, 0};
+						goto runtime_execute_function_suspend;
+					}
+				}
+			}
+			if (task->bytecode->breakpoint_count != 0u && runtime_find_breakpoint(task->bytecode, ip)) {
+				task->pause_event.reason = EX_DEBUG_PAUSE_BREAKPOINT;
+				task->pause_event.message = (ex_string_view){NULL, 0};
+				goto runtime_execute_function_suspend;
+			}
+		}
+		memcpy(&insn, ip, 4u);
+		ip += 4u;
+		op = EX_DEC_OP(insn);
 
 	runtime_execute_function_dispatch:
 		switch (op) {
-			case EX_OP_LOAD_CONST_1: {
-				const u32 dst = runtime_read_u32();
-				u8 value = *ip++;
-				u8* out = frame + dst;
-				*out = value;
+			case EX_OP_LOAD_I16:
+				W_I32(EX_DEC_A(insn), (i32)EX_DEC_S16(insn));
 				break;
-			}
-			case EX_OP_LOAD_CONST_2: {
-				const u32 dst = runtime_read_u32();
-				u8* out = frame + dst;
-				memcpy(out, ip, 2u);
-				ip += 2u;
+			case EX_OP_LOAD_I16_64:
+				W_I64(EX_DEC_A(insn), (i64)EX_DEC_S16(insn));
 				break;
-			}
-			case EX_OP_LOAD_CONST_4: {
-				const u32 dst = runtime_read_u32();
-				u8* out = frame + dst;
-				memcpy(out, ip, 4u);
-				ip += 4u;
+			case EX_OP_LOAD_CONST_32:
+				W_U32(EX_DEC_A(insn), runtime_read_u32());
 				break;
-			}
-			case EX_OP_LOAD_CONST_8: {
-				const u32 dst = runtime_read_u32();
-				u8* out = frame + dst;
-				memcpy(out, ip, 8u);
-				ip += 8u;
+			case EX_OP_LOAD_CONST_64:
+				W_U64(EX_DEC_A(insn), runtime_read_u64());
+				break;
+			case EX_OP_MOV_32:
+				W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)));
+				break;
+			case EX_OP_MOV_64:
+				W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)));
+				break;
+			case EX_OP_STRING_SLICE: {
+				const u32 dst_off = runtime_read_u32();
+				const u32 idx = runtime_read_u32();
+				ex_string_view str = task->bytecode->strings[idx];
+				u8* sl = frame + dst_off;
+				memcpy(sl, &str.begin, sizeof(str.begin));
+				i64 len = str.length;
+				memcpy(sl + sizeof(void*), &len, 8u);
 				break;
 			}
 			case EX_OP_COPY: {
-				const u32 dst = runtime_read_u32();
-				const u32 src_offset = runtime_read_u32();
+				const u32 dst_off = runtime_read_u32();
+				const u32 src_off = runtime_read_u32();
 				const u32 size = runtime_read_u32();
-				u8* out = frame + dst;
-				u8* src = frame + src_offset;
-				memmove(out, src, size);
+				memmove(frame + dst_off, frame + src_off, size);
 				break;
 			}
-			case EX_OP_FRAME_PTR: {
-				const u32 dst = runtime_read_u32();
-				const u32 offset = runtime_read_u32();
-				u8* out = frame + dst;
-				void* ptr = frame + offset;
-				memcpy(out, &ptr, sizeof(ptr));
+			case EX_OP_MEMZERO: {
+				const u32 dst_off = runtime_read_u32();
+				const u32 size = runtime_read_u32();
+				memset(frame + dst_off, 0, size);
 				break;
 			}
-			case EX_OP_GLOBAL_PTR: {
-				const u32 dst = runtime_read_u32();
-				const u32 offset = runtime_read_u32();
-				void* ptr = task->globals + offset;
-				memcpy(frame + dst, &ptr, sizeof(ptr));
+			case EX_OP_LOAD_F8:
+				W_U32(EX_DEC_A(insn), (u32)frame[EX_DEC_U16(insn)]);
+				break;
+			case EX_OP_LOAD_F16: {
+				u16 v;
+				memcpy(&v, frame + EX_DEC_U16(insn), 2u);
+				W_U32(EX_DEC_A(insn), v);
 				break;
 			}
-			case EX_OP_CONST_PTR: {
-				const u32 dst = runtime_read_u32();
-				const u32 offset = runtime_read_u32();
-				void* ptr = task->bytecode->const_data + offset;
-				memcpy(frame + dst, &ptr, sizeof(ptr));
+			case EX_OP_LOAD_F32:
+				memcpy(frame + ((u32)EX_DEC_A(insn) << 3), frame + EX_DEC_U16(insn), 4u);
+				break;
+			case EX_OP_LOAD_F64:
+				memcpy(frame + ((u32)EX_DEC_A(insn) << 3), frame + EX_DEC_U16(insn), 8u);
+				break;
+			case EX_OP_STORE_F8:
+				frame[EX_DEC_U16(insn)] = R_U8(EX_DEC_A(insn));
+				break;
+			case EX_OP_STORE_F16:
+				memcpy(frame + EX_DEC_U16(insn), frame + ((u32)EX_DEC_A(insn) << 3), 2u);
+				break;
+			case EX_OP_STORE_F32:
+				memcpy(frame + EX_DEC_U16(insn), frame + ((u32)EX_DEC_A(insn) << 3), 4u);
+				break;
+			case EX_OP_STORE_F64:
+				memcpy(frame + EX_DEC_U16(insn), frame + ((u32)EX_DEC_A(insn) << 3), 8u);
+				break;
+			case EX_OP_FRAME_PTR:
+				W_PTR(EX_DEC_A(insn), frame + runtime_read_u32());
+				break;
+			case EX_OP_GLOBAL_PTR:
+				W_PTR(EX_DEC_A(insn), task->globals + runtime_read_u32());
+				break;
+			case EX_OP_CONST_PTR:
+				W_PTR(EX_DEC_A(insn), task->bytecode->const_data + runtime_read_u32());
+				break;
+			case EX_OP_LOAD_PTR_32: {
+				u8* p = R_PTR(EX_DEC_B(insn));
+				if (!p) goto runtime_execute_function_fail;
+				memcpy(frame + ((u32)EX_DEC_A(insn) << 3), p + EX_DEC_C(insn), 4u);
+				break;
+			}
+			case EX_OP_LOAD_PTR_64: {
+				u8* p = R_PTR(EX_DEC_B(insn));
+				if (!p) goto runtime_execute_function_fail;
+				memcpy(frame + ((u32)EX_DEC_A(insn) << 3), p + EX_DEC_C(insn), 8u);
+				break;
+			}
+			case EX_OP_STORE_PTR_32: {
+				u8* p = R_PTR(EX_DEC_A(insn));
+				if (!p) goto runtime_execute_function_fail;
+				memcpy(p + EX_DEC_C(insn), frame + ((u32)EX_DEC_B(insn) << 3), 4u);
+				break;
+			}
+			case EX_OP_STORE_PTR_64: {
+				u8* p = R_PTR(EX_DEC_A(insn));
+				if (!p) goto runtime_execute_function_fail;
+				memcpy(p + EX_DEC_C(insn), frame + ((u32)EX_DEC_B(insn) << 3), 8u);
 				break;
 			}
 			case EX_OP_LOAD_PTR: {
-				const u32 dst = runtime_read_u32();
-				const u32 addr = runtime_read_u32();
+				const u32 dst_off = runtime_read_u32();
+				const u32 ptr_off = runtime_read_u32();
 				const u32 offset = runtime_read_u32();
 				const u32 size = runtime_read_u32();
-				void* ptr = NULL;
-				memcpy(&ptr, frame + addr, sizeof(ptr));
-				u8* value = (u8*)ptr;
-				if (!value) goto runtime_execute_function_fail;
-				memmove(frame + dst, value + offset, size);
+				u8* p = NULL;
+				memcpy(&p, frame + ptr_off, sizeof(p));
+				if (!p) goto runtime_execute_function_fail;
+				memmove(frame + dst_off, p + offset, size);
 				break;
 			}
 			case EX_OP_STORE_PTR: {
-				const u32 addr = runtime_read_u32();
+				const u32 ptr_off = runtime_read_u32();
 				const u32 offset = runtime_read_u32();
-				const u32 src = runtime_read_u32();
+				const u32 src_off = runtime_read_u32();
 				const u32 size = runtime_read_u32();
-				void* ptr = NULL;
-				memcpy(&ptr, frame + addr, sizeof(ptr));
-				u8* value = (u8*)ptr;
-				if (!value) goto runtime_execute_function_fail;
-				memmove(value + offset, frame + src, size);
+				u8* p = NULL;
+				memcpy(&p, frame + ptr_off, sizeof(p));
+				if (!p) goto runtime_execute_function_fail;
+				memmove(p + offset, frame + src_off, size);
 				break;
 			}
-			EX_SLICE_FIELD_OP(8, u8)
-			EX_SLICE_FIELD_OP(16, u16)
-			EX_SLICE_FIELD_OP(32, u32)
-			EX_SLICE_FIELD_OP(64, u64)
-			EX_INDEXED_OP(8, u8)
-			EX_INDEXED_OP(16, u16)
-			EX_INDEXED_OP(32, u32)
-			EX_INDEXED_OP(64, u64)
+			case EX_OP_LOAD_INDEXED_32: {
+				const u32 aux = runtime_read_u32();
+				const u32 base_off = aux & 0xffffu;
+				const u32 len = aux >> 16;
+				const u32 idx = R_U32(EX_DEC_B(insn));
+				if (len != 0u && idx >= len) goto runtime_execute_function_fail;
+				const u32 esz = EX_DEC_C(insn);
+				if (esz == 4u) memcpy(frame + ((u32)EX_DEC_A(insn) << 3), frame + base_off + (u64)idx * 4u, 4u);
+				else if (esz == 8u) memcpy(frame + ((u32)EX_DEC_A(insn) << 3), frame + base_off + (u64)idx * 8u, 8u);
+				else memcpy(frame + ((u32)EX_DEC_A(insn) << 3), frame + base_off + (u64)idx * esz, esz);
+				break;
+			}
+			case EX_OP_LOAD_INDEXED_64: {
+				const u32 aux = runtime_read_u32();
+				const u32 base_off = aux & 0xffffu;
+				const u32 len = aux >> 16;
+				const u64 idx = R_U64(EX_DEC_B(insn));
+				if (len != 0u && idx >= len) goto runtime_execute_function_fail;
+				const u32 esz = EX_DEC_C(insn);
+				if (esz == 4u) memcpy(frame + ((u32)EX_DEC_A(insn) << 3), frame + base_off + idx * 4u, 4u);
+				else if (esz == 8u) memcpy(frame + ((u32)EX_DEC_A(insn) << 3), frame + base_off + idx * 8u, 8u);
+				else memcpy(frame + ((u32)EX_DEC_A(insn) << 3), frame + base_off + idx * esz, esz);
+				break;
+			}
+			case EX_OP_STORE_INDEXED_32: {
+				const u32 aux = runtime_read_u32();
+				const u32 base_off = aux & 0xffffu;
+				const u32 len = aux >> 16;
+				const u32 idx = R_U32(EX_DEC_B(insn));
+				if (len != 0u && idx >= len) goto runtime_execute_function_fail;
+				const u32 esz = EX_DEC_C(insn);
+				if (esz == 4u) memcpy(frame + base_off + (u64)idx * 4u, frame + ((u32)EX_DEC_A(insn) << 3), 4u);
+				else if (esz == 8u) memcpy(frame + base_off + (u64)idx * 8u, frame + ((u32)EX_DEC_A(insn) << 3), 8u);
+				else memcpy(frame + base_off + (u64)idx * esz, frame + ((u32)EX_DEC_A(insn) << 3), esz);
+				break;
+			}
+			case EX_OP_STORE_INDEXED_64: {
+				const u32 aux = runtime_read_u32();
+				const u32 base_off = aux & 0xffffu;
+				const u32 len = aux >> 16;
+				const u64 idx = R_U64(EX_DEC_B(insn));
+				if (len != 0u && idx >= len) goto runtime_execute_function_fail;
+				const u32 esz = EX_DEC_C(insn);
+				if (esz == 4u) memcpy(frame + base_off + idx * 4u, frame + ((u32)EX_DEC_A(insn) << 3), 4u);
+				else if (esz == 8u) memcpy(frame + base_off + idx * 8u, frame + ((u32)EX_DEC_A(insn) << 3), 8u);
+				else memcpy(frame + base_off + idx * esz, frame + ((u32)EX_DEC_A(insn) << 3), esz);
+				break;
+			}
 			case EX_OP_BOUNDS_CHECK: {
-				const u32 index_reg = runtime_read_u32();
-				const ex_type_kind index_kind = (ex_type_kind)*ip++;
 				const u64 length = runtime_read_u64();
-				// Same negative-index wraparound as LOAD_INDEXED.
-				u8* index_ptr = frame + index_reg;
-				if (runtime_numeric_to_u64(index_ptr, index_kind) >= length) goto runtime_execute_function_fail;
-				break;
-			}
-			case EX_OP_STRING_SLICE: {
-				const u32 slice_reg = runtime_read_u32();
-				const u32 index = runtime_read_u32();
-				ex_string_view str = task->bytecode->strings[index];
-				u8* slice = frame + slice_reg;
-				memcpy(slice, &str.begin, sizeof(str.begin));
-				i64 len = str.length;
-				memcpy(slice + sizeof(void*), &len, 8u);
+				const ex_type_kind kind = (ex_type_kind)EX_DEC_B(insn);
+				u8* idx_ptr = frame + ((u32)EX_DEC_A(insn) << 3);
+				if (runtime_numeric_to_u64(idx_ptr, kind) >= length) goto runtime_execute_function_fail;
 				break;
 			}
 			case EX_OP_SLICE: {
-				const u32 dst_reg = runtime_read_u32();
-				const u32 source_reg = runtime_read_u32();
-				const u32 begin_reg = runtime_read_u32();
-				const u32 end_reg = runtime_read_u32();
+				const u32 dst_off = runtime_read_u32();
+				const u32 src_off = runtime_read_u32();
+				const u32 begin_off = runtime_read_u32();
+				const u32 end_off = runtime_read_u32();
 				const u32 element_size = runtime_read_u32();
-				i64 end = 0, begin = 0, length = 0;
 				void* base_ptr = NULL;
-				u8* source = frame + source_reg;
-				u8* begin_ptr = frame + begin_reg;
-				u8* end_ptr = frame + end_reg;
-				u8* out = frame + dst_reg;
-				memcpy(&base_ptr, source, sizeof(base_ptr));
-				memcpy(&length, source + sizeof(void*), 8u);
-				memcpy(&begin, begin_ptr, 8u);
-				memcpy(&end, end_ptr, 8u);
-				u8* base = (u8*)base_ptr;
+				i64 length = 0, begin = 0, end = 0;
+				memcpy(&base_ptr, frame + src_off, sizeof(base_ptr));
+				memcpy(&length, frame + src_off + sizeof(void*), 8u);
+				memcpy(&begin, frame + begin_off, 8u);
+				memcpy(&end, frame + end_off, 8u);
 				if (begin < 0 || end < begin || (u64)end > (u64)length) goto runtime_execute_function_fail;
-				const u64 offset = (u64)begin * element_size;
-				void* new_base = base ? base + offset : NULL;
-				const i64 new_length = end - begin;
-				memcpy(out, &new_base, sizeof(new_base));
-				memcpy(out + sizeof(void*), &new_length, 8u);
+				u8* base = (u8*)base_ptr;
+				void* new_base = base ? base + (u64)begin * element_size : NULL;
+				const i64 sub_len = end - begin;
+				memcpy(frame + dst_off, &new_base, sizeof(new_base));
+				memcpy(frame + dst_off + sizeof(void*), &sub_len, 8u);
 				break;
 			}
 			case EX_OP_SLICE_REF: {
-				const u32 dst = runtime_read_u32();
-				const u32 slice_reg = runtime_read_u32();
-				const u32 index_reg = runtime_read_u32();
-				const ex_type_kind index_kind = (ex_type_kind)*ip++;
+				const u32 slice_off = runtime_read_u32();
 				const u32 element_size = runtime_read_u32();
-				i64 length = 0;
 				void* base_ptr = NULL;
-				u8* slice = frame + slice_reg;
-				u8* out = frame + dst;
-				memcpy(&base_ptr, slice, sizeof(base_ptr));
-				memcpy(&length, slice + sizeof(void*), 8u);
-				const u64 index = runtime_numeric_to_u64(frame + index_reg, index_kind);
-				u8* base = (u8*)base_ptr;
-				if (!base || index >= (u64)length) goto runtime_execute_function_fail;
-				const u64 offset = index * element_size;
-				void* ref = base + offset;
-				memcpy(out, &ref, sizeof(ref));
-				break;
-			}
-			case EX_OP_SLICE_LENGTH: {
-				const u32 dst = runtime_read_u32();
-				const u32 slice_reg = runtime_read_u32();
 				i64 length = 0;
-				u8* slice = frame + slice_reg;
-				u8* out = frame + dst;
-				memcpy(&length, slice + sizeof(void*), 8u);
-				memcpy(out, &length, 8u);
+				memcpy(&base_ptr, frame + slice_off, sizeof(base_ptr));
+				memcpy(&length, frame + slice_off + sizeof(void*), 8u);
+				const u32 idx_reg = EX_DEC_B(insn);
+				const ex_type_kind idx_kind = (ex_type_kind)EX_DEC_C(insn);
+				const u64 idx = (idx_kind == EX_TYPE_I64) ? (u64)R_I64(idx_reg)
+					: (idx_kind == EX_TYPE_I32) ? (u64)(i64)R_I32(idx_reg)
+					: runtime_numeric_to_u64(frame + (idx_reg << 3), idx_kind);
+				if (!base_ptr || idx >= (u64)length) goto runtime_execute_function_fail;
+				W_PTR(EX_DEC_A(insn), (u8*)base_ptr + idx * element_size);
 				break;
 			}
 			case EX_OP_SLICE_EQ: {
-				const u32 dst = runtime_read_u32();
-				const u32 lhs_reg = runtime_read_u32();
-				const u32 rhs_reg = runtime_read_u32();
+				const u32 lhs_off = runtime_read_u32();
+				const u32 rhs_off = runtime_read_u32();
 				const u32 element_size = runtime_read_u32();
-				const ex_type_kind element_kind = (ex_type_kind)*ip++;
-				ex_runtime_slice lhs = {NULL, 0};
-				ex_runtime_slice rhs = {NULL, 0};
-				u8* out = frame + dst;
-				memcpy(&lhs, frame + lhs_reg, sizeof(lhs));
-				memcpy(&rhs, frame + rhs_reg, sizeof(rhs));
-				*out = (u8)(runtime_slice_equal(lhs, rhs, element_size, element_kind) ? 1u : 0u);
+				ex_runtime_slice lhs = {NULL, 0}, rhs = {NULL, 0};
+				memcpy(&lhs, frame + lhs_off, sizeof(lhs));
+				memcpy(&rhs, frame + rhs_off, sizeof(rhs));
+				W_U32(EX_DEC_A(insn), (u32)(runtime_slice_equal(lhs, rhs, element_size, (ex_type_kind)EX_DEC_B(insn)) ? 1u : 0u));
 				break;
 			}
 			case EX_OP_PANIC: {
-				const u32 message_reg = runtime_read_u32();
+				const u32 msg_off = runtime_read_u32();
 				ex_runtime_slice message = {NULL, 0};
-				memcpy(&message, frame + message_reg, sizeof(message));
+				memcpy(&message, frame + msg_off, sizeof(message));
 				panic_message.begin = (const char*)message.data;
 				panic_message.length = message.length > 0 ? (u64)message.length : 0;
 				failure_result = EX_CALL_RESULT_PANIC;
@@ -912,33 +863,72 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 					task->stack_top = frame;
 				}
 				if (task->call_depth == initial->call_depth) {
-					runtime_clear_step_traps(task);
 					task->step_action = EX_DEBUG_CONTINUE;
-						task->result_size = size;
-						task->frame = initial->frame;
-						--task->call_start_depth;
-						return EX_CALL_RESULT_OK;
+					task->result_size = size;
+					task->frame = initial->frame;
+					task->has_call_start = false;
+					return EX_CALL_RESULT_OK;
 				}
 				const runtime_call_frame caller = task->call_stack[--task->call_depth];
 				fn = caller.function;
 				ip = caller.ip;
 				task->frame = caller.frame;
 				frame = caller.frame;
+				regs = (ex_reg*)frame;
 				task->stack_top = caller.stack_top;
+				break;
+			}
+			case EX_OP_CALL_DIRECT_S: {
+				const u32 callee_index = EX_DEC_U16(insn);
+				u8* callee_frame = frame + ((u32)EX_DEC_A(insn) << 3);
+				const ex_function_bc* callee = &functions[callee_index];
+				u8* callee_stack_top = callee_frame + callee->frame_size;
+				if (task->call_depth >= EX_MAX_CALL_DEPTH) {
+					failure_result = EX_CALL_RESULT_CALL_DEPTH;
+					goto runtime_execute_function_fail;
+				}
+				if (!runtime_ensure_call_stack(task)) {
+					failure_result = EX_CALL_RESULT_OUT_OF_MEMORY;
+					goto runtime_execute_function_fail;
+				}
+				if (callee_stack_top > stack_end) {
+					failure_result = EX_CALL_RESULT_STACK_OVERFLOW;
+					goto runtime_execute_function_fail;
+				}
+				task->call_stack[task->call_depth++] = (runtime_call_frame){ fn, ip, frame, task->stack_top };
+				fn = callee;
+				ip = callee->code + callee->fast_entry_offset;
+				frame = callee_frame;
+				regs = (ex_reg*)frame;
+				task->frame = callee_frame;
+				task->stack_top = callee_stack_top;
 				break;
 			}
 			case EX_OP_CALL_DIRECT: {
 				const u32 callee_index = runtime_read_u32();
 				const u32 arg_base = runtime_read_u32();
-				u8* caller_top = task->stack_top;
-				const ex_function_bc* callee = &task->bytecode->functions[callee_index];
-
-				ex_call_result enter_result = runtime_enter_script_call(task, &fn, &ip, callee, frame + arg_base, caller_top);
-				if (enter_result != EX_CALL_RESULT_OK) {
-					failure_result = enter_result;
+				u8* callee_frame = frame + arg_base;
+				const ex_function_bc* callee = &functions[callee_index];
+				u8* callee_stack_top = callee_frame + callee->frame_size;
+				if (task->call_depth >= EX_MAX_CALL_DEPTH) {
+					failure_result = EX_CALL_RESULT_CALL_DEPTH;
 					goto runtime_execute_function_fail;
 				}
-				frame = task->frame;
+				if (!runtime_ensure_call_stack(task)) {
+					failure_result = EX_CALL_RESULT_OUT_OF_MEMORY;
+					goto runtime_execute_function_fail;
+				}
+				if (callee_stack_top > stack_end) {
+					failure_result = EX_CALL_RESULT_STACK_OVERFLOW;
+					goto runtime_execute_function_fail;
+				}
+				task->call_stack[task->call_depth++] = (runtime_call_frame){ fn, ip, frame, task->stack_top };
+				fn = callee;
+				ip = callee->code + callee->fast_entry_offset;
+				frame = callee_frame;
+				regs = (ex_reg*)frame;
+				task->frame = callee_frame;
+				task->stack_top = callee_stack_top;
 				break;
 			}
 			case EX_OP_CALL_NATIVE: {
@@ -946,12 +936,17 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 				const u32 arg_base = runtime_read_u32();
 				u8* caller_top = task->stack_top;
 				const ex_function_bc* callee = &task->bytecode->functions[callee_index];
+				if (!runtime_ensure_call_stack(task)) {
+					failure_result = EX_CALL_RESULT_OUT_OF_MEMORY;
+					goto runtime_execute_function_fail;
+				}
 				task->frame = frame;
 				task->call_stack[task->call_depth++] = (runtime_call_frame){ fn, ip, frame, caller_top };
 				const bool native_ok = runtime_invoke_native(task, callee_index, callee, frame + arg_base, NULL, &panic_message);
 				--task->call_depth;
 				if (!native_ok) goto runtime_execute_function_fail;
 				frame = task->frame;
+				regs = (ex_reg*)frame;
 				task->stack_top = caller_top;
 				break;
 			}
@@ -980,12 +975,17 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 				if (arg_size > 0u) memmove(frame + dst, frame + arg, arg_size);
 
 				if (callee->kind == EX_FUNCTION_NATIVE) {
+					if (!runtime_ensure_call_stack(task)) {
+						failure_result = EX_CALL_RESULT_OUT_OF_MEMORY;
+						goto runtime_execute_function_fail;
+					}
 					task->frame = frame;
 					task->call_stack[task->call_depth++] = (runtime_call_frame){ fn, ip, frame, caller_top };
 					const bool native_ok = runtime_invoke_native(task, callee_index, callee, frame + dst, NULL, &panic_message);
 					--task->call_depth;
 					if (!native_ok) goto runtime_execute_function_fail;
 					frame = task->frame;
+					regs = (ex_reg*)frame;
 					task->stack_top = caller_top;
 					break;
 				}
@@ -996,388 +996,176 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 					goto runtime_execute_function_fail;
 				}
 				frame = task->frame;
+				regs = (ex_reg*)frame;
 				break;
 			}
 			case EX_OP_CAST: {
-				const u32 dst = runtime_read_u32();
-				const u32 src = runtime_read_u32();
-				const ex_type_kind src_kind = (ex_type_kind)*ip++;
-				const ex_type_kind dst_kind = (ex_type_kind)*ip++;
-				u8* src_ptr = frame + src;
-				u8* out = frame + dst;
+				const u32 kinds = runtime_read_u32();
+				const ex_type_kind src_kind = (ex_type_kind)(kinds & 0xffu);
+				const ex_type_kind dst_kind = (ex_type_kind)((kinds >> 8) & 0xffu);
+				const u32 dst_reg = EX_DEC_A(insn);
+				u8* src_ptr = frame + ((u32)EX_DEC_B(insn) << 3);
 				switch (dst_kind) {
-					case EX_TYPE_BOOL: { u8 v = runtime_numeric_to_u64(src_ptr, src_kind) != 0u ? 1u : 0u; memcpy(out, &v, 1u); break; }
-					case EX_TYPE_I8:  { i8 v = (i8)runtime_numeric_to_i64(src_ptr, src_kind); memcpy(out, &v, 1u); break; }
-					case EX_TYPE_U8:  { u8 v = (u8)runtime_numeric_to_u64(src_ptr, src_kind); memcpy(out, &v, 1u); break; }
-					case EX_TYPE_I16: { i16 v = (i16)runtime_numeric_to_i64(src_ptr, src_kind); memcpy(out, &v, 2u); break; }
-					case EX_TYPE_U16: { u16 v = (u16)runtime_numeric_to_u64(src_ptr, src_kind); memcpy(out, &v, 2u); break; }
+					case EX_TYPE_BOOL: W_U32(dst_reg, runtime_numeric_to_u64(src_ptr, src_kind) != 0u ? 1u : 0u); break;
+					case EX_TYPE_I8:   W_I8(dst_reg,  (i8)runtime_numeric_to_i64(src_ptr, src_kind)); break;
+					case EX_TYPE_U8:   W_U8(dst_reg,  (u8)runtime_numeric_to_u64(src_ptr, src_kind)); break;
+					case EX_TYPE_I16:  W_I16(dst_reg, (i16)runtime_numeric_to_i64(src_ptr, src_kind)); break;
+					case EX_TYPE_U16:  W_U16(dst_reg, (u16)runtime_numeric_to_u64(src_ptr, src_kind)); break;
 					case EX_TYPE_I32:
-					case EX_TYPE_ENUM: { i32 v = (i32)runtime_numeric_to_i64(src_ptr, src_kind); memcpy(out, &v, 4u); break; }
-					case EX_TYPE_U32: { u32 v = (u32)runtime_numeric_to_u64(src_ptr, src_kind); memcpy(out, &v, 4u); break; }
-					case EX_TYPE_I64: { i64 v = runtime_numeric_to_i64(src_ptr, src_kind); memcpy(out, &v, 8u); break; }
-					case EX_TYPE_U64: { u64 v = runtime_numeric_to_u64(src_ptr, src_kind); memcpy(out, &v, 8u); break; }
-					case EX_TYPE_F32: { f32 v = (f32)runtime_numeric_to_double(src_ptr, src_kind); memcpy(out, &v, 4u); break; }
-					case EX_TYPE_F64: { f64 v = runtime_numeric_to_double(src_ptr, src_kind); memcpy(out, &v, 8u); break; }
-					default: break; // should not happen
+					case EX_TYPE_ENUM: W_I32(dst_reg, (i32)runtime_numeric_to_i64(src_ptr, src_kind)); break;
+					case EX_TYPE_U32:  W_U32(dst_reg, (u32)runtime_numeric_to_u64(src_ptr, src_kind)); break;
+					case EX_TYPE_I64:  W_I64(dst_reg, runtime_numeric_to_i64(src_ptr, src_kind)); break;
+					case EX_TYPE_U64:  W_U64(dst_reg, runtime_numeric_to_u64(src_ptr, src_kind)); break;
+					case EX_TYPE_F32:  W_F32(dst_reg, (f32)runtime_numeric_to_double(src_ptr, src_kind)); break;
+					case EX_TYPE_F64:  W_F64(dst_reg, runtime_numeric_to_double(src_ptr, src_kind)); break;
+					default: break;
 				}
 				break;
 			}
-			case EX_OP_NEG_I8: EX_REG_NEGOP(i8); break;
-			case EX_OP_NEG_U8: EX_REG_NEGOP(u8); break;
-			case EX_OP_NEG_I16: EX_REG_NEGOP(i16); break;
-			case EX_OP_NEG_U16: EX_REG_NEGOP(u16); break;
-			case EX_OP_NEG_I32: EX_REG_NEGOP(i32); break;
-			case EX_OP_NEG_U32: EX_REG_NEGOP(u32); break;
-			case EX_OP_NEG_I64: EX_REG_NEGOP(i64); break;
-			case EX_OP_NEG_U64: EX_REG_NEGOP(u64); break;
-			case EX_OP_NEG_F32: EX_REG_NEGOP(f32); break;
-			case EX_OP_NEG_F64: EX_REG_NEGOP(f64); break;
-			case EX_OP_NOT: {
-				const u32 dst = runtime_read_u32();
-				const u32 src = runtime_read_u32();
-				u8* src_ptr = frame + src;
-				u8* out = frame + dst;
-				*out = *src_ptr ? 0u : 1u;
+			case EX_OP_ADD_I32: W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) + R_U32(EX_DEC_C(insn))); break;
+			case EX_OP_SUB_I32: W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) - R_U32(EX_DEC_C(insn))); break;
+			case EX_OP_MUL_I32: W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) * R_U32(EX_DEC_C(insn))); break;
+			case EX_OP_ADD_I64: W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) + R_U64(EX_DEC_C(insn))); break;
+			case EX_OP_SUB_I64: W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) - R_U64(EX_DEC_C(insn))); break;
+			case EX_OP_MUL_I64: W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) * R_U64(EX_DEC_C(insn))); break;
+			case EX_OP_ADD_F32: W_F32(EX_DEC_A(insn), R_F32(EX_DEC_B(insn)) + R_F32(EX_DEC_C(insn))); break;
+			case EX_OP_SUB_F32: W_F32(EX_DEC_A(insn), R_F32(EX_DEC_B(insn)) - R_F32(EX_DEC_C(insn))); break;
+			case EX_OP_MUL_F32: W_F32(EX_DEC_A(insn), R_F32(EX_DEC_B(insn)) * R_F32(EX_DEC_C(insn))); break;
+			case EX_OP_DIV_F32: { const f32 r = R_F32(EX_DEC_C(insn)); if (r == 0.0f) goto runtime_execute_function_fail; W_F32(EX_DEC_A(insn), R_F32(EX_DEC_B(insn)) / r); break; }
+			case EX_OP_ADD_F64: W_F64(EX_DEC_A(insn), R_F64(EX_DEC_B(insn)) + R_F64(EX_DEC_C(insn))); break;
+			case EX_OP_SUB_F64: W_F64(EX_DEC_A(insn), R_F64(EX_DEC_B(insn)) - R_F64(EX_DEC_C(insn))); break;
+			case EX_OP_MUL_F64: W_F64(EX_DEC_A(insn), R_F64(EX_DEC_B(insn)) * R_F64(EX_DEC_C(insn))); break;
+			case EX_OP_DIV_F64: { const f64 r = R_F64(EX_DEC_C(insn)); if (r == 0.0) goto runtime_execute_function_fail; W_F64(EX_DEC_A(insn), R_F64(EX_DEC_B(insn)) / r); break; }
+			case EX_OP_ADD_I32_S8: W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) + (u32)(i32)EX_DEC_S8C(insn)); break;
+			case EX_OP_ADD_I64_S8: W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) + (u64)(i64)EX_DEC_S8C(insn)); break;
+			case EX_OP_INC_I32: { const u32 r = EX_DEC_A(insn); W_U32(r, R_U32(r) + 1u); break; }
+			case EX_OP_DEC_I32: { const u32 r = EX_DEC_A(insn); W_U32(r, R_U32(r) - 1u); break; }
+			case EX_OP_INC_I64: { const u32 r = EX_DEC_A(insn); W_U64(r, R_U64(r) + 1ull); break; }
+			case EX_OP_DEC_I64: { const u32 r = EX_DEC_A(insn); W_U64(r, R_U64(r) - 1ull); break; }
+			case EX_OP_MADD_F32:  { const u32 d = runtime_read_u32(); W_F32(EX_DEC_A(insn), R_F32(EX_DEC_B(insn)) * R_F32(EX_DEC_C(insn)) + R_F32(d)); break; }
+			case EX_OP_MADD_F64:  { const u32 d = runtime_read_u32(); W_F64(EX_DEC_A(insn), R_F64(EX_DEC_B(insn)) * R_F64(EX_DEC_C(insn)) + R_F64(d)); break; }
+			case EX_OP_MSUB_F32:  { const u32 d = runtime_read_u32(); W_F32(EX_DEC_A(insn), R_F32(EX_DEC_B(insn)) * R_F32(EX_DEC_C(insn)) - R_F32(d)); break; }
+			case EX_OP_MSUB_F64:  { const u32 d = runtime_read_u32(); W_F64(EX_DEC_A(insn), R_F64(EX_DEC_B(insn)) * R_F64(EX_DEC_C(insn)) - R_F64(d)); break; }
+			case EX_OP_NMADD_F32: { const u32 d = runtime_read_u32(); W_F32(EX_DEC_A(insn), R_F32(d) - R_F32(EX_DEC_B(insn)) * R_F32(EX_DEC_C(insn))); break; }
+			case EX_OP_NMADD_F64: { const u32 d = runtime_read_u32(); W_F64(EX_DEC_A(insn), R_F64(d) - R_F64(EX_DEC_B(insn)) * R_F64(EX_DEC_C(insn))); break; }
+			case EX_OP_NMSUB_F32: { const u32 d = runtime_read_u32(); W_F32(EX_DEC_A(insn), -(R_F32(EX_DEC_B(insn)) * R_F32(EX_DEC_C(insn))) - R_F32(d)); break; }
+			case EX_OP_NMSUB_F64: { const u32 d = runtime_read_u32(); W_F64(EX_DEC_A(insn), -(R_F64(EX_DEC_B(insn)) * R_F64(EX_DEC_C(insn))) - R_F64(d)); break; }
+			case EX_OP_DIV_I8:  { i8 r = R_I8(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; i8 l = R_I8(EX_DEC_B(insn)); W_I8(EX_DEC_A(insn), (l == -128 && r == -1) ? -128 : (i8)(l / r)); break; }
+			case EX_OP_DIV_U8:  { u8 r = R_U8(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; W_U8(EX_DEC_A(insn), (u8)(R_U8(EX_DEC_B(insn)) / r)); break; }
+			case EX_OP_DIV_I16: { i16 r = R_I16(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; i16 l = R_I16(EX_DEC_B(insn)); W_I16(EX_DEC_A(insn), (l == -32768 && r == -1) ? -32768 : (i16)(l / r)); break; }
+			case EX_OP_DIV_U16: { u16 r = R_U16(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; W_U16(EX_DEC_A(insn), (u16)(R_U16(EX_DEC_B(insn)) / r)); break; }
+			case EX_OP_DIV_I32: { i32 r = R_I32(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; i32 l = R_I32(EX_DEC_B(insn)); W_I32(EX_DEC_A(insn), (l == INT32_MIN && r == -1) ? INT32_MIN : (l / r)); break; }
+			case EX_OP_DIV_U32: { u32 r = R_U32(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) / r); break; }
+			case EX_OP_DIV_I64: { i64 r = R_I64(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; i64 l = R_I64(EX_DEC_B(insn)); W_I64(EX_DEC_A(insn), (l == INT64_MIN && r == -1) ? INT64_MIN : (l / r)); break; }
+			case EX_OP_DIV_U64: { u64 r = R_U64(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) / r); break; }
+			case EX_OP_MOD_I8:  { i8 r = R_I8(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; i8 l = R_I8(EX_DEC_B(insn)); W_I8(EX_DEC_A(insn), (l == -128 && r == -1) ? 0 : (i8)(l % r)); break; }
+			case EX_OP_MOD_U8:  { u8 r = R_U8(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; W_U8(EX_DEC_A(insn), (u8)(R_U8(EX_DEC_B(insn)) % r)); break; }
+			case EX_OP_MOD_I16: { i16 r = R_I16(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; i16 l = R_I16(EX_DEC_B(insn)); W_I16(EX_DEC_A(insn), (l == -32768 && r == -1) ? 0 : (i16)(l % r)); break; }
+			case EX_OP_MOD_U16: { u16 r = R_U16(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; W_U16(EX_DEC_A(insn), (u16)(R_U16(EX_DEC_B(insn)) % r)); break; }
+			case EX_OP_MOD_I32: { i32 r = R_I32(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; i32 l = R_I32(EX_DEC_B(insn)); W_I32(EX_DEC_A(insn), (l == INT32_MIN && r == -1) ? 0 : (l % r)); break; }
+			case EX_OP_MOD_U32: { u32 r = R_U32(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) % r); break; }
+			case EX_OP_MOD_I64: { i64 r = R_I64(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; i64 l = R_I64(EX_DEC_B(insn)); W_I64(EX_DEC_A(insn), (l == INT64_MIN && r == -1) ? 0 : (l % r)); break; }
+			case EX_OP_MOD_U64: { u64 r = R_U64(EX_DEC_C(insn)); if (r == 0) goto runtime_execute_function_fail; W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) % r); break; }
+			case EX_OP_NEG_I32: W_U32(EX_DEC_A(insn), (u32)(0u - R_U32(EX_DEC_B(insn)))); break;
+			case EX_OP_NEG_I64: W_U64(EX_DEC_A(insn), (u64)(0ull - R_U64(EX_DEC_B(insn)))); break;
+			case EX_OP_NEG_F32: W_F32(EX_DEC_A(insn), -R_F32(EX_DEC_B(insn))); break;
+			case EX_OP_NEG_F64: W_F64(EX_DEC_A(insn), -R_F64(EX_DEC_B(insn))); break;
+			case EX_OP_SQRT_F32: W_F32(EX_DEC_A(insn), sqrtf(R_F32(EX_DEC_B(insn)))); break;
+			case EX_OP_SQRT_F64: W_F64(EX_DEC_A(insn), sqrt(R_F64(EX_DEC_B(insn)))); break;
+			case EX_OP_NOT:     W_U32(EX_DEC_A(insn), R_U8(EX_DEC_B(insn)) == 0u ? 1u : 0u); break;
+			case EX_OP_BNOT_32: W_U32(EX_DEC_A(insn), ~R_U32(EX_DEC_B(insn))); break;
+			case EX_OP_BNOT_64: W_U64(EX_DEC_A(insn), ~R_U64(EX_DEC_B(insn))); break;
+			case EX_OP_BAND_32: W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) & R_U32(EX_DEC_C(insn))); break;
+			case EX_OP_BAND_64: W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) & R_U64(EX_DEC_C(insn))); break;
+			case EX_OP_BOR_32:  W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) | R_U32(EX_DEC_C(insn))); break;
+			case EX_OP_BOR_64:  W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) | R_U64(EX_DEC_C(insn))); break;
+			case EX_OP_BXOR_32: W_U32(EX_DEC_A(insn), R_U32(EX_DEC_B(insn)) ^ R_U32(EX_DEC_C(insn))); break;
+			case EX_OP_BXOR_64: W_U64(EX_DEC_A(insn), R_U64(EX_DEC_B(insn)) ^ R_U64(EX_DEC_C(insn))); break;
+			case EX_OP_SHL_8:   { u64 c = R_U64(EX_DEC_C(insn)); W_U8(EX_DEC_A(insn),  c >= 8u  ? 0u : (u8)(R_U8(EX_DEC_B(insn)) << c)); break; }
+			case EX_OP_SHL_16:  { u64 c = R_U64(EX_DEC_C(insn)); W_U16(EX_DEC_A(insn), c >= 16u ? 0u : (u16)(R_U16(EX_DEC_B(insn)) << c)); break; }
+			case EX_OP_SHL_32:  { u64 c = R_U64(EX_DEC_C(insn)); W_U32(EX_DEC_A(insn), c >= 32u ? 0u : (R_U32(EX_DEC_B(insn)) << c)); break; }
+			case EX_OP_SHL_64:  { u64 c = R_U64(EX_DEC_C(insn)); W_U64(EX_DEC_A(insn), c >= 64u ? 0u : (R_U64(EX_DEC_B(insn)) << c)); break; }
+			case EX_OP_SHR_I8:  { u64 c = R_U64(EX_DEC_C(insn)); i8  v = R_I8(EX_DEC_B(insn));  W_I8(EX_DEC_A(insn),  c >= 8u  ? (v < 0 ? -1 : 0) : (i8)(v >> c)); break; }
+			case EX_OP_SHR_U8:  { u64 c = R_U64(EX_DEC_C(insn)); W_U8(EX_DEC_A(insn),  c >= 8u  ? 0u : (u8)(R_U8(EX_DEC_B(insn)) >> c)); break; }
+			case EX_OP_SHR_I16: { u64 c = R_U64(EX_DEC_C(insn)); i16 v = R_I16(EX_DEC_B(insn)); W_I16(EX_DEC_A(insn), c >= 16u ? (v < 0 ? -1 : 0) : (i16)(v >> c)); break; }
+			case EX_OP_SHR_U16: { u64 c = R_U64(EX_DEC_C(insn)); W_U16(EX_DEC_A(insn), c >= 16u ? 0u : (u16)(R_U16(EX_DEC_B(insn)) >> c)); break; }
+			case EX_OP_SHR_I32: { u64 c = R_U64(EX_DEC_C(insn)); i32 v = R_I32(EX_DEC_B(insn)); W_I32(EX_DEC_A(insn), c >= 32u ? (v < 0 ? -1 : 0) : (v >> c)); break; }
+			case EX_OP_SHR_U32: { u64 c = R_U64(EX_DEC_C(insn)); W_U32(EX_DEC_A(insn), c >= 32u ? 0u : (R_U32(EX_DEC_B(insn)) >> c)); break; }
+			case EX_OP_SHR_I64: { u64 c = R_U64(EX_DEC_C(insn)); i64 v = R_I64(EX_DEC_B(insn)); W_I64(EX_DEC_A(insn), c >= 64u ? (v < 0 ? -1 : 0) : (v >> c)); break; }
+			case EX_OP_SHR_U64: { u64 c = R_U64(EX_DEC_C(insn)); W_U64(EX_DEC_A(insn), c >= 64u ? 0u : (R_U64(EX_DEC_B(insn)) >> c)); break; }
+			case EX_OP_EQ:
+			case EX_OP_NE:
+			case EX_OP_LT:
+			case EX_OP_LE:
+			case EX_OP_GT:
+			case EX_OP_GE: {
+				const ex_type_kind kind = (ex_type_kind)runtime_read_u32();
+				const u32 rb = EX_DEC_B(insn);
+				const u32 rc = EX_DEC_C(insn);
+				int res = 0;
+				switch (kind) {
+					case EX_TYPE_BOOL: case EX_TYPE_U8: { u8 l = R_U8(rb), r = R_U8(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_I8: { i8 l = R_I8(rb), r = R_I8(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_I16: { i16 l = R_I16(rb), r = R_I16(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_U16: { u16 l = R_U16(rb), r = R_U16(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_I32: case EX_TYPE_ENUM: { i32 l = R_I32(rb), r = R_I32(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_U32: case EX_TYPE_FUNCTION: { u32 l = R_U32(rb), r = R_U32(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_I64: { i64 l = R_I64(rb), r = R_I64(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_U64: case EX_TYPE_CPTR: { u64 l = R_U64(rb), r = R_U64(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_F32: { f32 l = R_F32(rb), r = R_F32(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					case EX_TYPE_F64: { f64 l = R_F64(rb), r = R_F64(rc); res = op == EX_OP_EQ ? l == r : op == EX_OP_NE ? l != r : op == EX_OP_LT ? l < r : op == EX_OP_LE ? l <= r : op == EX_OP_GT ? l > r : l >= r; break; }
+					default: break;
+				}
+				W_U32(EX_DEC_A(insn), (u32)res);
 				break;
 			}
-			#define EX_BIT_CASES(OP, EXPR)                                \
-				case EX_OP_##OP##_8: EX_REG_BINOP(u8, a EXPR b); break;   \
-				case EX_OP_##OP##_16: EX_REG_BINOP(u16, a EXPR b); break; \
-				case EX_OP_##OP##_32: EX_REG_BINOP(u32, a EXPR b); break; \
-				case EX_OP_##OP##_64: EX_REG_BINOP(u64, a EXPR b); break;
-			EX_BIT_CASES(BAND, &)
-			EX_BIT_CASES(BOR, |)
-			EX_BIT_CASES(BXOR, ^)
-			#undef EX_BIT_CASES
-			case EX_OP_BNOT_8: EX_REG_BNOT(u8); break;
-			case EX_OP_BNOT_16: EX_REG_BNOT(u16); break;
-			case EX_OP_BNOT_32: EX_REG_BNOT(u32); break;
-			case EX_OP_BNOT_64: EX_REG_BNOT(u64); break;
-			case EX_OP_SHL_8: EX_REG_SHIFT(u8, 8, a << n, 0); break;
-			case EX_OP_SHL_16: EX_REG_SHIFT(u16, 16, a << n, 0); break;
-			case EX_OP_SHL_32: EX_REG_SHIFT(u32, 32, a << n, 0); break;
-			case EX_OP_SHL_64: EX_REG_SHIFT(u64, 64, a << n, 0); break;
-			case EX_OP_SHR_U8: EX_REG_SHIFT(u8, 8, a >> n, 0); break;
-			case EX_OP_SHR_U16: EX_REG_SHIFT(u16, 16, a >> n, 0); break;
-			case EX_OP_SHR_U32: EX_REG_SHIFT(u32, 32, a >> n, 0); break;
-			case EX_OP_SHR_U64: EX_REG_SHIFT(u64, 64, a >> n, 0); break;
-			case EX_OP_SHR_I8: EX_REG_SHIFT(i8, 8, a >> n, a < 0 ? -1 : 0); break;
-			case EX_OP_SHR_I16: EX_REG_SHIFT(i16, 16, a >> n, a < 0 ? -1 : 0); break;
-			case EX_OP_SHR_I32: EX_REG_SHIFT(i32, 32, a >> n, a < 0 ? -1 : 0); break;
-			case EX_OP_SHR_I64: EX_REG_SHIFT(i64, 64, a >> n, a < 0 ? -1 : 0); break;
-			#define EX_ARITH_BIN_CASES(OP, EXPR) \
-				case EX_OP_##OP##_I8: EX_REG_BINOP(i8, a EXPR b); break; \
-				case EX_OP_##OP##_U8: EX_REG_BINOP(u8, a EXPR b); break; \
-				case EX_OP_##OP##_I16: EX_REG_BINOP(i16, a EXPR b); break; \
-				case EX_OP_##OP##_U16: EX_REG_BINOP(u16, a EXPR b); break; \
-				case EX_OP_##OP##_I32: EX_REG_BINOP(i32, a EXPR b); break; \
-				case EX_OP_##OP##_U32: EX_REG_BINOP(u32, a EXPR b); break; \
-				case EX_OP_##OP##_I64: EX_REG_BINOP(i64, a EXPR b); break; \
-				case EX_OP_##OP##_U64: EX_REG_BINOP(u64, a EXPR b); break; \
-				case EX_OP_##OP##_F32: EX_REG_BINOP(f32, a EXPR b); break; \
-				case EX_OP_##OP##_F64: EX_REG_BINOP(f64, a EXPR b); break; \
-				case EX_OP_##OP##_I8_IMM: EX_REG_BINOP_IMM(i8, a EXPR b); break; \
-				case EX_OP_##OP##_U8_IMM: EX_REG_BINOP_IMM(u8, a EXPR b); break; \
-				case EX_OP_##OP##_I16_IMM: EX_REG_BINOP_IMM(i16, a EXPR b); break; \
-				case EX_OP_##OP##_U16_IMM: EX_REG_BINOP_IMM(u16, a EXPR b); break; \
-				case EX_OP_##OP##_I32_IMM: EX_REG_BINOP_IMM(i32, a EXPR b); break; \
-				case EX_OP_##OP##_U32_IMM: EX_REG_BINOP_IMM(u32, a EXPR b); break; \
-				case EX_OP_##OP##_I64_IMM: EX_REG_BINOP_IMM(i64, a EXPR b); break; \
-				case EX_OP_##OP##_U64_IMM: EX_REG_BINOP_IMM(u64, a EXPR b); break; \
-				case EX_OP_##OP##_F32_IMM: EX_REG_BINOP_IMM(f32, a EXPR b); break; \
-				case EX_OP_##OP##_F64_IMM: EX_REG_BINOP_IMM(f64, a EXPR b); break;
-			#define EX_ARITH_INT_CASES(OP, EXPR) \
-				case EX_OP_##OP##_8: EX_REG_BINOP(u8, a EXPR b); break; \
-				case EX_OP_##OP##_16: EX_REG_BINOP(u16, a EXPR b); break; \
-				case EX_OP_##OP##_32: EX_REG_BINOP(u32, a EXPR b); break; \
-				case EX_OP_##OP##_64: EX_REG_BINOP(u64, a EXPR b); break; \
-				case EX_OP_##OP##_8_IMM: EX_REG_BINOP_IMM(u8, a EXPR b); break; \
-				case EX_OP_##OP##_16_IMM: EX_REG_BINOP_IMM(u16, a EXPR b); break; \
-				case EX_OP_##OP##_32_IMM: EX_REG_BINOP_IMM(u32, a EXPR b); break; \
-				case EX_OP_##OP##_64_IMM: EX_REG_BINOP_IMM(u64, a EXPR b); break; \
-				case EX_OP_##OP##_F32: EX_REG_BINOP(f32, a EXPR b); break; \
-				case EX_OP_##OP##_F64: EX_REG_BINOP(f64, a EXPR b); break; \
-				case EX_OP_##OP##_F32_IMM: EX_REG_BINOP_IMM(f32, a EXPR b); break; \
-				case EX_OP_##OP##_F64_IMM: EX_REG_BINOP_IMM(f64, a EXPR b); break;
-			#define EX_ARITH_DIV_CASES(OP, EXPR) \
-				case EX_OP_##OP##_I8: EX_REG_DIVOP(i8, a EXPR b); break; \
-				case EX_OP_##OP##_U8: EX_REG_DIVOP(u8, a EXPR b); break; \
-				case EX_OP_##OP##_I16: EX_REG_DIVOP(i16, a EXPR b); break; \
-				case EX_OP_##OP##_U16: EX_REG_DIVOP(u16, a EXPR b); break; \
-				case EX_OP_##OP##_I32: EX_REG_DIVOP(i32, a EXPR b); break; \
-				case EX_OP_##OP##_U32: EX_REG_DIVOP(u32, a EXPR b); break; \
-				case EX_OP_##OP##_I64: EX_REG_DIVOP(i64, a EXPR b); break; \
-				case EX_OP_##OP##_U64: EX_REG_DIVOP(u64, a EXPR b); break; \
-				case EX_OP_##OP##_F32: EX_REG_DIVOP(f32, a EXPR b); break; \
-				case EX_OP_##OP##_F64: EX_REG_DIVOP(f64, a EXPR b); break; \
-				case EX_OP_##OP##_I8_IMM: EX_REG_DIVOP_IMM(i8, a EXPR b); break; \
-				case EX_OP_##OP##_U8_IMM: EX_REG_DIVOP_IMM(u8, a EXPR b); break; \
-				case EX_OP_##OP##_I16_IMM: EX_REG_DIVOP_IMM(i16, a EXPR b); break; \
-				case EX_OP_##OP##_U16_IMM: EX_REG_DIVOP_IMM(u16, a EXPR b); break; \
-				case EX_OP_##OP##_I32_IMM: EX_REG_DIVOP_IMM(i32, a EXPR b); break; \
-				case EX_OP_##OP##_U32_IMM: EX_REG_DIVOP_IMM(u32, a EXPR b); break; \
-				case EX_OP_##OP##_I64_IMM: EX_REG_DIVOP_IMM(i64, a EXPR b); break; \
-				case EX_OP_##OP##_U64_IMM: EX_REG_DIVOP_IMM(u64, a EXPR b); break; \
-				case EX_OP_##OP##_F32_IMM: EX_REG_DIVOP_IMM(f32, a EXPR b); break; \
-				case EX_OP_##OP##_F64_IMM: EX_REG_DIVOP_IMM(f64, a EXPR b); break;
-			#define EX_MOD_CASES \
-				case EX_OP_MOD_I8: EX_REG_DIVOP(i8, a % b); break; case EX_OP_MOD_I8_IMM: EX_REG_DIVOP_IMM(i8, a % b); break; \
-				case EX_OP_MOD_U8: EX_REG_DIVOP(u8, a % b); break; case EX_OP_MOD_U8_IMM: EX_REG_DIVOP_IMM(u8, a % b); break; \
-				case EX_OP_MOD_I16: EX_REG_DIVOP(i16, a % b); break; case EX_OP_MOD_I16_IMM: EX_REG_DIVOP_IMM(i16, a % b); break; \
-				case EX_OP_MOD_U16: EX_REG_DIVOP(u16, a % b); break; case EX_OP_MOD_U16_IMM: EX_REG_DIVOP_IMM(u16, a % b); break; \
-				case EX_OP_MOD_I32: EX_REG_DIVOP(i32, a % b); break; case EX_OP_MOD_I32_IMM: EX_REG_DIVOP_IMM(i32, a % b); break; \
-				case EX_OP_MOD_U32: EX_REG_DIVOP(u32, a % b); break; case EX_OP_MOD_U32_IMM: EX_REG_DIVOP_IMM(u32, a % b); break; \
-				case EX_OP_MOD_I64: EX_REG_DIVOP(i64, a % b); break; case EX_OP_MOD_I64_IMM: EX_REG_DIVOP_IMM(i64, a % b); break; \
-				case EX_OP_MOD_U64: EX_REG_DIVOP(u64, a % b); break; case EX_OP_MOD_U64_IMM: EX_REG_DIVOP_IMM(u64, a % b); break;
-			EX_ARITH_INT_CASES(ADD, +)
-			EX_ARITH_INT_CASES(SUB, -)
-			EX_ARITH_INT_CASES(MUL, *)
-			EX_ARITH_DIV_CASES(DIV, /)
-			EX_MOD_CASES
-			case EX_OP_MADD_F32: EX_REG_FMA(f32, fmaf(a, b, c)); break;
-			case EX_OP_MADD_F64: EX_REG_FMA(f64, fma(a, b, c)); break;
-			case EX_OP_MSUB_F32: EX_REG_FMA(f32, fmaf(a, b, -c)); break;
-			case EX_OP_MSUB_F64: EX_REG_FMA(f64, fma(a, b, -c)); break;
-			case EX_OP_NMADD_F32: EX_REG_FMA(f32, fmaf(-a, b, c)); break;
-			case EX_OP_NMADD_F64: EX_REG_FMA(f64, fma(-a, b, c)); break;
-			case EX_OP_NMSUB_F32: EX_REG_FMA(f32, fmaf(-a, b, -c)); break;
-			case EX_OP_NMSUB_F64: EX_REG_FMA(f64, fma(-a, b, -c)); break;
-			#undef EX_MOD_CASES
-			#undef EX_ARITH_DIV_CASES
-			#undef EX_ARITH_INT_CASES
-			#undef EX_ARITH_BIN_CASES
-			case EX_OP_INC_I32: {
-				const u32 dst = runtime_read_u32();
-				i32 value = 0;
-				memcpy(&value, frame + dst, 4u);
-				value = (i32)((u32)value + 1u);
-				memcpy(frame + dst, &value, 4u);
+			case EX_OP_JE_I32:  { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) == R_I32(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JNE_I32: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) != R_I32(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JLT_I32: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) <  R_I32(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JLE_I32: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) <= R_I32(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JGT_I32: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) >  R_I32(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JGE_I32: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) >= R_I32(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JE_I64:  { const i32 off = runtime_read_i32(); if (R_I64(EX_DEC_A(insn)) == R_I64(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JNE_I64: { const i32 off = runtime_read_i32(); if (R_I64(EX_DEC_A(insn)) != R_I64(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JLT_I64: { const i32 off = runtime_read_i32(); if (R_I64(EX_DEC_A(insn)) <  R_I64(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JLE_I64: { const i32 off = runtime_read_i32(); if (R_I64(EX_DEC_A(insn)) <= R_I64(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JGT_I64: { const i32 off = runtime_read_i32(); if (R_I64(EX_DEC_A(insn)) >  R_I64(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JGE_I64: { const i32 off = runtime_read_i32(); if (R_I64(EX_DEC_A(insn)) >= R_I64(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JLT_F64: { const i32 off = runtime_read_i32(); if (!(R_F64(EX_DEC_A(insn)) >= R_F64(EX_DEC_B(insn)))) ip += off; break; }
+			case EX_OP_JLE_F64: { const i32 off = runtime_read_i32(); if (!(R_F64(EX_DEC_A(insn)) >  R_F64(EX_DEC_B(insn)))) ip += off; break; }
+			case EX_OP_JGT_F64: { const i32 off = runtime_read_i32(); if (!(R_F64(EX_DEC_A(insn)) <= R_F64(EX_DEC_B(insn)))) ip += off; break; }
+			case EX_OP_JGE_F64: { const i32 off = runtime_read_i32(); if (!(R_F64(EX_DEC_A(insn)) <  R_F64(EX_DEC_B(insn)))) ip += off; break; }
+			case EX_OP_JE_I32_S8:  { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) == (i32)(i8)EX_DEC_B(insn)) ip += off; break; }
+			case EX_OP_JNE_I32_S8: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) != (i32)(i8)EX_DEC_B(insn)) ip += off; break; }
+			case EX_OP_JLT_I32_S8: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) <  (i32)(i8)EX_DEC_B(insn)) ip += off; break; }
+			case EX_OP_JLE_I32_S8: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) <= (i32)(i8)EX_DEC_B(insn)) ip += off; break; }
+			case EX_OP_JGT_I32_S8: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) >  (i32)(i8)EX_DEC_B(insn)) ip += off; break; }
+			case EX_OP_JGE_I32_S8: { const i32 off = runtime_read_i32(); if (R_I32(EX_DEC_A(insn)) >= (i32)(i8)EX_DEC_B(insn)) ip += off; break; }
+			case EX_OP_INC_JLT_I32: { const i32 off = runtime_read_i32(); const u32 r = EX_DEC_A(insn); const i32 v = R_I32(r) + 1; W_I32(r, v); if (v < R_I32(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_INC_JLT_I64: { const i32 off = runtime_read_i32(); const u32 r = EX_DEC_A(insn); const i64 v = R_I64(r) + 1; W_I64(r, v); if (v < R_I64(EX_DEC_B(insn))) ip += off; break; }
+			case EX_OP_JUMP:
+				ip += (ptrdiff_t)EX_DEC_S24(insn) * 4;
 				break;
-			}
-			case EX_OP_INC_I64: {
-				const u32 dst = runtime_read_u32();
-				i64 value = 0;
-				memcpy(&value, frame + dst, 8u);
-				value = (i64)((u64)value + 1u);
-				memcpy(frame + dst, &value, 8u);
-				break;
-			}
-			case EX_OP_DEC_I32: {
-				const u32 dst = runtime_read_u32();
-				i32 value = 0;
-				memcpy(&value, frame + dst, 4u);
-				value = (i32)((u32)value - 1u);
-				memcpy(frame + dst, &value, 4u);
-				break;
-			}
-			case EX_OP_DEC_I64: {
-				const u32 dst = runtime_read_u32();
-				i64 value = 0;
-				memcpy(&value, frame + dst, 8u);
-				value = (i64)((u64)value - 1u);
-				memcpy(frame + dst, &value, 8u);
-				break;
-			}
-			case EX_OP_EQ: EX_REG_CMP_NUMERIC(==); break;
-			case EX_OP_NE: EX_REG_CMP_NUMERIC(!=); break;
-			case EX_OP_LT: EX_REG_CMP_NUMERIC(<); break;
-			case EX_OP_LE: EX_REG_CMP_NUMERIC(<=); break;
-			case EX_OP_GT: EX_REG_CMP_NUMERIC(>); break;
-			case EX_OP_GE: EX_REG_CMP_NUMERIC(>=); break;
-			case EX_OP_JE_I8: EX_REG_CMP_JUMP(i8, !=); break;
-			case EX_OP_JGE_I8: EX_REG_CMP_JUMP(i8, <); break;
-			case EX_OP_JGT_I8: EX_REG_CMP_JUMP(i8, <=); break;
-			case EX_OP_JLT_I8: EX_REG_CMP_JUMP(i8, >=); break;
-			case EX_OP_JLE_I8: EX_REG_CMP_JUMP(i8, >); break;
-			case EX_OP_JE_U8: EX_REG_CMP_JUMP(u8, !=); break;
-			case EX_OP_JGE_U8: EX_REG_CMP_JUMP(u8, <); break;
-			case EX_OP_JGT_U8: EX_REG_CMP_JUMP(u8, <=); break;
-			case EX_OP_JLT_U8: EX_REG_CMP_JUMP(u8, >=); break;
-			case EX_OP_JLE_U8: EX_REG_CMP_JUMP(u8, >); break;
-			case EX_OP_JE_I16: EX_REG_CMP_JUMP(i16, !=); break;
-			case EX_OP_JGE_I16: EX_REG_CMP_JUMP(i16, <); break;
-			case EX_OP_JGT_I16: EX_REG_CMP_JUMP(i16, <=); break;
-			case EX_OP_JLT_I16: EX_REG_CMP_JUMP(i16, >=); break;
-			case EX_OP_JLE_I16: EX_REG_CMP_JUMP(i16, >); break;
-			case EX_OP_JE_U16: EX_REG_CMP_JUMP(u16, !=); break;
-			case EX_OP_JGE_U16: EX_REG_CMP_JUMP(u16, <); break;
-			case EX_OP_JGT_U16: EX_REG_CMP_JUMP(u16, <=); break;
-			case EX_OP_JLT_U16: EX_REG_CMP_JUMP(u16, >=); break;
-			case EX_OP_JLE_U16: EX_REG_CMP_JUMP(u16, >); break;
-			case EX_OP_JE_I32: EX_REG_CMP_JUMP(i32, !=); break;
-			case EX_OP_JGE_I32: EX_REG_CMP_JUMP(i32, <); break;
-			case EX_OP_JGT_I32: EX_REG_CMP_JUMP(i32, <=); break;
-			case EX_OP_JLT_I32: EX_REG_CMP_JUMP(i32, >=); break;
-			case EX_OP_JLE_I32: EX_REG_CMP_JUMP(i32, >); break;
-			case EX_OP_JE_U32: EX_REG_CMP_JUMP(u32, !=); break;
-			case EX_OP_JGE_U32: EX_REG_CMP_JUMP(u32, <); break;
-			case EX_OP_JGT_U32: EX_REG_CMP_JUMP(u32, <=); break;
-			case EX_OP_JLT_U32: EX_REG_CMP_JUMP(u32, >=); break;
-			case EX_OP_JLE_U32: EX_REG_CMP_JUMP(u32, >); break;
-			case EX_OP_JE_I64: EX_REG_CMP_JUMP(i64, !=); break;
-			case EX_OP_JGE_I64: EX_REG_CMP_JUMP(i64, <); break;
-			case EX_OP_JGT_I64: EX_REG_CMP_JUMP(i64, <=); break;
-			case EX_OP_JLT_I64: EX_REG_CMP_JUMP(i64, >=); break;
-			case EX_OP_JLE_I64: EX_REG_CMP_JUMP(i64, >); break;
-			case EX_OP_JE_U64: EX_REG_CMP_JUMP(u64, !=); break;
-			case EX_OP_JGE_U64: EX_REG_CMP_JUMP(u64, <); break;
-			case EX_OP_JGT_U64: EX_REG_CMP_JUMP(u64, <=); break;
-			case EX_OP_JLT_U64: EX_REG_CMP_JUMP(u64, >=); break;
-			case EX_OP_JLE_U64: EX_REG_CMP_JUMP(u64, >); break;
-			case EX_OP_JE_F32: EX_REG_CMP_JUMP(f32, !=); break;
-			case EX_OP_JGE_F32: EX_REG_CMP_JUMP(f32, <); break;
-			case EX_OP_JGT_F32: EX_REG_CMP_JUMP(f32, <=); break;
-			case EX_OP_JLT_F32: EX_REG_CMP_JUMP(f32, >=); break;
-			case EX_OP_JLE_F32: EX_REG_CMP_JUMP(f32, >); break;
-			case EX_OP_JE_F64: EX_REG_CMP_JUMP(f64, !=); break;
-			case EX_OP_JGE_F64: EX_REG_CMP_JUMP(f64, <); break;
-			case EX_OP_JGT_F64: EX_REG_CMP_JUMP(f64, <=); break;
-			case EX_OP_JLT_F64: EX_REG_CMP_JUMP(f64, >=); break;
-			case EX_OP_JLE_F64: EX_REG_CMP_JUMP(f64, >); break;
-			case EX_OP_JNE_I8: EX_REG_CMP_JUMP(i8, ==); break;
-			case EX_OP_JNE_U8: EX_REG_CMP_JUMP(u8, ==); break;
-			case EX_OP_JNE_I16: EX_REG_CMP_JUMP(i16, ==); break;
-			case EX_OP_JNE_U16: EX_REG_CMP_JUMP(u16, ==); break;
-			case EX_OP_JNE_I32: EX_REG_CMP_JUMP(i32, ==); break;
-			case EX_OP_JNE_U32: EX_REG_CMP_JUMP(u32, ==); break;
-			case EX_OP_JNE_I64: EX_REG_CMP_JUMP(i64, ==); break;
-			case EX_OP_JNE_U64: EX_REG_CMP_JUMP(u64, ==); break;
-			case EX_OP_JNE_F32: EX_REG_CMP_JUMP(f32, ==); break;
-			case EX_OP_JNE_F64: EX_REG_CMP_JUMP(f64, ==); break;
-			case EX_OP_JUMP: {
-				const i32 offset = runtime_read_i32();
-				ip += offset;
-				break;
-			}
-			case EX_OP_JZ_U8: {
-				const u32 cond = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				u8* ptr = frame + cond;
-				if (*ptr == 0u) ip += offset;
-				break;
-			}
-			case EX_OP_JNZ_U8: {
-				const u32 cond = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				u8* ptr = frame + cond;
-				if (*ptr != 0u) ip += offset;
-				break;
-			}
-			case EX_OP_JZ_I32: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i32 value = 0;
-				memcpy(&value, frame + reg, 4u);
-				if (value == 0) ip += offset;
-				break;
-			}
-			case EX_OP_JZ_I64: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i64 value = 0;
-				memcpy(&value, frame + reg, 8u);
-				if (value == 0) ip += offset;
-				break;
-			}
-			case EX_OP_JGZ_I32: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i32 value = 0;
-				memcpy(&value, frame + reg, 4u);
-				if (value > 0) ip += offset;
-				break;
-			}
-			case EX_OP_JGZ_I64: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i64 value = 0;
-				memcpy(&value, frame + reg, 8u);
-				if (value > 0) ip += offset;
-				break;
-			}
+			case EX_OP_JZ:  { const i32 off = runtime_read_i32(); if (R_U8(EX_DEC_A(insn)) == 0u) ip += off; break; }
+			case EX_OP_JNZ: { const i32 off = runtime_read_i32(); if (R_U8(EX_DEC_A(insn)) != 0u) ip += off; break; }
 			case EX_OP_RETURN_BASE: {
 				if (task->call_depth == initial->call_depth) {
 					const u32 size = fn->return_size;
-					runtime_clear_step_traps(task);
 					task->step_action = EX_DEBUG_CONTINUE;
 					task->stack_top = frame + size;
 					task->result_size = size;
 					task->frame = initial->frame;
-					--task->call_start_depth;
+					task->has_call_start = false;
 					return EX_CALL_RESULT_OK;
 				}
-
 				task->call_depth--;
 				const runtime_call_frame caller = task->call_stack[task->call_depth];
 				fn = caller.function;
 				ip = caller.ip;
 				task->frame = caller.frame;
 				frame = caller.frame;
+				regs = (ex_reg*)frame;
 				task->stack_top = caller.stack_top;
-				break;
-			}
-			case EX_OP_JGEZ_I32: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i32 value = 0;
-				memcpy(&value, frame + reg, 4u);
-				if (value >= 0) ip += offset;
-				break;
-			}
-			case EX_OP_JGEZ_I64: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i64 value = 0;
-				memcpy(&value, frame + reg, 8u);
-				if (value >= 0) ip += offset;
-				break;
-			}
-			case EX_OP_JLTZ_I32: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i32 value = 0;
-				memcpy(&value, frame + reg, 4u);
-				if (value < 0) ip += offset;
-				break;
-			}
-			case EX_OP_JLTZ_I64: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i64 value = 0;
-				memcpy(&value, frame + reg, 8u);
-				if (value < 0) ip += offset;
-				break;
-			}
-			case EX_OP_JLEZ_I32: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i32 value = 0;
-				memcpy(&value, frame + reg, 4u);
-				if (value <= 0) ip += offset;
-				break;
-			}
-			case EX_OP_JLEZ_I64: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i64 value = 0;
-				memcpy(&value, frame + reg, 8u);
-				if (value <= 0) ip += offset;
-				break;
-			}
-			case EX_OP_JNZ_I32: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i32 value = 0;
-				memcpy(&value, frame + reg, 4u);
-				if (value != 0) ip += offset;
-				break;
-			}
-			case EX_OP_JNZ_I64: {
-				const u32 reg = runtime_read_u32();
-				const i32 offset = runtime_read_i32();
-				i64 value = 0;
-				memcpy(&value, frame + reg, 8u);
-				if (value != 0) ip += offset;
 				break;
 			}
 			case EX_OP_YIELD: {
@@ -1388,55 +1176,36 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 				task->pause_event.message = (ex_string_view){NULL, 0};
 				goto runtime_execute_function_suspend;
 			}
-			case EX_OP_BREAK: {
-				// ip already points one byte past EX_OP_BREAK. Rewind it before a
-				// suspend so resuming re-executes the trapped original opcode.
-				const u8* code = ip - 1u;
-				const u32 code_offset = (u32)(code - fn->code);
-				const runtime_step_trap* step_trap = NULL;
-				for (u32 i = 0; i < task->step_trap_count; ++i) {
-					const runtime_step_trap* candidate = &task->step_traps[i];
-					if (candidate->code == code) {
-						step_trap = candidate;
-						break;
-					}
-				}
-				const ex_bytecode_breakpoint* bp = runtime_find_breakpoint(task->bytecode, code);
-				if (!step_trap && !bp) goto runtime_execute_function_fail;
-				--ip;
-				if (step_trap) {
-					ex_debug_location location;
-					bool pause_for_step = runtime_debug_frame_location(task->bytecode, fn, code_offset, &location);
-					if (pause_for_step && location.line == task->step_start_line && task->call_depth == task->step_start_call_depth) pause_for_step = false;
-					if (pause_for_step && task->step_action == EX_DEBUG_STEP_OVER) pause_for_step = task->call_depth <= task->step_start_call_depth;
-					else if (pause_for_step && task->step_action != EX_DEBUG_STEP_INTO) pause_for_step = task->call_depth < task->step_start_call_depth;
-					if (pause_for_step) {
-						task->pause_event.reason = EX_DEBUG_PAUSE_STEP;
-						task->pause_event.message = (ex_string_view){NULL, 0};
-						goto runtime_execute_function_suspend;
-					}
-				}
-
-				if (bp) {
-					task->pause_event.reason = EX_DEBUG_PAUSE_BREAKPOINT;
-					task->pause_event.message = (ex_string_view){NULL, 0};
-					goto runtime_execute_function_suspend;
-				}
-
-				op = (ex_op)(step_trap ? step_trap->original_byte : bp->original_byte);
-				++ip;
-				goto runtime_execute_function_dispatch;
-			}
+			case EX_OP_BREAK:
 			default:
 				goto runtime_execute_function_fail;
 		}
 	}
 
+#undef R_I32
+#undef R_U32
+#undef R_I64
+#undef R_U64
+#undef R_F32
+#undef R_F64
+#undef R_U8
+#undef R_I8
+#undef R_U16
+#undef R_I16
+#undef R_PTR
+#undef W_I32
+#undef W_U32
+#undef W_I64
+#undef W_U64
+#undef W_F32
+#undef W_F64
+#undef W_U8
+#undef W_I8
+#undef W_U16
+#undef W_I16
+#undef W_PTR
+
 runtime_execute_function_fail:
-	runtime_clear_step_traps(task);
-	// The dispatch loop advances ip while decoding operands. On this rare path,
-	// recover the preceding emitted opcode from the source map instead of
-	// maintaining a second instruction pointer on every successful dispatch.
 	{
 		const u32 code_offset = (u32)(ip - fn->code);
 		const ex_bytecode_source_map_entry* entry = NULL;
@@ -1446,14 +1215,10 @@ runtime_execute_function_fail:
 		}
 		ip = entry ? fn->code + entry->code_offset : fn->code;
 	}
-	call_result = 	op >= EX_OP_DIV_I8 && op <= EX_OP_DIV_F64 				? EX_CALL_RESULT_DIVISION_BY_ZERO
-					: op >= EX_OP_DIV_I8_IMM && op <= EX_OP_DIV_F64_IMM 		? EX_CALL_RESULT_DIVISION_BY_ZERO
-					: op >= EX_OP_MOD_I8 && op <= EX_OP_MOD_U64 				? EX_CALL_RESULT_MODULO_BY_ZERO
-					: op >= EX_OP_MOD_I8_IMM && op <= EX_OP_MOD_U64_IMM			? EX_CALL_RESULT_MODULO_BY_ZERO
-					: op >= EX_OP_LOAD_INDEXED_8 && op <= EX_OP_SLICE_STORE_64	? EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS
-					: op == EX_OP_CALL_DIRECT									? EX_CALL_RESULT_INVALID_FUNCTION_CALL
-					: op == EX_OP_CALL_NATIVE									? EX_CALL_RESULT_INVALID_FUNCTION_CALL
-					: op == EX_OP_CALL_INDIRECT 								? EX_CALL_RESULT_INVALID_FUNCTION_CALL
+	call_result = 	(op >= EX_OP_DIV_I8 && op <= EX_OP_DIV_U64) || op == EX_OP_DIV_F32 || op == EX_OP_DIV_F64 ? EX_CALL_RESULT_DIVISION_BY_ZERO
+					: (op >= EX_OP_MOD_I8 && op <= EX_OP_MOD_U64) ? EX_CALL_RESULT_MODULO_BY_ZERO
+					: (op >= EX_OP_LOAD_INDEXED_32 && op <= EX_OP_SLICE_REF) ? EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS
+					: (op == EX_OP_CALL_DIRECT || op == EX_OP_CALL_NATIVE || op == EX_OP_CALL_INDIRECT) ? EX_CALL_RESULT_INVALID_FUNCTION_CALL
 					: EX_CALL_RESULT_RUNTIME_ERROR;
 	if (panic_message.begin) failure_result = EX_CALL_RESULT_PANIC;
 	if (failure_result != EX_CALL_RESULT_RUNTIME_ERROR) call_result = failure_result;
@@ -1464,7 +1229,6 @@ runtime_execute_function_fail:
 	task->pause_event.message = call_result == EX_CALL_RESULT_PANIC ? panic_message : (ex_string_view){NULL, 0};
 
 runtime_execute_function_suspend:
-	runtime_clear_step_traps(task);
 	// A completed STEP_OUT reports the call site the stepped-out frame
 	// returned into rather than the first statement boundary reached after the
 	// return (the trap this pause fires on). The caller's frame on
@@ -1479,19 +1243,8 @@ runtime_execute_function_suspend:
 		task->call_depth < task->step_start_call_depth;
 	task->step_action = EX_DEBUG_CONTINUE;
 	task->suspended_frame = (runtime_call_frame){ fn, ip, task->frame, task->stack_top };
-	// Reify the complete chain while the interpreter still owns the active
-	// frames. Debug queries can then use one stable representation for both
-	// task errors and explicit debugger pauses.
-	task->fail_frame_count = 0u;
-	task->fail_frames[task->fail_frame_count] = task->suspended_frame;
-	task->fail_frame_count++;
-
-	for (u32 i = task->call_depth; i > 0u && task->fail_frame_count < (u32)(sizeof(task->fail_frames) / sizeof(task->fail_frames[0])); --i) {
-		task->fail_frames[task->fail_frame_count] = task->call_stack[i - 1u];
-		task->fail_frame_count++;
-	}
 	task->is_suspended = true;
-	if (step_out_completed && task->call_depth < EX_MAX_CALL_DEPTH) {
+	if (step_out_completed && task->call_depth < task->call_stack_capacity) {
 		const runtime_call_frame* caller = &task->call_stack[task->call_depth];
 		if (caller->function && caller->ip > caller->function->code) {
 			const u32 caller_offset = (u32)(caller->ip - 1u - caller->function->code);
@@ -1557,6 +1310,7 @@ ex_runtime* ex_runtime_create(ex_bytecode* bytecode, ex_host* host) {
 
 void ex_runtime_destroy(ex_runtime* runtime) {
 	if (!runtime) return;
+	runtime_deallocate_host(runtime->host, runtime->string_ring);
 	runtime_deallocate_host(runtime->host, runtime->globals);
 	runtime_deallocate_host(runtime->host, runtime->native_callbacks);
 	runtime_deallocate_host(runtime->host, runtime);
@@ -1578,27 +1332,29 @@ ex_task* ex_task_create(ex_runtime* runtime) {
 		runtime_deallocate_host(runtime->host, task);
 		return NULL;
 	}
+	task->call_stack = (runtime_call_frame*)runtime_allocate_host(runtime->host, sizeof(runtime_call_frame) * EX_INITIAL_CALL_STACK_CAPACITY, sizeof(void*));
+	if (!task->call_stack) {
+		runtime_deallocate_host(runtime->host, task->stack);
+		runtime_deallocate_host(runtime->host, task);
+		return NULL;
+	}
+	task->call_stack_capacity = EX_INITIAL_CALL_STACK_CAPACITY;
 	task->stack_end = task->stack + EX_STACK_CAPACITY_BYTES;
 	task->stack_top = task->stack;
 	task->frame = task->stack;
 	task->result_size = 0u;
 	task->call_depth = 0u;
-	task->call_start_depth = 0u;
-	task->fail_frame_count = 0u;
+	task->has_call_start = false;
 	task->is_suspended = false;
 	task->step_action = EX_DEBUG_CONTINUE;
-	task->step_traps = NULL;
-	task->step_trap_count = 0u;
-	task->step_trap_capacity = 0u;
 	task->state = EX_TASK_READY;
 	return task;
 }
 
 void ex_task_destroy(ex_task* task) {
 	if (!task) return;
-	runtime_clear_step_traps(task);
-runtime_deallocate_host(task->runtime->host, task->stack);
-	runtime_deallocate_host(task->runtime->host, task->step_traps);
+	runtime_deallocate_host(task->runtime->host, task->call_stack);
+	runtime_deallocate_host(task->runtime->host, task->stack);
 	runtime_deallocate_host(task->runtime->host, task);
 }
 
@@ -1670,13 +1426,11 @@ static ex_call_result runtime_call_function(ex_task* task, const ex_function_bc*
 		return EX_CALL_RESULT_INVALID_ARGUMENT;
 	}
 
-	runtime_clear_step_traps(task);
 	task->stack_top = task->stack;
 	task->frame = task->stack;
 	task->result_size = 0u;
 	task->call_depth = 0u;
-	task->call_start_depth = 0u;
-	task->fail_frame_count = 0u;
+	task->has_call_start = false;
 	task->is_suspended = false;
 	if (args_size) memcpy(task->stack, args, args_size);
 	task->stack_top += args_size;
@@ -1712,39 +1466,6 @@ ex_call_result ex_call_function(ex_task* task, u32 function_index, const void* a
 ex_call_result ex_task_resume_suspended(ex_task* task) {
 	if (!task) return EX_CALL_RESULT_INVALID_ARGUMENT;
 	if (!task->is_suspended) return EX_CALL_RESULT_NOT_SUSPENDED;
-	if (task->step_action != EX_DEBUG_CONTINUE) {
-		// Arm source-location traps only while executing a step. This shifts the
-		// debugger's work from the interpreter's hot loop to resume time.
-		u32 count = 0u;
-		for (u32 i = 0; i < task->bytecode->function_count; ++i) {
-			const ex_function_bc* function = &task->bytecode->functions[i];
-			for (u32 j = 0; j < function->source_map_count; ++j) {
-				const u32 offset = function->source_map[j].code_offset;
-				if (offset < function->code_size && function->code[offset] != (u8)EX_OP_BREAK) ++count;
-			}
-		}
-		if (count > task->step_trap_capacity) {
-			runtime_step_trap* traps = (runtime_step_trap*)runtime_allocate_host(task->runtime->host, sizeof(runtime_step_trap) * count, sizeof(void*));
-			if (!traps) return EX_CALL_RESULT_OUT_OF_MEMORY;
-			if (task->step_traps) {
-				memcpy(traps, task->step_traps, sizeof(runtime_step_trap) * task->step_trap_count);
-				runtime_deallocate_host(task->runtime->host, task->step_traps);
-			}
-			task->step_traps = traps;
-			task->step_trap_capacity = count;
-		}
-		for (u32 i = 0; i < task->bytecode->function_count; ++i) {
-			ex_function_bc* function = &task->bytecode->functions[i];
-			for (u32 j = 0; j < function->source_map_count; ++j) {
-				const u32 offset = function->source_map[j].code_offset;
-				if (offset >= function->code_size || function->code[offset] == (u8)EX_OP_BREAK) continue;
-				u8* code = function->code + offset;
-				task->step_traps[task->step_trap_count++] = (runtime_step_trap){ code, *code };
-				*code = (u8)EX_OP_BREAK;
-			}
-		}
-	}
-	task->fail_frame_count = 0u;
 	return runtime_execute_function(task, task->suspended_frame.function, &task->suspended_frame);
 }
 

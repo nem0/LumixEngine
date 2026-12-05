@@ -26,7 +26,8 @@
 namespace Lumix {
 
 namespace Evox {
-	void gatherCoreFunctions(HashMap<NativeFunctionKey, ex_native_fn, NativeFunctionKeyHash>& functions);
+	void gatherCoreFunctions(HashMap<NativeFunctionKey, ex_native_fn, NativeFunctionKeyHash>& functions,
+		HashMap<NativeFunctionKey, NativeFunctionSignature, NativeFunctionKeyHash>& signatures);
 	void closeScriptProfilerBlocks();
 }
 
@@ -75,7 +76,7 @@ static void logEvoxMainFailure(ex_task* task, ex_call_result result) {
 	for (u32 i = 0, count = ex_debug_stack_depth(task); i < count; ++i) {
 		ex_debug_location location;
 		if (ex_debug_frame_location(task, i, &location) != EX_RESULT_OK) continue;
-		logError("  at ", fromEvox(location.source_name), ":", location.line + 1, ":", location.column + 1,
+		logError("  at ", fromEvox(location.source_name), ":", location.line, ":", location.column + 1,
 			" (", fromEvox(ex_debug_frame_function_name(task, i)), ")");
 	}
 }
@@ -103,7 +104,7 @@ static void appendRunningScriptStack(char* out, u32 out_size) {
 		ex_debug_location location;
 		if (ex_debug_frame_location(task, i, &location) == EX_RESULT_OK) {
 			char line[16];
-			toCString(location.line + 1, Span(line));
+			toCString(location.line, Span(line));
 			put("  ");
 			put(fromEvox(location.source_name));
 			put(":");
@@ -135,13 +136,31 @@ static bool isSerializableType(const ex_type& type) {
 	}
 }
 
+struct NativeFunctionRegistry {
+	HashMap<NativeFunctionKey, ex_native_fn, NativeFunctionKeyHash>* functions;
+	HashMap<NativeFunctionKey, NativeFunctionSignature, NativeFunctionKeyHash>* signatures;
+};
+
 static ex_native_fn resolveCoreFunction(ex_runtime*, ex_native_function_desc function, void* userdata) {
-	auto& functions = *(HashMap<NativeFunctionKey, ex_native_fn, NativeFunctionKeyHash>*)userdata;
+	const auto& registry = *(const NativeFunctionRegistry*)userdata;
 	const NativeFunctionKey key{fromEvox(function.unit_path), fromEvox(function.name)};
-	auto iter = functions.find(key);
-	if (iter.isValid()) return iter.value();
-	logError("Evox : failed to resolve native function ", key.unit_path, ".", key.name);
-	return nullptr;
+	auto iter = registry.functions->find(key);
+	if (!iter.isValid()) {
+		logError("Evox : failed to resolve native function ", key.unit_path, ".", key.name);
+		return nullptr;
+	}
+	if (auto sig_iter = registry.signatures->find(key); sig_iter.isValid()) {
+		const NativeFunctionSignature sig = sig_iter.value();
+		const bool param_ok = sig.param_size == NativeFunctionSignature::UNCHECKED || sig.param_size == function.param_size;
+		const bool return_ok = sig.return_size == NativeFunctionSignature::UNCHECKED || sig.return_size == function.return_size;
+		if (!param_ok || !return_ok) {
+			logError("Evox : ABI mismatch for native function ", key.unit_path, ".", key.name,
+				" (script param=", function.param_size, " return=", function.return_size,
+				", host param=", sig.param_size, " return=", sig.return_size, ")");
+			return nullptr;
+		}
+	}
+	return iter.value();
 }
 
 
@@ -186,6 +205,12 @@ struct EvoxSystemImpl : EvoxSystem {
 		const NativeFunctionKey key{unit_path, name};
 		if (m_native_functions.find(key).isValid()) return false;
 		m_native_functions.insert(key, function);
+		return true;
+	}
+
+	bool registerNativeFunctionWithAbi(StringView unit_path, StringView name, ex_native_fn function, u32 expected_param_size, u32 expected_return_size) override {
+		if (!registerNativeFunction(unit_path, name, function)) return false;
+		m_native_signatures.insert(NativeFunctionKey{unit_path, name}, NativeFunctionSignature{expected_param_size, expected_return_size});
 		return true;
 	}
 
@@ -285,7 +310,7 @@ struct EvoxSystemImpl : EvoxSystem {
 	bool createRuntime() {
 		// the resolver must be known before the runtime runs global initializers, they can call extern functions
 		m_host.native_resolver = &resolveCoreFunction;
-		m_host.native_resolver_userdata = &m_native_functions;
+		m_host.native_resolver_userdata = &m_native_registry;
 		m_runtime = ex_runtime_create(m_bytecode, &m_host);
 		if (!m_runtime) {
 			logError("Evox failed to create runtime of ", m_resource->getPath(), ", a global initializer probably failed");
@@ -330,6 +355,8 @@ struct EvoxSystemImpl : EvoxSystem {
 	ex_runtime* m_runtime = nullptr;
 	ex_task* m_task = nullptr;
 	HashMap<NativeFunctionKey, ex_native_fn, NativeFunctionKeyHash> m_native_functions;
+	HashMap<NativeFunctionKey, NativeFunctionSignature, NativeFunctionKeyHash> m_native_signatures;
+	NativeFunctionRegistry m_native_registry;
 	Array<const ex_type*> m_data_types;
 	Array<EvoxModule*> m_modules;
 	bool m_resource_ready = false;
@@ -1017,11 +1044,13 @@ EvoxSystemImpl::EvoxSystemImpl(Engine& engine)
 	, m_allocator(engine.getAllocator(), "evox")
 	, m_evox_resource_manager(m_allocator)
 	, m_native_functions(m_allocator)
+	, m_native_signatures(m_allocator)
+	, m_native_registry{&m_native_functions, &m_native_signatures}
 	, m_data_types(m_allocator)
 	, m_modules(m_allocator)
 {
 	m_host = {};
-	Evox::gatherCoreFunctions(m_native_functions);
+	Evox::gatherCoreFunctions(m_native_functions, m_native_signatures);
 	EvoxModuleImpl::reflect();
 	m_evox_resource_manager.create(EvoxResource::TYPE, m_engine.getResourceManager());
 	g_crash_report_task = &m_task;

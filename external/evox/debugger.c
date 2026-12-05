@@ -24,14 +24,12 @@ static int debug_string_equals(ex_string_view a, ex_string_view b) {
 // its frames are there; a task that is neither suspended nor executing has
 // call_depth 0.
 static u32 debug_active_frame_count(ex_task* task) {
-	if (task->is_suspended && task->fail_frame_count) return task->fail_frame_count;
 	if (task->is_suspended) return 1u + task->call_depth;
 	return task->call_depth;
 }
 
 static const runtime_call_frame* debug_active_frame(ex_task* task, u32 frame_index) {
 	if (task->is_suspended) {
-		if (task->fail_frame_count) return &task->fail_frames[frame_index];
 		if (frame_index == 0u) return &task->suspended_frame;
 		const u32 call_stack_index = task->call_depth - frame_index;
 		return &task->call_stack[call_stack_index];
@@ -149,8 +147,6 @@ ex_result ex_debug_set_breakpoint(ex_bytecode* bytecode, ex_string_view source_n
 
 	ex_bytecode_breakpoint* bp = &bytecode->breakpoints[bytecode->breakpoint_count++];
 	bp->code = code;
-	bp->original_byte = *code;
-	*code = (u8)EX_OP_BREAK;
 
 	if (resolved_line) *resolved_line = found_line;
 	return EX_RESULT_OK;
@@ -168,7 +164,6 @@ ex_result ex_debug_remove_breakpoint(ex_bytecode* bytecode, ex_string_view sourc
 	for (u32 i = 0; i < bytecode->breakpoint_count; ++i) {
 		ex_bytecode_breakpoint* bp = &bytecode->breakpoints[i];
 		if (bp->code != code) continue;
-		*bp->code = bp->original_byte;
 		bytecode->breakpoints[i] = bytecode->breakpoints[bytecode->breakpoint_count - 1u];
 		--bytecode->breakpoint_count;
 		return EX_RESULT_OK;
@@ -178,10 +173,6 @@ ex_result ex_debug_remove_breakpoint(ex_bytecode* bytecode, ex_string_view sourc
 
 void ex_debug_remove_all_breakpoints(ex_bytecode* bytecode) {
 	if (!bytecode) return;
-	for (u32 i = 0; i < bytecode->breakpoint_count; ++i) {
-		const ex_bytecode_breakpoint* bp = &bytecode->breakpoints[i];
-		*bp->code = bp->original_byte;
-	}
 	bytecode->breakpoint_count = 0u;
 }
 

@@ -7,330 +7,236 @@
 
 #include "capi.h"
 
-// Bytecode is intentionally simple: a byte-register VM with linear instruction
-// streams and a flat function table. Constants are embedded directly in the
-// stream.
-//
-// Encoding:
-// - every instruction starts with one opcode byte (`ex_op`)
-// - operands follow immediately in little-endian form
-// - jumps store a signed 32-bit byte offset relative to the byte after the
-//   operand
-// - indices into tables are 32-bit unsigned values
-// - `LOAD_CONST_N` embeds `N` raw bytes of inline payload after the opcode
-// - the compiler chooses `N` from the literal width/type
-// - runtime interpretation of the payload depends on the opcode and expected type
-//
-// Register contract:
-// - register operands are byte offsets relative to the current frame base
-// - parameter bytes occupy the first `param_size` frame bytes
-// - local bytes follow parameters, and compiler temporaries follow locals
-// - globals live at absolute byte offsets in the runtime-global memory buffer
-// - aggregate values are copied as raw byte ranges
-//
-// Call contract:
-// - the callee frame overlaps the caller frame: it starts at the caller's
-//   argument register window, so the staged args are the callee's params in
-//   place and no copy is made in either direction
-// - consequently everything at or above the argument window must be dead in
-//   the caller; the callee clobbers it with its locals and temps. Codegen
-//   guarantees this by always staging args at the top of the live temp
-//   stack.
-// - RETURN deposits the result at the callee frame base, which is already
-//   the caller's result location for direct calls; indirect calls relocate
-//   the result down into the consumed function-value slot
-// - RETURN_BASE is a zero-operand form for results already at the frame base
-// - native callbacks still see arguments/results through the public runtime
-//   stack helpers
-//
-// Addressing contract:
-// - pointer arithmetic uses the ordinary arithmetic instructions
-// - `BOUNDS_CHECK` validates a typed integer index register against a static length
-//
-// Slice contract:
-// - a slice occupies `base, length` in stack memory
-// - `base` is an absolute runtime memory address, so slices can alias caller locals
-//   while passed to and returned from nested calls
-// - `SLICE` reads `dst, source, begin, end` registers and writes a subslice
-//   without modifying the source; element size follows the operands
-// - `SLICE_REF` bounds-checks a typed integer index and writes the element
-//   address to `dst` (the slice operand is read only); the type
-//   kind byte of the index register follows the index register operand
-// - `SLICE_EQ` reads two slice registers plus the element size and kind, and
-//   writes a bool; `!=` is `SLICE_EQ` followed by `NOT`
-// - all slice bounds are checked by the runtime
-//
-// Opcode layout summary:
-// - constants: LOAD_CONST_N (`dst`, inline payload)
-// - frame copies: COPY (`dst`, `src`, `byte size`)
-// - pointers: FRAME_PTR and GLOBAL_PTR materialize pointers from immediate byte
-//   offsets; LOAD_PTR and STORE_PTR handle indirect value access through a
-//   pointer register plus an immediate byte offset
-// - indexed access: LOAD_INDEXED_{8,16,32,64} and STORE_INDEXED_{8,16,32,64} combine bounds checking,
-//   element scaling, address formation, and the memory access; their base
-//   operand is a frame offset, not a pointer register. Their _IMM variants
-//   take a constant index that the compiler has already validated against the
-//   static array length, so they carry no index kind and no length and do no
-//   runtime bounds checking
-// - arithmetic/logical/comparison ops carry explicit destination and source
-//   register operands; comparisons also carry a type byte
-// - comparison branches carry lhs/rhs registers, a type byte, and a signed
-//   relative jump offset; they do not materialize a boolean result
-// - address/slice ops carry explicit register operands plus existing scale,
-//   offset, and byte-size immediates
-// - calls carry explicit destination, callee/argument registers, argument size,
-//   and result size
-// - jumps store signed 32-bit relative byte offsets; conditional jumps also
-//   carry a condition register
-//
-// `PANIC` is a hard stop: the VM terminates execution immediately and reports
-// its message slice.
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+// Word-Encoded Register Bytecode:
+// - Every instruction is a sequence of 32-bit little-endian words (multiple of 4 bytes).
+// - Word 0 packs: op:8 (bits 0..7) | a:8 (bits 8..15) | b:8 (bits 16..23) | c:8 (bits 24..31)
+//   (or op:8 | a:8 | d:16, or op:8 | s24:24 for JUMP).
+// - Because `op` lives in byte 0 of Word 0, `EX_OP_BREAK` patching by debugger.c works unchanged.
+// - Scalar registers `a, b, c` (0..255) index 8-byte `union ex_reg` slots in `frame`
+//   (`ex_reg* regs = (ex_reg*)frame`, byte offset = `reg << 3`), covering a 2048-byte
+//   aligned scalar register window with zero `memcpy` on scalar ops.
+// - Large aggregates, arrays, and >2KB frame data use byte offsets (`u16`/`u32`) into `frame`.
+// - Call contract: callee frame overlaps caller frame at `arg_base`. Direct Evox calls
+//   (`EX_OP_CALL_DIRECT` / `EX_OP_CALL_DIRECT_S`) pass 8-byte-aligned scalar args and
+//   enter at `callee->code + callee->fast_entry_offset` with zero prologue unpack copies.
+//   Host calls (`ex_call`) and indirect calls (`EX_OP_CALL_INDIRECT`) enter at `callee->code`
+//   (offset 0), which unpacks packed arguments into aligned slots before falling into `fast_entry_offset`.
+
+#define EX_INSN_ABC(op, a, b, c) \
+	((u32)(u8)(op) | ((u32)(u8)(a) << 8) | ((u32)(u8)(b) << 16) | ((u32)(u8)(c) << 24))
+#define EX_INSN_AD(op, a, d) \
+	((u32)(u8)(op) | ((u32)(u8)(a) << 8) | ((u32)(u16)(d) << 16))
+#define EX_INSN_J(op, s24) \
+	((u32)(u8)(op) | (((u32)(i32)(s24) & 0x00ffffffu) << 8))
+
+#define EX_DEC_OP(insn)  ((ex_op)((insn) & 0xffu))
+#define EX_DEC_A(insn)   (((insn) >> 8) & 0xffu)
+#define EX_DEC_B(insn)   (((insn) >> 16) & 0xffu)
+#define EX_DEC_C(insn)   (((insn) >> 24) & 0xffu)
+#define EX_DEC_U16(insn) (((insn) >> 16) & 0xffffu)
+#define EX_DEC_S16(insn) ((i16)((insn) >> 16))
+#define EX_DEC_S8C(insn) ((i8)((insn) >> 24))
+#define EX_DEC_S24(insn) ((i32)(insn) >> 8)
+
+// Single source of truth for all opcodes: X(ENUM_NAME, "NAME", extra_u32_words)
+// Total instruction size in bytes is (1 + extra_u32_words) * 4.
+#define EX_OP_LIST(X) \
+	/* Constants & moves */ \
+	X(EX_OP_LOAD_I16,          "LOAD_I16",          0) \
+	X(EX_OP_LOAD_I16_64,       "LOAD_I16_64",       0) \
+	X(EX_OP_LOAD_CONST_32,     "LOAD_CONST_32",     1) \
+	X(EX_OP_LOAD_CONST_64,     "LOAD_CONST_64",     2) \
+	X(EX_OP_MOV_32,            "MOV_32",            0) \
+	X(EX_OP_MOV_64,            "MOV_64",            0) \
+	X(EX_OP_STRING_SLICE,      "STRING_SLICE",      2) \
+	X(EX_OP_COPY,              "COPY",              3) \
+	X(EX_OP_MEMZERO,           "MEMZERO",           2) \
+	/* Frame & pointer memory */ \
+	X(EX_OP_LOAD_F8,           "LOAD_F8",           0) \
+	X(EX_OP_LOAD_F16,          "LOAD_F16",          0) \
+	X(EX_OP_LOAD_F32,          "LOAD_F32",          0) \
+	X(EX_OP_LOAD_F64,          "LOAD_F64",          0) \
+	X(EX_OP_STORE_F8,          "STORE_F8",          0) \
+	X(EX_OP_STORE_F16,         "STORE_F16",         0) \
+	X(EX_OP_STORE_F32,         "STORE_F32",         0) \
+	X(EX_OP_STORE_F64,         "STORE_F64",         0) \
+	X(EX_OP_FRAME_PTR,         "FRAME_PTR",         1) \
+	X(EX_OP_GLOBAL_PTR,        "GLOBAL_PTR",        1) \
+	X(EX_OP_CONST_PTR,         "CONST_PTR",         1) \
+	X(EX_OP_LOAD_PTR_32,       "LOAD_PTR_32",       0) \
+	X(EX_OP_LOAD_PTR_64,       "LOAD_PTR_64",       0) \
+	X(EX_OP_STORE_PTR_32,      "STORE_PTR_32",      0) \
+	X(EX_OP_STORE_PTR_64,      "STORE_PTR_64",      0) \
+	X(EX_OP_LOAD_PTR,          "LOAD_PTR",          4) \
+	X(EX_OP_STORE_PTR,         "STORE_PTR",         4) \
+	/* Fast indexed local array access & bounds check */ \
+	X(EX_OP_LOAD_INDEXED_32,   "LOAD_INDEXED_32",   1) \
+	X(EX_OP_LOAD_INDEXED_64,   "LOAD_INDEXED_64",   1) \
+	X(EX_OP_STORE_INDEXED_32,  "STORE_INDEXED_32",  1) \
+	X(EX_OP_STORE_INDEXED_64,  "STORE_INDEXED_64",  1) \
+	X(EX_OP_BOUNDS_CHECK,      "BOUNDS_CHECK",      2) \
+	/* Slices */ \
+	X(EX_OP_SLICE,             "SLICE",             5) \
+	X(EX_OP_SLICE_REF,         "SLICE_REF",         2) \
+	X(EX_OP_SLICE_EQ,          "SLICE_EQ",          3) \
+	/* Integer & float arithmetic */ \
+	X(EX_OP_ADD_I32,           "ADD_I32",           0) \
+	X(EX_OP_SUB_I32,           "SUB_I32",           0) \
+	X(EX_OP_MUL_I32,           "MUL_I32",           0) \
+	X(EX_OP_ADD_I64,           "ADD_I64",           0) \
+	X(EX_OP_SUB_I64,           "SUB_I64",           0) \
+	X(EX_OP_MUL_I64,           "MUL_I64",           0) \
+	X(EX_OP_ADD_F32,           "ADD_F32",           0) \
+	X(EX_OP_SUB_F32,           "SUB_F32",           0) \
+	X(EX_OP_MUL_F32,           "MUL_F32",           0) \
+	X(EX_OP_DIV_F32,           "DIV_F32",           0) \
+	X(EX_OP_ADD_F64,           "ADD_F64",           0) \
+	X(EX_OP_SUB_F64,           "SUB_F64",           0) \
+	X(EX_OP_MUL_F64,           "MUL_F64",           0) \
+	X(EX_OP_DIV_F64,           "DIV_F64",           0) \
+	/* Fast 1-word small-immediate & inc/dec ops */ \
+	X(EX_OP_ADD_I32_S8,        "ADD_I32_S8",        0) \
+	X(EX_OP_ADD_I64_S8,        "ADD_I64_S8",        0) \
+	X(EX_OP_INC_I32,           "INC_I32",           0) \
+	X(EX_OP_DEC_I32,           "DEC_I32",           0) \
+	X(EX_OP_INC_I64,           "INC_I64",           0) \
+	X(EX_OP_DEC_I64,           "DEC_I64",           0) \
+	/* Fused multiply-add */ \
+	X(EX_OP_MADD_F32,          "MADD_F32",          1) \
+	X(EX_OP_MADD_F64,          "MADD_F64",          1) \
+	X(EX_OP_MSUB_F32,          "MSUB_F32",          1) \
+	X(EX_OP_MSUB_F64,          "MSUB_F64",          1) \
+	X(EX_OP_NMADD_F32,         "NMADD_F32",         1) \
+	X(EX_OP_NMADD_F64,         "NMADD_F64",         1) \
+	X(EX_OP_NMSUB_F32,         "NMSUB_F32",         1) \
+	X(EX_OP_NMSUB_F64,         "NMSUB_F64",         1) \
+	/* Signed/unsigned div & mod */ \
+	X(EX_OP_DIV_I8,            "DIV_I8",            0) \
+	X(EX_OP_DIV_U8,            "DIV_U8",            0) \
+	X(EX_OP_DIV_I16,           "DIV_I16",           0) \
+	X(EX_OP_DIV_U16,           "DIV_U16",           0) \
+	X(EX_OP_DIV_I32,           "DIV_I32",           0) \
+	X(EX_OP_DIV_U32,           "DIV_U32",           0) \
+	X(EX_OP_DIV_I64,           "DIV_I64",           0) \
+	X(EX_OP_DIV_U64,           "DIV_U64",           0) \
+	X(EX_OP_MOD_I8,            "MOD_I8",            0) \
+	X(EX_OP_MOD_U8,            "MOD_U8",            0) \
+	X(EX_OP_MOD_I16,           "MOD_I16",           0) \
+	X(EX_OP_MOD_U16,           "MOD_U16",           0) \
+	X(EX_OP_MOD_I32,           "MOD_I32",           0) \
+	X(EX_OP_MOD_U32,           "MOD_U32",           0) \
+	X(EX_OP_MOD_I64,           "MOD_I64",           0) \
+	X(EX_OP_MOD_U64,           "MOD_U64",           0) \
+	/* Unary & bitwise */ \
+	X(EX_OP_NEG_I32,           "NEG_I32",           0) \
+	X(EX_OP_NEG_I64,           "NEG_I64",           0) \
+	X(EX_OP_NEG_F32,           "NEG_F32",           0) \
+	X(EX_OP_NEG_F64,           "NEG_F64",           0) \
+	X(EX_OP_SQRT_F32,          "SQRT_F32",          0) \
+	X(EX_OP_SQRT_F64,          "SQRT_F64",          0) \
+	X(EX_OP_NOT,               "NOT",               0) \
+	X(EX_OP_BNOT_32,           "BNOT_32",           0) \
+	X(EX_OP_BNOT_64,           "BNOT_64",           0) \
+	X(EX_OP_BAND_32,           "BAND_32",           0) \
+	X(EX_OP_BAND_64,           "BAND_64",           0) \
+	X(EX_OP_BOR_32,            "BOR_32",            0) \
+	X(EX_OP_BOR_64,            "BOR_64",            0) \
+	X(EX_OP_BXOR_32,           "BXOR_32",           0) \
+	X(EX_OP_BXOR_64,           "BXOR_64",           0) \
+	X(EX_OP_SHL_8,             "SHL_8",             0) \
+	X(EX_OP_SHL_16,            "SHL_16",            0) \
+	X(EX_OP_SHL_32,            "SHL_32",            0) \
+	X(EX_OP_SHL_64,            "SHL_64",            0) \
+	X(EX_OP_SHR_I8,            "SHR_I8",            0) \
+	X(EX_OP_SHR_U8,            "SHR_U8",            0) \
+	X(EX_OP_SHR_I16,           "SHR_I16",           0) \
+	X(EX_OP_SHR_U16,           "SHR_U16",           0) \
+	X(EX_OP_SHR_I32,           "SHR_I32",           0) \
+	X(EX_OP_SHR_U32,           "SHR_U32",           0) \
+	X(EX_OP_SHR_I64,           "SHR_I64",           0) \
+	X(EX_OP_SHR_U64,           "SHR_U64",           0) \
+	/* Comparisons */ \
+	X(EX_OP_EQ,                "EQ",                1) \
+	X(EX_OP_NE,                "NE",                1) \
+	X(EX_OP_LT,                "LT",                1) \
+	X(EX_OP_LE,                "LE",                1) \
+	X(EX_OP_GT,                "GT",                1) \
+	X(EX_OP_GE,                "GE",                1) \
+	/* Fast compare-and-branch */ \
+	X(EX_OP_JE_I32,            "JE_I32",            1) \
+	X(EX_OP_JNE_I32,           "JNE_I32",           1) \
+	X(EX_OP_JLT_I32,           "JLT_I32",           1) \
+	X(EX_OP_JLE_I32,           "JLE_I32",           1) \
+	X(EX_OP_JGT_I32,           "JGT_I32",           1) \
+	X(EX_OP_JGE_I32,           "JGE_I32",           1) \
+	X(EX_OP_JE_I64,            "JE_I64",            1) \
+	X(EX_OP_JNE_I64,           "JNE_I64",           1) \
+	X(EX_OP_JLT_I64,           "JLT_I64",           1) \
+	X(EX_OP_JLE_I64,           "JLE_I64",           1) \
+	X(EX_OP_JGT_I64,           "JGT_I64",           1) \
+	X(EX_OP_JGE_I64,           "JGE_I64",           1) \
+	X(EX_OP_JLT_F64,           "JLT_F64",           1) \
+	X(EX_OP_JLE_F64,           "JLE_F64",           1) \
+	X(EX_OP_JGT_F64,           "JGT_F64",           1) \
+	X(EX_OP_JGE_F64,           "JGE_F64",           1) \
+	/* Fast compare-against-s8-imm and branch */ \
+	X(EX_OP_JE_I32_S8,         "JE_I32_S8",         1) \
+	X(EX_OP_JNE_I32_S8,        "JNE_I32_S8",        1) \
+	X(EX_OP_JLT_I32_S8,        "JLT_I32_S8",        1) \
+	X(EX_OP_JLE_I32_S8,        "JLE_I32_S8",        1) \
+	X(EX_OP_JGT_I32_S8,        "JGT_I32_S8",        1) \
+	X(EX_OP_JGE_I32_S8,        "JGE_I32_S8",        1) \
+	/* Fused loop increment + compare-and-branch */ \
+	X(EX_OP_INC_JLT_I32,       "INC_JLT_I32",       1) \
+	X(EX_OP_INC_JLT_I64,       "INC_JLT_I64",       1) \
+	/* Unconditional & boolean branches */ \
+	X(EX_OP_JUMP,              "JUMP",              0) \
+	X(EX_OP_JZ,                "JZ",                1) \
+	X(EX_OP_JNZ,               "JNZ",               1) \
+	/* Cast, calls, control */ \
+	X(EX_OP_CAST,              "CAST",              1) \
+	X(EX_OP_CALL_DIRECT,       "CALL_DIRECT",       2) \
+	X(EX_OP_CALL_DIRECT_S,     "CALL_DIRECT_S",     0) /* AD: A = arg_slot (byte_off >> 3), D = func_idx */ \
+	X(EX_OP_CALL_NATIVE,       "CALL_NATIVE",       2) \
+	X(EX_OP_CALL_INDIRECT,     "CALL_INDIRECT",     3) \
+	X(EX_OP_RETURN,            "RETURN",            2) \
+	X(EX_OP_RETURN_BASE,       "RETURN_BASE",       0) \
+	X(EX_OP_YIELD,             "YIELD",             3) \
+	X(EX_OP_BREAK,             "BREAK",             0) \
+	X(EX_OP_PANIC,             "PANIC",             1)
+
 typedef enum ex_op {
-	EX_OP_LOAD_CONST_1 = 1,
-	EX_OP_LOAD_CONST_2,
-	EX_OP_LOAD_CONST_4,
-	EX_OP_LOAD_CONST_8,
-	EX_OP_STRING_SLICE,
-	EX_OP_COPY,
-	EX_OP_FRAME_PTR,
-	EX_OP_GLOBAL_PTR,
-	EX_OP_CONST_PTR,
-	EX_OP_LOAD_PTR,
-	EX_OP_STORE_PTR,
-	EX_OP_LOAD_INDEXED_8,
-	EX_OP_LOAD_INDEXED_16,
-	EX_OP_LOAD_INDEXED_32,
-	EX_OP_LOAD_INDEXED_64,
-	EX_OP_STORE_INDEXED_8,
-	EX_OP_STORE_INDEXED_16,
-	EX_OP_STORE_INDEXED_32,
-	EX_OP_STORE_INDEXED_64,
-	EX_OP_BOUNDS_CHECK,
-	EX_OP_SLICE,
-	EX_OP_SLICE_REF,
-	EX_OP_SLICE_LOAD_8,
-	EX_OP_SLICE_LOAD_16,
-	EX_OP_SLICE_LOAD_32,
-	EX_OP_SLICE_LOAD_64,
-	EX_OP_SLICE_STORE_8,
-	EX_OP_SLICE_STORE_16,
-	EX_OP_SLICE_STORE_32,
-	EX_OP_SLICE_STORE_64,
-	EX_OP_SLICE_LENGTH,
-	EX_OP_SLICE_EQ,
-
-	EX_OP_ADD_8,
-	EX_OP_ADD_16,
-	EX_OP_ADD_32,
-	EX_OP_ADD_64,
-	EX_OP_ADD_F32,
-	EX_OP_ADD_F64,
-
-	EX_OP_SUB_8,
-	EX_OP_SUB_16,
-	EX_OP_SUB_32,
-	EX_OP_SUB_64,
-	EX_OP_SUB_F32,
-	EX_OP_SUB_F64,
-
-	EX_OP_MUL_8,
-	EX_OP_MUL_16,
-	EX_OP_MUL_32,
-	EX_OP_MUL_64,
-	EX_OP_MUL_F32,
-	EX_OP_MUL_F64,
-	// Fused multiply-add family: a single-rounding ternary float op per pair.
-	// Operands are four u32 frame offsets: dst, lhs, rhs, addend.
-	// - MADD:  dst =  lhs * rhs + addend
-	// - MSUB:  dst =  lhs * rhs - addend
-	// - NMADD: dst = -lhs * rhs + addend
-	// - NMSUB: dst = -lhs * rhs - addend
-	EX_OP_MADD_F32,
-	EX_OP_MADD_F64,
-	EX_OP_MSUB_F32,
-	EX_OP_MSUB_F64,
-	EX_OP_NMADD_F32,
-	EX_OP_NMADD_F64,
-	EX_OP_NMSUB_F32,
-	EX_OP_NMSUB_F64,
-
-	EX_OP_DIV_I8,
-	EX_OP_DIV_U8,
-	EX_OP_DIV_I16,
-	EX_OP_DIV_U16,
-	EX_OP_DIV_I32,
-	EX_OP_DIV_U32,
-	EX_OP_DIV_I64,
-	EX_OP_DIV_U64,
-	EX_OP_DIV_F32,
-	EX_OP_DIV_F64,
-
-	EX_OP_MOD_I8,
-	EX_OP_MOD_U8,
-	EX_OP_MOD_I16,
-	EX_OP_MOD_U16,
-	EX_OP_MOD_I32,
-	EX_OP_MOD_U32,
-	EX_OP_MOD_I64,
-	EX_OP_MOD_U64,
-
-	
-	EX_OP_ADD_8_IMM,
-	EX_OP_ADD_16_IMM,
-	EX_OP_ADD_32_IMM,
-	EX_OP_ADD_64_IMM,
-	EX_OP_ADD_F32_IMM,
-	EX_OP_ADD_F64_IMM,
-
-	EX_OP_SUB_8_IMM,
-	EX_OP_SUB_16_IMM,
-	EX_OP_SUB_32_IMM,
-	EX_OP_SUB_64_IMM,
-	EX_OP_SUB_F32_IMM,
-	EX_OP_SUB_F64_IMM,
-
-	EX_OP_MUL_8_IMM,
-	EX_OP_MUL_16_IMM,
-	EX_OP_MUL_32_IMM,
-	EX_OP_MUL_64_IMM,
-	EX_OP_MUL_F32_IMM,
-	EX_OP_MUL_F64_IMM,
-
-	EX_OP_DIV_I8_IMM,
-	EX_OP_DIV_U8_IMM,
-	EX_OP_DIV_I16_IMM,
-	EX_OP_DIV_U16_IMM,
-	EX_OP_DIV_I32_IMM,
-	EX_OP_DIV_U32_IMM,
-	EX_OP_DIV_I64_IMM,
-	EX_OP_DIV_U64_IMM,
-	EX_OP_DIV_F32_IMM,
-	EX_OP_DIV_F64_IMM,
-
-	EX_OP_MOD_I8_IMM,
-	EX_OP_MOD_U8_IMM,
-	EX_OP_MOD_I16_IMM,
-	EX_OP_MOD_U16_IMM,
-	EX_OP_MOD_I32_IMM,
-	EX_OP_MOD_U32_IMM,
-	EX_OP_MOD_I64_IMM,
-	EX_OP_MOD_U64_IMM,
-
-	EX_OP_INC_I32,
-	EX_OP_INC_I64,
-	EX_OP_DEC_I32,
-	EX_OP_DEC_I64,
-
-	EX_OP_NEG_I8,
-	EX_OP_NEG_U8,
-	EX_OP_NEG_I16,
-	EX_OP_NEG_U16,
-	EX_OP_NEG_I32,
-	EX_OP_NEG_U32,
-	EX_OP_NEG_I64,
-	EX_OP_NEG_U64,
-	EX_OP_NEG_F32,
-	EX_OP_NEG_F64,
-
-	EX_OP_NOT,
-
-	// Bitwise ops. Signedness does not matter, so they are selected by width.
-	EX_OP_BAND_8,
-	EX_OP_BAND_16,
-	EX_OP_BAND_32,
-	EX_OP_BAND_64,
-	EX_OP_BOR_8,
-	EX_OP_BOR_16,
-	EX_OP_BOR_32,
-	EX_OP_BOR_64,
-	EX_OP_BXOR_8,
-	EX_OP_BXOR_16,
-	EX_OP_BXOR_32,
-	EX_OP_BXOR_64,
-	EX_OP_BNOT_8,
-	EX_OP_BNOT_16,
-	EX_OP_BNOT_32,
-	EX_OP_BNOT_64,
-	// Shifts: operands are dst, value, count. The count register is always a
-	// u64 whatever the type of the shifted value; a count >= the bit width
-	// gives 0 (or 0/-1 for arithmetic right shift), it is never masked.
-	EX_OP_SHL_8,
-	EX_OP_SHL_16,
-	EX_OP_SHL_32,
-	EX_OP_SHL_64,
-	EX_OP_SHR_I8,
-	EX_OP_SHR_U8,
-	EX_OP_SHR_I16,
-	EX_OP_SHR_U16,
-	EX_OP_SHR_I32,
-	EX_OP_SHR_U32,
-	EX_OP_SHR_I64,
-	EX_OP_SHR_U64,
-
-	EX_OP_EQ,
-	EX_OP_NE,
-	EX_OP_LT,
-	EX_OP_LE,
-	EX_OP_GT,
-	EX_OP_GE,
-	#define EX_COMPARE_JUMP_OPS(TYPE) \
-		EX_OP_JE_##TYPE, \
-		EX_OP_JGE_##TYPE, \
-		EX_OP_JGT_##TYPE, \
-		EX_OP_JLT_##TYPE, \
-		EX_OP_JLE_##TYPE, \
-		EX_OP_JNE_##TYPE,
-	EX_COMPARE_JUMP_OPS(I8)
-	EX_COMPARE_JUMP_OPS(U8)
-	EX_COMPARE_JUMP_OPS(I16)
-	EX_COMPARE_JUMP_OPS(U16)
-	EX_COMPARE_JUMP_OPS(I32)
-	EX_COMPARE_JUMP_OPS(U32)
-	EX_COMPARE_JUMP_OPS(I64)
-	EX_COMPARE_JUMP_OPS(U64)
-	EX_COMPARE_JUMP_OPS(F32)
-	EX_COMPARE_JUMP_OPS(F64)
-	#undef EX_COMPARE_JUMP_OPS
-
-	EX_OP_JUMP,
-	EX_OP_JZ_U8,
-	EX_OP_JNZ_U8,
-	EX_OP_JZ_I32,
-	EX_OP_JZ_I64,
-	EX_OP_JNZ_I32,
-	EX_OP_JNZ_I64,
-	EX_OP_JGZ_I32,
-	EX_OP_JGZ_I64,
-	EX_OP_JGEZ_I32,
-	EX_OP_JGEZ_I64,
-	EX_OP_JLTZ_I32,
-	EX_OP_JLTZ_I64,
-	EX_OP_JLEZ_I32,
-	EX_OP_JLEZ_I64,
-
-	EX_OP_CALL_DIRECT,
-	EX_OP_CALL_NATIVE,
-	EX_OP_CALL_INDIRECT,
-	EX_OP_CAST,
-	EX_OP_RETURN,
-	EX_OP_RETURN_BASE,
-	EX_OP_YIELD,
-
-	// Debugger breakpoint trap. Never emitted by the compiler; written in place
-	// of a statement's first opcode byte by `ex_debug_set_breakpoint`, which
-	// saves the original byte so the patch can be reversed.
-	EX_OP_BREAK,
-	// Terminates execution and reports the UTF-8 slice in its register operand.
-	EX_OP_PANIC,
+	EX_OP_INVALID = 0,
+#define EX_OP_ENUM_ENTRY(name, str, extra) name,
+	EX_OP_LIST(EX_OP_ENUM_ENTRY)
+#undef EX_OP_ENUM_ENTRY
+	EX_OP_COUNT
 } ex_op;
 
+static inline const char* ex_op_name(ex_op op) {
+	switch (op) {
+#define EX_OP_NAME_CASE(name, str, extra) case name: return str;
+		EX_OP_LIST(EX_OP_NAME_CASE)
+#undef EX_OP_NAME_CASE
+		default: return "UNKNOWN";
+	}
+}
+
+static inline u32 ex_op_extra_words(ex_op op) {
+	switch (op) {
+#define EX_OP_EXTRA_CASE(name, str, extra) case name: return (u32)(extra);
+		EX_OP_LIST(EX_OP_EXTRA_CASE)
+#undef EX_OP_EXTRA_CASE
+		default: return 0u;
+	}
+}
+
 // Opcodes are emitted as single bytes.
-typedef char ex_op_fits_in_a_byte[(EX_OP_PANIC < 256) ? 1 : -1];
+typedef char ex_op_fits_in_a_byte[(EX_OP_COUNT <= 256) ? 1 : -1];
 
 typedef enum ex_function_kind {
 	EX_FUNCTION_SCRIPT = 0,
@@ -441,6 +347,9 @@ typedef struct ex_function_bc {
 	u32 return_type_index;
 	u8* code;
 	u32 code_size;
+	// Byte offset into `code` for direct Evox calls passing 8-byte-aligned scalar args,
+	// skipping the packed-to-aligned unpack prologue used by ex_call / CALL_INDIRECT.
+	u32 fast_entry_offset;
 
 	// Sorted by code_offset. Entries describe the source location for the
 	// instruction at code_offset until the next entry.
@@ -464,11 +373,10 @@ typedef struct ex_bytecode_global_debug_entry {
 	u32 type_index;  // EX_TYPE_INDEX_NONE when no type metadata
 } ex_bytecode_global_debug_entry;
 
-// One active breakpoint patch. `code` was `original_byte` before being
-// overwritten with `EX_OP_BREAK`.
+// One active breakpoint entry. `code` points directly into the immutable
+// bytecode stream; breakpoints are checked without patching `fn->code`.
 typedef struct ex_bytecode_breakpoint {
-	u8* code;
-	u8 original_byte;
+	const u8* code;
 } ex_bytecode_breakpoint;
 
 typedef struct ex_bytecode_unit {
@@ -585,11 +493,6 @@ typedef struct runtime_restore_point {
 	u32 call_depth;
 } runtime_restore_point;
 
-typedef struct runtime_step_trap {
-	u8* code;
-	u8 original_byte;
-} runtime_step_trap;
-
 typedef struct ex_runtime {
 	ex_host* host;
 	const ex_bytecode* bytecode;
@@ -602,6 +505,12 @@ typedef struct ex_runtime {
 	u32 native_callback_count;
 	ex_native_resolver_fn native_resolver;
 	void* native_resolver_userdata;
+
+	// Reusable ring buffer for native string returns (`ex_result_string`) so
+	// repeated native string calls never exhaust `runtime->arena`.
+	u8* string_ring;
+	u32 string_ring_size;
+	u32 string_ring_cursor;
 } ex_runtime;
 
 // Public task handle. Execution state is stored directly on the task; the
@@ -618,27 +527,23 @@ typedef struct ex_task {
 	u8* stack_end;
 	u32 result_size;
 
-	// +1: a native call pushes its caller too
-	runtime_call_frame call_stack[EX_MAX_CALL_DEPTH + 1u];
+	// Dynamically grown up to EX_MAX_CALL_DEPTH + 1 (a native call pushes its caller too).
+	runtime_call_frame* call_stack;
 	u32 call_depth;
-	runtime_call_frame fail_frames[EX_MAX_CALL_DEPTH + 1u];
-	u32 fail_frame_count;
+	u32 call_stack_capacity;
 
 	bool is_suspended;
 	runtime_call_frame suspended_frame;
 	u32 suspended_yield_type;
 	u32 suspended_yield_destination;
 	u32 suspended_yield_size;
-	runtime_restore_point call_starts[EX_MAX_CALL_DEPTH];
-	u32 call_start_depth;
+	runtime_restore_point call_start;
+	bool has_call_start;
 	ex_debug_event pause_event;
 
 	ex_debug_action step_action;
 	u32 step_start_line;
 	u32 step_start_call_depth;
-	runtime_step_trap* step_traps;
-	u32 step_trap_count;
-	u32 step_trap_capacity;
 
 	ex_task_state state;
 	bool executing;

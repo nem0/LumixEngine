@@ -1,7 +1,6 @@
 #include "capi.h"
 #include "bytecode.h"
 #include "compiler.h"
-#include "ir.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -450,7 +449,13 @@ ex_symbol_desc ex_unit_get_symbol(ex_unit* unit, int index) {
 }
 
 void ex_bytecode_destroy(ex_bytecode* bytecode) {
-	// TODO
+	if (!bytecode) return;
+	if (bytecode->breakpoints) {
+		free(bytecode->breakpoints);
+		bytecode->breakpoints = nullptr;
+		bytecode->breakpoint_count = 0;
+		bytecode->breakpoint_capacity = 0;
+	}
 }
 
 u32 ex_bytecode_type_count(const ex_bytecode* bytecode) {
@@ -498,7 +503,7 @@ ex_attribute ex_type_struct_field_attribute_value(const ex_type* type, u32 field
 namespace {
 
 constexpr u32 BYTECODE_IMAGE_MAGIC = 0x43425845; // "EXBC"
-constexpr u32 BYTECODE_IMAGE_VERSION = 3;
+constexpr u32 BYTECODE_IMAGE_VERSION = 6;
 
 struct BytecodeWriter {
 	ex_write_fn write;
@@ -600,8 +605,6 @@ bool validRange(u32 first, u32 n, u32 count) {
 
 ex_result ex_bytecode_save(const ex_bytecode* bc, ex_write_fn write, void* userdata) {
 	if (!bc || !write) return EX_RESULT_INVALID_ARGUMENT;
-	// Breakpoints patch opcodes in place; saving them would persist the traps.
-	if (bc->breakpoint_count > 0) return EX_RESULT_FAILURE;
 
 	BytecodeWriter w{write, userdata};
 	w.u32v(BYTECODE_IMAGE_MAGIC);
@@ -630,7 +633,9 @@ ex_result ex_bytecode_save(const ex_bytecode* bc, ex_write_fn write, void* userd
 		w.u32v(fn.return_size);
 		w.u32v(fn.frame_size);
 		w.u32v((u32)fn.return_kind);
+		w.u32v(fn.return_type_index);
 		w.u32v(fn.code_size);
+		w.u32v(fn.fast_entry_offset);
 		w.bytes(fn.code, fn.code_size);
 		w.u32v(fn.source_map_count);
 		for (u32 j = 0; j < fn.source_map_count; ++j) {
@@ -772,7 +777,10 @@ ex_bytecode* ex_bytecode_load(ex_host* host, const void* data, u64 size) {
 		fn.return_size = r.u32v();
 		fn.frame_size = r.u32v();
 		fn.return_kind = (ex_type_kind)r.u32v();
+		fn.return_type_index = r.u32v();
 		fn.code_size = r.count();
+		fn.fast_entry_offset = r.u32v();
+		if ((fn.code_size & 3u) != 0u || fn.fast_entry_offset > fn.code_size || (fn.fast_entry_offset & 3u) != 0u) r.ok = false;
 		fn.code = (u8*)r.allocate(fn.code_size, 8);
 		r.bytes(fn.code, fn.code_size);
 		fn.source_map_count = r.count();
@@ -899,6 +907,7 @@ ex_bytecode* ex_bytecode_load(ex_host* host, const void* data, u64 size) {
 	// Cross-reference validation: later code indexes these tables unchecked.
 	for (u32 i = 0; i < bc->function_count; ++i) {
 		const ex_function_bc& fn = bc->functions[i];
+		if (!validIndexOrNone(fn.return_type_index, bc->type_info_count)) return nullptr;
 		for (u32 j = 0; j < fn.source_map_count; ++j) {
 			if (fn.source_map[j].location_index >= bc->location_count) return nullptr;
 		}

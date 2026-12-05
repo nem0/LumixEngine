@@ -82,7 +82,7 @@ static void logCallFailure(const char* what, ex_task* task, ex_call_result resul
 	for (u32 i = 0, count = ex_debug_stack_depth(task); i < count; ++i) {
 		ex_debug_location location;
 		if (ex_debug_frame_location(task, i, &location) != EX_RESULT_OK) continue;
-		logError("  at ", StringView(location.source_name.begin, (u64)location.source_name.length), ":", location.line + 1);
+		logError("  at ", StringView(location.source_name.begin, (u64)location.source_name.length), ":", location.line);
 	}
 }
 
