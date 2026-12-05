@@ -1376,9 +1376,9 @@ static const char* getBreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) {
 		case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEEXTENSIONCOMMAND: return "InitializeExtensionCommand";
 		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEEXTENSIONCOMMAND: return "ExecuteExtensionCommand";
 		case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "DispatchMesh";
-		case D3D12_AUTO_BREADCRUMB_OP_ENCODEFRAME: return "EncodeFrame";
-		case D3D12_AUTO_BREADCRUMB_OP_RESOLVEENCODEROUTPUTMETADATA: return "ResolveEncoderOutputMetadata";
 		// Numeric values keep these newer operations compatible with older Windows SDK headers.
+		case D3D12_AUTO_BREADCRUMB_OP(43): return "EncodeFrame";
+		case D3D12_AUTO_BREADCRUMB_OP(44): return "ResolveEncoderOutputMetadata";
 		case D3D12_AUTO_BREADCRUMB_OP(45): return "Barrier";
 		case D3D12_AUTO_BREADCRUMB_OP(46): return "BeginCommandList";
 		case D3D12_AUTO_BREADCRUMB_OP(47): return "DispatchGraph";
