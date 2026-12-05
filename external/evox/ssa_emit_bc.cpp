@@ -1032,7 +1032,8 @@ struct BcEmitter {
 				const SsaInst& inst = f.insts[i];
 				if (inst.op == SsaOp::NOP || skip_inst[i]) continue;
 				if (inst.op == SsaOp::CONST_BYTES || inst.op == SsaOp::SLICE_SUB || inst.op == SsaOp::INDEX_PTR
-					|| (inst.op == SsaOp::PTR_OFFSET && inst.aux_u32 > 127u)) {
+					|| (inst.op == SsaOp::PTR_OFFSET && inst.aux_u32 > 127u)
+					|| (inst.op == SsaOp::CONST_STRING && typeSize(inst.type) < 16u)) {
 					needs_scratch = true;
 					break;
 				}
@@ -1299,6 +1300,16 @@ struct BcEmitter {
 				break;
 
 			case SsaOp::CONST_STRING:
+				if (sz < 16u) {
+					// cstr literal: STRING_SLICE always writes a 16-byte slice, but dst is only pointer-sized,
+					// so build the slice in scratch and keep just the pointer (the length would clobber the next slot)
+					const u32 tmp = scratchSlot(0);
+					emitWord(EX_INSN_ABC(EX_OP_STRING_SLICE, 0, 0, 0));
+					code.pushU32(tmp);
+					code.pushU32(inst.aux_u32);
+					emitCopy(dst, tmp, sz);
+					break;
+				}
 				emitWord(EX_INSN_ABC(EX_OP_STRING_SLICE, 0, 0, 0));
 				code.pushU32(dst);
 				code.pushU32(inst.aux_u32);

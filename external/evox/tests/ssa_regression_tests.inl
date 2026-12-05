@@ -622,3 +622,46 @@ TEST(ssa_opt_algebra_bool_select_and_float_rules) {
 	}
 	return true;
 }
+
+// A string literal passed as `cstr` gets a pointer-sized slot, but STRING_SLICE writes a 16-byte slice:
+// its length clobbered the next slot (here the hoisted frame pointer of `r`, used by the second loop).
+TEST(ssa_reg_cstr_literal_does_not_clobber_next_slot) {
+	const char* source = R"(
+		extern fn mark(name : cstr) : void;
+		extern fn done() : void;
+		struct P { a : i32; b : i32; c : i32; d : i32; }
+		var gp : [2]P = undefined;
+		var gn : i32 = 2;
+		fn main() : i32 {
+			gp[0] = P { 1, 2, 3, 4 };
+			gp[1] = P { 10, 20, 30, 40 };
+			var sum : i32 = 0;
+			mark("first");
+			for i in 0..gn { const d = gp[i]; sum += d.a + d.c; }
+			done();
+			mark("abcdefghijkl");
+			for i in 0..gn { const r = gp[i]; sum += r.b + r.d; }
+			done();
+			return sum;
+		}
+	)";
+	for (bool optimize : {false, true}) {
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+		ex_bytecode_compile_options options = {};
+		options.optimize = optimize;
+		ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
+		EXPECT_TRUE(bytecode != nullptr);
+		ex_runtime* runtime = ex_runtime_create(bytecode, &module_host);
+		EXPECT_TRUE(runtime != nullptr);
+		EXPECT_TRUE(ex_runtime_set_native_resolver(runtime, [](ex_runtime*, ex_native_function_desc, void*) -> ex_native_fn {
+			return [](ex_runtime*, ex_call_frame) {};
+		}, nullptr) == EX_RESULT_OK);
+		EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+		EXPECT_EQ(110, ex_task_to_i32(runtime, -1));
+		test_runtime_destroy(runtime);
+		ex_bytecode_destroy(bytecode);
+		CAPI_END(module);
+	}
+	return true;
+}
