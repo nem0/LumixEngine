@@ -521,6 +521,7 @@ struct ShaderCompiler {
 			L"-E", entry_point,
 			L"-T", target,
 			L"-HV", L"2018",
+			L"-flegacy-macro-expansion",
 			L"-Zpr",
 			#ifdef LUMIX_DEBUG
 				L"-Zi", L"-Od", L"-Qembed_debug",
@@ -597,7 +598,7 @@ struct ShaderCompiler {
 			return;
 		}
 
-		u32 version = 1; // 1 = DXIL (DXC)
+		u32 version = 2; // 2 = DXIL (DXC, -flegacy-macro-expansion)
 		bool success = file.write(&version, sizeof(version));
 		for (auto iter = m_cache.begin(), end = m_cache.end(); iter != end; ++iter) {
 			const StableHash hash = iter.key();
@@ -625,7 +626,7 @@ struct ShaderCompiler {
 				file.close();
 				return;
 			}
-			if (version != 1) {
+			if (version != 2) {
 				file.close();
 				return;
 			}
