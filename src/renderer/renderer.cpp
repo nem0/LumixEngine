@@ -23,7 +23,7 @@
 #include "renderer/draw_stream.h"
 #include "renderer/font.h"
 #include "renderer/gpu/gpu_nvperf.h"
-#include "renderer/gpu_scene_registry.h"
+#include "renderer/gpu_scene.h"
 #include "renderer/material.h"
 #include "renderer/mesh_clusters.h"
 #include "renderer/model.h"
@@ -660,8 +660,7 @@ struct RendererImpl final : Renderer {
 		DrawStream& stream = getEndFrameDrawStream();
 		if (m_gpu_scene_registry) {
 			// the worlds are gone, so are the users of the resources
-			destroyGPUSceneRegistry(*m_gpu_scene_registry);
-			LUMIX_DELETE(m_allocator, m_gpu_scene_registry);
+			destroyGPUSceneRegistry(m_gpu_scene_registry);
 			m_gpu_scene_registry = nullptr;
 		}
 		for (Renderbuffer& rb : m_renderbuffers) {
@@ -1170,7 +1169,7 @@ struct RendererImpl final : Renderer {
 	}
 
 	GPUSceneRegistry& getGPUSceneRegistry() override {
-		if (!m_gpu_scene_registry) m_gpu_scene_registry = LUMIX_NEW(m_allocator, GPUSceneRegistry)(*this, m_allocator);
+		if (!m_gpu_scene_registry) m_gpu_scene_registry = createGPUSceneRegistry(*this, m_allocator);
 		return *m_gpu_scene_registry;
 	}
 

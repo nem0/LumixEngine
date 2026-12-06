@@ -3912,9 +3912,9 @@ struct EnvironmentProbePlugin final : PropertyGrid::IPlugin {
 	Action m_add_bounce_action;
 };
 
-struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugin {
+struct ModelBatchPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugin {
 	struct SetTransformCommand : IEditorCommand {
-		SetTransformCommand(EntityRef entity, const InstancedModel::InstanceData& old_value, const InstancedModel::InstanceData& new_value, WorldEditor& editor)
+		SetTransformCommand(EntityRef entity, const ModelBatch::InstanceData& old_value, const ModelBatch::InstanceData& new_value, WorldEditor& editor)
 			: editor(editor)
 			, entity(entity)
 			, new_value(new_value)
@@ -3924,8 +3924,8 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		}
 
 		bool execute() override {
-			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::instanced_model);
-			InstancedModel& im = module->beginInstancedModelEditing(entity);
+			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::model_batch);
+			ModelBatch& im = module->beginModelBatchEditing(entity);
 
 			for (auto& i : im.instances) {
 				if (memcmp(&i, &old_value, sizeof(old_value)) == 0) {
@@ -3934,14 +3934,14 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 				}
 			}
 
-			module->endInstancedModelEditing(entity);
+			module->endModelBatchEditing(entity);
 			old_value = merge_value;
 			return true;
 		}
 
 		void undo() override {
-			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::instanced_model);
-			InstancedModel& im = module->beginInstancedModelEditing(entity);
+			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::model_batch);
+			ModelBatch& im = module->beginModelBatchEditing(entity);
 
 			for (auto& i : im.instances) {
 				if (memcmp(&i, &new_value, sizeof(new_value)) == 0) {
@@ -3950,7 +3950,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 				}
 			}
 
-			module->endInstancedModelEditing(entity);
+			module->endModelBatchEditing(entity);
 		}
 
 		const char* getType() override { return "set_intanced_model_transform"; }
@@ -3965,9 +3965,9 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 
 		EntityRef entity;
 		WorldEditor& editor;
-		InstancedModel::InstanceData new_value;
-		InstancedModel::InstanceData old_value;
-		InstancedModel::InstanceData merge_value;
+		ModelBatch::InstanceData new_value;
+		ModelBatch::InstanceData old_value;
+		ModelBatch::InstanceData merge_value;
 	};
 
 	struct RemoveCommand : IEditorCommand {
@@ -3982,39 +3982,39 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		bool execute() override {
 			instances.clear();
 			
-			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::instanced_model);
-			InstancedModel& im = module->beginInstancedModelEditing(entity);
+			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::model_batch);
+			ModelBatch& im = module->beginModelBatchEditing(entity);
 			for (i32 i = im.instances.size() - 1; i >= 0; --i) {
-				const InstancedModel::InstanceData& id = im.instances[i];
+				const ModelBatch::InstanceData& id = im.instances[i];
 				if (squaredLength(id.pos.xz() - center_xz) < radius_squared) {
 					instances.push(im.instances[i]);
 					im.instances.swapAndPop(i);
 				}
 			}
 			
-			module->endInstancedModelEditing(entity);
+			module->endModelBatchEditing(entity);
 			return true;
 		}
 		
 		void undo() override {
-			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::instanced_model);
-			InstancedModel& im = module->beginInstancedModelEditing(entity);
+			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::model_batch);
+			ModelBatch& im = module->beginModelBatchEditing(entity);
 			
-			for (const InstancedModel::InstanceData& id : instances) {
+			for (const ModelBatch::InstanceData& id : instances) {
 				im.instances.push(id);
 			}
-			module->endInstancedModelEditing(entity);
+			module->endModelBatchEditing(entity);
 		}
 		
 		bool merge(IEditorCommand& command) override { return false; }
 
-		const char* getType() override { return "remove_instanced_model_instances"; }
+		const char* getType() override { return "remove_model_batch_instances"; }
 
 		WorldEditor& editor;
 		EntityRef entity;
 		Vec2 center_xz;
 		float radius_squared;
-		Array<InstancedModel::InstanceData> instances;
+		Array<ModelBatch::InstanceData> instances;
 	};
 
 	struct AddCommand : IEditorCommand {
@@ -4025,18 +4025,18 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		{}
 
 		bool execute() override {
-			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::instanced_model);
-			InstancedModel& im = module->beginInstancedModelEditing(entity);
-			for (const InstancedModel::InstanceData& i : instances) {
+			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::model_batch);
+			ModelBatch& im = module->beginModelBatchEditing(entity);
+			for (const ModelBatch::InstanceData& i : instances) {
 				im.instances.push(i);
 			}
-			module->endInstancedModelEditing(entity);
+			module->endModelBatchEditing(entity);
 			return true;
 		}
 		
 		void undo() override {
-			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::instanced_model);
-			InstancedModel& im = module->beginInstancedModelEditing(entity);
+			RenderModule* module = (RenderModule*)editor.getWorld()->getModule(types::model_batch);
+			ModelBatch& im = module->beginModelBatchEditing(entity);
 			for (u32 j = 0, cj = (u32)instances.size(); j < cj; ++j) {
 				for (u32 i = 0, ci = (u32)im.instances.size(); i < ci; ++i) {
 					if (memcmp(&instances[j], &im.instances[i], sizeof(im.instances[i])) == 0) {
@@ -4045,18 +4045,18 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 					}
 				}
 			}
-			module->endInstancedModelEditing(entity);
+			module->endModelBatchEditing(entity);
 		}
 		
 		bool merge(IEditorCommand& command) override { return false; }
 
-		const char* getType() override { return "add_instanced_model_instances"; }
-		Array<InstancedModel::InstanceData> instances;
+		const char* getType() override { return "add_model_batch_instances"; }
+		Array<ModelBatch::InstanceData> instances;
 		EntityRef entity;
 		WorldEditor& editor;
 	};
 
-	explicit InstancedModelPlugin(StudioApp& app)
+	explicit ModelBatchPlugin(StudioApp& app)
 		: m_app(app)
 	{
 		m_app.addPlugin(*this);
@@ -4064,12 +4064,12 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		m_selected.pos = Vec3(FLT_MAX);
 	}
 
-	~InstancedModelPlugin() {
+	~ModelBatchPlugin() {
 		m_app.removePlugin(*this);
 	}
 
 	struct Component {
-		const InstancedModel* im;
+		const ModelBatch* im;
 		EntityRef entity;
 		RenderModule* module;
 	};
@@ -4080,8 +4080,8 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		if (selected_entities.size() != 1) return { nullptr };
 
 		World& world = *editor.getWorld();
-		RenderModule* module = (RenderModule*)world.getModule(types::instanced_model);
-		auto iter = module->getInstancedModels().find(selected_entities[0]);
+		RenderModule* module = (RenderModule*)world.getModule(types::model_batch);
+		auto iter = module->getModelBatches().find(selected_entities[0]);
 		if (!iter.isValid()) return { nullptr };
 		return { &iter.value(), selected_entities[0], module };
 	}
@@ -4095,7 +4095,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		return res;
 	}
 
-	static bool isOBBCollision(Span<const InstancedModel::InstanceData> meshes, const InstancedModel::InstanceData& obj, Model* model, float bounding_offset)
+	static bool isOBBCollision(Span<const ModelBatch::InstanceData> meshes, const ModelBatch::InstanceData& obj, Model* model, float bounding_offset)
 	{
 		ASSERT(bounding_offset <= 0);
 		AABB aabb = model->getAABB();
@@ -4103,7 +4103,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		float radius_a_squared = model->getOriginBoundingRadius() * obj.scale;
 		radius_a_squared = radius_a_squared * radius_a_squared;
 		const LocalTransform tr_a(obj.pos, getInstanceQuat(obj.rot_quat), obj.scale);
-		for (const InstancedModel::InstanceData& inst : meshes) {
+		for (const ModelBatch::InstanceData& inst : meshes) {
 			const float radius_b = model->getOriginBoundingRadius() * inst.scale + bounding_offset;
 			const float radius_squared = radius_a_squared + radius_b * radius_b;
 			if (squaredLength(inst.pos - obj.pos) < radius_squared) {
@@ -4137,7 +4137,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		switch (m_brush) {
 			case Brush::SINGLE: {
 				UniquePtr<AddCommand> add_cmd = UniquePtr<AddCommand>::create(editor.getAllocator(), cmp.entity, editor);
-				InstancedModel::InstanceData& id = add_cmd->instances.emplace();
+				ModelBatch::InstanceData& id = add_cmd->instances.emplace();
 				id.scale = 1;
 				id.rot_quat = Vec3::ZERO;
 				id.lod = 3;
@@ -4152,14 +4152,14 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 
 				const bool remove = ImGui::GetIO().KeyCtrl; // TODO
 
-				Array<InstancedModel::InstanceData> existing(m_app.getAllocator());
+				Array<ModelBatch::InstanceData> existing(m_app.getAllocator());
 				Vec2 center_xz = Vec3(hit_pos - origin).xz();
 				const float model_radius = cmp.im->model->getOriginBoundingRadius();
 				const float radius_squared = (m_brush_radius + 2 * model_radius) * (m_brush_radius + 2 * model_radius);
 				
 				if (!remove) {
 					for (u32 i = 0; i < (u32)cmp.im->instances.size(); ++i) {
-						const InstancedModel::InstanceData& id = cmp.im->instances[i];
+						const ModelBatch::InstanceData& id = cmp.im->instances[i];
 						if (squaredLength(id.pos.xz() - center_xz) < radius_squared) {
 							existing.push(id);
 						}
@@ -4173,7 +4173,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 						pos.y = cmp.module->getTerrainHeightAt(terrain, terrain_pos.x, terrain_pos.z) + terrain_tr.pos.y;
 						pos.y += randFloat(m_y_spread.x, m_y_spread.y);
 						
-						InstancedModel::InstanceData id;
+						ModelBatch::InstanceData id;
 						id.scale = randFloat(m_size_spread.x, m_size_spread.y);
 						id.rot_quat = Vec3::ZERO;
 						id.lod = 3;
@@ -4207,7 +4207,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 						}
 					}
 					if (!add_cmd->instances.empty()) {
-						editor.beginCommandGroup("add_instanced_model_instances_group");
+						editor.beginCommandGroup("add_model_batch_instances_group");
 						editor.executeCommand(add_cmd.move());
 						editor.endCommandGroup();
 						m_can_lock_group = true;
@@ -4215,7 +4215,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 				}
 				else {
 					UniquePtr<RemoveCommand> remove_cmd = UniquePtr<RemoveCommand>::create(editor.getAllocator(), cmp.entity, center_xz, radius_squared, editor);
-					editor.beginCommandGroup("remove_instanced_model_instances_group");
+					editor.beginCommandGroup("remove_model_batch_instances_group");
 					editor.executeCommand(remove_cmd.move());
 					editor.endCommandGroup();
 					m_can_lock_group = true;
@@ -4247,9 +4247,9 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		if (!cmp.im->model || !cmp.im->model->isReady()) return false;
 
 		const Ray ray = view.getViewport().getRay(Vec2((float)x, (float)y));
-		RayCastModelHit hit = cmp.module->castRayInstancedModels(ray, [](const RayCastModelHit&){ return true; });
+		RayCastModelHit hit = cmp.module->castRayModelBatches(ray, [](const RayCastModelHit&){ return true; });
 		if (hit.is_hit && hit.entity == cmp.entity) {
-			m_selected = cmp.module->getInstancedModels()[cmp.entity].instances[hit.subindex];
+			m_selected = cmp.module->getModelBatches()[cmp.entity].instances[hit.subindex];
 			return true;
 		}
 		return false;
@@ -4267,7 +4267,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		}		
 	}
 
-	i32 getInstanceIndex(const InstancedModel& im, const InstancedModel::InstanceData& inst) {
+	i32 getInstanceIndex(const ModelBatch& im, const ModelBatch::InstanceData& inst) {
 		for (i32 i = 0, c = im.instances.size(); i < c; ++i) {
 			if (memcmp(&im.instances[i], &inst, sizeof(inst)) == 0) {
 				return i;
@@ -4278,11 +4278,11 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 
 	void onGUI(PropertyGrid& grid, Span<const EntityRef> entities, ComponentType cmp_type, const TextFilter& filter, WorldEditor& editor) override {
 		if (filter.isActive()) return;
-		if (cmp_type != types::instanced_model) return;
+		if (cmp_type != types::model_batch) return;
 		if (entities.length() != 1) return;
 
 		RenderModule* render_module = (RenderModule*)editor.getWorld()->getModule(cmp_type);
-		const InstancedModel& im = render_module->getInstancedModels()[entities[0]];
+		const ModelBatch& im = render_module->getModelBatches()[entities[0]];
 		
 		ImGuiEx::Label("Instances");
 		ImGui::Text("%d", im.instances.size());
@@ -4327,7 +4327,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 			if (changed) {
 				tr.pos = tr.pos - origin;
 
-				InstancedModel::InstanceData new_value;
+				ModelBatch::InstanceData new_value;
 				new_value.pos = Vec3(tr.pos);
 				new_value.rot_quat = Vec3(tr.rot.x, tr.rot.y, tr.rot.z);
 				if (tr.rot.w < 0) new_value.rot_quat *= -1;
@@ -4414,7 +4414,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 		}
 	}
 
-	const char* getName() const override { return "instanced_model"; }
+	const char* getName() const override { return "model_batch"; }
 
 	enum class Brush : i32 {
 		SINGLE,
@@ -4426,7 +4426,7 @@ struct InstancedModelPlugin final : PropertyGrid::IPlugin, StudioApp::MousePlugi
 	float m_brush_radius = 10.f;
 	float m_brush_strength = 1.f;
 	float m_bounding_offset = 0;
-	InstancedModel::InstanceData m_selected;
+	ModelBatch::InstanceData m_selected;
 	Vec2 m_size_spread = Vec2(1);
 	Vec2 m_y_spread = Vec2(0);
 
@@ -5555,7 +5555,7 @@ struct StudioAppPlugin : StudioApp::IPlugin
 		, m_editor_ui_render_plugin(app)
 		, m_env_probe_plugin(m_model_plugin, app)
 		, m_terrain_plugin(app)
-		, m_instanced_model_plugin(app)
+		, m_model_batch_plugin(app)
 		, m_model_plugin(app)
 		, m_procedural_geom_plugin(app)
 	{
@@ -5630,7 +5630,7 @@ struct StudioAppPlugin : StudioApp::IPlugin
 		property_grid.addPlugin(m_env_probe_plugin);
 		property_grid.addPlugin(m_terrain_plugin);
 		property_grid.addPlugin(m_procedural_geom_plugin);
-		property_grid.addPlugin(m_instanced_model_plugin);
+		property_grid.addPlugin(m_model_batch_plugin);
 		property_grid.addPlugin(m_particle_emitter_property_plugin);
 
 		m_scene_view.init();
@@ -5868,7 +5868,7 @@ struct StudioAppPlugin : StudioApp::IPlugin
 		property_grid.removePlugin(m_env_probe_plugin);
 		property_grid.removePlugin(m_procedural_geom_plugin);
 		property_grid.removePlugin(m_terrain_plugin);
-		property_grid.removePlugin(m_instanced_model_plugin);
+		property_grid.removePlugin(m_model_batch_plugin);
 		property_grid.removePlugin(m_particle_emitter_property_plugin);
 	}
 
@@ -5891,7 +5891,7 @@ struct StudioAppPlugin : StudioApp::IPlugin
 	EnvironmentProbePlugin m_env_probe_plugin;
 	TerrainPlugin m_terrain_plugin;
 	ProceduralGeomPlugin m_procedural_geom_plugin;
-	InstancedModelPlugin m_instanced_model_plugin;
+	ModelBatchPlugin m_model_batch_plugin;
 	bool m_vsync = true;
 };
 

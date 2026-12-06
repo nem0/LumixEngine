@@ -39,7 +39,7 @@ Passes ([scene_cull.hlsl](../../data/shaders/gpu_scene/scene_cull.hlsl), [cluste
 3. **Cluster cull** (`LEAF_CULL`) - one thread per candidate cluster: error test, frustum test and occlusion test. Selected clusters are appended to `selected`, voxel clusters to a separate list that [voxel_bricks.hlsl](../../data/shaders/voxels/voxel_bricks.hlsl) expands into bricks, drawn as screen-space quads.
 4. **Variants** ([scene_variants.hlsl](../../data/shaders/gpu_scene/scene_variants.hlsl)) - the selected entries are counted per variant (`COUNT`), each variant gets a range of the draw instance buffer and its command (`SCAN`), and the entries are written into the ranges (`SCATTER`). Meshes with clusters share one variant per draw group (shader and render state); its command is the count of an ExecuteIndirect, and `EMIT_CLUSTER_COMMANDS` writes one `DrawIndexedIndirect` per cluster. Except in shadow views, the clusters of a draw group are sorted front to back into 32 depth bins. Draw instance entries point to the cluster and the instance, vertex shaders pull transforms and vertices directly ([vertex_pulling.hlsli](../../data/shaders/gpu_scene/vertex_pulling.hlsli)).
 
-Models without clusters are in the same scene but use discrete LODs ([gpu_lod_models.h](../../src/renderer/gpu_lod_models.h)); they skip steps 2 and 3.
+Models without clusters are in the same scene but use discrete LODs ([gpu_scene.h](../../src/renderer/gpu_scene.h)); they skip steps 2 and 3.
 
 ### Occlusion culling
 

@@ -6,7 +6,7 @@ import "core:dvec3"
 import "core:vec3"
 import "core:quat" as quat
 import "core:renderer/module"
-import "core:renderer/instanced_model"
+import "core:renderer/model_batch"
 
 const COUNT_X : i32 = 1000;
 const COUNT_Z : i32 = 333;
@@ -17,7 +17,7 @@ fn start(world : World) : void {
 	const e = world.createEntity();
 	e.setName("Trees");
 	e.setPosition(DVec3{0.0, 0.0, 0.0});
-	var im = e.createInstancedModel() else return;
+	var im = e.createModelBatch() else return;
 	im.setPath(MODEL);
 	im.addInstances((COUNT_X * COUNT_Z) as u32);
 

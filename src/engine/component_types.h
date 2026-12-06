@@ -32,7 +32,7 @@ LUMIX_ENGINE_API extern const ComponentType reflection_probe;
 LUMIX_ENGINE_API extern const ComponentType environment_probe;
 LUMIX_ENGINE_API extern const ComponentType bone_attachment;
 LUMIX_ENGINE_API extern const ComponentType particle_emitter;
-LUMIX_ENGINE_API extern const ComponentType instanced_model;
+LUMIX_ENGINE_API extern const ComponentType model_batch;
 LUMIX_ENGINE_API extern const ComponentType model_instance;
 LUMIX_ENGINE_API extern const ComponentType curve_decal;
 LUMIX_ENGINE_API extern const ComponentType terrain;

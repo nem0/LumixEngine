@@ -29,6 +29,7 @@ struct IAllocator;
 struct Material;
 struct Mesh;
 struct MeshMaterial;
+struct MeshOverride;
 struct Model;
 struct Path;
 struct Pose;
@@ -214,20 +215,19 @@ struct ModelInstance {
 
 	Model* model = nullptr;
 	Mesh* meshes = nullptr;
-	Span<MeshMaterial> mesh_materials = {};
+	MeshOverride* overrides = nullptr;	// per mesh material overrides (null: the material of the model), see RenderModuleImpl::ensureOverride
 	Pose* pose = nullptr;
 	EntityPtr next_model = INVALID_ENTITY;
 	EntityPtr prev_model = INVALID_ENTITY;
 	i32 forced_lod = -1;	// the LOD chosen by setModelInstanceLOD (previews), -1: by distance
 	Flags flags = Flags::NONE;
 	u16 mesh_count = 0;
-	bool dirty = true;			// the materials of the instance (overrides) are not resolved yet, see RenderModule::refreshMaterialOverrides
-	bool override_queued = false;
+	u32 override_count = 0;
 	u32 gpu_slot = 0xffFFffFF;	// in the GPU scene, valid while the instance is enabled and its model can be drawn from the GPU scene (Model::canUseGPUScene)
 };
 
-struct InstancedModel {
-	InstancedModel(IAllocator& allocator) 
+struct ModelBatch {
+	ModelBatch(IAllocator& allocator) 
 		: instances(allocator)
 		, chunks(allocator)
 		, gpu_slots(allocator)
@@ -240,7 +240,7 @@ struct InstancedModel {
 		float scale;
 	};
 
-	// Consecutive instances of gpu_data that are near each other, one chunk of the GPU scene of instanced models (gpu_scene_chunks.h): the GPU tests the sphere of a chunk before its instances.
+	// Consecutive instances of gpu_data that are near each other, one chunk of the GPU scene of model batches (GPUScene, gpu_scene.h): the GPU tests the sphere of a chunk before its instances.
 	struct Chunk {
 		Vec3 center;		// relative to the entity
 		float radius;		// the distance of the farthest position of an instance from the center
@@ -347,7 +347,7 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual void createReflectionProbe(EntityRef entity) = 0;
 	virtual void createTerrain(EntityRef entity) = 0;
 	virtual void createModelInstance(EntityRef entity) = 0;
-	virtual void createInstancedModel(EntityRef entity) = 0;
+	virtual void createModelBatch(EntityRef entity) = 0;
 	virtual void createPointLight(EntityRef entity) = 0;
 	virtual void createParticleEmitter(EntityRef entity) = 0;
 	virtual void createBoneAttachment(EntityRef entity) = 0;
@@ -361,7 +361,7 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual void destroyReflectionProbe(EntityRef entity) = 0;
 	virtual void destroyTerrain(EntityRef entity) = 0;
 	virtual void destroyModelInstance(EntityRef entity) = 0;
-	virtual void destroyInstancedModel(EntityRef entity) = 0;
+	virtual void destroyModelBatch(EntityRef entity) = 0;
 	virtual void destroyPointLight(EntityRef entity) = 0;
 	virtual void destroyParticleEmitter(EntityRef entity) = 0;
 	virtual void destroyBoneAttachment(EntityRef entity) = 0;
@@ -370,7 +370,7 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual DebugTriangle* addDebugTriangles(int count) = 0;
 	virtual DebugLine* addDebugLines(int count) = 0;
 	virtual RayCastModelHit castRay(const Ray& ray, const Delegate<bool (const RayCastModelHit&)> filter) = 0;
-	virtual RayCastModelHit castRayInstancedModels(const Ray& ray, const Delegate<bool (const RayCastModelHit&)>& filter) = 0;
+	virtual RayCastModelHit castRayModelBatches(const Ray& ray, const Delegate<bool (const RayCastModelHit&)>& filter) = 0;
 
 	//@ functions
 	virtual Renderer& getRenderer() const = 0;
@@ -448,19 +448,19 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual const HashMap<EntityRef, struct ParticleSystem>& getParticleEmitters() const = 0;
 	virtual ParticleSystem& getParticleEmitter(EntityRef e) = 0;
 
-	//@ component InstancedModel
-	virtual Path getInstancedModelPath(EntityRef entity) = 0;  //@ resource_type Model::TYPE label "Model"
-	virtual void setInstancedModelPath(EntityRef entity, const Path& path) = 0;
-	virtual void setInstancedModelBlob(EntityRef entity, InputMemoryStream& value) = 0;
-	virtual void getInstancedModelBlob(EntityRef entity, OutputMemoryStream& value) = 0;
-	virtual Model* getInstancedModelModel(EntityRef entity) = 0;	//@ function alias getModel
-	virtual void addInstancedModelInstances(EntityRef entity, u32 count) = 0;	//@ function alias addInstances
-	virtual void setInstancedModelInstanceTransform(EntityRef entity, u32 idx, Vec3 pos, Quat rot, float scale) = 0;	//@ function alias setInstanceTransform
+	//@ component ModelBatch label "Model batch"
+	virtual Path getModelBatchPath(EntityRef entity) = 0;  //@ resource_type Model::TYPE label "Model"
+	virtual void setModelBatchPath(EntityRef entity, const Path& path) = 0;
+	virtual void setModelBatchBlob(EntityRef entity, InputMemoryStream& value) = 0;
+	virtual void getModelBatchBlob(EntityRef entity, OutputMemoryStream& value) = 0;
+	virtual Model* getModelBatchModel(EntityRef entity) = 0;	//@ function alias getModel
+	virtual void addModelBatchInstances(EntityRef entity, u32 count) = 0;	//@ function alias addInstances
+	virtual void setModelBatchInstanceTransform(EntityRef entity, u32 idx, Vec3 pos, Quat rot, float scale) = 0;	//@ function alias setInstanceTransform
 	//@ end
-	virtual const HashMap<EntityRef, InstancedModel>& getInstancedModels() const = 0;
-	virtual InstancedModel& beginInstancedModelEditing(EntityRef entity) = 0;
-	virtual void endInstancedModelEditing(EntityRef entity) = 0;
-	virtual void initInstancedModelGPUData(EntityRef entity) = 0;
+	virtual const HashMap<EntityRef, ModelBatch>& getModelBatches() const = 0;
+	virtual ModelBatch& beginModelBatchEditing(EntityRef entity) = 0;
+	virtual void endModelBatchEditing(EntityRef entity) = 0;
+	virtual void initModelBatchGPUData(EntityRef entity) = 0;
 
 	//@ component ModelInstance label "Mesh"
 	virtual bool isModelInstanceEnabled(EntityRef entity) = 0;
@@ -476,12 +476,9 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual ModelInstance* getModelInstance(EntityRef entity) = 0;
 	virtual Span<const ModelInstance> getModelInstances() const = 0;
 	virtual Span<ModelInstance> getModelInstances() = 0;
-	// resets per-mesh state of material overrides after a material/shader unload, call before rendering a pipeline
-	virtual void invalidateStaleMaterialOverrides() = 0;
-	// uploads the changes of the GPU scene (struct GPUScene), call before rendering a pipeline, more than once in a frame is fine
+	// updates the material overrides in the GPU scene (after a material was loaded or reloaded) and uploads its changes (struct GPUScene), call before rendering a pipeline, more than once in a frame is fine
 	virtual void flushGPUScene() = 0;
 	virtual struct GPUScene& getGPUScene() = 0;
-	virtual struct GPUSceneChunks& getGPUSceneChunks() = 0;
 	virtual void setModelInstanceLOD(EntityRef entity, u32 lod) = 0;
 	virtual CullResult* getRenderables(const ShiftedFrustum& frustum, RenderableTypes type) const = 0;
 	virtual CullResult* getRenderables(const ShiftedFrustum& frustum) const = 0;

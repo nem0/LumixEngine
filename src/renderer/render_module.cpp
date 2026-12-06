@@ -24,7 +24,6 @@
 #include "renderer/draw_stream.h"
 #include "renderer/font.h"
 #include "renderer/gpu_scene.h"
-#include "renderer/gpu_scene_chunks.h"
 #include "core/sort.h"
 #include "renderer/material.h"
 #include "renderer/model.h"
@@ -70,56 +69,62 @@ struct ReflectionProbe::LoadJob {
 	FileSystem::AsyncHandle m_handle = FileSystem::AsyncHandle::invalid();
 };
 
+// A material of a model instance that is not the one of the model. The instance has these for the meshes up to the last overridden one.
+struct MeshOverride {
+	Material* material;		// null: the material of the model
+	MaterialIndex own_index;	// a private copy of the uniforms of the material (see getOwnMaterialConstants), 0: none
+};
+
 struct RenderModuleImpl final : RenderModule {
 	RenderModuleImpl(Renderer& renderer,
 		Engine& engine,
 		World& world,
 		IAllocator& allocator);
 
-	void getInstancedModelBlob(EntityRef entity, OutputMemoryStream& value) override {
-		const Array<InstancedModel::InstanceData>& instances = m_instanced_models[entity].instances;
+	void getModelBatchBlob(EntityRef entity, OutputMemoryStream& value) override {
+		const Array<ModelBatch::InstanceData>& instances = m_model_batches[entity].instances;
 		value.write(instances.size());
 		value.write(instances.begin(), instances.byte_size());
 	}
 
-	void setInstancedModelBlob(EntityRef entity, InputMemoryStream& value) override {
+	void setModelBatchBlob(EntityRef entity, InputMemoryStream& value) override {
 		const i32 size = value.read<i32>();
-		InstancedModel& im = beginInstancedModelEditing(entity);
+		ModelBatch& im = beginModelBatchEditing(entity);
 		im.instances.resize(size);
 		value.read(im.instances.begin(), im.instances.byte_size());
-		endInstancedModelEditing(entity);
+		endModelBatchEditing(entity);
 	}
 
-	Model* getInstancedModelModel(EntityRef entity) override { return m_instanced_models[entity].model; }
+	Model* getModelBatchModel(EntityRef entity) override { return m_model_batches[entity].model; }
 
-	// Appends `count` instances (identity rotation, scale 1) to the instances of the entity, their transforms are set by setInstancedModelInstanceTransform.
-	void addInstancedModelInstances(EntityRef entity, u32 count) override {
-		InstancedModel& im = beginInstancedModelEditing(entity);
+	// Appends `count` instances (identity rotation, scale 1) to the instances of the entity, their transforms are set by setModelBatchInstanceTransform.
+	void addModelBatchInstances(EntityRef entity, u32 count) override {
+		ModelBatch& im = beginModelBatchEditing(entity);
 		const u32 first = im.instances.size();
 		im.instances.resize(first + count);
 		for (u32 i = first; i < first + count; ++i) {
-			InstancedModel::InstanceData& id = im.instances[i];
+			ModelBatch::InstanceData& id = im.instances[i];
 			id.rot_quat = Vec3::ZERO;
 			id.lod = 3;
 			id.pos = Vec3::ZERO;
 			id.scale = 1;
 		}
-		endInstancedModelEditing(entity);
+		endModelBatchEditing(entity);
 	}
 
 	// `pos` is relative to the entity. The rotation is stored as its xyz, negated if w < 0 (w is rebuilt from them).
-	void setInstancedModelInstanceTransform(EntityRef entity, u32 idx, Vec3 pos, Quat rot, float scale) override {
-		InstancedModel& im = beginInstancedModelEditing(entity);
+	void setModelBatchInstanceTransform(EntityRef entity, u32 idx, Vec3 pos, Quat rot, float scale) override {
+		ModelBatch& im = beginModelBatchEditing(entity);
 		if (idx >= (u32)im.instances.size()) {
 			logError("Instance ", idx, " of an instanced model does not exist");
 			return;
 		}
-		InstancedModel::InstanceData& id = im.instances[idx];
+		ModelBatch::InstanceData& id = im.instances[idx];
 		id.pos = pos;
 		id.scale = scale;
 		id.rot_quat = Vec3(rot.x, rot.y, rot.z);
 		if (rot.w < 0) id.rot_quat = -id.rot_quat;
-		endInstancedModelEditing(entity);
+		endModelBatchEditing(entity);
 	}
 
 	void decalMaterialStateChanged(Resource::State old_state, Resource::State new_state, Resource& resource)
@@ -215,7 +220,7 @@ struct RenderModuleImpl final : RenderModule {
 
 		// the slots release the models they have in the resources of the renderer, before the models can go
 		destroyGPUScene(m_gpu_scene);
-		destroyGPUSceneChunks(m_gpu_chunks);
+		m_gpu_scene = nullptr;
 
 		for (Decal& decal : m_decals) {
 			if (decal.material) decal.material->decRefCount();
@@ -231,7 +236,7 @@ struct RenderModuleImpl final : RenderModule {
 			LUMIX_DELETE(m_allocator, terrain);
 		}
 
-		for (InstancedModel& im : m_instanced_models) {
+		for (ModelBatch& im : m_model_batches) {
 			if (im.model) im.model->decRefCount();
 			if (im.gpu_data) m_renderer.getEndFrameDrawStream().destroy(im.gpu_data);
 		}
@@ -239,13 +244,7 @@ struct RenderModuleImpl final : RenderModule {
 		for (ModelInstance& r : m_model_instances) {
 			if (!isFlagSet(r.flags, ModelInstance::VALID)) continue;
 			
-			if (!r.model || !r.model->isReady() || r.mesh_materials.begin() != r.model->getMeshMaterials().begin()) {
-				for (MeshMaterial& m : r.mesh_materials) {
-					if (m.material) m.material->decRefCount();
-				}
-				m_allocator.deallocate(r.mesh_materials.begin());
-			}
-			
+			freeOverrides(r);
 			if (r.model) r.model->decRefCount();
 			LUMIX_DELETE(m_allocator, r.pose);
 			r.pose = nullptr;
@@ -571,103 +570,84 @@ struct RenderModuleImpl final : RenderModule {
 
 	void endFrame() override {}
 
-	// Puts the instance in the queue of the ones whose material overrides have to be resolved (and their entries in the GPU scene made), see refreshMaterialOverrides.
-	void queueMaterialOverrideRefresh(EntityRef entity) {
+	// The override of the mesh of the instance, the overrides are there for the meshes up to the last one that has been asked for.
+	MeshOverride& ensureOverride(EntityRef entity, u32 mesh_idx) {
 		ModelInstance& mi = m_model_instances[entity.index];
-		mi.dirty = true;
-		if (mi.override_queued) return;
-		mi.override_queued = true;
-		m_override_queue.push(entity);
+		if (mesh_idx >= mi.override_count) {
+			const u32 count = mesh_idx + 1;
+			MeshOverride* data = (MeshOverride*)m_allocator.allocate(sizeof(MeshOverride) * count, alignof(MeshOverride));
+			memset(data, 0, sizeof(MeshOverride) * count);
+			if (mi.override_count) {
+				memcpy(data, mi.overrides, sizeof(MeshOverride) * mi.override_count);
+				m_allocator.deallocate(mi.overrides);
+			}
+			else {
+				m_override_entities.push(entity);
+			}
+			mi.overrides = data;
+			mi.override_count = count;
+		}
+		return mi.overrides[mesh_idx];
 	}
 
-	// The material overrides of the GPU scene for the slot of the instance: a mesh has one if its material is resolved and is not the
-	// one of the model. The entries of materials that are not resolved are not there (the mesh is drawn with the material of the model until they are).
+	void freeOverrides(ModelInstance& mi) {
+		for (u32 i = 0; i < mi.override_count; ++i) {
+			MeshOverride& o = mi.overrides[i];
+			if ((u32)o.own_index != 0) m_renderer.destroyMaterialConstants(o.own_index);
+			if (o.material) o.material->decRefCount();
+		}
+		if (mi.overrides) m_allocator.deallocate(mi.overrides);
+		mi.overrides = nullptr;
+		mi.override_count = 0;
+	}
+
+	// The material overrides of the GPU scene for the slot of the instance: a mesh has one if its material is not the one of the model.
+	// A material that is not ready is not there (the mesh is drawn with the material of the model until it is), refreshMaterialOverrides tries again.
 	void syncMaterialOverrides(EntityRef entity) {
 		ModelInstance& mi = m_model_instances[entity.index];
 		if (mi.gpu_slot == GPUSceneConst::INVALID_SLOT) return;
 
 		StackArray<GPUMaterialOverride, 16> entries(m_allocator);
-		if (mi.model && mi.model->isReady() && hasMaterialOverride(mi)) {
-			const u32 count = minimum((u32)mi.model->getMeshCount(), (u32)mi.mesh_materials.length());
+		if (mi.model && mi.model->isReady()) {
+			const u32 count = minimum((u32)mi.model->getMeshCount(), mi.override_count);
 			for (u32 mesh = 0; mesh < count; ++mesh) {
-				const MeshMaterial& own = mi.mesh_materials[mesh];
-				const MeshMaterial& model_mat = mi.model->getMeshMaterial(mesh);
-				if (!own.material || !model_mat.material || u32(own.material_index) == 0 || !own.material->isReady()) continue;
-				if (own.material_index == model_mat.material_index) continue;
-				GPUMaterialOverride o = { mesh, (u32)own.material_index, own.material };
-				entries.push(o);
+				const MeshOverride& o = mi.overrides[mesh];
+				if (!o.material) continue;
+				if ((u32)o.own_index == 0 && o.material == mi.model->getMeshMaterial(mesh).material) continue;
+				if (!o.material->isReady()) {
+					if (!o.material->isFailure()) m_overrides_pending = true;
+					continue;
+				}
+				const u32 index = (u32)o.own_index ? (u32)o.own_index : (u32)o.material->getIndex();
+				GPUMaterialOverride entry = { mesh, index, o.material };
+				entries.push(entry);
 			}
 		}
-		setSceneOverrides(m_gpu_scene, mi.gpu_slot, Span<const GPUMaterialOverride>(entries.begin(), entries.size()));
+		setSceneOverrides(*m_gpu_scene, mi.gpu_slot, Span<const GPUMaterialOverride>(entries.begin(), entries.size()));
 	}
 
-	// Resolves the material overrides of the queued instances once their materials are ready (the queue keeps the others), and makes their entries.
+	// Makes the entries of the materials that became ready, and of the ones that were reloaded (their index can change).
+	// The scan only happens after a material/shader unload or while a material loads, otherwise it is a single integer compare.
 	void refreshMaterialOverrides() {
-		u32 kept = 0;
-		for (u32 i = 0; i < (u32)m_override_queue.size(); ++i) {
-			const EntityRef entity = m_override_queue[i];
-			ModelInstance& mi = m_model_instances[entity.index];
-			bool done = true;
-			if (isFlagSet(mi.flags, ModelInstance::VALID) && mi.model && mi.model->isReady() && mi.dirty && mi.mesh_count > 0) {
-				if (hasMaterialOverride(mi)) resolveMaterialOverrides(mi);
-				else mi.dirty = false;
-				if (mi.dirty) done = false;
-				else syncMaterialOverrides(entity);
-			}
-			if (done) mi.override_queued = false;
-			else m_override_queue[kept++] = entity;
-		}
-		m_override_queue.resize(kept);
-	}
-
-	// Whether the draw state of an instance with material overrides (material index) no longer matches its materials.
-	// A mesh material with nothing derived yet is not stale. One that is not ready cannot be checked, so it is stale: it is
-	// being (re)loaded. A ready one is stale only if what would be derived from it now differs from what is stored.
-	bool isMaterialOverrideStale(const ModelInstance& mi) const {
-		for (u32 i = 0, c = mi.mesh_materials.size(); i < c; ++i) {
-			const MeshMaterial& mat = mi.mesh_materials[i];
-			if (u32(mat.material_index) == 0) continue;	// nothing derived yet
-			if (!mat.material || !mat.material->isReady()) return true;
-			if (i >= mi.mesh_count) return true;
-			// A private copy of the uniforms (OWN_MATERIAL_INDEX) has its own index, so it cannot be compared with the material's. It is not stale just because
-			// some other material was unloaded (a particle emitter going away, say): that made the planet vanish for a frame. A reload of this very material
-			// shows up above, as the material is not ready while it loads.
-			if (!isFlagSet(mat.flags, MeshMaterial::OWN_MATERIAL_INDEX) && u32(mat.material_index) != 0 && u32(mat.material_index) != u32(mat.material->getIndex())) return true;
-		}
-		return false;
-	}
-
-	// Material overrides are owned by the model instance, not by the model, so the model's state does not track them.
-	// When a material or shader is reloaded, per-mesh state derived from it (material index) can be stale and the
-	// instance would keep producing draw commands with it. Drop that state and flag the instance dirty,
-	// refreshMaterialOverrides() rebuilds it once the material is ready.
-	// Only instances whose state really is stale are touched: a dirty instance is not drawn until it is refreshed, so
-	// invalidating all of them whenever any material was unloaded (e.g. the models of a new module were swapped) made every
-	// instance with an override (the planet, its clouds and atmosphere, the sky) disappear for a few frames.
-	// This runs at the start of every Pipeline::render(), after any unload that happened since the last render and
-	// before the pipeline gathers instances. Pipelines set up one after another, so none has jobs reading this state.
-	// The scan only happens after a material/shader unload, otherwise it is a single integer compare.
-	void invalidateStaleMaterialOverrides() override {
 		const u32 counter = m_renderer.getMaterialReloadCounter();
-		if (counter == m_material_reload_counter) return;
-		m_material_reload_counter = counter;
-
-		for (u32 instance_idx = 0, c = m_model_instances.size(); instance_idx < c; ++instance_idx) {
-			ModelInstance& mi = m_model_instances[instance_idx];
-			if (!isFlagSet(mi.flags, ModelInstance::VALID)) continue;
-			if (!mi.model || !mi.model->isReady()) continue;
-			if (mi.mesh_materials.begin() == mi.model->getMeshMaterials().begin()) continue; // no override
-			if (!isMaterialOverrideStale(mi)) continue;
-
-			for (MeshMaterial& mat : mi.mesh_materials) {
-				if (mat.flags & MeshMaterial::OWN_MATERIAL_INDEX) m_renderer.destroyMaterialConstants(mat.material_index);
-				mat.material_index = MaterialIndex{0};
-				mat.flags = mat.flags & ~MeshMaterial::OWN_MATERIAL_INDEX;
+		if (counter != m_material_reload_counter) {
+			m_material_reload_counter = counter;
+			m_overrides_pending = true;
+			// The private copy of the uniforms of a material that is not ready (being reloaded) is dropped, the layout of the uniforms can change.
+			// It is not dropped because some other material was unloaded, that is not a reason to lose the values.
+			for (EntityRef entity : m_override_entities) {
+				ModelInstance& mi = m_model_instances[entity.index];
+				for (u32 i = 0; i < mi.override_count; ++i) {
+					MeshOverride& o = mi.overrides[i];
+					if ((u32)o.own_index == 0 || (o.material && o.material->isReady())) continue;
+					m_renderer.destroyMaterialConstants(o.own_index);
+					o.own_index = MaterialIndex{0};
+				}
 			}
-			const EntityRef entity((i32)instance_idx);
-			syncMaterialOverrides(entity);	// the entries of the GPU scene have materials that may be gone
-			queueMaterialOverrideRefresh(entity);
 		}
+		if (!m_overrides_pending) return;
+		m_overrides_pending = false;
+		for (EntityRef entity : m_override_entities) syncMaterialOverrides(entity);
 	}
 
 	void update(float dt) override {
@@ -802,14 +782,10 @@ struct RenderModuleImpl final : RenderModule {
 			serializer.write(r.flags);
 			if(r.flags & ModelInstance::VALID) {
 				serializer.write(u32(r.model ? offsets[r.model] : 0xffFFffFF));
-				if (hasMaterialOverride(r)) {
-					serializer.write((u32)r.mesh_materials.size());
-					for (const MeshMaterial& m : r.mesh_materials) {
-						serializer.writeString(m.material ? m.material->getPath().c_str() : "");
-					}
-				}
-				else {
-					serializer.write(u32(0));
+				serializer.write(r.override_count);
+				for (u32 i = 0; i < r.override_count; ++i) {
+					const Material* material = r.overrides[i].material;
+					serializer.writeString(material ? material->getPath().c_str() : "");
 				}
 			}
 		}
@@ -825,37 +801,37 @@ struct RenderModuleImpl final : RenderModule {
 		}
 	}
 
-	void serializeInstancedModels(OutputMemoryStream& serializer) {
-		serializer.write(m_instanced_models.size());
-		for (auto iter : m_instanced_models.iterated()) {
+	void serializeModelBatches(OutputMemoryStream& serializer) {
+		serializer.write(m_model_batches.size());
+		for (auto iter : m_model_batches.iterated()) {
 			serializer.write(iter.key());
-			const InstancedModel& im = iter.value();
+			const ModelBatch& im = iter.value();
 			serializer.writeString(im.model ? im.model->getPath() : Path());
 			serializer.write(im.instances.size());
 			serializer.write(im.instances.begin(), im.instances.byte_size());
 		}
 	}
 
-	void deserializeInstancedModels(InputMemoryStream& serializer, const EntityMap& entity_map, i32 version) {
+	void deserializeModelBatches(InputMemoryStream& serializer, const EntityMap& entity_map, i32 version) {
 		if (version <= (i32)RenderModuleVersion::INSTANCED_MODEL) return;
 		u32 count;
 		serializer.read(count);
-		m_instanced_models.reserve(count + m_instanced_models.size());
+		m_model_batches.reserve(count + m_model_batches.size());
 		ResourceManagerHub& rm = m_engine.getResourceManager();
 		for (u32 i = 0; i < count; ++i) {
 			EntityRef e;
 			serializer.read(e);
 			e = entity_map.get(e);
-			InstancedModel im(m_allocator);
+			ModelBatch im(m_allocator);
 			const char* path = serializer.readString();
 			im.model = path[0] ? rm.load<Model>(Path(path)) : nullptr;
 			u32 size;
 			serializer.read(size);
 			im.instances.resize(size);
 			serializer.read(im.instances.begin(), im.instances.byte_size());
-			m_instanced_models.insert(e, static_cast<InstancedModel&&>(im));
-			initInstancedModelGPUData(e);
-			m_world.onComponentCreated(e, types::instanced_model, this);
+			m_model_batches.insert(e, static_cast<ModelBatch&&>(im));
+			initModelBatchGPUData(e);
+			m_world.onComponentCreated(e, types::model_batch, this);
 		}
 	}
 
@@ -1108,7 +1084,7 @@ struct RenderModuleImpl final : RenderModule {
 		serializeReflectionProbes(serializer);
 		serializeDecals(serializer);
 		serializeCurveDecals(serializer);
-		serializeInstancedModels(serializer);
+		serializeModelBatches(serializer);
 		serializeProceduralGeometries(serializer);
 	}
 
@@ -1380,7 +1356,7 @@ struct RenderModuleImpl final : RenderModule {
 		deserializeDecals(serializer, entity_map, version);
 		deserializeCurveDecals(serializer, entity_map, version);
 		deserializeFurs(serializer, entity_map, version);
-		deserializeInstancedModels(serializer, entity_map, version);
+		deserializeModelBatches(serializer, entity_map, version);
 		if (version <= (i32)RenderModuleVersion::REMOVED_SPLINE_GEOMETRY && version > (i32)RenderModuleVersion::SPLINES) {
 			u32 count;
 			serializer.read(count);
@@ -1414,24 +1390,24 @@ struct RenderModuleImpl final : RenderModule {
 		m_world.onComponentDestroyed(entity, types::environment_probe, this);
 	}
 
-	InstancedModel& beginInstancedModelEditing(EntityRef entity) override {
-		return m_instanced_models[entity];
+	ModelBatch& beginModelBatchEditing(EntityRef entity) override {
+		return m_model_batches[entity];
 	}
 
-	void endInstancedModelEditing(EntityRef entity) override {
-		m_instanced_models[entity].dirty = true;
+	void endModelBatchEditing(EntityRef entity) override {
+		m_model_batches[entity].dirty = true;
 	}
 
 	// Sorts the instances along a Morton curve of their positions (the CPU array keeps its order, the editor refers to instances by their index) and cuts the
 	// result into chunks of consecutive instances, which are near each other.
-	static void makeInstanceChunks(InstancedModel& im, Array<InstancedModel::InstanceData>& sorted, IAllocator& allocator) {
+	static void makeInstanceChunks(ModelBatch& im, Array<ModelBatch::InstanceData>& sorted, IAllocator& allocator) {
 		im.chunks.clear();
 		const u32 count = im.instances.size();
 		if (count == 0) return;
 
 		Vec3 min = im.instances[0].pos;
 		Vec3 max = min;
-		for (const InstancedModel::InstanceData& i : im.instances) {
+		for (const ModelBatch::InstanceData& i : im.instances) {
 			min = minimum(min, i.pos);
 			max = maximum(max, i.pos);
 		}
@@ -1458,7 +1434,7 @@ struct RenderModuleImpl final : RenderModule {
 		for (u32 i = 0; i < count; ++i) sorted[i] = im.instances[u32(keys[i] & 0xffFFffFF)];
 
 		for (u32 first = 0; first < count; first += GPUSceneConst::CHUNK_INSTANCES) {
-			InstancedModel::Chunk& chunk = im.chunks.emplace();
+			ModelBatch::Chunk& chunk = im.chunks.emplace();
 			chunk.first = first;
 			chunk.count = minimum(count - first, GPUSceneConst::CHUNK_INSTANCES);
 			Vec3 chunk_min = sorted[first].pos;
@@ -1475,9 +1451,9 @@ struct RenderModuleImpl final : RenderModule {
 		}
 	}
 
-	void initInstancedModelGPUData(EntityRef entity) override {
+	void initModelBatchGPUData(EntityRef entity) override {
 		PROFILE_FUNCTION();
-		InstancedModel& im = m_instanced_models[entity];
+		ModelBatch& im = m_model_batches[entity];
 		if (im.gpu_data) {
 			if (im.gpu_capacity < (u32)im.instances.size()) {
 				m_renderer.getEndFrameDrawStream().destroy(im.gpu_data);
@@ -1486,7 +1462,7 @@ struct RenderModuleImpl final : RenderModule {
 			}
 		}
 
-		Array<InstancedModel::InstanceData> sorted(m_allocator);
+		Array<ModelBatch::InstanceData> sorted(m_allocator);
 		makeInstanceChunks(im, sorted, m_allocator);
 		if (!sorted.empty()) {
 			if (im.gpu_data) {
@@ -1497,7 +1473,7 @@ struct RenderModuleImpl final : RenderModule {
 			}
 			else {
 				const u32 capacity = im.instances.capacity();
-				Renderer::MemRef mem = m_renderer.allocate(capacity * sizeof(InstancedModel::InstanceData));
+				Renderer::MemRef mem = m_renderer.allocate(capacity * sizeof(ModelBatch::InstanceData));
 				memset(mem.data, 0, mem.size);
 				memcpy(mem.data, sorted.begin(), sorted.byte_size());
 				im.gpu_data = m_renderer.createBuffer(mem, gpu::BufferFlags::SHADER_BUFFER, "instances");
@@ -1510,19 +1486,19 @@ struct RenderModuleImpl final : RenderModule {
 		im.dirty = false;
 	}
 
-	void freeInstancedModelSlots(InstancedModel& im) {
-		for (u32 slot : im.gpu_slots) freeSceneChunk(m_gpu_chunks, slot);
+	void freeModelBatchSlots(ModelBatch& im) {
+		for (u32 slot : im.gpu_slots) freeSceneChunk(*m_gpu_scene, slot);
 		im.gpu_slots.clear();
 		im.gpu_slots_model = nullptr;
 	}
 
-	void destroyInstancedModel(EntityRef entity) override {
-		Model* m = m_instanced_models[entity].model;
+	void destroyModelBatch(EntityRef entity) override {
+		Model* m = m_model_batches[entity].model;
 		if (m) m->decRefCount();
-		freeInstancedModelSlots(m_instanced_models[entity]);
-		if (m_instanced_models[entity].gpu_data) m_renderer.getEndFrameDrawStream().destroy(m_instanced_models[entity].gpu_data);
-		m_instanced_models.erase(entity);
-		m_world.onComponentDestroyed(entity, types::instanced_model, this);
+		freeModelBatchSlots(m_model_batches[entity]);
+		if (m_model_batches[entity].gpu_data) m_renderer.getEndFrameDrawStream().destroy(m_model_batches[entity].gpu_data);
+		m_model_batches.erase(entity);
+		m_world.onComponentDestroyed(entity, types::model_batch, this);
 	}
 
 	void destroyModelInstance(EntityRef entity) override {
@@ -1701,15 +1677,15 @@ struct RenderModuleImpl final : RenderModule {
 		if (mi.gpu_slot == GPUSceneConst::INVALID_SLOT || !mi.model) return;
 		const Transform& tr = m_world.getTransform(entity);
 		const float radius = mi.model->getOriginBoundingRadius() * maximum(tr.scale.x, tr.scale.y, tr.scale.z);
-		setSceneTransform(m_gpu_scene, mi.gpu_slot, tr, radius, mi.forced_lod);
+		setSceneTransform(*m_gpu_scene, mi.gpu_slot, tr, radius, mi.forced_lod);
 	}
 
 	void gpuSceneAdd(EntityRef entity) {
 		ModelInstance& mi = m_model_instances[entity.index];
 		if (mi.gpu_slot == GPUSceneConst::INVALID_SLOT) {
-			mi.gpu_slot = allocSceneSlot(m_gpu_scene, *mi.model);
+			mi.gpu_slot = allocSceneSlot(*m_gpu_scene, *mi.model);
 			// the entries of the table of material overrides belong to the slot
-			if (hasMaterialOverride(mi)) queueMaterialOverrideRefresh(entity);
+			if (mi.override_count) syncMaterialOverrides(entity);
 		}
 		gpuSceneUpdate(entity);
 	}
@@ -1717,22 +1693,21 @@ struct RenderModuleImpl final : RenderModule {
 	void gpuSceneRemove(EntityRef entity) {
 		ModelInstance& mi = m_model_instances[entity.index];
 		if (mi.gpu_slot == GPUSceneConst::INVALID_SLOT) return;
-		freeSceneSlot(m_gpu_scene, mi.gpu_slot);
+		freeSceneSlot(*m_gpu_scene, mi.gpu_slot);
 		mi.gpu_slot = GPUSceneConst::INVALID_SLOT;
 	}
 
 	void flushGPUScene() override {
 		refreshMaterialOverrides();
-		syncInstancedModelChunks();
-		uploadGPUScene(m_gpu_scene);
-		uploadGPUSceneChunks(m_gpu_chunks);
+		syncModelBatchChunks();
+		uploadGPUScene(*m_gpu_scene);
 	}
 
-	// The chunks of instanced models are in the chunk store of the GPU scene (gpu_scene_chunks.h): made when the model and the buffer of the instances are ready, made again when the instances change,
+	// The chunks of instanced models are in the GPU scene (GPUScene, gpu_scene.h): made when the model and the buffer of the instances are ready, made again when the instances change,
 	// moved with the entity (only its position, as the ray casts do it).
-	void syncInstancedModelChunks() {
-		for (auto iter = m_instanced_models.begin(), end = m_instanced_models.end(); iter != end; ++iter) {
-			InstancedModel& im = iter.value();
+	void syncModelBatchChunks() {
+		for (auto iter = m_model_batches.begin(), end = m_model_batches.end(); iter != end; ++iter) {
+			ModelBatch& im = iter.value();
 			const bool ready = im.model && im.model->isReady();
 			const bool skinned = ready && im.model->hasSkinnedMeshes();
 			if (skinned && !im.warned_skinned) {
@@ -1740,14 +1715,14 @@ struct RenderModuleImpl final : RenderModule {
 				logError(im.model->getPath(), ": instanced models with skinned meshes are not drawn");
 			}
 			const bool wanted = ready && !skinned && im.model->canUseGPUScene() && im.gpu_data && im.gpu_count > 0;
-			if (!im.gpu_slots.empty() && (!wanted || im.gpu_slots_model != im.model || im.gpu_slots_version != im.gpu_version)) freeInstancedModelSlots(im);
+			if (!im.gpu_slots.empty() && (!wanted || im.gpu_slots_model != im.model || im.gpu_slots_version != im.gpu_version)) freeModelBatchSlots(im);
 			if (!wanted) continue;
 
 			const DVec3 origin = m_world.getPosition(iter.key());
 			const bool fresh = im.gpu_slots.empty();
 			if (fresh) {
-				for (const InstancedModel::Chunk& chunk : im.chunks) {
-					im.gpu_slots.push(allocSceneChunk(m_gpu_chunks, *im.model, im.gpu_data, chunk.first, chunk.count));
+				for (const ModelBatch::Chunk& chunk : im.chunks) {
+					im.gpu_slots.push(allocSceneChunk(*m_gpu_scene, *im.model, im.gpu_data, chunk.first, chunk.count));
 				}
 				im.gpu_slots_model = im.model;
 				im.gpu_slots_version = im.gpu_version;
@@ -1755,15 +1730,14 @@ struct RenderModuleImpl final : RenderModule {
 			if (fresh || origin.x != im.gpu_origin.x || origin.y != im.gpu_origin.y || origin.z != im.gpu_origin.z) {
 				const float model_radius = im.model->getOriginBoundingRadius();
 				for (u32 i = 0, c = im.gpu_slots.size(); i < c; ++i) {
-					const InstancedModel::Chunk& chunk = im.chunks[i];
-					moveSceneChunk(m_gpu_chunks, im.gpu_slots[i], origin, origin + chunk.center, chunk.radius + model_radius * chunk.max_scale);
+					const ModelBatch::Chunk& chunk = im.chunks[i];
+					moveSceneChunk(*m_gpu_scene, im.gpu_slots[i], origin, origin + chunk.center, chunk.radius + model_radius * chunk.max_scale);
 				}
 				im.gpu_origin = origin;
 			}
 		}
 	}
-	GPUScene& getGPUScene() override { return m_gpu_scene; }
-	GPUSceneChunks& getGPUSceneChunks() override { return m_gpu_chunks; }
+	GPUScene& getGPUScene() override { return *m_gpu_scene; }
 
 	void onModelInstanceMoved(EntityRef entity) {
 		ModelInstance& mi = m_model_instances[entity.index];
@@ -2207,33 +2181,35 @@ struct RenderModuleImpl final : RenderModule {
 		}
 	}
 
-	// the mesh material of an instance with its own copy of the material's constants (made on the first call), null while the model or the material is not ready
-	MeshMaterial* getOwnMaterialConstants(EntityRef entity, u32 mesh_index) {
+	// the override of an instance with its own copy of the material's constants (made on the first call), null while the model or the material is not ready
+	MeshOverride* getOwnMaterialConstants(EntityRef entity, u32 mesh_index) {
 		ModelInstance& inst = m_model_instances[entity.index];
-		if (!inst.model->isReady()) return nullptr;
+		if (!inst.model || !inst.model->isReady() || mesh_index >= (u32)inst.model->getMeshCount()) return nullptr;
 
-		ensureMaterialDataSize(inst, mesh_index + 1, entity);
-
-		MeshMaterial& mat = inst.mesh_materials[mesh_index];
-		if (!mat.material || !mat.material->isReady()) return nullptr;
-		
-		if (u32(mat.material_index) == 0 || !isFlagSet(mat.flags, MeshMaterial::OWN_MATERIAL_INDEX)) {
-			float tmp[Material::MAX_UNIFORMS_FLOATS];
-			if (!mat.material->getUniformData(Span(tmp))) return nullptr;
-			mat.material_index = m_renderer.createMaterialInstance(tmp);
-			mat.flags = MeshMaterial::OWN_MATERIAL_INDEX;
+		MeshOverride& o = ensureOverride(entity, mesh_index);
+		if (!o.material) {
+			o.material = inst.model->getMeshMaterial(mesh_index).material;
+			o.material->incRefCount();
 		}
-		return &mat;
+		if (!o.material->isReady()) return nullptr;
+
+		if ((u32)o.own_index == 0) {
+			float tmp[Material::MAX_UNIFORMS_FLOATS];
+			if (!o.material->getUniformData(Span(tmp))) return nullptr;
+			o.own_index = m_renderer.createMaterialInstance(tmp);
+			syncMaterialOverrides(entity);
+		}
+		return &o;
 	}
 
 	bool overrideMaterialVec4(EntityRef entity, u32 mesh_index, const char* uniform_name, Vec4 value) override {
-		MeshMaterial* mat = getOwnMaterialConstants(entity, mesh_index);
+		MeshOverride* mat = getOwnMaterialConstants(entity, mesh_index);
 		if (!mat) return false;
 
 		Shader* shader = mat->material->getShader();
 		for (const auto& u : shader->m_uniforms) {
 			if (equalStrings(u.name, uniform_name)) {
-				m_renderer.updateMaterialConstants(mat->material_index, Span(&value.x, 4), u.offset);
+				m_renderer.updateMaterialConstants(mat->own_index, Span(&value.x, 4), u.offset);
 				return true;
 			}
 		}
@@ -2241,14 +2217,14 @@ struct RenderModuleImpl final : RenderModule {
 	}
 
 	bool overrideMaterialFloat(EntityRef entity, u32 mesh_index, const char* uniform_name, float value) override {
-		MeshMaterial* mat = getOwnMaterialConstants(entity, mesh_index);
+		MeshOverride* mat = getOwnMaterialConstants(entity, mesh_index);
 		if (!mat) return false;
 
 		Shader* shader = mat->material->getShader();
 		for (const auto& u : shader->m_uniforms) {
 			if (!equalStrings(u.name, uniform_name)) continue;
 			if (u.type != Shader::Uniform::FLOAT && u.type != Shader::Uniform::NORMALIZED_FLOAT) return false;
-			m_renderer.updateMaterialConstants(mat->material_index, Span(&value, 1), u.offset);
+			m_renderer.updateMaterialConstants(mat->own_index, Span(&value, 1), u.offset);
 			return true;
 		}
 		return false;
@@ -2282,91 +2258,33 @@ struct RenderModuleImpl final : RenderModule {
 		}
 	}
 
-	static bool hasMaterialOverride(const ModelInstance& m) {
-		if (!m.model) return false;
-		if (!m.model->isReady()) return m.mesh_materials.size() > 0;
-		return m.model->getMeshMaterials().begin() != m.mesh_materials.begin();
-	}
-
-	void ensureMaterialDataSize(ModelInstance& m, u32 size, EntityRef entity) {
-		bool has = hasMaterialOverride(m);
-		const u32 num_existing = m.mesh_materials.size();
-		if (has && num_existing >= size) return;
-		
-		queueMaterialOverrideRefresh(entity);
-		MeshMaterial* new_data = (MeshMaterial*)m_allocator.allocate(sizeof(MeshMaterial) * maximum(size, num_existing), alignof(MeshMaterial));
-		if (has) {
-			memcpy(new_data, m.mesh_materials.begin(), sizeof(new_data[0]) * num_existing);
-			memset(&new_data[num_existing], 0, sizeof(new_data[0]) * (size - num_existing));
-			m_allocator.deallocate(m.mesh_materials.begin());
-		}
-		else {
-			memset(new_data, 0, sizeof(new_data[0]) * maximum(size, num_existing));
-			for (u32 i = 0; i < num_existing; ++i) {
-				new_data[i].material = m.mesh_materials[i].material;
-				new_data[i].material->incRefCount();
-			}
-		}
-		m.mesh_materials = Span(new_data, maximum(size, num_existing));
-	}
-
 	void setModelInstanceMaterialOverride(EntityRef entity, u32 mesh_idx, const Path& path) override {
 		ModelInstance& mi = m_model_instances[entity.index];
+		if (path.isEmpty() && mesh_idx >= mi.override_count) return;	// nothing to clear
 
-		ensureMaterialDataSize(mi, mesh_idx + 1, entity);
-
-		MeshMaterial& mat = mi.mesh_materials[mesh_idx];
-		Material* prev_mat = mat.material;
-		if (mat.flags & MeshMaterial::OWN_MATERIAL_INDEX) m_renderer.destroyMaterialConstants(mat.material_index);
-		
-		mat.material = path.isEmpty() ? nullptr : m_engine.getResourceManager().load<Material>(path);
-		
-		if (prev_mat) prev_mat->decRefCount();
-		mat.material_index = MaterialIndex{0};
-		queueMaterialOverrideRefresh(entity);
-		resolveMaterialOverrides(mi);
+		MeshOverride& o = ensureOverride(entity, mesh_idx);
+		if ((u32)o.own_index != 0) m_renderer.destroyMaterialConstants(o.own_index);
+		Material* prev = o.material;
+		o.material = path.isEmpty() ? nullptr : m_engine.getResourceManager().load<Material>(path);
+		o.own_index = MaterialIndex{0};
+		if (prev) prev->decRefCount();
 		syncMaterialOverrides(entity);
-	}
-
-	// A dirty model instance is not drawn until the pipeline refreshes it (refreshMaterialOverrides), so swapping a material at runtime made the
-	// mesh vanish for a frame. When the model and all materials are already loaded, do that refresh right here.
-	void resolveMaterialOverrides(ModelInstance& mi) {
-		if (!mi.model || !mi.model->isReady() || !mi.meshes) return;
-		for (u32 i = 0; i < mi.mesh_count; ++i) {
-			MeshMaterial& mat = mi.mesh_materials[i];
-			if (!mat.material) {
-				mat.material = mi.model->getMeshMaterial(i).material;
-				mat.material->incRefCount();
-			}
-			if (!mat.material->isReady()) return;
-		}
-		for (u32 i = 0; i < mi.mesh_count; ++i) {
-			MeshMaterial& mat = mi.mesh_materials[i];
-			if ((u32)mat.material_index == 0) {
-				mat.material_index = mat.material->getIndex();
-				mat.flags = mat.flags & ~MeshMaterial::OWN_MATERIAL_INDEX;
-			}
-		}
-		mi.dirty = false;
 	}
 
 	Path getModelInstanceMaterialOverride(EntityRef entity, u32 mesh_idx) override {
 		ModelInstance& mi = m_model_instances[entity.index];
-		if (mesh_idx >= mi.mesh_materials.size() || !mi.mesh_materials[mesh_idx].material) {
-			if (!mi.model->isReady()) return Path("");
-			return mi.model->getMeshMaterial(mesh_idx).material->getPath();
-		}
-
-		return mi.mesh_materials[mesh_idx].material->getPath();
+		if (mesh_idx < mi.override_count && mi.overrides[mesh_idx].material) return mi.overrides[mesh_idx].material->getPath();
+		if (!mi.model || !mi.model->isReady()) return Path("");
+		return mi.model->getMeshMaterial(mesh_idx).material->getPath();
 	}
 
-	Path getInstancedModelPath(EntityRef entity) override {
-		Model* m = m_instanced_models[entity].model;
+	Path getModelBatchPath(EntityRef entity) override {
+		Model* m = m_model_batches[entity].model;
 		return m ? m->getPath() : Path();
 	}
 
-	void setInstancedModelPath(EntityRef entity, const Path& path) override {
-		InstancedModel& im = m_instanced_models[entity];
+	void setModelBatchPath(EntityRef entity, const Path& path) override {
+		ModelBatch& im = m_model_batches[entity];
 		if (im.model) {
 			im.model->decRefCount();
 			im.model = nullptr;
@@ -2922,13 +2840,13 @@ struct RenderModuleImpl final : RenderModule {
 		});
 	}
 	
-	RayCastModelHit castRayInstancedModels(const Ray& ray, const RayCastModelHit::Filter& filter) override {
+	RayCastModelHit castRayModelBatches(const Ray& ray, const RayCastModelHit::Filter& filter) override {
 		RayCastModelHit hit;
 		hit.is_hit = false;
-		for (auto iter : m_instanced_models.iterated()) {
+		for (auto iter : m_model_batches.iterated()) {
 			const EntityRef e = iter.key();
 			const Transform tr = m_world.getTransform(e);
-			const InstancedModel& im = iter.value();
+			const ModelBatch& im = iter.value();
 			if (!im.model || !im.model->isReady()) continue;
 			
 			const float model_radius = im.model->getOriginBoundingRadius();
@@ -2940,7 +2858,7 @@ struct RenderModuleImpl final : RenderModule {
 				res.w = sqrtf(1 - (q.x * q.x + q.y * q.y + q.z * q.z));
 				return res;
 			};
-			for (const InstancedModel::InstanceData& id : im.instances) {
+			for (const ModelBatch::InstanceData& id : im.instances) {
 				Vec3 rel_pos = Vec3(ray.origin - tr.pos) - id.pos;
 				const float radius = model_radius * id.scale;
 				float intersection_t;
@@ -2951,7 +2869,7 @@ struct RenderModuleImpl final : RenderModule {
 					RayCastModelHit new_hit = im.model->castRay(rel_pos, rel_dir, nullptr, e, &filter);
 					if (new_hit.is_hit && (!hit.is_hit || new_hit.t * id.scale < hit.t)) {
 						new_hit.entity = e;
-						new_hit.component_type = types::instanced_model;
+						new_hit.component_type = types::model_batch;
 						hit = new_hit;
 						hit.t *= id.scale;
 						hit.is_hit = true;
@@ -3031,7 +2949,7 @@ struct RenderModuleImpl final : RenderModule {
 	RayCastModelHit castRay(const Ray& ray, const Delegate<bool (const RayCastModelHit&)> filter) override {
 		PROFILE_FUNCTION();
 		
-		RayCastModelHit hit = castRayInstancedModels(ray, filter);
+		RayCastModelHit hit = castRayModelBatches(ray, filter);
 		double cur_dist = hit.is_hit ? hit.t : DBL_MAX;
 
 		const World& world = getWorld();
@@ -3210,11 +3128,6 @@ struct RenderModuleImpl final : RenderModule {
 
 	void modelUnloaded(Model* model, EntityRef entity) {
 		ModelInstance& r = m_model_instances[entity.index];
-		// reset mesh_materials if it points to model's internal array (no override)
-		// the model's internal array will be freed, so we must not keep the stale pointer
-		if (r.mesh_materials.begin() == model->getMeshMaterials().begin()) {
-			r.mesh_materials = {};
-		}
 		r.meshes = nullptr;
 		r.mesh_count = 0;
 		LUMIX_DELETE(m_allocator, r.pose);
@@ -3240,12 +3153,6 @@ struct RenderModuleImpl final : RenderModule {
 		}
 		r.mesh_count = r.model->getMeshCount();
 		r.meshes = r.mesh_count > 0 ? &r.model->getMesh(0) : nullptr;
-		if (r.mesh_materials.size() == 0) {
-			r.mesh_materials = r.model->getMeshMaterials();
-		}
-		else {
-			ensureMaterialDataSize(r, r.mesh_count, entity);
-		}
 
 		if (r.flags & ModelInstance::IS_BONE_ATTACHMENT_PARENT) {
 			for (auto& attachment : m_bone_attachments) {
@@ -3254,9 +3161,6 @@ struct RenderModuleImpl final : RenderModule {
 				}
 			}
 		}
-
-		r.dirty = false;
-		if (hasMaterialOverride(r)) queueMaterialOverrideRefresh(entity);
 	}
 
 	void modelUnloaded(Model* model)
@@ -3408,19 +3312,15 @@ struct RenderModuleImpl final : RenderModule {
 			return;
 		}
 
-		if (!old_model || !old_model->isReady() || r.mesh_materials.begin() != old_model->getMeshMaterials().begin()) {
-			for (MeshMaterial& m : r.mesh_materials) {
-				if (m.material) m.material->decRefCount();
-			}
-			m_allocator.deallocate(r.mesh_materials.begin());
+		if (r.override_count) {
+			freeOverrides(r);
+			m_override_entities.swapAndPopItem(entity);
 		}
-		r.mesh_materials = {};
-		
+
 		r.meshes = nullptr;
 		r.mesh_count = 0;
 		LUMIX_DELETE(m_allocator, r.pose);
 		r.pose = nullptr;
-		r.dirty = true;
 
 		if (old_model) {
 			removeFromModelEntityMap(old_model, entity);
@@ -3560,16 +3460,16 @@ struct RenderModuleImpl final : RenderModule {
 		m_world.onComponentCreated(entity, types::bone_attachment, this);
 	}
 
-	const HashMap<EntityRef, InstancedModel>& getInstancedModels() const override {
-		return m_instanced_models;
+	const HashMap<EntityRef, ModelBatch>& getModelBatches() const override {
+		return m_model_batches;
 	}
 
-	void createInstancedModel(EntityRef entity) override {
-		InstancedModel im(m_allocator);
-		m_instanced_models.insert(entity, static_cast<InstancedModel&&>(im));
+	void createModelBatch(EntityRef entity) override {
+		ModelBatch im(m_allocator);
+		m_model_batches.insert(entity, static_cast<ModelBatch&&>(im));
 
-		initInstancedModelGPUData(entity);
-		m_world.onComponentCreated(entity, types::instanced_model, this);
+		initModelBatchGPUData(entity);
+		m_world.onComponentCreated(entity, types::model_batch, this);
 	}
 
 	void createModelInstance(EntityRef entity) override {
@@ -3698,17 +3598,17 @@ struct RenderModuleImpl final : RenderModule {
 	Renderer& m_renderer;
 	Engine& m_engine;
 	UniquePtr<CullingSystem> m_culling_system;
-	GPUScene m_gpu_scene;
-	GPUSceneChunks m_gpu_chunks;
+	GPUScene* m_gpu_scene;
 
 	EntityPtr m_active_global_light_entity;
 	HashMap<EntityRef, PointLight> m_point_lights;
 	HashMap<EntityRef, Decal> m_decals;
 	HashMap<EntityRef, CurveDecal> m_curve_decals;
 	Array<ModelInstance> m_model_instances;
-	Array<EntityRef> m_override_queue;	// instances whose material overrides are not resolved, see refreshMaterialOverrides
+	Array<EntityRef> m_override_entities;	// instances with material overrides
+	bool m_overrides_pending = false;	// a material of an override is not ready yet, see refreshMaterialOverrides
 	u32 m_material_reload_counter = 0;
-	HashMap<EntityRef, InstancedModel> m_instanced_models;
+	HashMap<EntityRef, ModelBatch> m_model_batches;
 	HashMap<EntityRef, Environment> m_environments;
 	HashMap<EntityRef, Camera> m_cameras;
 	EntityPtr m_active_camera = INVALID_ENTITY;
@@ -3831,12 +3731,11 @@ RenderModuleImpl::RenderModuleImpl(Renderer& renderer,
 	, m_world(world)
 	, m_renderer(renderer)
 	, m_allocator(allocator, "renderer module")
-	, m_gpu_scene(renderer, m_allocator)
-	, m_gpu_chunks(renderer, m_allocator)
+	, m_gpu_scene(createGPUScene(renderer, m_allocator))
 	, m_model_entity_map(m_allocator)
 	, m_model_instances(m_allocator)
-	, m_override_queue(m_allocator)
-	, m_instanced_models(m_allocator)
+	, m_override_entities(m_allocator)
+	, m_model_batches(m_allocator)
 	, m_cameras(m_allocator) 
 	, m_terrains(m_allocator)
 	, m_point_lights(m_allocator)
@@ -3881,4 +3780,4 @@ UniquePtr<RenderModule> RenderModule::createInstance(Renderer& renderer,
 
 
 
-} // namespace Lumix
+} // namespace Lumix

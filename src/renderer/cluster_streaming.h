@@ -7,8 +7,8 @@
 #include "core/span.h"
 #include "core/sync.h"
 #include "renderer/gpu/gpu.h"
-#include "renderer/gpu_table.h"
 #include "renderer/mesh_clusters.h"
+#include "renderer/range_allocator.h"
 
 namespace Lumix {
 

@@ -169,7 +169,7 @@ struct LUMIX_RENDERER_API Renderer : ISystem {
 	// Copies `size` bytes of `data` to `dst` at `dst_offset` (`copy_size` >= `size`, multiple of 4, tail zeroed) through the current frame's transient buffer.
 	// Safe to call from any thread (takes the current frame once so slice and stream match).
 	virtual void uploadToBuffer(gpu::BufferHandle dst, u32 dst_offset, const void* data, u32 size, u32 copy_size) = 0;
-	// What the GPU scenes of all worlds share (models, meshes, material sets, draw groups), see gpu_scene_registry.h. Made by the first call.
+	// What the GPU scenes of all worlds share (models, meshes, material sets, draw groups), see gpu_scene.h. Made by the first call.
 	virtual GPUSceneRegistry& getGPUSceneRegistry() = 0;
 
 	virtual gpu::TextureHandle createTexture(u32 w, u32 h, u32 depth, gpu::TextureFormat format, gpu::TextureFlags flags, const MemRef& memory, const char* debug_name) = 0;

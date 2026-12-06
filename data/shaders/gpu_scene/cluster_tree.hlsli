@@ -18,7 +18,7 @@ struct MeshDesc {
 };
 
 // the description of a model of the table of models of the GPU scene (GPUClusterModel), `model` is its index in the table. The levels follow the clusters (CLUSTER_STRIDE bytes each),
-// see gpu_cluster_models.h
+// see gpu_scene.h
 MeshDesc loadSceneDesc(uint model) {
 	const ClusterModel cm = bindless_buffers[u.models].Load<ClusterModel>(model * CLUSTER_MODEL_STRIDE);
 	MeshDesc r;

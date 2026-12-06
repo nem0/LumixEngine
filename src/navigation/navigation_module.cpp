@@ -301,9 +301,9 @@ struct NavigationModuleImpl final : NavigationModule
 			rasterizeModel(model, tr, aabb, zone_tr, no_navigation_flag, nonwalkable_flag, ctx, solid);
 		}
 
-		const HashMap<EntityRef, InstancedModel>& ims = render_module->getInstancedModels();
+		const HashMap<EntityRef, ModelBatch>& ims = render_module->getModelBatches();
 		for (auto iter = ims.begin(), end = ims.end(); iter != end; ++iter) {
-			const InstancedModel& im = iter.value();
+			const ModelBatch& im = iter.value();
 			if (!im.model) continue;
 			if (!im.model->isReady()) {
 				logWarning("Skipping ", im.model->getPath(), " because it is not ready.");
@@ -323,7 +323,7 @@ struct NavigationModuleImpl final : NavigationModule
 			Transform im_tr = m_world.getTransform(iter.key());
 			im_tr.rot = Quat::IDENTITY;
 			im_tr.scale = Vec3(1);
-			for (const InstancedModel::InstanceData& i : im.instances) {
+			for (const ModelBatch::InstanceData& i : im.instances) {
 				Transform tr;
 				tr.pos = DVec3(i.pos);
 				tr.rot = Quat(i.rot_quat.x, i.rot_quat.y, i.rot_quat.z, 0);

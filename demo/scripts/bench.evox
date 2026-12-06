@@ -35,7 +35,7 @@ import "core:renderer/camera"
 import "core:renderer/environment"
 import "core:renderer/model"
 import "core:renderer/model_instance"
-import "core:renderer/instanced_model"
+import "core:renderer/model_batch"
 import "core:vec3"
 import "core:commandline" as commandline
 import "core:string"
@@ -257,7 +257,7 @@ fn waitForModel(mi : ModelInstance) : void {
 }
 
 // One entity with an instanced model, count_x * count_z instances in a grid centered at the origin, every instance with its own yaw.
-fn spawnInstanced(world : World, path : []const u8, count_x : i32, count_z : i32, spacing : f64) : ?InstancedModel {
+fn spawnInstanced(world : World, path : []const u8, count_x : i32, count_z : i32, spacing : f64) : ?ModelBatch {
 	const e = world.createEntity();
 	e.setName("Benchmark instances");
 	e.setPosition(DVec3{0.0, 0.0, 0.0});
@@ -265,7 +265,7 @@ fn spawnInstanced(world : World, path : []const u8, count_x : i32, count_z : i32
 		g_entities[g_entity_count] = e;
 		g_entity_count += 1;
 	}
-	var im = e.createInstancedModel() else return null;
+	var im = e.createModelBatch() else return null;
 	im.setPath(path);
 	im.addInstances((count_x * count_z) as u32);
 	var ix : i32 = 0;
@@ -286,7 +286,7 @@ fn spawnInstanced(world : World, path : []const u8, count_x : i32, count_z : i32
 }
 
 // Yields until the model of the instanced model is loaded (or failed to load, or it takes too long).
-fn waitForInstancedModel(im : InstancedModel) : void {
+fn waitForModelBatch(im : ModelBatch) : void {
 	var frames : i32 = 0;
 	while frames < 3600 {
 		if const model = im.getModel() {
@@ -379,7 +379,7 @@ fn runScene(engine : Engine, world : World, camera : Entity, flag : []const u8, 
 		if model != "" and instanced {
 			if const im = spawnInstanced(world, model, count_x, count_z, spacing) {
 				spawned = true;
-				waitForInstancedModel(im);
+				waitForModelBatch(im);
 			}
 		}
 		else if model != "" {

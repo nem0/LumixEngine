@@ -577,10 +577,10 @@ namespace Lumix::Evox::generated {
 		EX_RESULT(frame, ExComponent(entity.index, module));
 	}
 	
-	static void evox_entity_instanced_model(ex_runtime* runtime, ex_call_frame frame) {
+	static void evox_entity_model_batch(ex_runtime* runtime, ex_call_frame frame) {
 		EX_ARG(frame, ExEntity, entity);
 		World* world = entity.world;
-		const ComponentType component_type = reflection::getComponentType("instanced_model");
+		const ComponentType component_type = reflection::getComponentType("model_batch");
 		IModule* module = world ? world->getModule(component_type) : nullptr;
 		if (!world || entity.index < 0 || !world->hasEntity(EntityRef(entity.index)) || !module || !world->hasComponent(EntityRef(entity.index), component_type)) {
 			EX_RESULT(frame, u8(0));
@@ -1343,10 +1343,10 @@ namespace Lumix::Evox::generated {
 		EX_RESULT(frame, ExComponent(entity.index, module));
 	}
 	
-	static void evox_entity_create_instanced_model(ex_runtime* runtime, ex_call_frame frame) {
+	static void evox_entity_create_model_batch(ex_runtime* runtime, ex_call_frame frame) {
 		EX_ARG(frame, ExEntity, entity);
 		World* world = entity.world;
-		const ComponentType component_type = reflection::getComponentType("instanced_model");
+		const ComponentType component_type = reflection::getComponentType("model_batch");
 		IModule* module = world ? world->getModule(component_type) : nullptr;
 		if (!world || entity.index < 0 || !world->hasEntity(EntityRef(entity.index)) || !module) {
 			EX_RESULT(frame, u8(0));
@@ -4503,43 +4503,43 @@ namespace Lumix::Evox::generated {
 		module->setParticleEmitterAutodestroy(EntityRef(entity.index), enable);
 	}
 	
-	static void evox_instanced_model_getModel_7155758594448917458(ex_runtime* runtime, ex_call_frame frame) {
+	static void evox_model_batch_getModel_6765369275680958962(ex_runtime* runtime, ex_call_frame frame) {
 		EX_ARG(frame, ExComponent, entity);
 		RenderModule* module = static_cast<RenderModule*>(entity.module);
-		auto ret = module->getInstancedModelModel(EntityRef(entity.index));
+		auto ret = module->getModelBatchModel(EntityRef(entity.index));
 		EX_RESULT(frame, u8(ret != nullptr));
 		EX_RESULT(frame, ret);
 	}
 	
-	static void evox_instanced_model_addInstances_4099135031944986145(ex_runtime* runtime, ex_call_frame frame) {
+	static void evox_model_batch_addInstances_6943348240263953131(ex_runtime* runtime, ex_call_frame frame) {
 		EX_ARG(frame, ExComponent, entity);
 		RenderModule* module = static_cast<RenderModule*>(entity.module);
 		EX_ARG(frame, u32, count);
-		module->addInstancedModelInstances(EntityRef(entity.index), count);
+		module->addModelBatchInstances(EntityRef(entity.index), count);
 	}
 	
-	static void evox_instanced_model_setInstanceTransform_5276206311306420826(ex_runtime* runtime, ex_call_frame frame) {
+	static void evox_model_batch_setInstanceTransform_5390695286241603845(ex_runtime* runtime, ex_call_frame frame) {
 		EX_ARG(frame, ExComponent, entity);
 		RenderModule* module = static_cast<RenderModule*>(entity.module);
 		EX_ARG(frame, u32, idx);
 		EX_ARG(frame, Vec3, pos);
 		EX_ARG(frame, Quat, rot);
 		EX_ARG(frame, float, scale);
-		module->setInstancedModelInstanceTransform(EntityRef(entity.index), idx, pos, rot, scale);
+		module->setModelBatchInstanceTransform(EntityRef(entity.index), idx, pos, rot, scale);
 	}
 	
-	static void evox_instanced_model_getInstancedModelPath_5042885846977672067(ex_runtime* runtime, ex_call_frame frame) {
+	static void evox_model_batch_getModelBatchPath_16301277486951380349(ex_runtime* runtime, ex_call_frame frame) {
 		EX_ARG(frame, ExComponent, entity);
 		RenderModule* module = static_cast<RenderModule*>(entity.module);
-		auto ret = module->getInstancedModelPath(EntityRef(entity.index));
+		auto ret = module->getModelBatchPath(EntityRef(entity.index));
 		ex_result_string(runtime, &frame, ex_string_view{ret.c_str(), (i64)ret.length()});
 	}
 	
-	static void evox_instanced_model_setInstancedModelPath_11517420952746177454(ex_runtime* runtime, ex_call_frame frame) {
+	static void evox_model_batch_setModelBatchPath_15973036536532309872(ex_runtime* runtime, ex_call_frame frame) {
 		EX_ARG(frame, ExComponent, entity);
 		RenderModule* module = static_cast<RenderModule*>(entity.module);
 		EX_STRING_ARG(frame, path);
-		module->setInstancedModelPath(EntityRef(entity.index), Path(StringView{path.begin, (u64)path.length}));
+		module->setModelBatchPath(EntityRef(entity.index), Path(StringView{path.begin, (u64)path.length}));
 	}
 	
 	static void evox_model_instance_overrideMaterialVec4_4410224850514097651(ex_runtime* runtime, ex_call_frame frame) {
@@ -5956,8 +5956,8 @@ namespace Lumix::Evox::generated {
 		functions.insert({StringView("core:renderer/bone_attachment"), StringView("boneAttachment")}, &evox_entity_bone_attachment);
 		functions.insert({StringView("core:renderer/particle_emitter"), StringView("createParticleEmitter")}, &evox_entity_create_particle_emitter);
 		functions.insert({StringView("core:renderer/particle_emitter"), StringView("particleEmitter")}, &evox_entity_particle_emitter);
-		functions.insert({StringView("core:renderer/instanced_model"), StringView("createInstancedModel")}, &evox_entity_create_instanced_model);
-		functions.insert({StringView("core:renderer/instanced_model"), StringView("instancedModel")}, &evox_entity_instanced_model);
+		functions.insert({StringView("core:renderer/model_batch"), StringView("createModelBatch")}, &evox_entity_create_model_batch);
+		functions.insert({StringView("core:renderer/model_batch"), StringView("modelBatch")}, &evox_entity_model_batch);
 		functions.insert({StringView("core:renderer/model_instance"), StringView("createModelInstance")}, &evox_entity_create_model_instance);
 		functions.insert({StringView("core:renderer/model_instance"), StringView("modelInstance")}, &evox_entity_model_instance);
 		functions.insert({StringView("core:renderer/curve_decal"), StringView("createCurveDecal")}, &evox_entity_create_curve_decal);
@@ -6395,11 +6395,11 @@ namespace Lumix::Evox::generated {
 		functions.insert({StringView("core:renderer/particle_emitter"), StringView("setPath")}, &evox_particle_emitter_setParticleEmitterPath_13850250279856496269);
 		functions.insert({StringView("core:renderer/particle_emitter"), StringView("getAutodestroy")}, &evox_particle_emitter_getParticleEmitterAutodestroy_4263130026576218239);
 		functions.insert({StringView("core:renderer/particle_emitter"), StringView("setAutodestroy")}, &evox_particle_emitter_setParticleEmitterAutodestroy_12841861352903192919);
-		functions.insert({StringView("core:renderer/instanced_model"), StringView("getModel")}, &evox_instanced_model_getModel_7155758594448917458);
-		functions.insert({StringView("core:renderer/instanced_model"), StringView("addInstances")}, &evox_instanced_model_addInstances_4099135031944986145);
-		functions.insert({StringView("core:renderer/instanced_model"), StringView("setInstanceTransform")}, &evox_instanced_model_setInstanceTransform_5276206311306420826);
-		functions.insert({StringView("core:renderer/instanced_model"), StringView("getPath")}, &evox_instanced_model_getInstancedModelPath_5042885846977672067);
-		functions.insert({StringView("core:renderer/instanced_model"), StringView("setPath")}, &evox_instanced_model_setInstancedModelPath_11517420952746177454);
+		functions.insert({StringView("core:renderer/model_batch"), StringView("getModel")}, &evox_model_batch_getModel_6765369275680958962);
+		functions.insert({StringView("core:renderer/model_batch"), StringView("addInstances")}, &evox_model_batch_addInstances_6943348240263953131);
+		functions.insert({StringView("core:renderer/model_batch"), StringView("setInstanceTransform")}, &evox_model_batch_setInstanceTransform_5390695286241603845);
+		functions.insert({StringView("core:renderer/model_batch"), StringView("getPath")}, &evox_model_batch_getModelBatchPath_16301277486951380349);
+		functions.insert({StringView("core:renderer/model_batch"), StringView("setPath")}, &evox_model_batch_setModelBatchPath_15973036536532309872);
 		functions.insert({StringView("core:renderer/model_instance"), StringView("overrideMaterialVec4")}, &evox_model_instance_overrideMaterialVec4_4410224850514097651);
 		functions.insert({StringView("core:renderer/model_instance"), StringView("overrideMaterialFloat")}, &evox_model_instance_overrideMaterialFloat_12257244696162764536);
 		functions.insert({StringView("core:renderer/model_instance"), StringView("getModel")}, &evox_model_instance_getModel_17163776195265150550);

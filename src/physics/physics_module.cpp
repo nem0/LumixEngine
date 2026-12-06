@@ -2121,19 +2121,19 @@ struct PhysicsModuleImpl final : PhysicsModule
 
 	void initInstancedCubes() {
 		PROFILE_FUNCTION();
-		RenderModule* rs = (RenderModule*)m_world.getModule(types::instanced_model);
+		RenderModule* rs = (RenderModule*)m_world.getModule(types::model_batch);
 		if (!rs) return;
 
 		for (auto iter : m_instanced_cubes.iterated()) {
-			if (!m_world.hasComponent(iter.key(), types::instanced_model)) continue;
+			if (!m_world.hasComponent(iter.key(), types::model_batch)) continue;
 			
-			const InstancedModel& im = rs->getInstancedModels()[iter.key()];
+			const ModelBatch& im = rs->getModelBatches()[iter.key()];
 			InstancedCube& ic = iter.value();
 			
 			const RigidTransform tr = m_world.getTransform(iter.key()).getRigidPart();
 
 			ic.actors.reserve(im.instances.size());
-			for (const InstancedModel::InstanceData& id : im.instances) {
+			for (const ModelBatch::InstanceData& id : im.instances) {
 				PxBoxGeometry geom;
 				geom.halfExtents = toPhysx(ic.half_extents * id.scale);
 				RigidTransform inst_tr = tr;
@@ -2152,13 +2152,13 @@ struct PhysicsModuleImpl final : PhysicsModule
 
 	void initInstancedMeshes() {
 		PROFILE_FUNCTION();
-		RenderModule* rs = (RenderModule*)m_world.getModule(types::instanced_model);
+		RenderModule* rs = (RenderModule*)m_world.getModule(types::model_batch);
 		if (!rs) return;
 
 		for (auto iter : m_instanced_meshes.iterated()) {
-			if (!m_world.hasComponent(iter.key(), types::instanced_model)) continue;
+			if (!m_world.hasComponent(iter.key(), types::model_batch)) continue;
 			
-			const InstancedModel& im = rs->getInstancedModels()[iter.key()];
+			const ModelBatch& im = rs->getModelBatches()[iter.key()];
 			InstancedMesh& mesh = iter.value();
 			if (!mesh.resource) continue;
 			if (!mesh.resource->isReady()) continue;
@@ -2167,7 +2167,7 @@ struct PhysicsModuleImpl final : PhysicsModule
 
 			mesh.actors.reserve(im.instances.size());
 			
-			for (const InstancedModel::InstanceData& id : im.instances) {
+			for (const ModelBatch::InstanceData& id : im.instances) {
 				RigidTransform inst_tr = tr;
 				inst_tr.pos += id.pos;
 				Quat irot(id.rot_quat.x, id.rot_quat.y, id.rot_quat.z, 0);
