@@ -2,7 +2,6 @@
 
 #include "engine/lumix.h"
 
-#include "core/array.h"
 #include "core/math.h"
 #include "core/span.h"
 #include "renderer/gpu/gpu.h"
@@ -55,21 +54,6 @@ Span<const GPUDrawGroup> getDrawGroups(const GPUSceneRegistry& res);
 u32 getVariantCount(const GPUSceneRegistry& res);
 gpu::BufferHandle getSetTable(const GPUSceneRegistry& res);		// 8 bytes for each entry of the sets
 gpu::BufferHandle getVariantTable(const GPUSceneRegistry& res);	// 16 bytes for each variant
-
-// The counted id of a model, valid while acquired. The model must be ready (users release it before a reload, see RenderModule::modelUnloaded).
-// The kind is chosen on first acquire: LOD_MODEL_BIT is set for models without clusters.
-u32 acquireGPUModel(GPUSceneRegistry& res, const Model& model);
-void releaseGPUModel(GPUSceneRegistry& res, u32 model_id);
-
-// Updates the override set of an instance: `set` is its current set (INVALID_SET: none), returns the new one (INVALID_SET: no overrides).
-// A set belongs to one instance and is changed in place, so its id is stable while overrides exist.
-u32 updateGPUMaterialSet(GPUSceneRegistry& res, u32 set, u32 model_id, Span<const GPUMaterialOverride> overrides);
-void releaseGPUMaterialSet(GPUSceneRegistry& res, u32 set);
-// The set with the model's own materials. Release with releaseGPUMaterialSet.
-u32 acquireDefaultSet(GPUSceneRegistry& res, u32 model_id, const Model& model);
-
-// Writes changes to the GPU during frame setup (every GPU scene calls it), no-op if nothing changed.
-void flushGPUSceneRegistry(GPUSceneRegistry& res);
 
 struct GPUSceneView {
 	i32 cam_p[3];

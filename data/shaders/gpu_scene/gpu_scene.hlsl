@@ -1,7 +1,7 @@
 #include "engine/shaders/common/common.hlsli"
 #include "engine/shaders/gpu_scene/scene_layout.hlsli"
 
-// GPU scene, see src/renderer/gpu_scene.h. Writes the entries that changed (GPUSceneEntry, 128 bytes) to the buffers of the scene.
+// GPU scene, see src/renderer/gpu_scene.h. Writes the entries that changed (GPUSceneEntry, 64 bytes) to the buffers of the scene.
 //
 // u_bounds:     16 bytes per slot, int3 position (fixed point), float radius (< 0: the slot is free or disabled)
 // u_instances: 96 bytes per slot (GPUSceneInstance):
@@ -44,22 +44,21 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 	const uint e = u.entries_offset + index * ENTRY_STRIDE;
 	const uint slot = entries.Load(e + ENTRY_SLOT);
 	const uint mask = entries.Load(e + ENTRY_MASK);
-	const uint d = e + ENTRY_INSTANCE;	// the model instance of the entry
 	const uint b = slot * BOUNDS_STRIDE;
 	const uint o = slot * INSTANCE_STRIDE;
 
 	if (mask & STATIC) {
-		instances.Store2(o + INSTANCE_MODEL, entries.Load2(d + INSTANCE_MODEL));
+		instances.Store2(o + INSTANCE_MODEL, entries.Load2(e + ENTRY_MODEL));
 	}
-	if (mask & MATERIAL_SET) instances.Store(o + INSTANCE_MATERIAL_SET, entries.Load(d + INSTANCE_MATERIAL_SET));
+	if (mask & MATERIAL_SET) instances.Store(o + INSTANCE_MATERIAL_SET, entries.Load(e + ENTRY_MATERIAL_SET));
 	if (mask & TRANSFORM) {
-		const uint4 rot = entries.Load4(d + INSTANCE_ROT);
-		const uint3 p = entries.Load3(d + INSTANCE_POS);
-		const uint3 scale = entries.Load3(d + INSTANCE_SCALE);
+		const uint4 rot = entries.Load4(e + ENTRY_ROT);
+		const uint4 pos_radius = entries.Load4(e + ENTRY_BOUNDS);
+		const uint3 scale = entries.Load3(e + ENTRY_SCALE);
 		const uint moved_frame = instances.Load(o + INSTANCE_MOVED_FRAME);
 		if ((mask & FRESH) || moved_frame == NO_STATE) {
 			instances.Store4(o + INSTANCE_PREV_ROT, rot);
-			instances.Store3(o + INSTANCE_PREV_POS, p);
+			instances.Store3(o + INSTANCE_PREV_POS, pos_radius.xyz);
 			instances.Store3(o + INSTANCE_PREV_SCALE, scale);
 		}
 		else if (moved_frame != u.frame) {
@@ -69,10 +68,10 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 			instances.Store3(o + INSTANCE_PREV_SCALE, instances.Load3(o + INSTANCE_SCALE));
 		}
 		instances.Store4(o + INSTANCE_ROT, rot);
-		instances.Store3(o + INSTANCE_POS, p);
+		instances.Store3(o + INSTANCE_POS, pos_radius.xyz);
 		instances.Store3(o + INSTANCE_SCALE, scale);
 		instances.Store(o + INSTANCE_MOVED_FRAME, u.frame);
-		bounds.Store4(b, entries.Load4(e + ENTRY_BOUNDS));
+		bounds.Store4(b, pos_radius);
 	}
 	else if (mask & FRESH) {
 		instances.Store(o + INSTANCE_MOVED_FRAME, NO_STATE);

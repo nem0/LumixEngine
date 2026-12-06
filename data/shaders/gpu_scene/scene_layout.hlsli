@@ -38,12 +38,15 @@
 #define INSTANCE_FORCED_LOD_SHIFT 1
 #define INSTANCE_FORCED_LOD_MASK 7
 
-// GPUSceneEntry, 128 bytes: slot, mask, ..., the bounds at 16 and a GPUSceneInstance at 32
-#define ENTRY_STRIDE 128
+// GPUSceneEntry, 64 bytes: slot, mask, model, flags, rot, pos + radius (GPUSceneBounds), scale, material_set
+#define ENTRY_STRIDE 64
 #define ENTRY_SLOT 0
 #define ENTRY_MASK 4
-#define ENTRY_BOUNDS 16
-#define ENTRY_INSTANCE 32
+#define ENTRY_MODEL 8				// uint2(model, flags)
+#define ENTRY_ROT 16
+#define ENTRY_BOUNDS 32				// int3 p, float radius
+#define ENTRY_SCALE 48
+#define ENTRY_MATERIAL_SET 60
 
 // GPUSceneChunk, 32 bytes
 #define CHUNK_STRIDE 32
