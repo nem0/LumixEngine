@@ -2716,6 +2716,7 @@ void Document::destroyElement(Element& el) {
 	else {
 		m_root.children.eraseItem(el.index);
 	}
+	if (m_pressed_action_element == el.index) m_pressed_action_element = Event::INVALID_ELEMENT_INDEX;
 	m_id_index.erase(el.id);
 
 	// release element's resources and turn the slot into a free list node,
@@ -3273,6 +3274,10 @@ void Document::injectEvent(const InputSystem::Event& event) {
 			ui_event.element_index = elem ? u32(elem - m_elements.begin()) : Event::INVALID_ELEMENT_INDEX;
 			m_events.push(ui_event);
 			if (btn.down) {
+				if (btn.button == os::MouseButton::LEFT) {
+					Element* action_elem = getActionTargetAt(*this, ui_event.position);
+					m_pressed_action_element = action_elem ? u32(action_elem - m_elements.begin()) : Event::INVALID_ELEMENT_INDEX;
+				}
 				// a press on an [input] (or inside one) focuses it, a press anywhere else drops the focus
 				u32 input_index = Event::INVALID_ELEMENT_INDEX;
 				for (const Element* e = elem; e; e = e->parent >= 0 ? &m_elements[e->parent] : nullptr) {
@@ -3288,14 +3293,17 @@ void Document::injectEvent(const InputSystem::Event& event) {
 					}
 				}
 			}
-			if (!btn.down) {
+			if (!btn.down && btn.button == os::MouseButton::LEFT) {
+				const u32 pressed = m_pressed_action_element;
+				m_pressed_action_element = Event::INVALID_ELEMENT_INDEX;
 				Element* action_elem = getActionTargetAt(*this, ui_event.position);
-				const StringView action = action_elem ? getAttributeValue(*action_elem, AttributeName::ON_CLICK) : StringView();
+				const u32 released = action_elem ? u32(action_elem - m_elements.begin()) : Event::INVALID_ELEMENT_INDEX;
+				const StringView action = (action_elem && released == pressed) ? getAttributeValue(*action_elem, AttributeName::ON_CLICK) : StringView();
 				if (!action.empty()) {
 					Event action_event;
 					action_event.type = EventType::ACTION;
 					action_event.position = ui_event.position;
-					action_event.element_index = action_elem ? u32(action_elem - m_elements.begin()) : Event::INVALID_ELEMENT_INDEX;
+					action_event.element_index = released;
 					action_event.key_code = ui_event.key_code;
 					action_event.action = action;
 					m_events.push(action_event);
