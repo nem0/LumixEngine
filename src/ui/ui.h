@@ -166,7 +166,7 @@ struct ISpriteManager {
 	virtual bool isReady(SpriteHandle sprite) = 0;
 };
 
-enum class InternString : u16 { INVALID = 0 };
+enum class InternString : u32 { INVALID = 0 };
 
 struct InternTable {
 	IAllocator& allocator;
@@ -176,7 +176,7 @@ struct InternTable {
 
 	InternTable(IAllocator& allocator)
 		: allocator(allocator)
-		, arena(16 * 1024 * 1024, allocator, "UI intern table")
+		, arena(256 * 1024 * 1024, allocator, "UI intern table")
 		, strings(allocator)
 		, map(allocator)
 	{}
