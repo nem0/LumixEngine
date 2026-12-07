@@ -24,7 +24,6 @@
 #include "engine/reflection.h"
 #include "engine/resource_manager.h"
 #include "engine/world.h"
-#include "renderer/culling_system.h"
 #include "renderer/draw_stream.h"
 #include "renderer/draw2d.h"
 #include "renderer/editor/editor_icon.h"
@@ -141,14 +140,27 @@ struct WorldViewImpl final : WorldView {
 		
 		m_editor.selectEntities({}, false);
 		
-		for (int i = 0; i < (int)RenderableTypes::COUNT; ++i) {
-			CullResult* renderables = m_module->getRenderables(frustum, (RenderableTypes)i);
-			CullResult* first = renderables;
-			while (renderables) {
-				m_editor.selectEntities(Span(renderables->entities, renderables->header.count), true);
-				renderables = renderables->header.next;
-			}
-			if (first) first->free(m_editor.getEngine().getPageAllocator());
+		Array<EntityRef> selected(m_app.getAllocator());
+		const Transform* transforms = m_module->getWorld().getTransforms();
+		const Span<const ModelInstance> instances = m_module->getModelInstances();
+		for (u32 i = 0, c = instances.length(); i < c; ++i) {
+			const ModelInstance& mi = instances[i];
+			if (mi.gpu_slot == GPUSceneConst::INVALID_SLOT || !mi.model) continue;
+			const Transform& tr = transforms[i];
+			const float radius = mi.model->getOriginBoundingRadius() * maximum(tr.scale.x, tr.scale.y, tr.scale.z);
+			if (frustum.intersectsSphere(tr.pos, radius)) selected.push(EntityRef((i32)i));
+		}
+		for (const Decal& decal : m_module->getDecals()) {
+			if (frustum.intersectsSphere(transforms[decal.entity.index].pos, decal.radius)) selected.push(decal.entity);
+		}
+		for (const CurveDecal& decal : m_module->getCurveDecals()) {
+			if (frustum.intersectsSphere(transforms[decal.entity.index].pos, decal.radius)) selected.push(decal.entity);
+		}
+		for (const PointLight& light : m_module->getPointLights()) {
+			if (frustum.intersectsSphere(transforms[light.entity.index].pos, light.range)) selected.push(light.entity);
+		}
+		if (!selected.empty()) {
+			m_editor.selectEntities(selected, true);
 		}
 	}
 
@@ -693,8 +705,8 @@ struct SceneView::RenderPlugin : Lumix::RenderPlugin {
 			pipeline.setUniform(pipeline.toBindless(gbuffer.DS, stream), UniformBuffer::DRAWCALL2);
 			
 			const u64 mesh_instance_define = 1ull << renderer.getShaderDefineIdx("MESH_INSTANCE");
-			renderer.pushJob("icons", [this, &uniform_pool, &transient_pool, mesh_instance_define](DrawStream& stream) {
-				const Viewport& vp = m_scene_view.m_view->getViewport();
+			stream.beginProfileBlock("icons", 0, false);
+			{
 				const Matrix camera_mtx({ 0, 0, 0 }, vp.rot);
 
 				EditorIcons* icon_manager = m_scene_view.m_view->m_icons.get();
@@ -748,7 +760,8 @@ struct SceneView::RenderPlugin : Lumix::RenderPlugin {
 						stream.drawIndexed(0, mesh.indices_count, mesh.index_type);
 					}
 				}
-			});
+			}
+			stream.endProfileBlock();
 		}
 
 		// gizmo
@@ -757,7 +770,9 @@ struct SceneView::RenderPlugin : Lumix::RenderPlugin {
 			renderer.setRenderTargets(Span(&input, 1), icons_ds);
 			pipeline.clear(gpu::ClearFlags::DEPTH, 0, 0, 0, 0, 0);
 
-			renderer.pushJob("gizmos", [&vertices, this, &transient_pool, &uniform_pool](DrawStream& stream) {
+			DrawStream& stream = renderer.getDrawStream();
+			stream.beginProfileBlock("gizmos", 0, false);
+			{
 				TransientSlice vb = alloc(transient_pool, vertices.byte_size());
 				memcpy(vb.ptr, vertices.begin(), vertices.byte_size());
 
@@ -786,8 +801,8 @@ struct SceneView::RenderPlugin : Lumix::RenderPlugin {
 				}
 
 				m_scene_view.m_view->m_draw_cmds.clear();
-			});
-
+			}
+			stream.endProfileBlock();
 		}
 		renderer.releaseRenderbuffer(icons_ds);
 

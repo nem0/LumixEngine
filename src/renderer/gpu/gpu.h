@@ -257,8 +257,7 @@ void createBuffer(BufferHandle handle, BufferFlags flags, size_t size, const voi
 void createTexture(TextureHandle handle, u32 w, u32 h, u32 depth, TextureFormat format, TextureFlags flags, const char* debug_name);
 void createTextureView(TextureHandle view, TextureHandle texture, u32 layer, u32 mip);
 
-void memoryBarrier(BufferHandle buffer);
-void memoryBarrier(TextureHandle texture);
+void uavBarrier();
 void barrier(TextureHandle texture, BarrierType type);
 void barrier(BufferHandle buffer, BarrierType type);
 

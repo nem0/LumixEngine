@@ -11,6 +11,7 @@
 
 #include "engine/plugin.h"
 #include "gpu/gpu.h"
+#include "gpu_scene.h"
 #include "vertex_decl.h"
 
 
@@ -22,7 +23,6 @@ namespace Lumix
 
 
 struct AABB;
-struct CullResult;
 struct Engine;
 struct Frustum;
 struct IAllocator;
@@ -96,10 +96,7 @@ struct Camera {
 //@ component_struct
 struct Decal {
 	Material* material = nullptr;
-	Transform transform;
 	EntityRef entity;
-	EntityPtr prev_decal = INVALID_ENTITY;
-	EntityPtr next_decal = INVALID_ENTITY;
 	float radius;
 	Vec3 half_extents;
 	Vec2 uv_scale;		//@ property min 0
@@ -108,15 +105,47 @@ struct Decal {
 
 struct CurveDecal {
 	Material* material = nullptr;
-	Transform transform;
 	float radius;
 	EntityRef entity;
-	EntityPtr prev_decal = INVALID_ENTITY;
-	EntityPtr next_decal = INVALID_ENTITY;
 	Vec3 half_extents;
 	Vec2 uv_scale;
 	Vec2 bezier_p0;
 	Vec2 bezier_p2;
+};
+
+struct GPUDecalGroup {
+	Shader* shader = nullptr;
+	gpu::StateFlags render_states = gpu::StateFlags::NONE;
+	u64 define_mask = 0;
+	bool is_curve = false;
+	u32 out_offset0 = 0;	// byte offset in output buffer for non-intersecting (CULL_BACK)
+	u32 out_offset1 = 0;	// byte offset in output buffer for near-plane intersecting (CULL_FRONT)
+};
+
+struct GPUArrayBuffer {
+	gpu::BufferHandle buffer = gpu::INVALID_BUFFER;
+	u32 capacity = 0;
+	u32 count = 0;
+};
+
+struct GPUDecals {
+	GPUDecals(IAllocator& allocator) : groups(allocator) {}
+	GPUArrayBuffer data;
+	u32 total_out_bytes = 0;
+	Array<GPUDecalGroup> groups;
+};
+
+struct GPUShadowLight {
+	EntityRef entity;
+	u32 light_index;	// index in GPULightsAndProbes::lights
+};
+
+struct GPULightsAndProbes {
+	GPULightsAndProbes(IAllocator& allocator) : shadow_lights(allocator) {}
+	GPUArrayBuffer lights;
+	GPUArrayBuffer env_probes;
+	GPUArrayBuffer refl_probes;
+	Array<GPUShadowLight> shadow_lights;
 };
 
 //@ component_struct icon ICON_FA_GLOBE
@@ -214,16 +243,14 @@ struct ModelInstance {
 	};
 
 	Model* model = nullptr;
-	Mesh* meshes = nullptr;
 	MeshOverride* overrides = nullptr;	// per mesh material overrides (null: the material of the model), see RenderModuleImpl::ensureOverride
 	Pose* pose = nullptr;
 	EntityPtr next_model = INVALID_ENTITY;
 	EntityPtr prev_model = INVALID_ENTITY;
 	i32 forced_lod = -1;	// the LOD chosen by setModelInstanceLOD (previews), -1: by distance
 	Flags flags = Flags::NONE;
-	u16 mesh_count = 0;
 	u32 override_count = 0;
-	u32 gpu_slot = 0xffFFffFF;	// in the GPU scene, valid while the instance is enabled and its model can be drawn from the GPU scene (Model::canUseGPUScene)
+	GPUSceneSlot gpu_slot = GPUSceneConst::INVALID_SLOT;	// in the GPU scene, valid while the instance is enabled and its model can be drawn from the GPU scene (Model::canUseGPUScene)
 };
 
 struct ModelBatch {
@@ -256,7 +283,7 @@ struct ModelBatch {
 	u32 gpu_capacity = 0;
 	u32 gpu_count = 0;			// the number of instances that are in gpu_data
 	u32 gpu_version = 0;		// changes with gpu_data and the chunks
-	Array<u32> gpu_slots;		// the slot of each chunk in the chunks of the GPU scene
+	Array<GPUSceneChunkSlot> gpu_slots;		// the slot of each chunk in the chunks of the GPU scene
 	const Model* gpu_slots_model = nullptr;
 	u32 gpu_slots_version = 0;
 	DVec3 gpu_origin = DVec3(0);	// the position the slots have
@@ -296,16 +323,6 @@ struct DebugLine {
 	DVec3 from;
 	DVec3 to;
 	Color color;
-};
-
-enum class RenderableTypes : u8 {
-	MESH,
-	DECAL,
-	LOCAL_LIGHT,
-	CURVE_DECAL,
-	PARTICLES,
-
-	COUNT
 };
 
 enum class RenderModuleVersion : i32 {
@@ -406,7 +423,6 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual float getCameraLODMultiplier(float fov, bool is_ortho) const = 0;
 	virtual float getCameraLODMultiplier(EntityRef entity) const = 0;
 	virtual ShiftedFrustum getCameraFrustum(EntityRef entity) const = 0;
-	virtual ShiftedFrustum getCameraFrustum(EntityRef entity, Vec2 viewport_min_px, Vec2 viewport_max_px) const = 0;
 	virtual Engine& getEngine() const = 0;
 	virtual IAllocator& getAllocator() = 0;
 
@@ -460,7 +476,6 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual const HashMap<EntityRef, ModelBatch>& getModelBatches() const = 0;
 	virtual ModelBatch& beginModelBatchEditing(EntityRef entity) = 0;
 	virtual void endModelBatchEditing(EntityRef entity) = 0;
-	virtual void initModelBatchGPUData(EntityRef entity) = 0;
 
 	//@ component ModelInstance label "Mesh"
 	virtual bool isModelInstanceEnabled(EntityRef entity) = 0;
@@ -480,11 +495,10 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual void flushGPUScene() = 0;
 	virtual struct GPUScene& getGPUScene() = 0;
 	virtual void setModelInstanceLOD(EntityRef entity, u32 lod) = 0;
-	virtual CullResult* getRenderables(const ShiftedFrustum& frustum, RenderableTypes type) const = 0;
-	virtual CullResult* getRenderables(const ShiftedFrustum& frustum) const = 0;
 	virtual EntityPtr getFirstModelInstance() = 0;
 	virtual EntityPtr getNextModelInstance(EntityPtr entity) = 0;
 
+	virtual const HashMap<EntityRef, CurveDecal>& getCurveDecals() const = 0;
 	virtual CurveDecal& getCurveDecal(EntityRef entity) = 0;
 	//@ component CurveDecal
 	virtual void setCurveDecalMaterialPath(EntityRef entity, const Path& path) = 0; //@ label "Material" resource_type Material::TYPE
@@ -499,7 +513,9 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 	virtual Vec2 getCurveDecalBezierP2(EntityRef entity) = 0;
 	//@ end
 
+	virtual const HashMap<EntityRef, Decal>& getDecals() const = 0;
 	virtual Decal& getDecal(EntityRef entity) = 0;
+	virtual const GPUDecals& getGPUDecals() const = 0;
 	//@ component Decal
 	virtual void setDecalMaterialPath(EntityRef entity, const Path& path) = 0;  //@ label "Material" resource_type Material::TYPE
 	virtual Path getDecalMaterialPath(EntityRef entity) = 0;
@@ -572,6 +588,7 @@ struct LUMIX_RENDERER_API RenderModule : IModule
 
 	virtual const HashMap<EntityRef, PointLight>& getPointLights() = 0;
 	virtual PointLight& getPointLight(EntityRef entity) = 0;
+	virtual const GPULightsAndProbes& getGPULightsAndProbes() const = 0;
 	//@ component PointLight
 	virtual float getPointLightRange(EntityRef entity) = 0;					//@ min 0
 	virtual void setPointLightRange(EntityRef entity, float value) = 0;

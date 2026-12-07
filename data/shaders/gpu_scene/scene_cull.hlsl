@@ -20,7 +20,7 @@ struct UniformData {
 	RWBufferHandle	selected;			// the list of selected clusters of cluster_cull.hlsl
 	RWBufferHandle	chunk_items;		// 16 bytes: slot, first instance, count, 0
 	uint			chunk_capacity;
-	BufferHandle	lod_models;			// GPULodModel[], 40 bytes
+	BufferHandle	lod_models;			// GPULodModel[], 48 bytes
 	float3			lod_ref;			// the point the LODs are chosen from, relative to the camera of the culling
 	float			lod_scale;			// squared distances are multiplied by it
 	BufferHandle	filter;				// a bit for each slot (FILTER)
@@ -59,9 +59,11 @@ struct ChunkItem {			// a visible chunk, the work of CHUNK_INSTANCE_CULL: GROUP_
 
 struct LodModel {			// GPULodModel
 	uint first_set;
+	uint first_mesh;
 	uint far_range;
 	uint4 lods;
 	float4 distances;
+	uint padding;
 };
 
 #define GROUP_THREADS 64

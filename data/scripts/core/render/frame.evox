@@ -1,5 +1,6 @@
 import "core:render"
 import "core:renderer/pipelinetype"
+import "core:render/clusters" as clusters
 import "core:render/shadow" as shadow
 import "core:render/geom" as geom
 import "core:render/lighting" as lighting
@@ -66,21 +67,20 @@ fn releaseGBuffer(ctx : Context, gbuffer : GBuffer, shadowmap : RenderBuffer) : 
 // Renders the frame and returns the image the pipeline presents.
 fn renderFrame(ctx : Context) : RenderBuffer {
 	ctx.beginFrame();
+	clusters.fillClusters(ctx);
 	const shadowmap = shadow.shadowPass(ctx);
 	ctx.bindGlobalState(shadowmap);
 
-	const geometry = geom.geomPass(ctx);
-	const gbuffer = geometry.gbuffer;
+	const gbuffer = geom.geomPass(ctx);
 	ctx.setGBuffer(gbuffer);
 
 	_ = ctx.runPlugins(.BEFORE_LIGHT_PASS, invalidBuffer());
 	ssao.ssao(ctx);
 	var result = lighting.lightPass(ctx, gbuffer, shadowmap);
 	result = beginChain(ctx, .BEFORE_TRANSPARENT, result);
-	transparent.transparentPass(ctx, gbuffer, shadowmap, geometry.view, result);
+	transparent.transparentPass(ctx, gbuffer, shadowmap, result);
 
 	if ctx.pipelineType() == .PROBE {
-		ctx.endFrame();
 		releaseGBuffer(ctx, gbuffer, shadowmap);
 		return result;
 	}
@@ -116,7 +116,6 @@ fn renderFrame(ctx : Context) : RenderBuffer {
 	result = beginChain(ctx, .AFTER_TONEMAP, result);
 	result = apply(ctx, film_grain.filmGrain, result);
 	ctx.render2D(result);
-	ctx.endFrame();
 	releaseGBuffer(ctx, gbuffer, shadowmap);
 	return result;
 }

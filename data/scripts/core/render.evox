@@ -163,12 +163,6 @@ fn setRenderTarget(ctx : Context, buffer : RenderBuffer) : void {
 	setRenderTargetWithDepth(ctx, buffer, invalidBuffer(), .NONE);
 }
 
-// What `geomPass` of core:render/geom returns. A G-buffer with a zero handle is invalid.
-struct GeomResult {
-	gbuffer : GBuffer;
-	view : u32;
-}
-
 // A camera of the pipeline, valid during the current script call only.
 struct ViewCamera { handle : u32; }
 extern fn mainCamera(ctx : Context) : ViewCamera;
@@ -209,9 +203,9 @@ fn beginStatsBlock(ctx : Context, name : []const u8) : void {
 	beginBlockRaw(ctx, name, true);
 }
 
-// Values of gpu::StateFlags (combine them with `stateBits`) and of BucketDesc::Sort.
+// Values of gpu::StateFlags (combine them with `stateBits`) and of OcclusionMode.
 enum StateFlags : u64 { NONE = 0, WIREFRAME = 1, DEPTH_FN_GREATER = 2, DEPTH_FN_EQUAL = 4, DEPTH_FUNCTION = 6, CULL_FRONT = 8, CULL_BACK = 16, DEPTH_WRITE = 32 }
-enum BucketSort : u32 { DEFAULT, DEPTH }
+enum OcclusionMode : u32 { NONE, TWO_PASS, CURRENT_HZB }
 // Bitwise OR of the states.
 fn stateBits(a : StateFlags, b : StateFlags) : u64 {
 	return (a as u64) | (b as u64);
@@ -232,12 +226,25 @@ enum DebugShow : u32 { NONE, ALBEDO, NORMAL, ROUGHNESS, METALLIC, AO, LIGHT_CLUS
 extern fn debugShow(ctx : Context) : DebugShow;
 // Copies channels of a buffer to another: each channel of the output is the dot product of the source texel with a mask.
 extern fn copyChannels(ctx : Context, source : RenderBuffer, output : RenderBuffer, width : u32, height : u32, r : Vec4, g : Vec4, b : Vec4) : void;
-// Frame (`main` of render.evox): the parts of the C++ frame. `beginFrame` starts the sort keys job group, fills the light clusters and releases the
-// previous output, `bindGlobalState` binds the global uniforms with the shadow map and `endFrame` waits for the sort keys. Every frame
-// must call `beginFrame` and `endFrame`.
+// Input data for GPU light & probe clustering (core:render/clusters).
+struct ClusterData {
+	frustum_points : [8]Vec4;
+	cam_dir : Vec4;
+	lights_count : u32;
+	env_probes_count : u32;
+	refl_probes_count : u32;
+	lights_buf : u32;
+	env_probes_buf : u32;
+	refl_probes_buf : u32;
+}
+
+// Frame (`main` of render.evox): the parts of the C++ frame. `beginFrame` binds material constants and releases the
+// previous output, `prepareLightsAndProbes` updates the shadow atlas and uploads lights/probes, `setClusterBuffers`
+// passes the built cluster buffers to GlobalState, and `bindGlobalState` binds the global uniforms with the shadow map.
 extern fn beginFrame(ctx : Context) : void;
+extern fn prepareLightsAndProbes(ctx : Context) : ClusterData;
+extern fn setClusterBuffers(ctx : Context, clusters : u32, map : u32) : void;
 extern fn bindGlobalState(ctx : Context, shadowmap : RenderBuffer) : void;
-extern fn endFrame(ctx : Context) : void;
 extern fn renderDebugShapes(ctx : Context, output : RenderBuffer, depth_buffer : RenderBuffer) : void;
 // Draws the UI into the final image.
 extern fn render2D(ctx : Context, output : RenderBuffer) : void;
@@ -255,20 +262,17 @@ fn renderOpaquePlugins(ctx : Context) : void {
 	_ = runPlugins(ctx, .RENDER_OPAQUE, invalidBuffer());
 }
 
-// Culling: add the buckets (a layer of render objects with the state and shader define used to draw them) and call `cull`,
-// it culls the scene for the camera into them and returns a view for `renderBucket`. A bucket index is the order of `addBucket`.
-extern fn addBucket(ctx : Context, layer : []const u8, define : []const u8, sort : BucketSort, state : u64) : void;
-extern fn cull(ctx : Context, camera : ViewCamera) : u32;
-// Occlusion culling in two passes, for the main camera only (other cameras are culled like with `cull`). The view that `cullOcclusion` returns draws the clusters that the
-// depth buffer of the previous frame does not hide when it is rendered with `renderBucket`. The rest is drawn by this, after the opaque geometry that the buckets draw:
+// Draws all scene drawables on `layer` (GPU scene meshes/voxels, procedural geometry, particles) with `define` and `state`.
+// `TWO_PASS` skips clusters hidden by the previous frame's HZB; follow with:
 //   buildHZB(depth, false)  the depth buffer is made into a pyramid,
 //   (set the render targets again, the pyramid used the depth buffer as a texture)
-//   renderPostCull(view)                 draws what was skipped and is visible in that pyramid,
-//   buildHZB(depth, true)   after everything opaque has been drawn: the pyramid that the next frame culls with.
-// Without these calls the clusters hidden in the previous frame are missing.
-extern fn cullOcclusion(ctx : Context, camera : ViewCamera) : u32;
+//   renderPostCull()        draws what was skipped and is visible in that pyramid,
+//   buildHZB(depth, true)   after everything opaque has been drawn: the pyramid that the next frame (and CURRENT_HZB) culls with.
+// `CURRENT_HZB` culls in a single pass against this frame's final HZB (built by buildHZB(depth, true)).
+extern fn renderScene(ctx : Context, camera : ViewCamera, layer : []const u8, define : []const u8, state : u64, occlusion : OcclusionMode) : void;
+extern fn renderDecals(ctx : Context, camera : ViewCamera, state : u64) : void;
 extern fn buildHZB(ctx : Context, depth : RenderBuffer, final : bool) : void;
-extern fn renderPostCull(ctx : Context, view : u32) : void;
+extern fn renderPostCull(ctx : Context) : void;
 // Draw grass and terrains for the camera. `defines` are space separated shader defines (e.g. "GRASS DEPTH").
 extern fn renderGrass(ctx : Context, camera : ViewCamera, state : u64, defines : []const u8) : void;
 extern fn renderTerrains(ctx : Context, camera : ViewCamera, state : u64, define : []const u8) : void;
@@ -278,8 +282,6 @@ extern fn renderTerrains(ctx : Context, camera : ViewCamera, state : u64, define
 // not drawn.
 extern fn renderEntities(ctx : Context, state : u64, define : []const u8, entities : []const Entity) : void;
 
-// Draws the geometry of a bucket of a culled view into the current targets.
-extern fn renderBucket(ctx : Context, view : u32, bucket : u32) : void;
 // Lets C++ plugins draw their transparent geometry (particles, ...), stage RENDER_TRANSPARENT of `runPlugins`.
 fn renderTransparentPlugins(ctx : Context) : void {
 	_ = runPlugins(ctx, .RENDER_TRANSPARENT, invalidBuffer());

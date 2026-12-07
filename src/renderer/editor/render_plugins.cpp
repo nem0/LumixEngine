@@ -41,7 +41,6 @@
 #include "gpu_counters_ui.h"
 #include "model_meta.h"
 #include "ufbx/ufbx.h"
-#include "renderer/culling_system.h"
 #include "renderer/editor/composite_texture.h"
 #include "renderer/editor/model_importer.h"
 #include "renderer/editor/particle_editor.h"
@@ -3684,7 +3683,7 @@ struct EnvironmentProbePlugin final : PropertyGrid::IPlugin {
 				for (u32 mip = 1; mip < num_mips; ++mip) {
 					const u32 mip_size = texture_size >> mip;
 					m_model_plugin.downscale(stream, mip_views[mip - 1], mip_size << 1, mip_size << 1, mip_views[mip], mip_size, mip_size);
-					stream.memoryBarrier(cubemap);
+					stream.uavBarrier();
 				}
 				
 				for (u32 mip = 0; mip < num_mips; ++mip) stream.destroy(mip_views[mip]);

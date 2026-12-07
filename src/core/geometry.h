@@ -138,6 +138,13 @@ struct alignas(16) LUMIX_CORE_API ShiftedFrustum {
 
 	bool containsAABB(const DVec3& pos, const Vec3& size) const;
 	bool intersectsAABB(const DVec3& pos, const Vec3& size) const;
+	bool intersectsSphere(const DVec3& center, float radius) const {
+		const Vec3 c = Vec3(center - origin);
+		for (u32 k = 0; k < 6; ++k) {
+			if (xs[k] * c.x + ys[k] * c.y + zs[k] * c.z + ds[k] < -radius) return false;
+		}
+		return true;
+	}
 	Frustum getRelative(const DVec3& origin) const;
 	void setPlanesFromPoints();
 	void setPlane(Frustum::Planes side, const Vec3& normal, const Vec3& point);

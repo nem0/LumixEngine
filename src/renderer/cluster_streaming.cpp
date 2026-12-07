@@ -1,9 +1,7 @@
 #include "cluster_streaming.h"
 
-#include "core/command_line_parser.h"
 #include "core/crt.h"
 #include "core/log.h"
-#include "core/os.h"
 #include "core/profiler.h"
 #include "core/sort.h"
 #include "renderer/draw_stream.h"
@@ -11,27 +9,6 @@
 #include "renderer/renderer.h"
 
 namespace Lumix {
-
-// -cluster_stream_mb <n>: the budget of the pages of clusters that are streamed (without the permanent ones)
-static u64 getClusterStreamBudget() {
-	u64 mb = 96;
-	char tmp[4096];
-	if (!os::getCommandLine(Span(tmp))) return mb << 20;
-	CommandLineParser parser(tmp);
-	while (parser.next()) {
-		if (!parser.currentEquals("-cluster_stream_mb")) continue;
-		if (!parser.next()) break;
-		char value[32];
-		parser.getCurrent(value, sizeof(value));
-		u64 parsed = 0;
-		for (const char* c = value; *c >= '0' && *c <= '9'; ++c) parsed = parsed * 10 + u64(*c - '0');
-		if (parsed > 0) mb = parsed;
-		break;
-	}
-	return mb << 20;
-}
-
-// ---- ClusterStream ----
 
 ClusterStream::ClusterStream(IAllocator& allocator)
 	: allocator(allocator)
@@ -136,7 +113,7 @@ bool ClusterStream::isGroupUnrefined(u32 g) const {
 	const MeshGroupFile& group = groups[g];
 	for (u32 c = group.first_cluster; c < group.first_cluster + group.cluster_count; ++c) {
 		const u32 refined = cluster_refined[c];
-		if (refined != MeshClusters::NO_GROUP && (refined >= (u32)groups.size() || !isGroupLoaded(refined))) return true;
+		if (refined != MeshClusters::NO_GROUP && !isGroupLoaded(refined)) return true;
 	}
 	return false;
 }
@@ -201,7 +178,7 @@ bool ClusterStream::loadPage(ClusterStreamer& streamer, u32 page_index, u32 stam
 	const MeshGroupFile& first = groups[page.first_group];
 	const PageLayout layout = pageLayout(page_index);
 	u32 offset;
-	if (!streamer.allocRange(layout.gpu_bytes, 16, offset, can_reclaim)) return false;
+	if (!streamer.allocRange(layout.gpu_bytes, offset, can_reclaim)) return false;
 	// `data` is the page as it is in the file: vertex streams (4-byte aligned) followed by tightly packed u8 indices; widen indices to u16 on upload
 	if (layout.stream_bytes > 0) streamer.updateData(offset, data, layout.stream_bytes);
 	if (layout.index_count > 0) {
@@ -311,9 +288,6 @@ ClusterStreamer::ClusterStreamer(Renderer& renderer, IAllocator& allocator)
 	, m_allocator(allocator)
 	, m_data_free(allocator)
 	, m_data_pending(allocator)
-	, m_enabled(!CommandLineParser::isOn("-cluster_stream_off"))
-	, m_load_all(CommandLineParser::isOn("-cluster_stream_all"))
-	, m_budget(getClusterStreamBudget())
 	, m_streams(allocator)
 	, m_id_ranges(allocator)
 	, m_pending(allocator)
@@ -333,39 +307,39 @@ void ClusterStreamer::destroy(DrawStream& stream) {
 
 void ClusterStreamer::releaseDataRange(u32 offset, u32 size) {
 	u32 i = 0;
-	while (i < (u32)m_data_free.size() && m_data_free[i].offset < offset) ++i;
-	const bool merge_prev = i > 0 && m_data_free[i - 1].offset + m_data_free[i - 1].size == offset;
-	const bool merge_next = i < (u32)m_data_free.size() && offset + size == m_data_free[i].offset;
+	while (i < (u32)m_data_free.size() && m_data_free[i].first < offset) ++i;
+	const bool merge_prev = i > 0 && m_data_free[i - 1].first + m_data_free[i - 1].count == offset;
+	const bool merge_next = i < (u32)m_data_free.size() && offset + size == m_data_free[i].first;
 	if (merge_prev && merge_next) {
-		m_data_free[i - 1].size += size + m_data_free[i].size;
+		m_data_free[i - 1].count += size + m_data_free[i].count;
 		m_data_free.erase(i);
 	}
 	else if (merge_prev) {
-		m_data_free[i - 1].size += size;
+		m_data_free[i - 1].count += size;
 	}
 	else if (merge_next) {
-		m_data_free[i].offset = offset;
-		m_data_free[i].size += size;
+		m_data_free[i].first = offset;
+		m_data_free[i].count += size;
 	}
 	else {
-		m_data_free.insert(i, DataRange{offset, size, 0});
+		m_data_free.insert(i, { offset, size });
 	}
 }
 
-bool ClusterStreamer::tryAllocRange(u32 size, u32 alignment, u32& offset) {
-	if (size == 0 || alignment == 0) return false;
+bool ClusterStreamer::tryAllocRange(u32 size, u32& offset) {
+	if (size == 0) return false;
 	const u32 aligned_size = (size + DATA_ALIGN - 1) & ~(DATA_ALIGN - 1);
 	jobs::MutexGuard lock(m_data_mutex);
 
 	if (!m_data_buffer) {
 		m_data_buffer = m_renderer.createBuffer(Renderer::MemRef{ DATA_POOL_SIZE, nullptr, false }, gpu::BufferFlags::SHADER_BUFFER, "cluster data");
 		if (!m_data_buffer) return false;
-		m_data_free.push(DataRange{0, DATA_POOL_SIZE, 0});
+		m_data_free.push({ 0, DATA_POOL_SIZE });
 	}
 
 	const u32 frame_number = m_renderer.frameNumber();
 	for (u32 i = 0; i < (u32)m_data_pending.size();) {
-		const DataRange r = m_data_pending[i];
+		const PendingRange r = m_data_pending[i];
 		if (frame_number - r.frame >= DATA_FREE_DELAY) {
 			m_data_pending.swapAndPop(i);
 			releaseDataRange(r.offset, r.size);
@@ -376,38 +350,35 @@ bool ClusterStreamer::tryAllocRange(u32 size, u32 alignment, u32& offset) {
 	}
 
 	u32 best = 0xffFFffFF;
-	u64 best_start = 0;
 	for (u32 i = 0; i < (u32)m_data_free.size(); ++i) {
-		const DataRange& r = m_data_free[i];
-		const u64 start = (u64(r.offset) + alignment - 1) / alignment * alignment;
-		if (start + aligned_size > u64(r.offset) + r.size) continue;
-		if (best == 0xffFFffFF || r.size < m_data_free[best].size) {
-			best = i;
-			best_start = start;
-		}
+		const RangeAllocator::Range& r = m_data_free[i];
+		if (r.count < aligned_size) continue;
+		if (best == 0xffFFffFF || r.count < m_data_free[best].count) best = i;
 	}
 	if (best == 0xffFFffFF) return false;
 
-	offset = (u32)best_start;
-	const DataRange taken = m_data_free[best];
-	m_data_free.erase(best);
-	const u32 after = u32(u64(taken.offset) + taken.size - (best_start + aligned_size));
-	const u32 before = offset - taken.offset;
-	if (after) m_data_free.insert(best, DataRange{u32(best_start + aligned_size), after, 0});
-	if (before) m_data_free.insert(best, DataRange{taken.offset, before, 0});
+	RangeAllocator::Range& taken = m_data_free[best];
+	offset = taken.first;
+	if (taken.count == aligned_size) {
+		m_data_free.erase(best);
+	}
+	else {
+		taken.first += aligned_size;
+		taken.count -= aligned_size;
+	}
 	return true;
 }
 
-bool ClusterStreamer::allocRange(u32 size, u32 alignment, u32& offset, bool reclaim) {
-	if (size == 0 || alignment == 0) return false;
-	if (tryAllocRange(size, alignment, offset)) return true;
-	if (reclaim && reclaimData(size, alignment) && tryAllocRange(size, alignment, offset)) return true;
+bool ClusterStreamer::allocRange(u32 size, u32& offset, bool reclaim) {
+	if (size == 0) return false;
+	if (tryAllocRange(size, offset)) return true;
+	if (reclaim && reclaimData(size) && tryAllocRange(size, offset)) return true;
 	logError("Buffer of data of clusters is full (", (u32)DATA_POOL_SIZE >> 20, " MB), a range with ", size, " bytes does not fit");
 	return false;
 }
 
 bool ClusterStreamer::allocData(const void* data, u32 size, u32& offset) {
-	if (!allocRange(size, DATA_ALIGN, offset, true)) return false;
+	if (!allocRange(size, offset, true)) return false;
 	const u32 aligned_size = (size + DATA_ALIGN - 1) & ~(DATA_ALIGN - 1);
 	m_renderer.uploadToBuffer(m_data_buffer, offset, data, size, aligned_size);
 	return true;
@@ -415,10 +386,11 @@ bool ClusterStreamer::allocData(const void* data, u32 size, u32& offset) {
 
 void ClusterStreamer::freeData(u32 offset, u32 size, bool immediate) {
 	if (size == 0) return;
+
 	const u32 aligned_size = (size + DATA_ALIGN - 1) & ~(DATA_ALIGN - 1);
 	jobs::MutexGuard lock(m_data_mutex);
 	if (immediate) releaseDataRange(offset, aligned_size);
-	else m_data_pending.push(DataRange{offset, aligned_size, m_renderer.frameNumber()});
+	else m_data_pending.push({ offset, aligned_size, m_renderer.frameNumber() });
 }
 
 void ClusterStreamer::updateData(u32 offset, const void* data, u32 size) {
@@ -461,11 +433,11 @@ void ClusterStreamer::unregisterStream(ClusterStream* stream) {
 	if (idx >= 0) m_streams.swapAndPop(idx);
 	for (u32 i = m_pending.size(); i > 0;) {
 		--i;
-		if (m_pending[i].stream == stream) m_pending.erase(i);
+		if (m_pending[i].stream == stream) m_pending.swapAndPop(i);
 	}
 	for (u32 i = m_ready.size(); i > 0;) {
 		--i;
-		if (m_ready[i].stream == stream) m_ready.erase(i);
+		if (m_ready[i].stream == stream) m_ready.swapAndPop(i);
 	}
 	if (stream->global_base != ClusterStream::NONE) {
 		rangeFree(m_id_ranges, stream->global_base, (u32)stream->pages.size());
@@ -547,7 +519,7 @@ void ClusterStreamer::uploadReadPages(u32 stamp) {
 				continue;
 			}
 			stream.markParentPagesWanted(r.page, stamp);
-			if (!m_load_all && !makeStreamRoom(stream.pageGpuBytes(r.page), stamp)) {
+			if (!makeStreamRoom(stream.pageGpuBytes(r.page), stamp)) {
 				++i;
 				continue;
 			}
@@ -566,28 +538,27 @@ void ClusterStreamer::uploadReadPages(u32 stamp) {
 u32 ClusterStreamer::getLargestFreeRange() {
 	jobs::MutexGuard lock(m_data_mutex);
 	u32 largest = 0;
-	for (const DataRange& r : m_data_free) largest = maximum(largest, r.size);
+	for (const RangeAllocator::Range& r : m_data_free) largest = maximum(largest, r.count);
 	return largest;
 }
 
 void ClusterStreamer::flushPendingData() {
 	jobs::MutexGuard lock(m_data_mutex);
-	for (const DataRange& r : m_data_pending) releaseDataRange(r.offset, r.size);
+	for (const PendingRange& r : m_data_pending) releaseDataRange(r.offset, r.size);
 	m_data_pending.clear();
 }
 
-bool ClusterStreamer::reclaimData(u32 size, u32 alignment) {
+bool ClusterStreamer::reclaimData(u32 size) {
 	jobs::MutexGuard lock(m_stream_mutex);
-	const u32 needed = ((size + DATA_ALIGN - 1) & ~(DATA_ALIGN - 1)) + alignment;
+	const u32 needed = (size + DATA_ALIGN - 1) & ~(DATA_ALIGN - 1);
 	flushPendingData();
 	if (getLargestFreeRange() >= needed) return true;
-	if (!m_enabled) return false;
 	const u32 stamp = m_renderer.frameNumber() + 1;
 	for (u32 i = 0; i < 4096; ++i) {
 		if (!evictLeastRecentlyUsedPage(stamp, true)) break;
 		if (getLargestFreeRange() >= needed) return true;
 	}
-	return getLargestFreeRange() >= size;
+	return getLargestFreeRange() >= needed;
 }
 
 bool ClusterStreamer::evictLeastRecentlyUsedPage(u32 stamp, bool emergency) {
@@ -617,7 +588,7 @@ bool ClusterStreamer::makeStreamRoom(u32 bytes, u32 stamp) {
 	for (;;) {
 		u64 used = 0;
 		for (const ClusterStream* s : m_streams) used += s->streamed_bytes;
-		if (used + bytes <= m_budget) return true;
+		if (used + bytes <= STREAM_BUDGET) return true;
 		if (!evictLeastRecentlyUsedPage(stamp, false)) return false;
 	}
 }
@@ -625,8 +596,8 @@ bool ClusterStreamer::makeStreamRoom(u32 bytes, u32 stamp) {
 u64 ClusterStreamer::getDataFreeBytes() {
 	jobs::MutexGuard lock(m_data_mutex);
 	u64 free = 0;
-	for (const DataRange& r : m_data_free) free += r.size;
-	for (const DataRange& r : m_data_pending) free += r.size;
+	for (const RangeAllocator::Range& r : m_data_free) free += r.count;
+	for (const PendingRange& r : m_data_pending) free += r.size;
 	return free;
 }
 
@@ -688,7 +659,6 @@ void ClusterStreamer::processFeedback(u32 stamp) {
 
 void ClusterStreamer::update() {
 	PROFILE_FUNCTION();
-	if (!m_enabled) return;
 	jobs::MutexGuard lock(m_stream_mutex);
 	if (m_streams.empty()) return;
 	const u32 frame_number = m_renderer.frameNumber();
@@ -705,7 +675,6 @@ void ClusterStreamer::update() {
 
 	{
 		MutexGuard guard(m_feedback_mutex);
-		m_feedback_local.clear();
 		if (!m_feedback_incoming.empty()) m_feedback_local.swap(m_feedback_incoming);
 	}
 	if (!m_feedback_local.empty()) {
@@ -727,14 +696,6 @@ void ClusterStreamer::update() {
 	for (const StreamRef& w : m_pending) {
 		if (m_reads >= STREAM_READS_IN_FLIGHT) break;
 		requestPage(*w.stream, w.page, stamp);
-	}
-	if (m_load_all) {
-		for (ClusterStream* s : m_streams) {
-			for (u32 p = (u32)s->pages.size(); p > 0 && m_reads < STREAM_READS_IN_FLIGHT;) {
-				--p;
-				requestPage(*s, p, stamp);
-			}
-		}
 	}
 
 	{

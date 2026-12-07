@@ -9,6 +9,7 @@
 
 #define M_PI 3.14159265359
 #define ONE_BY_PI (1 / 3.14159265359)
+#define SCENE_POS_UNIT (1.0 / 1024.0)	// units of fixed-point world positions, GPUSceneConst::POS_UNIT
 
 static const float2 POISSON_DISK_4[4] = {
   float2( -0.94201624, -0.39906216 ),
@@ -52,22 +53,24 @@ struct SMSlice {
 };
 
 struct Light {
-	float4 pos_radius;
+	int3 p;
+	float radius;
 	float4 rot;
 	float4 color_attn;
-	int atlas_idx;
 	float fov;
-	float2 padding;
+	float3 padding;
 };
 
 struct ReflectionProbe {
-	float4 pos_layer;
+	int3 p;
+	uint layer;
 	float4 rot;
 	float4 half_extents;
 };
 
 struct EnvProbe {
-	float4 pos;
+	int3 p;
+	uint pad0;
 	float4 rot;
 	float4 inner_range;
 	float4 outer_range;
@@ -143,7 +146,23 @@ cbuffer GlobalState : register(b0) {
 	uint Global_shadowmap;
 	uint Global_shadow_atlas;
 	uint Global_reflection_probes;
+	uint Global_lights;
+	uint Global_clusters;
+	uint Global_cluster_map;
+	uint Global_env_probes;
+	uint Global_refl_probes;
+	uint Global_light_atlas_indices;
+	uint Global_light_atlas_indices_offset;
+	uint Global_pad_cluster;
+	int3 Global_cam_p;
+	uint Global_pad_cam0;
+	float3 Global_cam_frac;
+	uint Global_pad_cam1;
 };
+
+float3 fromFixedPos(int3 p) {
+	return float3(p - Global_cam_p) * SCENE_POS_UNIT - Global_cam_frac;
+}
 
 cbuffer PassState : register(b1) {
 	float4x4 Pass_vs_to_ndc;
@@ -295,11 +314,10 @@ float toLinearDepth(float ndc_depth) {
 	return Global_vs_to_ndc[3].z / ndc_depth;
 }
 
-StructuredBuffer<Light> b_lights : register(t0);
-StructuredBuffer<Cluster> b_clusters : register(t1);
-StructuredBuffer<int> b_cluster_map : register(t2);
-StructuredBuffer<EnvProbe> b_env_probes : register(t3);
-StructuredBuffer<ReflectionProbe> b_refl_probes : register(t4);
+Cluster loadCluster(uint idx) {
+	if (Global_clusters == 0) return (Cluster)0;
+	return bindless_buffers[Global_clusters].Load<Cluster>(idx * 16);
+}
 
 Cluster getClusterLinearDepth(float linear_depth, float2 frag_coord) {
 	int3 cluster;
@@ -313,7 +331,7 @@ Cluster getClusterLinearDepth(float linear_depth, float2 frag_coord) {
 	cluster.z = min(cluster.z, 15);
 	int2 tiles = int2((Global_framebuffer_size + 63) / 64.0);
 	uint idx = cluster.x + cluster.y * tiles.x + cluster.z * tiles.x * tiles.y;
-	return b_clusters[idx];
+	return loadCluster(idx);
 }
 
 // TODO uint2 frag_coord
@@ -331,7 +349,7 @@ Cluster getCluster(float ndc_depth, float2 frag_coord) {
 	cluster.y = tiles.y - 1 - cluster.y;
 	cluster = clamp(cluster, 0, int3(tiles - 1, 15));
 	uint idx = cluster.x + cluster.y * tiles.x + cluster.z * tiles.x * tiles.y;
-	return b_clusters[idx];
+	return loadCluster(idx);
 }
 
 Cluster getCluster(float ndc_depth, uint2 frag_coord, out uint3 cluster_coord) {
@@ -348,7 +366,7 @@ Cluster getCluster(float ndc_depth, uint2 frag_coord, out uint3 cluster_coord) {
 	cluster = clamp(cluster, 0, int3(tiles - 1, 15));
 	uint idx = cluster.x + cluster.y * tiles.x + cluster.z * tiles.x * tiles.y;
 	cluster_coord = cluster;
-	return b_clusters[idx];
+	return loadCluster(idx);
 }
 
 float hash(float3 seed) {
@@ -490,14 +508,18 @@ AtlasTile getShadowAtlasTile(uint atlas_idx) {
 float3 pointLightsLighting(Cluster cluster, Surface surface, TextureHandle shadow_atlas, float2 frag_coord) {
 	float3 res = 0;
 	for (int i = cluster.offset; i < cluster.offset + cluster.lights_count; ++i) {
-		Light light = b_lights[b_cluster_map[i]];
-		float3 lpos = surface.pos_ws.xyz - light.pos_radius.xyz;
+		int light_idx = bindless_buffers[Global_cluster_map].Load(i * 4);
+		Light light = bindless_buffers[Global_lights].Load<Light>(light_idx * 64);
+		float3 light_pos = fromFixedPos(light.p);
+		float3 lpos = surface.pos_ws.xyz - light_pos;
 		float dist = length(lpos);
-		float attn = pow(max(0, 1 - dist / light.pos_radius.w), light.color_attn.w);
+		float attn = pow(max(0, 1 - dist / light.radius), light.color_attn.w);
 		float3 L = -lpos / dist;
 		if (attn > 1e-5) {
 			float3 direct_light = computeDirectLight(surface, L, light.color_attn.rgb);
-			int atlas_idx = light.atlas_idx;
+			int atlas_idx = Global_light_atlas_indices != 0
+				? asint(bindless_buffers[Global_light_atlas_indices].Load(Global_light_atlas_indices_offset + light_idx * 4))
+				: -1;
 			float fov = light.fov;
 			
 			if (atlas_idx >= 0) {
@@ -600,11 +622,13 @@ float3 envProbesLighting(Cluster cluster, Surface surface) {
 	int from = cluster.offset + cluster.lights_count;
 	int to = from + cluster.env_probes_count;
 	for (int i = from; i < to; ++i) {
-		int probe_idx = b_cluster_map[i]; 
-		float3 lpos = b_env_probes[probe_idx].pos.xyz - surface.pos_ws.xyz;
-		float4 rot = b_env_probes[probe_idx].rot;
-		float3 outer_range = b_env_probes[probe_idx].outer_range.xyz;
-		float3 inner_range = b_env_probes[probe_idx].inner_range.xyz;
+		int probe_idx = bindless_buffers[Global_cluster_map].Load(i * 4);
+		EnvProbe probe = bindless_buffers[Global_env_probes].Load<EnvProbe>(probe_idx * 208);
+		float3 probe_pos = fromFixedPos(probe.p);
+		float3 lpos = probe_pos - surface.pos_ws.xyz;
+		float4 rot = probe.rot;
+		float3 outer_range = probe.outer_range.xyz;
+		float3 inner_range = probe.inner_range.xyz;
 			
 		lpos = rotateByQuat(rot, lpos);
 		lpos = max(abs(lpos) - inner_range, 0);
@@ -617,7 +641,7 @@ float3 envProbesLighting(Cluster cluster, Surface surface) {
 		w = min(remaining_w, w);
 		remaining_w -= w;
 
-		float3 irradiance = evalSH(b_env_probes[probe_idx], surface.N);
+		float3 irradiance = evalSH(probe, surface.N);
 		irradiance = max(0, irradiance);
 		float3 indirect = computeIndirectDiffuse(irradiance, surface);
 		probe_light += indirect * w;
@@ -647,11 +671,12 @@ float3 reflProbesLighting(Cluster cluster, Surface surface, TextureCubeArrayHand
 	float remaining_w = 1;
 	float3 res = 0;
 	for (int i = from; i < to; ++i) {
-		int probe_idx = b_cluster_map[i];
-		ReflectionProbe probe = b_refl_probes[probe_idx];
+		int probe_idx = bindless_buffers[Global_cluster_map].Load(i * 4);
+		ReflectionProbe probe = bindless_buffers[Global_refl_probes].Load<ReflectionProbe>(probe_idx * 48);
 		float4 rot = probe.rot;
-		float3 lpos = probe.pos_layer.xyz - surface.pos_ws;
-		uint layer = asuint(probe.pos_layer.w);
+		float3 probe_pos = fromFixedPos(probe.p);
+		float3 lpos = probe_pos - surface.pos_ws;
+		uint layer = probe.layer;
 		float4 radiance_rgbm = sampleCubeArrayBindlessLod(LinearSamplerClamp, reflection_probes, float4(RV, layer), lod);
 		float3 radiance = radiance_rgbm.rgb * radiance_rgbm.a * 4;
 

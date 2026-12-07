@@ -3264,12 +3264,7 @@ static void computeMemoryBarrier() {
 	vk->pending_barrier = true;
 }
 
-void memoryBarrier(BufferHandle buffer) {
-	if (buffer) buffer->state = BarrierType::WRITE;
-	computeMemoryBarrier();
-}
-
-void memoryBarrier(TextureHandle) {
+void uavBarrier() {
 	computeMemoryBarrier();
 }
 

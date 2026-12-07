@@ -22,7 +22,6 @@
 #include "engine/resource_manager.h"
 #include "engine/world.h"
 #include "physics/physics_module.h"
-#include "renderer/culling_system.h"
 #include "renderer/draw_stream.h"
 #include "renderer/editor/composite_texture.h"
 #include "renderer/material.h"
@@ -951,24 +950,33 @@ void TerrainEditor::removeEntities(const DVec3& hit_pos, WorldEditor& editor) co
 		m_terrain_brush_size);
 	const AABB brush_aabb(Vec3(-m_terrain_brush_size), Vec3(m_terrain_brush_size));
 
-	CullResult* meshes = module->getRenderables(frustum, RenderableTypes::MESH);
-	if(!meshes) return;
+	Array<EntityRef> meshes(m_app.getAllocator());
+	const Transform* transforms = world.getTransforms();
+	const Span<const ModelInstance> instances = module->getModelInstances();
+	for (u32 i = 0, c = instances.length(); i < c; ++i) {
+		const ModelInstance& mi = instances[i];
+		if (mi.gpu_slot == GPUSceneConst::INVALID_SLOT || !mi.model) continue;
+		const Transform& tr = transforms[i];
+		const float radius = mi.model->getOriginBoundingRadius() * maximum(tr.scale.x, tr.scale.y, tr.scale.z);
+		if (frustum.intersectsSphere(tr.pos, radius)) meshes.push(EntityRef((i32)i));
+	}
+	if (meshes.empty()) return;
 
 	editor.beginCommandGroup("remove_entities");
 	if (m_selected_prefabs.empty())
 	{
-		meshes->forEach([&](EntityRef entity){
-			if (prefab_system.getPrefab(entity).getHashValue() == 0) return; 
+		for (EntityRef entity : meshes) {
+			if (prefab_system.getPrefab(entity).getHashValue() == 0) continue; 
 			
 			const Model* model = module->getModelInstanceModel(entity);
 			const AABB entity_aabb = model ? model->getAABB() : AABB(Vec3::ZERO, Vec3::ZERO);
 			const bool collide = testOBBCollision(brush_aabb, world.getRelativeMatrix(entity, hit_pos), entity_aabb);
 			if (collide) editor.destroyEntities(&entity, 1);
-		});
+		}
 	}
 	else
 	{
-		meshes->forEach([&](EntityRef entity){
+		for (EntityRef entity : meshes) {
 			for (auto* res : m_selected_prefabs)
 			{
 				if (prefab_system.getPrefab(entity) == res->getPath().getHash())
@@ -979,15 +987,14 @@ void TerrainEditor::removeEntities(const DVec3& hit_pos, WorldEditor& editor) co
 					if (collide) editor.destroyEntities(&entity, 1);
 				}
 			}
-		});
+		}
 	}
 	editor.endCommandGroup();
-	meshes->free(module->getEngine().getPageAllocator());
 }
 
 
 static bool isOBBCollision(RenderModule& module,
-	const CullResult* meshes,
+	Span<const EntityRef> meshes,
 	const Transform& model_tr,
 	Model* model,
 	bool ignore_not_in_folder,
@@ -999,32 +1006,27 @@ static bool isOBBCollision(RenderModule& module,
 	World& world = module.getWorld();
 	Span<const ModelInstance> model_instances = module.getModelInstances();
 	const Transform* transforms = world.getTransforms();
-	while (meshes) {
-		const EntityRef* entities = meshes->entities;
-		for (u32 i = 0, c = meshes->header.count; i < c; ++i) {
-			const EntityRef mesh = entities[i];
-			// we resolve collisions when painting by removing recently added mesh, but we do not refresh `meshes`
-			// so it can contain invalid entities
-			if (!world.hasEntity(mesh)) continue;
+	for (EntityRef mesh : meshes) {
+		// we resolve collisions when painting by removing recently added mesh, but we do not refresh `meshes`
+		// so it can contain invalid entities
+		if (!world.hasEntity(mesh)) continue;
 
-			const ModelInstance& model_instance = model_instances[mesh.index];
-			const Transform& tr_b = transforms[mesh.index];
-			const float radius_b = model_instance.model->getOriginBoundingRadius() * maximum(tr_b.scale.x, tr_b.scale.y, tr_b.scale.z);
-			const float radius_squared = radius_a_squared + radius_b * radius_b;
-			if (squaredLength(model_tr.pos - tr_b.pos) < radius_squared) {
-				const Transform rel_tr = Transform::computeLocal(model_tr, tr_b);
-				Matrix mtx(Vec3(rel_tr.pos), rel_tr.rot);
-				mtx.multiply3x3(rel_tr.scale);
+		const ModelInstance& model_instance = model_instances[mesh.index];
+		const Transform& tr_b = transforms[mesh.index];
+		const float radius_b = model_instance.model->getOriginBoundingRadius() * maximum(tr_b.scale.x, tr_b.scale.y, tr_b.scale.z);
+		const float radius_squared = radius_a_squared + radius_b * radius_b;
+		if (squaredLength(model_tr.pos - tr_b.pos) < radius_squared) {
+			const Transform rel_tr = Transform::computeLocal(model_tr, tr_b);
+			Matrix mtx(Vec3(rel_tr.pos), rel_tr.rot);
+			mtx.multiply3x3(rel_tr.scale);
 
-				if (testOBBCollision(model->getAABB(), mtx, model_instance.model->getAABB())) {
-					if (ignore_not_in_folder && folders.getFolder(EntityRef{mesh.index}) != folder) {
-						continue;
-					}
-					return true;
+			if (testOBBCollision(model->getAABB(), mtx, model_instance.model->getAABB())) {
+				if (ignore_not_in_folder && folders.getFolder(EntityRef{mesh.index}) != folder) {
+					continue;
 				}
+				return true;
 			}
 		}
-		meshes = meshes->header.next;
 	}
 	return false;
 }
@@ -1058,7 +1060,16 @@ void TerrainEditor::paintEntities(const DVec3& hit_pos, WorldEditor& editor, Ent
 			-m_terrain_brush_size,
 			m_terrain_brush_size);
 		
-		CullResult* meshes = module->getRenderables(frustum, RenderableTypes::MESH);
+		Array<EntityRef> meshes(m_app.getAllocator());
+		const Transform* transforms = world.getTransforms();
+		const Span<const ModelInstance> instances = module->getModelInstances();
+		for (u32 i = 0, c = instances.length(); i < c; ++i) {
+			const ModelInstance& mi = instances[i];
+			if (mi.gpu_slot == GPUSceneConst::INVALID_SLOT || !mi.model) continue;
+			const Transform& tr = transforms[i];
+			const float radius = mi.model->getOriginBoundingRadius() * maximum(tr.scale.x, tr.scale.y, tr.scale.z);
+			if (frustum.intersectsSphere(tr.pos, radius)) meshes.push(EntityRef((i32)i));
+		}
 
 		const EntityFolders& folders = editor.getEntityFolders();
 		const EntityFolders::FolderHandle folder = folders.getSelectedFolder();
@@ -1126,7 +1137,6 @@ void TerrainEditor::paintEntities(const DVec3& hit_pos, WorldEditor& editor, Ent
 				}
 			}
 		}
-		meshes->free(m_app.getEngine().getPageAllocator());
 	}
 	editor.endCommandGroup();
 }

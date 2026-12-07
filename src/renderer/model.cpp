@@ -846,24 +846,6 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 	return true;
 }
 
-bool Model::loadStreamedPages(Span<const u8> payload, u64 payload_at) {
-	ClusterStreamer& streamer = m_renderer.getClusterStreamer();
-	const u32 stamp = m_renderer.frameNumber() + 1;
-	for (Mesh& mesh : m_meshes) {
-		ClusterStream* stream = mesh.clusters.stream;
-		if (!stream) continue;
-		// the parents of a group are coarser, so they have higher numbers: the pages are loaded from the last one
-		for (u32 p = (u32)stream->pages.size(); p-- > 0;) {
-			if (stream->pages[p].isLoaded()) continue;
-			if (!loadPageFrom(streamer, *stream, p, stamp, payload, payload_at)) {
-				logError(m_path, ": failed to create cluster buffers");
-				return false;
-			}
-		}
-	}
-	return true;
-}
-
 void Model::destroyClusters() {
 	ClusterStreamer& streamer = m_renderer.getClusterStreamer();
 	for (Mesh& mesh : m_meshes) {
@@ -970,7 +952,7 @@ void Model::doLoad() {
 	auto finish = [this, handle](bool success) {
 		if (m_stream_handle != handle || m_desired_state != State::READY) return;
 		// the file is needed later only if pages are streamed
-		if (!success || !m_has_clusters || !m_renderer.getClusterStreamer().isEnabled()) {
+		if (!success || !m_has_clusters) {
 			m_resource_manager.getOwner().getFileSystem().close(handle);
 			m_stream_handle = {};
 		}
@@ -1014,30 +996,16 @@ void Model::doLoad() {
 			return;
 		}
 		// the data are read at once, in memory (spans have 32 bit sizes)
-		const bool load_all = m_renderer.getClusterStreamer().isEnabled() ? false : header.payload_size > 0;
-		if (header.resident_size > 0x7fffFFFFull || (load_all && header.payload_size > 0x7fffFFFFull)) {
+		if (header.resident_size > 0x7fffFFFFull) {
 			logError("Model ", getPath(), " is too large");
 			finish(false);
 			return;
 		}
 		m_file_size = sizeof(FileHeader) + header.resident_size + header.payload_size + (is_tile ? 0 : sizeof(CompiledResourceHeader));
 
-		stream(sizeof(FileHeader), header.resident_size, [this, handle, header, load_all, finish](Span<const u8> data, bool success) {
+		stream(sizeof(FileHeader), header.resident_size, [this, handle, finish](Span<const u8> data, bool success) {
 			if (m_stream_handle != handle || m_desired_state != State::READY) return;
-			if (!success || !parseResident(data)) {
-				finish(false);
-				return;
-			}
-			if (!load_all || !m_has_clusters) {
-				finish(true);
-				return;
-			}
-			// streaming is off (-cluster_stream_off): the model is ready when all the pages are loaded
-			const u64 payload_at = sizeof(FileHeader) + header.resident_size;
-			stream(payload_at, header.payload_size, [this, handle, payload_at, finish](Span<const u8> payload, bool success) {
-				if (m_stream_handle != handle || m_desired_state != State::READY) return;
-				finish(success && loadStreamedPages(payload, payload_at));
-			});
+			finish(success && parseResident(data));
 		});
 	});
 }

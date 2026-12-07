@@ -267,8 +267,6 @@ private:
 	bool parseLODs(InputMemoryStream& file);
 	// `resident` is all the data that is read with the model, the payloads of the permanent pages are in it
 	bool parseClusters(InputMemoryStream& file, Span<const u8> resident);
-	// loads the pages that are not permanent from `payload`, the data of the file after the resident part, which is at `payload_at` in the file (streaming is off, all is loaded with the model)
-	bool loadStreamedPages(Span<const u8> payload, u64 payload_at);
 	template <typename T> void stream(u64 offset, u64 size, T&& callback);
 	void destroyClusters();
 	int getBoneIdx(const char* name);

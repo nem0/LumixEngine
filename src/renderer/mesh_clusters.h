@@ -16,8 +16,6 @@ namespace Lumix {
 struct ClusterStreamer;
 struct Model;
 
-// ---- the DAG ------------------------------------------------------------------------------------------------------------------------------------------------------
-
 struct MeshClusterGPU {
 	Vec3 center;				// bounding sphere
 	float radius;
@@ -31,7 +29,6 @@ static_assert(sizeof(MeshClusterGPU) == 32);
 constexpr u32 CLUSTER_INDEX_COUNT_MASK = 0x1ffu;
 constexpr u32 CLUSTER_MATERIAL_SHIFT = 9;
 inline u32 clusterIndexCount(const MeshClusterGPU& c) { return c.index_count_material & CLUSTER_INDEX_COUNT_MASK; }
-inline u32 clusterMaterial(const MeshClusterGPU& c) { return c.index_count_material >> CLUSTER_MATERIAL_SHIFT; }
 
 // A group of clusters as stored in the model file. The clusters of a group share their parent (the error and sphere it is projected from).
 struct MeshGroupFile {
@@ -89,8 +86,6 @@ struct MeshLodGPU {
 };
 static_assert(sizeof(MeshLodGPU) == 32);
 
-// ---- vertices -----------------------------------------------------------------------------------------------------------------------------------------------------
-//
 // Each cluster has its own vertices (at most MeshClusters::MAX_CLUSTER_VERTICES), packed relative to the cluster. They are in one bit stream, a piece for each group
 // (starting at a 32-bit boundary). A vertex is:
 //   - its position: integers on a lattice of the whole mesh (position = integer * pos_step, so a vertex shared by clusters is at the same place in all of them),
@@ -121,30 +116,6 @@ enum class ClusterAttribute : u32 {
 	TANGENT = 1 << 3	// the frame has a tangent, otherwise only the normal is meaningful
 };
 
-// `count` (at most 32) bits from bit `bit` of `words`
-inline u32 readClusterBits(const u32* words, u64 bit, u32 count) {
-	if (count == 0) return 0;
-	const u32 shift = u32(bit & 31);
-	const u32* w = words + (bit >> 5);
-	const u32 v = shift == 0 ? w[0] : (w[0] >> shift) | (w[1] << (32 - shift));
-	return count >= 32 ? v : v & ((1u << count) - 1);
-}
-
-// position of vertex `local` of a cluster, `group_bit_base` is where the piece of its group starts in `vertex_words`
-inline Vec3 decodeClusterPosition(const MeshClusterVertexGPU& header, const u32* vertex_words, u32 group_bit_base, u32 local) {
-	const u32 bx = header.pos_bits & 0xff;
-	const u32 by = (header.pos_bits >> 8) & 0xff;
-	const u32 bz = (header.pos_bits >> 16) & 0xff;
-	const u32 vertex_bits = bx + by + bz + (header.pos_bits >> 24);
-	const u64 bit = u64(group_bit_base) + header.pos_bit_offset + u64(local) * vertex_bits;
-	const i32 x = header.pos_start[0] + (i32)readClusterBits(vertex_words, bit, bx);
-	const i32 y = header.pos_start[1] + (i32)readClusterBits(vertex_words, bit + bx, by);
-	const i32 z = header.pos_start[2] + (i32)readClusterBits(vertex_words, bit + bx + by, bz);
-	return Vec3((float)x, (float)y, (float)z) * header.pos_step;
-}
-
-// ---- voxel clusters -----------------------------------------------------------------------------------------------------------------------------------------------
-//
 // A cluster with index count 0 is made of voxels: they replace triangles that can not be simplified further (foliage, thin geometry) in the coarsest levels.
 // It is a node of the DAG like any other, only its header and payload differ. The payload is brick_count bricks of 4 words, then 2 words for each voxel:
 //   brick: 64-bit mask of its 4x4x4 voxels (bit x + y * 4 + z * 16), position in bricks from base_voxel (10 bits per axis, x lowest), index of its first voxel
@@ -173,8 +144,6 @@ struct MeshVoxelCluster {
 	float size;
 	Vec3 origin;
 };
-
-// ---- building -----------------------------------------------------------------------------------------------------------------------------------------------------
 
 // The clusters of a mesh, made by buildMeshClusters and packClusterVertices.
 struct MeshClusters {
@@ -213,8 +182,6 @@ struct MeshClusters {
 	Array<u32> voxel_words;
 };
 
-// ---- streaming ----------------------------------------------------------------------------------------------------------------------------------------------------
-//
 // The payload of the groups (vertex streams and indices) is loaded in pages, the tables (clusters, levels, headers, groups) are always resident.
 // Invariant: a group is loaded only if the groups of its parents (the groups whose clusters were refined from it) are loaded, otherwise both the group and the
 // coarser clusters would be drawn. So a page loads after its parent pages and unloads only if no loaded page needs it. Permanent pages never unload.

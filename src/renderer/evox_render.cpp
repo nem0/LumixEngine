@@ -37,18 +37,9 @@ struct EvoxRenderContext {
 	// Render buffer handle returned by main (0 if none).
 	u32 result;
 	CameraParams cameras[8];
-	// buckets being collected for `cull`
-	struct Bucket {
-		char layer[32];
-		char define[32];
-		BucketDesc::Sort sort;
-		gpu::StateFlags state;
-	} buckets[8];
-	u32 bucket_count;
 	u32 camera_count;
-	// main: the G-buffer set by the script, and whether the frame was started (and has to be ended if the script fails)
+	// main: the G-buffer set by the script
 	GBuffer gbuffer_storage;
-	bool frame_begun;
 	// render buffers created by the script and not released yet, released if the script fails
 	RenderBufferHandle created[64];
 	u32 created_count;
@@ -263,7 +254,6 @@ bool EvoxRender::renderFrame(RenderBufferHandle& output, Pipeline& pipeline) {
 		// main is disabled until the script is reloaded; the pipeline draws only the UI.
 		m_main_function = INVALID_FUNCTION;
 		for (; context.open_blocks > 0; --context.open_blocks) pipeline.endBlock();
-		if (context.frame_begun) pipeline.endFrame3D();
 		for (u32 i = 0; i < context.created_count; ++i) pipeline.getRenderer().releaseRenderbuffer(context.created[i]);
 		return false;
 	}
@@ -338,11 +328,9 @@ static EvoxRenderContext* readContext(ex_call_frame& frame) {
 
 // Makes writes of the previous dispatch visible to whatever reads the buffers next.
 static void flushWrites(EvoxRenderContext& ctx) {
-	Renderer& renderer = ctx.pipeline->getRenderer();
-	DrawStream& stream = renderer.getDrawStream();
-	for (u32 i = 0; i < ctx.written_count; ++i) stream.memoryBarrier(renderer.toTexture(ctx.written[i]));
+	if (ctx.written_count == 0 && ctx.written_storage_count == 0) return;
+	ctx.pipeline->getRenderer().getDrawStream().uavBarrier();
 	ctx.written_count = 0;
-	for (u32 i = 0; i < ctx.written_storage_count; ++i) stream.memoryBarrier(ctx.written_storage[i]);
 	ctx.written_storage_count = 0;
 }
 
@@ -525,7 +513,7 @@ static void scriptBlit(ex_runtime*, ex_call_frame frame) {
 	DrawStream& stream = ctx->pipeline->getRenderer().getDrawStream();
 	flushWrites(*ctx);
 	ctx->pipeline->blit(ctx->pipeline->toBindless(fromScript(src), stream), ctx->pipeline->toRWBindless(fromScript(dst), stream), IVec2((i32)width, (i32)height));
-	stream.memoryBarrier(ctx->pipeline->getRenderer().toTexture(fromScript(dst)));
+	ctx->pipeline->getRenderer().getDrawStream().uavBarrier();
 }
 
 static void scriptCreateStorage(ex_runtime*, ex_call_frame frame) {
@@ -735,19 +723,6 @@ static void scriptSetRenderTargets(ex_runtime*, ex_call_frame frame) {
 	ctx->pipeline->getRenderer().setRenderTargets(Span<const RenderBufferHandle>(handles, (u32)colors.length), ds, (gpu::FramebufferFlags)flags);
 }
 
-// Shadow map and the culled view of the stage (transparentPass).
-static void scriptRenderBucket(ex_runtime*, ex_call_frame frame) {
-	EvoxRenderContext* ctx = readContext(frame);
-	if (!ctx) return;
-	EX_ARG(frame, u32, view);
-	EX_ARG(frame, u32, bucket);
-	if (bucket >= ctx->pipeline->getBucketCount(view)) {
-		panic(frame, "Invalid view or bucket");
-		return;
-	}
-	ctx->pipeline->renderBucket(view, bucket);
-}
-
 // Binds uniform data to DRAWCALL (0) or DRAWCALL2 (1), the shader reads it from b4 / b5.
 static void scriptSetUniformRaw(ex_runtime*, ex_call_frame frame) {
 	EvoxRenderContext* ctx = readContext(frame);
@@ -825,59 +800,39 @@ static void scriptCustomOrthoCamera(ex_runtime*, ex_call_frame frame) {
 	EX_RESULT(frame, handle);
 }
 
-// Buckets are collected with addBucket and consumed by cull, strings are copied.
-static void scriptAddBucket(ex_runtime*, ex_call_frame frame) {
-	EvoxRenderContext* ctx = readContext(frame);
-	if (!ctx) return;
-	EX_STRING_ARG(frame, layer);
-	EX_STRING_ARG(frame, define);
-	EX_ARG(frame, u32, sort);
-	EX_ARG(frame, u64, state);
-	if (ctx->bucket_count == lengthOf(ctx->buckets)) {
-		panic(frame, "Too many buckets");
-		return;
-	}
-	auto& bucket = ctx->buckets[ctx->bucket_count];
-	if (layer.length <= 0 || layer.length >= (i64)sizeof(bucket.layer) || define.length < 0 || define.length >= (i64)sizeof(bucket.define) || sort > (u32)BucketDesc::DEPTH) {
-		panic(frame, "Invalid bucket");
-		return;
-	}
-	memcpy(bucket.layer, layer.begin, layer.length);
-	bucket.layer[layer.length] = '\0';
-	if (define.length > 0) memcpy(bucket.define, define.begin, define.length);
-	bucket.define[define.length] = '\0';
-	bucket.sort = (BucketDesc::Sort)sort;
-	bucket.state = (gpu::StateFlags)state;
-	++ctx->bucket_count;
-}
-
-// Culls the scene for the camera into the buckets added since the last cull, returns the view for renderBucket. `occlusion`: see Pipeline::cull.
-static void cullView(ex_call_frame& frame, bool occlusion) {
+// Draws all scene drawables on `layer` for `camera` with `define`, `state`, and `occlusion`, see Pipeline::renderScene.
+static void scriptRenderScene(ex_runtime*, ex_call_frame frame) {
 	EvoxRenderContext* ctx = readContext(frame);
 	if (!ctx) return;
 	EX_ARG(frame, u32, camera_handle);
+	EX_STRING_ARG(frame, layer);
+	EX_STRING_ARG(frame, define);
+	EX_ARG(frame, u64, state);
+	EX_ARG(frame, u32, occlusion);
 	const CameraParams* camera = readCamera(*ctx, frame, camera_handle);
 	if (!camera) return;
-	if (ctx->bucket_count == 0) {
-		panic(frame, "No buckets to cull");
+	char layer_buf[32];
+	char define_buf[32];
+	if (layer.length <= 0 || layer.length >= (i64)sizeof(layer_buf) || define.length < 0 || define.length >= (i64)sizeof(define_buf) || occlusion > (u32)OcclusionMode::CURRENT_HZB) {
+		panic(frame, "Invalid renderScene arguments");
 		return;
 	}
-	BucketDesc descs[8];
-	static_assert(sizeof(ctx->buckets) / sizeof(ctx->buckets[0]) == lengthOf(descs));
-	for (u32 i = 0; i < ctx->bucket_count; ++i) {
-		descs[i] = {};
-		descs[i].layer = ctx->buckets[i].layer;
-		descs[i].sort = ctx->buckets[i].sort;
-		descs[i].define = ctx->buckets[i].define[0] ? ctx->buckets[i].define : nullptr;
-		descs[i].state = ctx->buckets[i].state;
-	}
-	const u32 count = ctx->bucket_count;
-	ctx->bucket_count = 0;
-	EX_RESULT(frame, ctx->pipeline->cull(*camera, Span<const BucketDesc>(descs, count), occlusion));
+	memcpy(layer_buf, layer.begin, layer.length);
+	layer_buf[layer.length] = '\0';
+	if (define.length > 0) memcpy(define_buf, define.begin, define.length);
+	define_buf[define.length] = '\0';
+	ctx->pipeline->renderScene(*camera, layer_buf, define_buf[0] ? define_buf : nullptr, (gpu::StateFlags)state, (OcclusionMode)occlusion);
 }
 
-static void scriptCull(ex_runtime*, ex_call_frame frame) { cullView(frame, false); }
-static void scriptCullOcclusion(ex_runtime*, ex_call_frame frame) { cullView(frame, true); }
+static void scriptRenderDecals(ex_runtime*, ex_call_frame frame) {
+	EvoxRenderContext* ctx = readContext(frame);
+	if (!ctx) return;
+	EX_ARG(frame, u32, camera_handle);
+	EX_ARG(frame, u64, state);
+	const CameraParams* camera = readCamera(*ctx, frame, camera_handle);
+	if (!camera) return;
+	ctx->pipeline->renderDecals(*camera, (gpu::StateFlags)state);
+}
 
 // Makes the pyramid of depths of the occlusion culling from a depth buffer, see Pipeline::buildHZB.
 static void scriptBuildHZB(ex_runtime*, ex_call_frame frame) {
@@ -892,16 +847,11 @@ static void scriptBuildHZB(ex_runtime*, ex_call_frame frame) {
 	ctx->pipeline->buildHZB(fromScript(depth), final != 0);
 }
 
-// The second pass of the occlusion culling of a view made by cullOcclusion, see Pipeline::renderPostCull
+// The second pass of the occlusion culling of the last TWO_PASS renderScene, see Pipeline::renderPostCull
 static void scriptRenderPostCull(ex_runtime*, ex_call_frame frame) {
 	EvoxRenderContext* ctx = readContext(frame);
 	if (!ctx) return;
-	EX_ARG(frame, u32, view);
-	if (ctx->pipeline->getBucketCount(view) == 0) {
-		panic(frame, "Invalid view");
-		return;
-	}
-	ctx->pipeline->renderPostCull(view);
+	ctx->pipeline->renderPostCull();
 }
 
 // space separated shader defines
@@ -1066,14 +1016,20 @@ static void scriptBeginFrame(ex_runtime*, ex_call_frame frame) {
 	EvoxRenderContext* ctx = readContext(frame);
 	if (!ctx) return;
 	ctx->pipeline->beginFrame3D();
-	ctx->frame_begun = true;
 }
 
-static void scriptEndFrame(ex_runtime*, ex_call_frame frame) {
+static void scriptPrepareLightsAndProbes(ex_runtime*, ex_call_frame frame) {
 	EvoxRenderContext* ctx = readContext(frame);
 	if (!ctx) return;
-	ctx->pipeline->endFrame3D();
-	ctx->frame_begun = false;
+	EX_RESULT(frame, ctx->pipeline->prepareLightsAndProbes());
+}
+
+static void scriptSetClusterBuffers(ex_runtime*, ex_call_frame frame) {
+	EvoxRenderContext* ctx = readContext(frame);
+	if (!ctx) return;
+	EX_ARG(frame, u32, clusters);
+	EX_ARG(frame, u32, map);
+	ctx->pipeline->setClusterBuffers(gpu::BindlessHandle{clusters}, gpu::BindlessHandle{map});
 }
 
 static void scriptBindGlobalState(ex_runtime*, ex_call_frame frame) {
@@ -1293,7 +1249,8 @@ void registerRenderFunctions(HashMap<NativeFunctionKey, ex_native_fn, NativeFunc
 	functions.insert({"core:render", "stencilState"}, &scriptStencilState);
 	functions.insert({"core:render", "mainCamera"}, &scriptMainCamera);
 	functions.insert({"core:render", "beginFrame"}, &scriptBeginFrame);
-	functions.insert({"core:render", "endFrame"}, &scriptEndFrame);
+	functions.insert({"core:render", "prepareLightsAndProbes"}, &scriptPrepareLightsAndProbes);
+	functions.insert({"core:render", "setClusterBuffers"}, &scriptSetClusterBuffers);
 	functions.insert({"core:render", "bindGlobalState"}, &scriptBindGlobalState);
 	functions.insert({"core:render", "renderDebugShapes"}, &scriptRenderDebugShapes);
 	functions.insert({"core:render", "render2D"}, &scriptRender2D);
@@ -1306,9 +1263,8 @@ void registerRenderFunctions(HashMap<NativeFunctionKey, ex_native_fn, NativeFunc
 	functions.insert({"core:render", "blendState"}, &scriptBlendState);
 	functions.insert({"core:render", "shadowCamera"}, &scriptShadowCamera);
 	functions.insert({"core:render", "customOrthoCamera"}, &scriptCustomOrthoCamera);
-	functions.insert({"core:render", "addBucket"}, &scriptAddBucket);
-	functions.insert({"core:render", "cull"}, &scriptCull);
-	functions.insert({"core:render", "cullOcclusion"}, &scriptCullOcclusion);
+	functions.insert({"core:render", "renderScene"}, &scriptRenderScene);
+	functions.insert({"core:render", "renderDecals"}, &scriptRenderDecals);
 	functions.insert({"core:render", "buildHZB"}, &scriptBuildHZB);
 	functions.insert({"core:render", "renderPostCull"}, &scriptRenderPostCull);
 	functions.insert({"core:render", "renderGrass"}, &scriptRenderGrass);
@@ -1318,7 +1274,6 @@ void registerRenderFunctions(HashMap<NativeFunctionKey, ex_native_fn, NativeFunc
 	functions.insert({"core:render", "pass"}, &scriptPass);
 	functions.insert({"core:render", "viewport"}, &scriptViewport);
 	functions.insert({"core:render", "setRenderTargetsRaw"}, &scriptSetRenderTargets);
-	functions.insert({"core:render", "renderBucket"}, &scriptRenderBucket);
 	functions.insert({"core:render", "setUniformRaw"}, &scriptSetUniformRaw);
 	functions.insert({"core:render", "createStorage"}, &scriptCreateStorage);
 	functions.insert({"core:render", "releaseStorage"}, &scriptReleaseStorage);

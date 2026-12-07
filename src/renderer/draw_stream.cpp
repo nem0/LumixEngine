@@ -37,8 +37,7 @@ enum class DrawStream::Instruction : u8 {
 	POP_DEBUG_GROUP,
 	DRAW_ARRAYS_INSTANCED,
 	DRAW_INDEXED_INSTANCED,
-	MEMORY_BARRIER,
-	MEMORY_BARRIER_TEXTURE,
+	UAV_BARRIER,
 	TEXTURE_BARRIER,
 	BUFFER_BARRIER,
 	DRAW_INDIRECT,
@@ -62,10 +61,8 @@ enum class DrawStream::Instruction : u8 {
 	CREATE_TEXTURE_VIEW,
 	DIRTY_CACHE,
 	FUNCTION,
-	SUBSTREAM,
 	BEGIN_PROFILE_BLOCK,
 	END_PROFILE_BLOCK,
-	USER_ALLOC,
 	SET_TEXTURE_DEBUG_NAME,
 	READ_TEXTURE,
 	READ_BUFFER
@@ -404,12 +401,6 @@ void DrawStream::setDebugName(gpu::TextureHandle texture, const char* debug_name
 	WRITE_ARRAY(debug_name, len);
 }
 
-DrawStream& DrawStream::createSubstream() {
-	u8* data = alloc(sizeof(Instruction) + sizeof(DrawStream));
-	WRITE_CONST(Instruction::SUBSTREAM);
-	return *new (NewPlaceholder(), data) DrawStream(renderer);
-}
-
 void DrawStream::createProgram(gpu::ProgramHandle prog
 	, gpu::StateFlags state
 	, gpu::PrimitiveType primitive_type
@@ -567,12 +558,10 @@ void DrawStream::barrier(gpu::BufferHandle buffer, gpu::BarrierType type) {
 	write(Instruction::BUFFER_BARRIER, data);
 }
 
-void DrawStream::memoryBarrier(gpu::BufferHandle buffer) {
-	write(Instruction::MEMORY_BARRIER, buffer);
-}
-
-void DrawStream::memoryBarrier(gpu::TextureHandle texture) {
-	write(Instruction::MEMORY_BARRIER_TEXTURE, texture);
+void DrawStream::uavBarrier() {
+	u8* ptr = alloc(sizeof(Instruction));
+	const Instruction instruction = Instruction::UAV_BARRIER;
+	memcpy(ptr, &instruction, sizeof(instruction));
 }
 
 void DrawStream::drawArraysInstanced(u32 indices_count, u32 instances_count) {
@@ -599,13 +588,6 @@ void DrawStream::setFramebuffer(const gpu::TextureHandle* attachments, u32 num, 
 	WRITE(ds);
 	WRITE(flags);
 	WRITE_ARRAY(attachments, num);
-}
-
-u8* DrawStream::userAlloc(u32 size) {
-	u8* data = alloc(size + sizeof(Instruction) + sizeof(size));
-	WRITE_CONST(Instruction::USER_ALLOC);
-	WRITE(size);
-	return data;
 }
 
 u8* DrawStream::pushFunction(void (*func)(void*), u32 payload_size) {
@@ -742,14 +724,8 @@ void DrawStream::run() {
 					gpu::drawIndirectCount(data.index_type, data.indirect_buffer_offset, data.count_buffer, data.count_buffer_offset, data.max_count);
 					break;
 				}
-				case Instruction::MEMORY_BARRIER: {
-					READ(gpu::BufferHandle, buffer);
-					gpu::memoryBarrier(buffer);
-					break;
-				}
-				case Instruction::MEMORY_BARRIER_TEXTURE: {
-					READ(gpu::TextureHandle, texture);
-					gpu::memoryBarrier(texture);
+				case Instruction::UAV_BARRIER: {
+					gpu::uavBarrier();
 					break;
 				}
 				case Instruction::TEXTURE_BARRIER: {
@@ -960,16 +936,6 @@ void DrawStream::run() {
 					func(payload);
 					break;
 				}
-				case Instruction::SUBSTREAM: {
-					DrawStream* stream = (DrawStream*)ptr;
-					stream->run();
-					num_drawcalls += stream->num_drawcalls;
-					upload_duration += stream->upload_duration;
-					upload_size += stream->upload_size;
-					stream->~DrawStream();
-					ptr += sizeof(DrawStream);
-					break;
-				}
 				case Instruction::CAPTURE_FRAME: {
 					gpu::captureFrame();
 					break;
@@ -989,11 +955,6 @@ void DrawStream::run() {
 				case Instruction::CREATE_TEXTURE_VIEW: {
 					READ(CreateTextureViewData, data);
 					gpu::createTextureView(data.view, data.texture, data.layer, data.mip);
-					break;
-				}
-				case Instruction::USER_ALLOC: {
-					READ(u32, size);
-					ptr += size;
 					break;
 				}
 				case Instruction::VIEWPORT: {

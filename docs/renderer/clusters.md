@@ -43,7 +43,7 @@ Models without clusters are in the same scene but use discrete LODs ([gpu_scene.
 
 ### Occlusion culling
 
-Two passes, for the main camera, see `cullOcclusion` and `buildHZB` in [render.evox](../../data/scripts/core/render.evox):
+Two passes, for the main camera, see `renderScene` (`.TWO_PASS`), `buildHZB`, and `renderPostCull` in [render.evox](../../data/scripts/core/render.evox):
 
 1. Clusters hidden in the HZB (depth pyramid) of the previous frame are not drawn but appended to an `occluded` list. Everything else is drawn.
 2. A new HZB is built from the result, the `occluded` clusters are tested against it (`POST_OCCLUDED`) and the visible ones are drawn (`renderPostCull`).

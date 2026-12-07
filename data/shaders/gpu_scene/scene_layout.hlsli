@@ -4,8 +4,7 @@
 // Names of the byte offsets, strides, flags and sentinels of the buffers of the GPU scene, shared by gpu_scene.hlsl, scene_cull.hlsl, cluster_cull.hlsl,
 // scene_variants.hlsl and vertex_pulling.hlsli. Each group is the layout of a struct in src/renderer, change both together.
 
-// units of positions in the GPU scene (fixed point), GPUSceneConst::POS_UNIT
-#define SCENE_POS_UNIT (1.0 / 1024.0)
+// units of positions in the GPU scene (fixed point): SCENE_POS_UNIT in common.hlsli (GPUSceneConst::POS_UNIT)
 
 // a dispatch with more groups than a row has is split into rows of this many groups
 #define MAX_GROUPS_X 65535
@@ -14,10 +13,9 @@
 #define NO_CLUSTER 0xffffffff		// the cluster of an entry of the selected clusters that is a mesh without clusters
 #define NO_MATERIAL_SET 0xffffffff	// GPUSceneInstance::material_set: the materials of its model
 #define NO_STATE 0xffffffff			// GPUSceneInstance::moved_frame of a slot that has no transform yet
-#define NO_VARIANT 0xffffffff		// the variant of a mesh that is not drawn, or the id of a free variant
-#define NO_COMMAND_GROUP 0xffffffff	// the first command of a draw group that is not drawn in a view
-#define NO_GROUP 0xffffffff			// the group of the children of a cluster without children
-#define MODEL_LOD_BIT 0x80000000	// of the id of a model: it is a model without clusters (GPULodModel), otherwise GPUClusterModel
+#define NO_COMMAND_GROUP 0xffffffff	// a draw group that is not drawn in a view
+#define NO_GROUP 0xffffffff			// the group of the children of a cluster without children, or a mesh that is not drawn
+#define MODEL_LOD_BIT 0x80000000u	// of the id of a model: it is a model without clusters (GPULodModel), otherwise GPUClusterModel
 
 // GPUSceneBounds, 16 bytes: int3 p, float radius (< 0: the slot is free or disabled)
 #define BOUNDS_STRIDE 16
@@ -133,24 +131,21 @@
 #define ARGS_GROUPS 96
 
 // u_group_base entries (u32 per draw group): NO_COMMAND_GROUP if not drawn in the view, otherwise:
-//   bits 0..15:  first command in this view
-//   bits 16..30: sequential cluster draw group index (when bit 31 is set)
+//   bits 0..30:  sequential drawn group index in this view (command count index, command slice offset, and depth bin group index)
 //   bit 31:      1 if cluster draw group (!group.lod), 0 if LOD draw group
-#define GROUP_BASE_COMMAND_MASK 0xffff
-#define GROUP_BASE_CLUSTER_IDX_SHIFT 16
-#define GROUP_BASE_CLUSTER_IDX_MASK 0x7fff
+#define GROUP_BASE_INDEX_MASK 0x7fffffff
 #define GROUP_BASE_CLUSTER_BIT 0x80000000
 
 // u_counters layout of scene_variants.hlsl
-#define MAX_VARIANTS 8192
+#define MAX_DRAW_GROUPS 2048
 #define DEPTH_BINS 32
 #define MAX_DEPTH_BIN_GROUPS 256
 #define DEPTH_BIN_TOTAL (MAX_DEPTH_BIN_GROUPS * DEPTH_BINS)
 #define COUNTERS_OUT_CURSOR_AT 8
 #define COUNTERS_COUNTS_AT 64
-#define COUNTERS_CURSORS_AT (COUNTERS_COUNTS_AT + MAX_VARIANTS * 4)
-#define COUNTERS_BASES_AT (COUNTERS_COUNTS_AT + MAX_VARIANTS * 8)
-#define COUNTERS_BIN_COUNTS_AT (COUNTERS_COUNTS_AT + MAX_VARIANTS * 12)
+#define COUNTERS_CURSORS_AT (COUNTERS_COUNTS_AT + MAX_DRAW_GROUPS * 4)
+#define COUNTERS_BASES_AT (COUNTERS_COUNTS_AT + MAX_DRAW_GROUPS * 8)
+#define COUNTERS_BIN_COUNTS_AT (COUNTERS_COUNTS_AT + MAX_DRAW_GROUPS * 12)
 #define COUNTERS_BIN_CURSORS_AT (COUNTERS_BIN_COUNTS_AT + DEPTH_BIN_TOTAL * 4)
 #define COUNTERS_BIN_OFFSETS_AT (COUNTERS_BIN_COUNTS_AT + DEPTH_BIN_TOTAL * 8)
 
@@ -159,21 +154,19 @@
 #define CLUSTER_MODEL_CLUSTER_COUNT 8
 #define CLUSTER_MODEL_SET 24			// its first entry in the default material set
 
-// GPULodModel, 40 bytes
-#define LOD_MODEL_STRIDE 40
+// GPULodModel, 48 bytes
+#define LOD_MODEL_STRIDE 48
 #define LOD_MODEL_FIRST_SET 0			// the first entry of the default set of the model
-#define LOD_MODEL_FAR_RANGE 4			// the meshes of the LOD used beyond the last distance
-#define LOD_MODEL_LODS 8				// the meshes of each of the 4 LODs
-#define LOD_MODEL_DISTANCES 24			// the squared distances up to which each LOD is used
+#define LOD_MODEL_FIRST_MESH 4			// the first entry in lod_meshes (GPULodMesh[])
+#define LOD_MODEL_FAR_RANGE 8			// the meshes of the LOD used beyond the last distance
+#define LOD_MODEL_LODS 12				// the meshes of each of the 4 LODs
+#define LOD_MODEL_DISTANCES 28			// the squared distances up to which each LOD is used
 
-// an entry of a material set, 8 bytes: variant, material index
+// GPULodMesh, 12 bytes: first index, base vertex, index count
+#define LOD_MESH_STRIDE 12
+
+// an entry of a material set, 8 bytes: draw group, material index
 #define SET_ENTRY_STRIDE 8
-
-// a variant, 16 bytes: group | index in the group << 16, first index, base vertex, index count
-#define VARIANT_STRIDE 16
-#define VARIANT_BASE_VERTEX 8
-#define VARIANT_GROUP_MASK 0xffff
-#define VARIANT_INDEX_SHIFT 16
 
 // the clusters, levels and groups of meshes, MeshClusterGPU, MeshLodGPU, MeshGroupGPU in mesh_clusters.h
 #define CLUSTER_STRIDE 32

@@ -32,6 +32,30 @@ namespace Lumix {
 
 namespace {
 
+u32 clusterMaterial(const MeshClusterGPU& c) { return c.index_count_material >> CLUSTER_MATERIAL_SHIFT; }
+
+// `count` (at most 32) bits from bit `bit` of `words`
+u32 readClusterBits(const u32* words, u64 bit, u32 count) {
+	if (count == 0) return 0;
+	const u32 shift = u32(bit & 31);
+	const u32* w = words + (bit >> 5);
+	const u32 v = shift == 0 ? w[0] : (w[0] >> shift) | (w[1] << (32 - shift));
+	return count >= 32 ? v : v & ((1u << count) - 1);
+}
+
+// position of vertex `local` of a cluster, `group_bit_base` is where the piece of its group starts in `vertex_words`
+Vec3 decodeClusterPosition(const MeshClusterVertexGPU& header, const u32* vertex_words, u64 group_bit_base, u32 local) {
+	const u32 bx = header.pos_bits & 0xff;
+	const u32 by = (header.pos_bits >> 8) & 0xff;
+	const u32 bz = (header.pos_bits >> 16) & 0xff;
+	const u32 vertex_bits = bx + by + bz + (header.pos_bits >> 24);
+	const u64 bit = group_bit_base + header.pos_bit_offset + u64(local) * vertex_bits;
+	const i32 x = header.pos_start[0] + (i32)readClusterBits(vertex_words, bit, bx);
+	const i32 y = header.pos_start[1] + (i32)readClusterBits(vertex_words, bit + bx, by);
+	const i32 z = header.pos_start[2] + (i32)readClusterBits(vertex_words, bit + bx + by, bz);
+	return Vec3((float)x, (float)y, (float)z) * header.pos_step;
+}
+
 // the colors of a 4x4 block of BC1, `four_colors` is true for the color block of BC3, which never has the 3 colors + transparent mode
 void decodeBC1Block(const u8* block, bool four_colors, u8 (&out)[16][4]) {
 	const u32 c0 = block[0] | (block[1] << 8), c1 = block[2] | (block[3] << 8);
@@ -1609,7 +1633,7 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 			const u32 first_vertex = cpu_v_cursor[mat];
 			const u32 first_idx = cpu_i_cursor[mat];
 			for (u32 v = 0; v < header.vertex_count; ++v) {
-				dst_v[first_vertex + v] = decodeClusterPosition(header, clusters->vertex_words.begin(), clusters->groups[cluster.group].stream_offset * 8, v);
+				dst_v[first_vertex + v] = decodeClusterPosition(header, clusters->vertex_words.begin(), u64(clusters->groups[cluster.group].stream_offset) * 8, v);
 			}
 			for (u32 k = 0; k < idx_count; ++k) {
 				dst_i[first_idx + k] = first_vertex + clusters->local_indices[cluster.first_index + k];

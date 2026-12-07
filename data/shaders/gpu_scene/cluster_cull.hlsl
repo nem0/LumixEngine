@@ -156,9 +156,9 @@ bool isAccurateEnough(TreeItem item, float error, float3 center, float radius) {
 	return error * item.max_scale <= u.lod_k * dist;
 }
 
-// Pass 1 tests against the HZB of the previous frame (with HZB_OCCLUSION), pass 2 against the HZB of this frame.
+// Pass 1 tests against the HZB of the previous frame (with HZB_OCCLUSION), pass 2 and single-pass HZB_CURRENT against the HZB of this frame.
 bool isOccluded(float3 center, float radius) {
-	#if defined PASS2
+	#if defined PASS2 || defined HZB_CURRENT
 		return isOccludedHZB(u.hzb, center, radius, false);
 	#elif defined HZB_OCCLUSION
 		return isOccludedHZB(u.hzb, center, radius, true);

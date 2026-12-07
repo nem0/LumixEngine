@@ -1,9 +1,9 @@
 import "core:render"
 import "core:renderer/gpu/textureformat"
 
-// G-buffer and its depth/stencil, port of Pipeline::geomPass. Returns the G-buffer and the culled view.
+// G-buffer and its depth/stencil, port of Pipeline::geomPass.
 // Stencil 1 marks pixels of regular geometry, 2 terrain; the light pass shades the pixels with a non-zero stencil.
-fn geomPass(ctx : Context) : GeomResult {
+fn geomPass(ctx : Context) : GBuffer {
 	ctx.beginStatsBlock("geom pass_evox");
 	const width = ctx.width();
 	const height = ctx.height();
@@ -32,24 +32,18 @@ fn geomPass(ctx : Context) : GeomResult {
 	const blend = blendState(.SRC_ALPHA, .ONE_MINUS_SRC_ALPHA, .SRC_ALPHA, .ONE_MINUS_SRC_ALPHA);
 	const depth_test = StateFlags.DEPTH_FUNCTION as u64;
 
-	ctx.addBucket("default", "DEFERRED", .DEFAULT, default_state);
-	ctx.addBucket("water", "", .DEPTH, depth_test);
-	ctx.addBucket("transparent", "", .DEPTH, depth_test | blend);
-	ctx.addBucket("decal", "", .DEFAULT, depth_test | blend);
-	// occlusion culling in two passes: this pass draws what the depth of the previous frame does not hide, then the pyramid of the depth that it made is
-	// used to draw what was skipped and is visible, and the final depth is the pyramid for the next frame
-	const view = ctx.cullOcclusion(camera);
-
 	const terrain_state = depth_write | stencilState(255, .ALWAYS, 2, 255, .KEEP, .KEEP, write_stencil);
 	ctx.renderTerrains(camera, terrain_state, "DEFERRED");
-	ctx.renderBucket(view, 0);
+	// occlusion culling in two passes: pass 1 draws what the depth of the previous frame does not hide, then the pyramid of the depth that it made is
+	// used to draw what was skipped and is visible, and the final depth is the pyramid for the next frame and for transparent/water passes
+	ctx.renderScene(camera, "default", "DEFERRED", default_state, .TWO_PASS);
 	ctx.renderGrass(camera, default_state, "");
 	ctx.renderOpaquePlugins();
 
 	ctx.buildHZB(gbuffer.DS, false);
 	// the pyramid read the depth buffer as a texture
 	ctx.setRenderTargets(targets, gbuffer.DS, .NONE);
-	ctx.renderPostCull(view);
+	ctx.renderPostCull();
 	ctx.buildHZB(gbuffer.DS, true);
 	ctx.endBlock();
 
@@ -57,9 +51,9 @@ fn geomPass(ctx : Context) : GeomResult {
 	ctx.beginBlock("decals_evox");
 	ctx.setRenderTargets(targets, gbuffer.DS, .READONLY_DEPTH_STENCIL);
 	ctx.setUniform(.DRAWCALL, ctx.bindless(gbuffer.DS));
-	ctx.renderBucket(view, 3);
+	ctx.renderDecals(camera, depth_test | blend);
 	ctx.endBlock();
 
-	return GeomResult {gbuffer, view};
+	return gbuffer;
 }
 

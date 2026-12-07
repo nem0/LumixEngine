@@ -58,16 +58,21 @@ namespace UniformBuffer {
 // `vertices` are vertices of a mesh, `instances` are optional instance data from the offset in bytes.
 LUMIX_RENDERER_API void bindPulledBuffers(struct DrawStream& stream, struct UniformPool& pool, gpu::BufferHandle vertices, gpu::BufferHandle instances = gpu::INVALID_BUFFER, u32 instances_offset = 0, gpu::BufferHandle bones = gpu::INVALID_BUFFER);
 
-struct BucketDesc {
-	enum Sort {
-		DEFAULT,
-		DEPTH
-	};
+enum class OcclusionMode : u32 {
+	NONE,
+	TWO_PASS,
+	CURRENT_HZB
+};
 
-	const char* layer;
-	Sort sort = Sort::DEFAULT;
-	const char* define = nullptr;
-	gpu::StateFlags state = gpu::StateFlags::DEPTH_WRITE | gpu::StateFlags::DEPTH_FUNCTION;
+struct ClusterData {
+	Vec4 frustum_points[8];
+	Vec4 cam_dir;
+	u32 lights_count = 0;
+	u32 env_probes_count = 0;
+	u32 refl_probes_count = 0;
+	gpu::BindlessHandle lights_buf = gpu::INVALID_BINDLESS_HANDLE;
+	gpu::BindlessHandle env_probes_buf = gpu::INVALID_BINDLESS_HANDLE;
+	gpu::BindlessHandle refl_probes_buf = gpu::INVALID_BINDLESS_HANDLE;
 };
 
 //@ enum
@@ -104,7 +109,6 @@ struct LUMIX_RENDERER_API Pipeline {
 	virtual void setViewport(const Viewport& viewport) = 0;
 	virtual const Viewport& getViewport() = 0;
 	virtual const IVec2& getDisplaySize() const = 0;
-	virtual float getRenderToDisplayRatio() const = 0;
 	virtual void setRenderToDisplayRatio(float scale) = 0;
 	virtual void setIndirectLightMultiplier(float value) = 0;
 	virtual void enablePixelJitter(bool enable) = 0;
@@ -129,19 +133,18 @@ struct LUMIX_RENDERER_API Pipeline {
 	// also emits barriers
 	virtual gpu::BindlessHandle toBindless(RenderBufferHandle rb_idx, struct DrawStream& stream) = 0;
 	virtual gpu::RWBindlessHandle toRWBindless(RenderBufferHandle rb_idx, DrawStream& stream) = 0;
-	virtual RenderBufferHandle getDownscaledDepth(RenderBufferHandle depth_buffer) = 0;
 
 	virtual void setUniformRaw(Span<const u8> mem, UniformBuffer::Enum bind_point = UniformBuffer::DRAWCALL) = 0;
 	virtual void blit(gpu::BindlessHandle src, gpu::RWBindlessHandle dst, IVec2 size, bool flip_x = false, bool flip_y = false) = 0;
 	virtual void viewport(i32 x, i32 y, i32 w, i32 h) = 0;
 	virtual void pass(const CameraParams& cp) const = 0;
 	virtual CameraParams getMainCamera() const = 0;
-	// The parts of the frame (see Pipeline::renderMain): `beginFrame3D` starts the sort keys job group, fills the light clusters
-	// and releases the previous output. `bindGlobalState` binds the global uniforms with the shadow map. `endFrame3D` waits for the
-	// sort keys.
+	// The parts of the frame (see render.evox): `beginFrame3D` binds the material buffer and releases the previous output.
+	// `bindGlobalState` binds the global uniforms with the shadow map.
 	virtual void beginFrame3D() = 0;
+	virtual ClusterData prepareLightsAndProbes() = 0;
+	virtual void setClusterBuffers(gpu::BindlessHandle clusters, gpu::BindlessHandle map) = 0;
 	virtual void bindGlobalState(RenderBufferHandle shadowmap) = 0;
-	virtual void endFrame3D() = 0;
 	virtual void renderDebugShapes(RenderBufferHandle output, RenderBufferHandle depth) = 0;
 	virtual void render2D(RenderBufferHandle input) = 0;
 	// slice 0..3 of the shadow cascades
@@ -151,18 +154,17 @@ struct LUMIX_RENDERER_API Pipeline {
 	// Draws the meshes of only these entities (non-model entities are skipped) with the view of the pipeline, `define` selects a shader
 	// variant, e.g. "DEPTH" for a depth-only mask. The rest of the scene is not drawn.
 	virtual void renderEntities(Span<const EntityRef> entities, gpu::StateFlags state, const char* define) = 0;
-	// number of buckets of a view returned by `cull`, 0 for an unknown view
-	virtual u32 getBucketCount(u32 view_idx) const = 0;
-	// `occlusion`: the view is culled with the occlusion culling in two passes (the camera has to be the main one, not a shadow): the instances of the GPU scene that the pyramid of
-	// the previous frame hides are not drawn by `renderBucket`, buildHZB and renderPostCull draw what is visible among them. Without them they are lost.
-	virtual u32 cull(const CameraParams& cp, Span<const BucketDesc> buckets, bool occlusion = false) = 0;
-	virtual void renderBucket(u32 view_idx, u32 bucket_idx) const = 0;
+	// Draws all scene drawables on `layer` (GPU scene meshes/voxels, procedural geometry, particles).
+	// `TWO_PASS` skips clusters hidden by the previous frame's HZB; follow with buildHZB(depth, false), renderPostCull(), buildHZB(depth, true).
+	// `CURRENT_HZB` culls in a single pass against this frame's final HZB (built by buildHZB(depth, true)).
+	virtual void renderScene(const CameraParams& cp, const char* layer, const char* define = nullptr, gpu::StateFlags state = gpu::StateFlags::DEPTH_WRITE | gpu::StateFlags::DEPTH_FUNCTION, OcclusionMode occlusion = OcclusionMode::NONE) = 0;
+	virtual void renderDecals(const CameraParams& cp, gpu::StateFlags state) = 0;
 	// Makes the pyramid of depths of `depth` (the pipeline keeps two: the one of the previous frame and the one of this frame). `final`: after all the opaque geometry of the
-	// frame, the pyramid is the one that the next frame culls with. Otherwise it is the one that renderPostCull tests with, made after the first pass of the culling.
+	// frame, the pyramid is the one that the next frame culls with (and `CURRENT_HZB` passes test against). Otherwise it is the one that renderPostCull tests with.
 	virtual void buildHZB(RenderBufferHandle depth, bool final) = 0;
-	// The second pass of the occlusion culling of a view made with `occlusion`: selects the clusters that were hidden in the pyramid of the previous frame and are visible in the one of
-	// this frame, and draws them into the current targets (all the buckets of the view). Needs buildHZB(depth, false) before.
-	virtual void renderPostCull(u32 view_idx) = 0;
+	// The second pass of the occlusion culling of the last `TWO_PASS` renderScene: selects the clusters that were hidden in the pyramid of the previous frame and are visible in the one of
+	// this frame, and draws them into the current targets. Needs buildHZB(depth, false) before.
+	virtual void renderPostCull() = 0;
 	virtual void dispatch(Shader& shader, u32 x, u32 y, u32 z, const char* define = nullptr) = 0;
 
 	// use this to store per pipeline data for e.g. postprocess effects

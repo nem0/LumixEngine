@@ -30,15 +30,16 @@ struct LUMIX_RENDERER_API ClusterStreamer {
 	static constexpr u32 STREAM_READBACK_PERIOD = 1;		// frames
 	static constexpr u32 STREAM_REQUEST_FRAMES = 16;		// frames a GPU request stays active
 	static constexpr u32 STREAM_MIN_RESIDENCY = 30;			// frames a loaded page stays unless nothing else can be evicted
+	static constexpr u64 STREAM_BUDGET = 96ull << 20;
 	static constexpr u64 STREAM_STAGING_BYTES = 64ull << 20;
 	static constexpr u64 STREAM_HEADROOM = 32ull << 20;
 
 	ClusterStreamer(Renderer& renderer, IAllocator& allocator);
 	void destroy(DrawStream& stream);
 
-	// Shared GPU cluster data pool (ranges are aligned, freed ranges are reused after DATA_FREE_DELAY frames).
+	// Shared GPU cluster data pool (ranges are DATA_ALIGN-aligned, freed ranges are reused after DATA_FREE_DELAY frames).
 	bool allocData(const void* data, u32 size, u32& offset);
-	bool allocRange(u32 size, u32 alignment, u32& offset, bool reclaim = true);
+	bool allocRange(u32 size, u32& offset, bool reclaim = true);
 	void freeData(u32 offset, u32 size, bool immediate = false);
 	void updateData(u32 offset, const void* data, u32 size);
 
@@ -50,17 +51,16 @@ struct LUMIX_RENDERER_API ClusterStreamer {
 	u32 allocStreamIds(u32 count);
 	void registerStream(ClusterStream* stream);
 	void unregisterStream(ClusterStream* stream);
-	bool isEnabled() const { return m_enabled; }
 	void onPageRead(ClusterStream* stream, u64 generation, u32 page_index, Span<const u8> data, bool success);
 	gpu::BufferHandle getFeedbackBuffer() const { return m_feedback_buffer; }
 	u32 getFeedbackCapacity() const { return m_feedback_buffer ? STREAM_MAX_GROUPS : 0; }
 	void update();
 
 private:
-	struct DataRange {
+	struct PendingRange {
 		u32 offset;
 		u32 size;
-		u32 frame; // frame of free, only for pending ranges
+		u32 frame;
 	};
 	struct StreamRef {
 		ClusterStream* stream;
@@ -68,10 +68,10 @@ private:
 	};
 
 	void releaseDataRange(u32 offset, u32 size);
-	bool tryAllocRange(u32 size, u32 alignment, u32& offset);
+	bool tryAllocRange(u32 size, u32& offset);
 	u32 getLargestFreeRange();
 	void flushPendingData();
-	bool reclaimData(u32 size, u32 alignment);
+	bool reclaimData(u32 size);
 	u64 getDataFreeBytes();
 
 	void onFeedback(Span<const u8> data);
@@ -89,12 +89,9 @@ private:
 	jobs::Mutex m_data_mutex;
 	gpu::BufferHandle m_data_buffer = gpu::INVALID_BUFFER;
 	gpu::BufferHandle m_scratch_buffer = gpu::INVALID_BUFFER;
-	Array<DataRange> m_data_free;
-	Array<DataRange> m_data_pending;
+	Array<RangeAllocator::Range> m_data_free;
+	Array<PendingRange> m_data_pending;
 
-	bool m_enabled = true;
-	bool m_load_all = false;
-	u64 m_budget = 0;
 	jobs::Mutex m_stream_mutex;
 	Array<ClusterStream*> m_streams;
 	RangeAllocator m_id_ranges;

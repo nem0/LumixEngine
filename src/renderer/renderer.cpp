@@ -197,7 +197,6 @@ struct FrameData {
 	Array<ShaderToCompile> to_compile_shaders;
 	RendererImpl& renderer;
 	jobs::Signal can_setup;
-	jobs::Counter setup_done;
 	u32 frame_number = 0;
 	DrawStream begin_frame_draw_stream;
 	DrawStream draw_stream;
@@ -1222,10 +1221,6 @@ struct RendererImpl final : Renderer {
 	}
 
 
-	void setupJob(void* user_ptr, void(*task)(void*)) override {
-		jobs::run(user_ptr, task, &m_cpu_frame->setup_done);
-	}
-
 	void addPlugin(RenderPlugin& plugin) override {
 		m_plugins.push(&plugin);
 	}
@@ -1371,11 +1366,6 @@ struct RendererImpl final : Renderer {
 
 	ArenaAllocator& getCurrentFrameAllocator() override { return m_cpu_frame->arena_allocator; }
 
-	void waitForCommandSetup() override
-	{
-		jobs::wait(&m_cpu_frame->setup_done);
-	}
-
 	void waitCanSetup() override
 	{
 		jobs::wait(&m_cpu_frame->can_setup);
@@ -1442,7 +1432,6 @@ struct RendererImpl final : Renderer {
 	{
 		PROFILE_FUNCTION();
 		
-		jobs::wait(&m_cpu_frame->setup_done);
 		clearBuffers();
 
 		m_cpu_frame->draw_stream.useProgram(gpu::INVALID_PROGRAM);

@@ -1,7 +1,4 @@
 #include "core/command_line_parser.h"
-#include "core/arena_allocator.h"
-#include "core/associative_array.h"
-#include "core/atomic.h"
 #include "core/geometry.h"
 #include "core/hash.h"
 #include "core/job_system.h"
@@ -12,16 +9,12 @@
 #include "core/path.h"
 #include "core/profiler.h"
 #include "core/simd_math.h"
-#include "core/sort.h"
 #include "core/stack_array.h"
-#include "core/sync.h"
 #include "cluster_streaming.h"
-#include "culling_system.h"
 #include "draw_stream.h"
 #include "draw2d.h"
 #include "engine/component_types.h"
 #include "engine/engine.h"
-#include "engine/file_system.h"
 #include "engine/resource_manager.h"
 #include "engine/world.h"
 #include "evox_render.h"
@@ -43,78 +36,6 @@
 namespace Lumix {
 
 namespace {
-
-enum class DrawCommandTypes : u8 {
-	DECAL,
-	CURVE_DECAL,
-	PARTICLES,
-	MESH_PARTICLES,
-	RIBBONS,
-	RIBBON_TUBES,
-};
-
-// converts float to u32 so it can be used in radix sort
-// float float_value = 0;
-// u32 sort_key = floatFlip(*(u32*)&float_value);
-// http://stereopsis.com/radix.html
-static LUMIX_FORCE_INLINE u32 floatFlip(u32 float_bits_value) {
-	u32 mask = -i32(float_bits_value >> 31) | 0x80000000;
-	return float_bits_value ^ mask;
-}
-
-// sort key:
-// bucket 64-56
-// depth bits 31 - 0; if bucket is depth sorted
-// mesh key 31 - 8; if bucket is not depth sorted
-
-static constexpr u64 SORT_KEY_BUCKET_SHIFT = 56;
-
-static constexpr u64 SORT_VALUE_EMITTER_SHIFT = 40;
-static constexpr u32 SORT_VALUE_TYPE_MASK = (1 << 5) - 1;
-static constexpr u64 SORT_VALUE_MESH_IDX_SHIFT = 40;
-static constexpr u64 SORT_VALUE_TYPE_SHIFT = 32;
-
-enum class SortKey : u64;
-enum class SortValue : u64;
-
-// sort key makers
-LUMIX_FORCE_INLINE SortKey makeDecalSortKey(const Material* material, u8 bucket) {
-	return SortKey(material->getSortKey() | ((u64)bucket << SORT_KEY_BUCKET_SHIFT));
-}
-
-LUMIX_FORCE_INLINE SortKey makeParticleSortKey(const Material* material, u8 bucket) {
-	return SortKey(material->getSortKey() | ((u64)bucket << SORT_KEY_BUCKET_SHIFT));
-}
-
-// sort value makers
-LUMIX_FORCE_INLINE SortValue makeParticleSortValue(EntityPtr entity, u32 emitter_idx) {
-	const u64 type_mask = (u64)DrawCommandTypes::PARTICLES << SORT_VALUE_TYPE_SHIFT;
-	return SortValue(entity.index | type_mask | ((u64)emitter_idx << SORT_VALUE_EMITTER_SHIFT));
-}
-
-LUMIX_FORCE_INLINE SortValue makeMeshParticleSortValue(EntityPtr entity, u32 emitter_idx) {
-	const u64 type_mask = (u64)DrawCommandTypes::MESH_PARTICLES << SORT_VALUE_TYPE_SHIFT;
-	return SortValue(entity.index | type_mask | ((u64)emitter_idx << SORT_VALUE_EMITTER_SHIFT));
-}
-
-LUMIX_FORCE_INLINE SortValue makeRibbonsSortValue(EntityPtr entity, u32 emitter_idx) {
-	const u64 type_mask = (u64)DrawCommandTypes::RIBBONS << SORT_VALUE_TYPE_SHIFT;
-	return SortValue(entity.index | type_mask | ((u64)emitter_idx << SORT_VALUE_EMITTER_SHIFT));
-}
-
-LUMIX_FORCE_INLINE SortValue makeRibbonTubesSortValue(EntityPtr entity, u32 emitter_idx) {
-	const u64 type_mask = (u64)DrawCommandTypes::RIBBON_TUBES << SORT_VALUE_TYPE_SHIFT;
-	return SortValue(entity.index | type_mask | ((u64)emitter_idx << SORT_VALUE_EMITTER_SHIFT));
-}
-
-LUMIX_FORCE_INLINE SortValue makeDecalSortValue(EntityPtr entity) {
-	return SortValue(entity.index | (u64(DrawCommandTypes::DECAL) << SORT_VALUE_TYPE_SHIFT));
-}
-
-LUMIX_FORCE_INLINE SortValue makeCurveDecalSortValue(EntityPtr entity) {
-	return SortValue(entity.index | (u64(DrawCommandTypes::CURVE_DECAL) << SORT_VALUE_TYPE_SHIFT));
-}
-
 
 struct GlobalState {
 	struct SMSlice {
@@ -162,6 +83,18 @@ struct GlobalState {
 	gpu::BindlessHandle shadowmap_bindless; 
 	gpu::BindlessHandle shadow_atlas_bindless;
 	gpu::BindlessHandle reflection_probes_bindless;
+	gpu::BindlessHandle lights_bindless;
+	gpu::BindlessHandle clusters_bindless;
+	gpu::BindlessHandle cluster_map_bindless;
+	gpu::BindlessHandle env_probes_bindless;
+	gpu::BindlessHandle refl_probes_bindless;
+	gpu::BindlessHandle light_atlas_indices_bindless;
+	u32 light_atlas_indices_offset;
+	u32 pad_cluster;
+	i32 cam_p[3];
+	u32 pad_cam0;
+	float cam_frac[3];
+	u32 pad_cam1;
 };
 
 struct ShadowAtlas {
@@ -248,38 +181,6 @@ void bindPulledBuffers(DrawStream& stream, UniformPool& pool, gpu::BufferHandle 
 	const TransientSlice slice = alloc(pool, &binding, sizeof(binding));
 	stream.bindUniformBuffer(UniformBuffer::VERTEX_BUFFER, slice.buffer, slice.offset, slice.size);
 }
-
-// use to wait for all jobs in the group to finish
-struct JobsGroup {
-	AtomicI32 counter = 0;
-	jobs::Signal signal;
-
-	// beginJob can only be called between begin()/end() pair
-	void begin() {
-		ASSERT(counter == 0);
-		counter = 1;
-		jobs::turnRed(&signal);
-	}
-
-	void end() {
-		endJob();
-	}
-
-	void beginJob() {
-		counter.inc();
-	}
-
-	void endJob() {
-		if (counter.dec() == 1) {
-			jobs::turnGreen(&signal);
-		} 
-	}
-
-	// wait until all endJobs are called
-	void wait() {
-		jobs::wait(&signal);
-	}
-};
 
 // Counts of the GPU cluster culling (the selected and occluded lists, the work queues), read back some frames after the cull and pushed to the profiler.
 // One instance for each read, it deletes itself in the callback, which runs on the render thread (with an empty span if the read failed).
@@ -370,150 +271,6 @@ struct SceneStatsRead {
 };
 
 struct PipelineImpl final : Pipeline {
-	struct Bucket {
-		Bucket(Renderer& renderer) 
-			: stream(renderer)
-		{
-			for (DrawStream*& s : substreams) {
-				s = &stream.createSubstream();
-			}
-		}
-
-		u8 layer;
-		char layer_name[32];
-		BucketDesc::Sort sort = BucketDesc::DEFAULT;
-		u64 define_mask = 0;
-		gpu::StateFlags state = gpu::StateFlags::DEPTH_WRITE | gpu::StateFlags::DEPTH_FN_GREATER;
-		DrawStream stream;
-		DrawStream* substreams[32];
-	};
-
-	struct Sorter {
-		struct alignas(4096) Page {
-			struct Header {
-				Page* next = nullptr;
-				u32 count = 0;
-			} header;
-
-			static constexpr u32 MAX_COUNT = (PageAllocator::PAGE_SIZE - sizeof(Header)) / sizeof(u64) / 2;
-			SortKey keys[MAX_COUNT];
-			SortValue values[MAX_COUNT];
-		};
-
-		static_assert(sizeof(Page) == PageAllocator::PAGE_SIZE);
-
-		struct Inserter {
-			Inserter(Sorter& sorter) 
-				: sorter(sorter)
-			{
-				first_page = last_page = getNewPage();
-			}
-
-			Page* getNewPage() {
-				void* mem = sorter.page_allocator.allocate();
-				return new (NewPlaceholder(), mem) Page;
-			}
-
-			void push(SortKey key, SortValue value) {
-				if (last_page->header.count == lengthOf(last_page->keys)) {
-					Page* p = getNewPage();
-					last_page->header.next = p;
-					last_page = p;
-				}
-				const u32 c = last_page->header.count;
-				last_page->keys[c] = key;
-				last_page->values[c] = value;
-				last_page->header.count = c + 1;
-			}
-
-			~Inserter() {
-				jobs::MutexGuard guard(sorter.mutex);
-				if (!sorter.first_page) {
-					sorter.first_page = first_page;
-					sorter.last_page = last_page;
-					return;
-				}
-
-				sorter.last_page->header.next = first_page;
-				sorter.last_page = last_page;
-			}
-
-			Page* first_page = nullptr;
-			Page* last_page = nullptr;
-			Sorter& sorter;
-		};
-
-		Sorter(IAllocator& allocator, PageAllocator& page_allocator)
-			: allocator(allocator)
-			, page_allocator(page_allocator)
-			, keys(allocator)
-			, values(allocator)
-		{}
-
-		Sorter(Sorter&& rhs)
-			: allocator(rhs.allocator)
-			, page_allocator(rhs.page_allocator)
-			, first_page(rhs.first_page)
-			, last_page(rhs.last_page)
-			, keys(rhs.keys.move())
-			, values(rhs.values.move())
-		{
-			// we can't move sorters after inserters have been created, since it holds reference to sorter
-			// this check does not cover all cases, but it's better than nothing
-			ASSERT(first_page == nullptr);
-		}
-
-		~Sorter() {
-			Page* p = first_page;
-			while (p) {
-				Page* n = p->header.next;
-				page_allocator.deallocate(p);
-				p = n;
-			}
-		}
-
-		void operator=(Sorter&&) = delete;
-
-		void pack() {
-			u32 count = 0;
-			Page* p = first_page;
-			while (p) {
-				count += p->header.count;
-				p = p->header.next;
-			}
-
-			keys.resize(count);
-			values.resize(count);
-
-			p = first_page;
-			u32 offset =0 ;
-			while (p) {
-				if (p->header.count) {
-					memcpy(&keys[offset], p->keys, sizeof(p->keys[0]) * p->header.count);
-					memcpy(&values[offset], p->values, sizeof(p->values[0]) * p->header.count);
-					offset += p->header.count;
-				}
-				p = p->header.next;
-			}
-
-			p = first_page;
-			while (p) {
-				Page* n = p->header.next;
-				page_allocator.deallocate(p);
-				p = n;
-			}
-			first_page = last_page = nullptr;
-		}
-
-		IAllocator& allocator;
-		PageAllocator& page_allocator;
-		Page* first_page = nullptr;
-		Page* last_page = nullptr;
-		jobs::Mutex mutex;
-		Array<u64> keys;
-		Array<u64> values;
-	};
-
 	// Indirect dispatch argument byte offsets in m_scene_cull_args / m_voxel_args (matching scene_layout.hlsli)
 	static constexpr u32 ARGS_MODEL_INSTANCES = 0;
 	static constexpr u32 ARGS_POST = 16;
@@ -568,36 +325,35 @@ struct PipelineImpl final : Pipeline {
 	};
 	static_assert(sizeof(ClusterViewUniforms) == 400);
 
-	struct View {
-		View(ArenaAllocator& allocator, PageAllocator& page_allocator) 
-			: sorter(allocator, page_allocator)
-			, buckets(allocator)
-		{}
-		~View() {
-			ASSERT((ready.state & 1) == 0);
-		}
+	struct HZBState {
+		OcclusionMode mode = OcclusionMode::NONE;
+		bool valid = false;
+		gpu::TextureHandle prev = gpu::INVALID_TEXTURE;
+		gpu::TextureHandle cur = gpu::INVALID_TEXTURE;
+		Vec4 prev_vp[4] = {};
+		DVec3 prev_pos = DVec3(0, 0, 0);
+		IVec2 size = IVec2(0, 0);
+		u32 mips = 0;
+	};
 
-		View(View&& rhs) = delete;
-		View(const View& rhs) = delete;
-		void operator=(View&&) = delete;
-
-		Array<Bucket> buckets;
-		Sorter sorter;
-		CullResult* renderables = nullptr;
+	struct PostCullState {
+		bool active = false;
 		CameraParams cp;
-		u8 layer_to_bucket[255];
-		jobs::Signal ready;
+		u8 layer = 0;
+		u64 define_mask = 0;
+		gpu::StateFlags state = gpu::StateFlags::NONE;
+		HZBState hzb;
+	};
 
-		// Occlusion culling in two passes (Pipeline::cull with `occlusion`), the values are copied when the view is made and when the pyramid of the frame is built: the
-		// culling runs in jobs, the pipeline changes them.
-		bool occlusion = false;			// the first pass skips the clusters that the pyramid of the previous frame hides, renderPostCull draws the visible ones
-		bool hzb_prev_valid = false;	// there is a pyramid of the previous frame (without it nothing is skipped)
-		gpu::TextureHandle hzb_prev = gpu::INVALID_TEXTURE;
-		gpu::TextureHandle hzb_cur = gpu::INVALID_TEXTURE;	// the pyramid made after the first pass
-		Vec4 hzb_prev_vp[4];
-		DVec3 hzb_prev_pos;
-		u32 hzb_mips = 0;
-		IVec2 hzb_size = IVec2(0, 0);
+	struct ScenePassDesc {
+		CameraParams cp;
+		u8 layer = 0xff;	// 0xff: all layers (used by renderEntities)
+		u64 define_mask = 0;
+		gpu::StateFlags state = gpu::StateFlags::NONE;
+		HZBState hzb;
+		bool post = false;
+		bool has_filter = false;
+		TransientSlice filter = {};
 	};
 
 	PipelineImpl(Renderer& renderer, PipelineType type, IAllocator& allocator)
@@ -608,17 +364,12 @@ struct PipelineImpl final : Pipeline {
 		, m_draw2d(m_allocator, &renderer.getFontManager())
 		, m_output(INVALID_RENDERBUFFER)
 		, m_shadow_atlas(m_allocator)
-		, m_textures(m_allocator)
-		, m_buffers(m_allocator)
-		, m_views(m_allocator)
-		, m_render_states(m_allocator)
 		, m_instance_data(m_allocator)
 	{
 		m_viewport.w = m_viewport.h = 800;
 		ResourceManagerHub& rm = renderer.getEngine().getResourceManager();
 		m_blit_shader = rm.load<Shader>(Path("engine/shaders/common/blit.hlsl"));
 		m_draw2d_shader = rm.load<Shader>(Path("engine/shaders/editor/draw2d.hlsl"));
-		m_downscale_depth_shader = rm.load<Shader>(Path("engine/shaders/common/downscale_depth.hlsl"));
 		m_debug_shape_shader = rm.load<Shader>(Path("engine/shaders/editor/debug_shape.hlsl"));
 		m_cluster_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene/cluster_cull.hlsl"));
 		m_scene_cull_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene/scene_cull.hlsl"));
@@ -627,6 +378,7 @@ struct PipelineImpl final : Pipeline {
 		m_flatten_shader = rm.load<Shader>(Path("engine/shaders/common/flatten_cube.hlsl"));
 		m_voxel_bricks_shader = rm.load<Shader>(Path("engine/shaders/voxels/voxel_bricks.hlsl"));
 		m_voxel_shader = rm.load<Shader>(Path("engine/shaders/voxels/voxels.hlsl"));
+		m_decal_cull_shader = rm.load<Shader>(Path("engine/shaders/gpu_scene/decal_cull.hlsl"));
 
 		m_draw2d.clear();
 
@@ -666,16 +418,18 @@ struct PipelineImpl final : Pipeline {
 		const Renderer::MemRef voxel_ib_mem = m_renderer.copy(voxel_indices, sizeof(voxel_indices));
 		m_voxel_quad_ib = m_renderer.createBuffer(voxel_ib_mem, gpu::BufferFlags::IMMUTABLE, "voxel quad indices");
 
-		createClusterBuffers();
-
-
+		// shared scratch buffer owned by the cluster streamer, made now if this is the first pipeline
+		m_renderer.getClusterStreamer().getScratchBuffer();
+		// the counters of the work items and of the group cull (COUNTER_COUNT u32s of scene_layout.hlsli)
+		m_scene_cull_counter = m_renderer.createBuffer({ 64, nullptr, false }, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cull counter");
+		// indirect dispatch args: model instances (0), flat items (16), variants (48), instances of chunks (64), candidate clusters (80), ranges of groups (96)
+		m_scene_cull_args = m_renderer.createBuffer({ 112, nullptr, false }, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cull args");
 
 		// decals pull vertices of the cube (float3 positions) and their instances, see decal.hlsl
 		const AttributeSemantic cube_semantics[] = { AttributeSemantic::POSITION };
 		VertexDecl cube_decl;
 		cube_decl.addAttribute(0, 3, AttributeType::FLOAT, 0);
 		m_cube_pulling_defines = m_renderer.getSemanticDefines(Span(cube_semantics), cube_decl, 12);
-
 
 		if (m_type == PipelineType::PREVIEW) m_clear_color = { 0.2f, 0.2f, 0.2f };
 
@@ -692,12 +446,9 @@ struct PipelineImpl final : Pipeline {
 		}
 
 		DrawStream& stream = m_renderer.getEndFrameDrawStream();
-		for (gpu::TextureHandle t : m_textures) stream.destroy(t);
-		for (gpu::BufferHandle b : m_buffers) stream.destroy(b);
 
 		m_blit_shader->decRefCount();
 		m_draw2d_shader->decRefCount();
-		m_downscale_depth_shader->decRefCount();
 		m_debug_shape_shader->decRefCount();
 		m_cluster_shader->decRefCount();
 		m_scene_cull_shader->decRefCount();
@@ -709,6 +460,7 @@ struct PipelineImpl final : Pipeline {
 		m_flatten_shader->decRefCount();
 		m_voxel_bricks_shader->decRefCount();
 		m_voxel_shader->decRefCount();
+		m_decal_cull_shader->decRefCount();
 
 		stream.destroy(m_cube_ib);
 		stream.destroy(m_cube_vb);
@@ -719,6 +471,8 @@ struct PipelineImpl final : Pipeline {
 		if (m_voxel_occluded) stream.destroy(m_voxel_occluded);
 		if (m_voxel_clusters) stream.destroy(m_voxel_clusters);
 		if (m_voxel_args) stream.destroy(m_voxel_args);
+		if (m_decal_out.buffer) stream.destroy(m_decal_out.buffer);
+		if (m_decal_commands.buffer) stream.destroy(m_decal_commands.buffer);
 		if (m_scene_cull_counter) stream.destroy(m_scene_cull_counter);
 		if (m_scene_cull_args) stream.destroy(m_scene_cull_args);
 		if (m_scene_tree_items) stream.destroy(m_scene_tree_items);
@@ -727,14 +481,9 @@ struct PipelineImpl final : Pipeline {
 		if (m_scene_occluded) stream.destroy(m_scene_occluded);
 		if (m_scene_counters) stream.destroy(m_scene_counters);
 		if (m_scene_commands) stream.destroy(m_scene_commands);
-		if (m_scene_cluster_commands) stream.destroy(m_scene_cluster_commands);
+		if (m_scene_draw_commands) stream.destroy(m_scene_draw_commands);
 		if (m_scene_out) stream.destroy(m_scene_out);
 		stream.destroy(m_shadow_atlas.texture);
-		stream.destroy(m_cluster_buffers.clusters.buffer);
-		stream.destroy(m_cluster_buffers.lights.buffer);
-		stream.destroy(m_cluster_buffers.maps.buffer);
-		stream.destroy(m_cluster_buffers.env_probes.buffer);
-		stream.destroy(m_cluster_buffers.refl_probes.buffer);
 		
 		if (m_blit_screen_program) {
 			stream.destroy(m_blit_screen_program);
@@ -861,9 +610,7 @@ struct PipelineImpl final : Pipeline {
 		PROFILE_FUNCTION();
 		if (!m_flatten_shader->isReady()) return false;
 
-		m_renderer.releaseRenderbuffer(m_output);
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
-		m_output = INVALID_RENDERBUFFER;
 		const World& world = m_module->getWorld();
 		const Viewport backup_viewport = m_viewport;
 
@@ -877,17 +624,15 @@ struct PipelineImpl final : Pipeline {
 		m_viewport.w = u32(ShadowAtlas::SIZE * uv.z + 0.5f);
 		m_viewport.h = u32(ShadowAtlas::SIZE * uv.w + 0.5f);
 		
-		const BucketDesc bucket[] = {{ .layer = "default", .define = "DEPTH"}};
+		RenderBufferHandle depthbuf = m_renderer.createRenderbuffer({
+			.size = {m_viewport.w, m_viewport.h},
+			.format = gpu::TextureFormat::D32,
+			.debug_name = "bake_shadow_depth",
+		});
 
-		// we treat every light with fov > PI as omnidirecitonal
+		// we treat every light with fov > PI as omnidirectional
 		if (light.fov > PI) {
-			const u32 face_size = m_viewport.w;
 			DrawStream& stream = m_renderer.getDrawStream();
-			RenderBufferHandle depthbuf = m_renderer.createRenderbuffer({
-				.size = {m_viewport.w, m_viewport.h},
-				.format = gpu::TextureFormat::D32,
-				.debug_name = "bake_shadow_depth",
-			});
 
 			const Quat faces_rot[] = {
 				Quat(Vec3(0, 1, 0), -PI * 0.5f),
@@ -906,16 +651,14 @@ struct PipelineImpl final : Pipeline {
 				m_viewport.fov = PI * 0.5f;
 				m_viewport.rot = faces_rot[i];
 				CameraParams cp = getMainCamera();
+				cp.is_shadow = true;
 				pass(cp);
 
-				u32 view_idx = cull(cp, bucket);
-				renderBucket(view_idx, 0);
+				renderScene(cp, "default", "DEPTH");
 				renderTerrains(cp, gpu::StateFlags::NONE, "DEPTH");
 
 				// copy into atlas
-				const gpu::TextureHandle src = m_renderer.toTexture(depthbuf);
 				const gpu::TextureHandle dst = m_shadow_atlas.texture;
-				stream.barrier(dst, gpu::BarrierType::WRITE);
 
 				struct UBData {
 					u32 dst_x;
@@ -932,7 +675,7 @@ struct PipelineImpl final : Pipeline {
 					.h = (u32)m_viewport.h,
 					.face = i,
 					.src = toBindless(depthbuf, stream),
-					.dst = gpu::getRWBindlessHandle(dst)
+					.dst = stream.write(dst)
 				};
 				
 				const TransientSlice ub_mem = alloc(uniform_pool, &ub, sizeof(ub));
@@ -947,34 +690,17 @@ struct PipelineImpl final : Pipeline {
 			
 			// the flatten dispatches left the atlas in UAV state, it's sampled as SRV by the light pass
 			stream.barrier(m_shadow_atlas.texture, gpu::BarrierType::READ);
-			m_renderer.releaseRenderbuffer(depthbuf);
-
-
-			/*const gpu::TextureHandle dst = m_shadow_atlas.texture;
-			const u32 x = u32(ShadowAtlas::SIZE * uv.x + 0.5f);
-			const u32 y = u32(ShadowAtlas::SIZE * uv.y + 0.5f);
-			
-			// TODO this should be a single blit from cubemap to 2d texture array in GPU
-			for (u32 i = 0; i < 6; ++i) {
-				m_renderer.getDrawStream().copy(dst, src, x, y + i * face_size, i);
-			}*/
 		}
 		else {
 			m_viewport.fov = light.fov;
 			m_viewport.rot = world.getRotation(light.entity);
-			RenderBufferHandle depthbuf = m_renderer.createRenderbuffer({
-				.size = {m_viewport.w, m_viewport.h},
-				.format = gpu::TextureFormat::D32,
-				.debug_name = "bake_shadow_depth",
-
-			});
 			m_renderer.setRenderTargets({}, depthbuf);
 			clear(gpu::ClearFlags::ALL, 0, 0, 0, 1, 0);
 			CameraParams cp = getMainCamera();
+			cp.is_shadow = true;
 			pass(cp);
 
-			u32 view_idx = cull(cp, bucket);
-			renderBucket(view_idx, 0);
+			renderScene(cp, "default", "DEPTH");
 			renderTerrains(cp, gpu::StateFlags::NONE, "DEPTH");
 			
 			const gpu::TextureHandle src = m_renderer.toTexture(depthbuf);
@@ -982,8 +708,8 @@ struct PipelineImpl final : Pipeline {
 			const u32 x = u32(ShadowAtlas::SIZE * uv.x + 0.5f);
 			const u32 y = u32(ShadowAtlas::SIZE * uv.y + 0.5f);
 			m_renderer.getDrawStream().copy(dst, src, x, y);
-			m_renderer.releaseRenderbuffer(depthbuf);
 		}
+		m_renderer.releaseRenderbuffer(depthbuf);
 		m_viewport = backup_viewport;
 		endBlock();
 		return true;
@@ -1019,108 +745,70 @@ struct PipelineImpl final : Pipeline {
 		stream.clear(flags, &color.x, depth);
 	}
 
-	u32 cull(const CameraParams& cp, Span<const BucketDesc> buckets, bool occlusion = false) override {
-		PROFILE_FUNCTION();
+	HZBState snapshotHZB(const CameraParams& cp, OcclusionMode occlusion) {
+		HZBState hzb;
+		if (occlusion == OcclusionMode::NONE || cp.is_shadow || cp.projection.columns[3].w == 1.f) return hzb;
 
-		UniquePtr<View>& view = m_views.emplace();
-		ArenaAllocator& allocator = m_renderer.getCurrentFrameAllocator();
-		view = UniquePtr<View>::create(allocator, allocator, m_renderer.getEngine().getPageAllocator());
-		view->cp = cp;
-		memset(view->layer_to_bucket, 0xff, sizeof(view->layer_to_bucket));
-
-		// Occlusion culling: the pyramids are created here, the culling of the view (a job) uses the one of the previous frame. A camera that is not the main one (shadows, ortho
-		// cameras, the frozen camera of the clusters) is culled as before. Without a pyramid of the previous frame the first pass skips nothing.
-		// While the camera of the clusters is frozen the pyramids are not updated: the one the frozen camera made in its last frame is what the culling tests with (first pass only,
-		// there is no second pass), so the occlusion culling is frozen with the rest of the culling. m_cluster_frozen is set by the culling job of the frame the freezing starts in,
-		// that frame is still culled and its pyramid is made as usual.
 		const bool hzb_frozen = m_cluster_frozen && m_cluster_freeze_camera;
-		if (occlusion && !cp.is_shadow && cp.projection.columns[3].w != 1.f && ensureOcclusionPyramids()) {
-			view->occlusion = true;
-			view->hzb_prev_valid = m_hzb_prev_valid;
-			view->hzb_prev = m_hzb[m_hzb_prev];
-			view->hzb_cur = m_hzb[1 - m_hzb_prev];
-			view->hzb_prev_pos = m_hzb_prev_pos;
-			for (u32 i = 0; i < 4; ++i) view->hzb_prev_vp[i] = m_hzb_prev_vp[i];
-			view->hzb_size = m_hzb_size;
-			view->hzb_mips = m_hzb_mips;
+		if (occlusion == OcclusionMode::TWO_PASS) {
+			if (!ensureOcclusionPyramids()) return hzb;
+			hzb.mode = OcclusionMode::TWO_PASS;
+			hzb.valid = m_hzb_prev_valid;
+			hzb.prev = m_hzb[m_hzb_prev];
+			hzb.cur = m_hzb[1 - m_hzb_prev];
+			hzb.prev_pos = m_hzb_prev_pos;
+			for (u32 i = 0; i < 4; ++i) hzb.prev_vp[i] = m_hzb_prev_vp[i];
+			hzb.size = m_hzb_size;
+			hzb.mips = m_hzb_mips;
 			if (!hzb_frozen) {
 				m_hzb_frame_cp = cp;
 				m_hzb_frame_cp_valid = true;
 				m_hzb_cur_built = false;
 			}
+			return hzb;
 		}
 
-		view->buckets.reserve(buckets.length());
-		for (const BucketDesc& desc : buckets) {
-			Bucket& bucket = view->buckets.emplace(m_renderer);
-			bucket.layer = m_renderer.getLayerIdx(desc.layer);
-			copyString(Span(bucket.layer_name), desc.layer);
-
-			bucket.sort = desc.sort;
-			if (desc.define) {
-				bucket.define_mask = 1ull << m_renderer.getShaderDefineIdx(desc.define);
-			}
-			bucket.state = desc.state;
+		// CURRENT_HZB: tests against this frame's final opaque pyramid (which buildHZB(..., true) placed at m_hzb[m_hzb_prev]).
+		if (!hzb_frozen && m_hzb_prev_valid && m_hzb[m_hzb_prev] && m_hzb_size == IVec2(m_viewport.w, m_viewport.h)) {
+			hzb.mode = OcclusionMode::CURRENT_HZB;
+			hzb.valid = true;
+			hzb.cur = m_hzb[m_hzb_prev];
+			hzb.size = m_hzb_size;
+			hzb.mips = m_hzb_mips;
 		}
-
-		for (i32 i = 0; i < view->buckets.size(); ++i) {
-			Bucket& bucket = view->buckets[i];
-			view->layer_to_bucket[bucket.layer] = i;
-		}
-
-		const HashMap<EntityRef, ModelBatch>& ims = m_module->getModelBatches();
-		for (auto iter = ims.begin(), end = ims.end(); iter != end; ++iter) {
-			if (iter.value().dirty) {
-				m_module->initModelBatchGPUData(iter.key());
-			}
-		}
-
-		View* view_ptr = view.get();
-		jobs::turnRed(&view->ready);
-
-		m_sort_keys_group.beginJob();
-		m_renderer.pushJob("prepare view", [this, view_ptr](DrawStream& stream) {
-			setupParticles(*view_ptr);
-			encodeProceduralGeometry(*view_ptr);
-
-			updateClusterFreeze(*view_ptr);
-			// with the frozen camera the instances of its frustum are culled, as the clusters are
-			view_ptr->renderables = m_module->getRenderables(!view_ptr->cp.is_shadow && m_cluster_frozen ? m_cluster_frozen_cp.frustum : view_ptr->cp.frustum);
-
-			// Model instances that the GPU scene can draw (meshes with clusters or with buffers of their own, skinned too) and instanced models with clusters are
-			// culled and drawn by the GPU. They are not in the culling system, so this does not depend on its result (it is empty if there are no lights or decals in the view).
-			runGPUSceneCulling(stream, view_ptr);
-
-			if (view_ptr->renderables) {
-				if (view_ptr->renderables->header.count != 0 || view_ptr->renderables->header.next) {
-					createSortKeys(*view_ptr);
-				}
-				view_ptr->renderables->free(m_renderer.getEngine().getPageAllocator());
-				view_ptr->renderables = nullptr;
-			}
-			m_sort_keys_group.endJob();
-			view_ptr->sorter.pack();
-				
-			if (!view_ptr->sorter.keys.empty()) {
-				radixSort(view_ptr->sorter.keys.begin(), view_ptr->sorter.values.begin(), view_ptr->sorter.keys.size());
-				// Wait for all createSortKeys jobs to finish
-				m_sort_keys_group.wait(); 
-				createCommands(*view_ptr);
-			}
-			
-			jobs::turnGreen(&view_ptr->ready);
-		});
-
-		return m_views.size() - 1;
+		return hzb;
 	}
 
-	void renderBucket(u32 view_idx, u32 bucket_idx) const override {
-		View* view = m_views[view_idx].get();
-		m_renderer.pushJob("render bucket", [view, bucket_idx](DrawStream& stream) {
-			jobs::wait(&view->ready);
-			Bucket& bucket = view->buckets[bucket_idx];
-			stream.merge(bucket.stream);
-		});
+	void renderScene(const CameraParams& cp, const char* layer, const char* define = nullptr, gpu::StateFlags state = gpu::StateFlags::DEPTH_WRITE | gpu::StateFlags::DEPTH_FUNCTION, OcclusionMode occlusion = OcclusionMode::NONE) override {
+		PROFILE_FUNCTION();
+		const u8 layer_idx = m_renderer.getLayerIdx(layer);
+		const u64 define_mask = define && define[0] ? (1ull << m_renderer.getShaderDefineIdx(define)) : 0;
+		const HZBState hzb = snapshotHZB(cp, occlusion);
+
+		if (occlusion == OcclusionMode::TWO_PASS) {
+			m_post_cull.active = hzb.mode == OcclusionMode::TWO_PASS && hzb.valid;
+			m_post_cull.cp = cp;
+			m_post_cull.layer = layer_idx;
+			m_post_cull.define_mask = define_mask;
+			m_post_cull.state = state;
+			m_post_cull.hzb = hzb;
+		}
+
+		DrawStream& stream = m_renderer.getDrawStream();
+		beginBlock("render scene");
+		if (!cp.is_shadow) updateClusterFreeze(cp);
+
+		ScenePassDesc pass;
+		pass.cp = cp;
+		pass.layer = layer_idx;
+		pass.define_mask = define_mask;
+		pass.state = state;
+		pass.hzb = hzb;
+		runGPUSceneCulling(stream, pass);
+
+		drawProceduralGeometry(stream, cp, layer_idx, define_mask, state);
+		if (!cp.is_shadow) drawParticles(stream, cp, layer_idx, define_mask, state);
+		endBlock();
 	}
 
 	// rows of the matrix, so that the shader gets `clip = float4(dot(rows[0], p), dot(rows[1], p), dot(rows[2], p), dot(rows[3], p))` for a position `p` (w = 1)
@@ -1186,7 +874,7 @@ struct PipelineImpl final : Pipeline {
 		// s + 1 ... s + count, in the mips s ... s + count - 1 of the texture.
 		for (u32 s = 0; s < mips;) {
 			const u32 count = minimum(s == 0 ? 5u : 4u, mips - s);
-			if (s > 0) stream.memoryBarrier(tex);	// the mip s - 1 is written
+			if (s > 0) stream.uavBarrier();	// the mip s - 1 is written
 			ub.mode = s == 0 ? 0 : 1;
 			ub.levels = count;
 			ub.src = s == 0 ? toBindless(depth, stream).value : gpu::getRWBindlessHandle(views[s - 1]).value;
@@ -1220,14 +908,20 @@ struct PipelineImpl final : Pipeline {
 		}
 	}
 
-	void renderPostCull(u32 view_idx) override {
-		View* view = m_views[view_idx].get();
+	void renderPostCull() override {
 		// without the pyramids nothing was skipped by the first pass
-		if (!view->occlusion || !view->hzb_prev_valid || !m_hzb_cur_built) return;
-		m_renderer.pushJob("cull post pass", [this, view](DrawStream& stream) {
-			jobs::wait(&view->ready);
-			runGPUSceneCulling(stream, view, true);
-		});
+		if (!m_post_cull.active || !m_hzb_cur_built) return;
+		PROFILE_FUNCTION();
+		beginBlock("cull post pass");
+		ScenePassDesc pass;
+		pass.cp = m_post_cull.cp;
+		pass.layer = m_post_cull.layer;
+		pass.define_mask = m_post_cull.define_mask;
+		pass.state = m_post_cull.state;
+		pass.hzb = m_post_cull.hzb;
+		pass.post = true;
+		runGPUSceneCulling(m_renderer.getDrawStream(), pass);
+		endBlock();
 	}
 
 	void pass(const CameraParams& cp) const override {
@@ -1330,10 +1024,6 @@ struct PipelineImpl final : Pipeline {
 		return cp;
 	}
 
-	u32 getBucketCount(u32 view_idx) const override {
-		return view_idx < (u32)m_views.size() ? (u32)m_views[view_idx]->buckets.size() : 0;
-	}
-
 	CameraParams getMainCamera() const override {
 		CameraParams cp;
 		cp.pos = m_viewport.pos;
@@ -1380,54 +1070,6 @@ struct PipelineImpl final : Pipeline {
 		return gpu::getBindlessHandle(tex);
 	}
 
-	RenderBufferHandle getDownscaledDepth(RenderBufferHandle depth_buffer) override {
-		if (m_downscaled_depth != INVALID_RENDERBUFFER) return m_downscaled_depth;
-		if (!m_downscale_depth_shader->isReady()) return INVALID_RENDERBUFFER;
-
-		m_downscaled_depth = m_renderer.createRenderbuffer({
-			.size = {m_viewport.w, m_viewport.h},
-			.format = gpu::TextureFormat::R32F,
-			.flags = gpu::TextureFlags::COMPUTE_WRITE,
-			.debug_name = "downscaled_depth"
-		});
-
-		DrawStream& stream = m_renderer.getDrawStream();
-		DrawStream& end_frame_stream = m_renderer.getEndFrameDrawStream();
-
-		stream.beginProfileBlock("downscale_depth", 0, false);
-		gpu::TextureHandle mip_views[5];
-		gpu::TextureHandle tex = m_renderer.toTexture(m_downscaled_depth);
-		for (u32 i = 0; i < lengthOf(mip_views); ++i) {
-			mip_views[i] = gpu::allocTextureHandle();
-			stream.createTextureView(mip_views[i], tex, 0, i); 
-			end_frame_stream.destroy(mip_views[i]);
-		}
-
-		struct {
-			gpu::BindlessHandle input;
-			gpu::RWBindlessHandle mip0;
-			gpu::RWBindlessHandle mip1;
-			gpu::RWBindlessHandle mip2;
-			gpu::RWBindlessHandle mip3;
-			gpu::RWBindlessHandle mip4;
-		} udata = {
-			toBindless(depth_buffer, stream),
-			gpu::getRWBindlessHandle(mip_views[0]),
-			gpu::getRWBindlessHandle(mip_views[1]),
-			gpu::getRWBindlessHandle(mip_views[2]),
-			gpu::getRWBindlessHandle(mip_views[3]),
-			gpu::getRWBindlessHandle(mip_views[4]),
-		};
-
-		stream.barrier(m_renderer.toTexture(m_downscaled_depth), gpu::BarrierType::WRITE);
-
-		setUniform(udata);
-		dispatch(*m_downscale_depth_shader, (m_viewport.w + 7) / 8, (m_viewport.h + 7) / 8, 1);
-		stream.endProfileBlock();
-
-		return m_downscaled_depth;
-	}
-
 	gpu::RWBindlessHandle toRWBindless(RenderBufferHandle rb_idx, DrawStream& stream) override { 
 		if (rb_idx == INVALID_RENDERBUFFER) return gpu::INVALID_RW_BINDLESS_HANDLE;
 		gpu::TextureHandle tex = m_renderer.toTexture(rb_idx);
@@ -1449,23 +1091,32 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void beginFrame3D() override {
-		m_sort_keys_group.begin();
-		fillClusters(m_renderer.getDrawStream(), getMainCamera());
+		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::BufferHandle sbs[] = {
+			gpu::INVALID_BUFFER,
+			gpu::INVALID_BUFFER,
+			gpu::INVALID_BUFFER,
+			gpu::INVALID_BUFFER,
+			gpu::INVALID_BUFFER,
+			m_renderer.getMaterialUniformBuffer()
+		};
+		const u32 strides[] = { 0, 0, 0, 0, 0, 0 };
+		stream.bindShaderBuffers(sbs, strides);
 		m_renderer.releaseRenderbuffer(m_output);
 		m_output = INVALID_RENDERBUFFER;
-		m_downscaled_depth = INVALID_RENDERBUFFER;
+	}
+
+	void setClusterBuffers(gpu::BindlessHandle clusters, gpu::BindlessHandle map) override {
+		m_global_state.clusters_bindless = clusters;
+		m_global_state.cluster_map_bindless = map;
 	}
 
 	void bindGlobalState(RenderBufferHandle shadowmap) override {
 		DrawStream& stream = m_renderer.getDrawStream();
 		m_global_state.shadowmap_bindless = toBindless(shadowmap, stream);
+		m_global_state.shadow_atlas_bindless = m_shadow_atlas.texture ? gpu::getBindlessHandle(m_shadow_atlas.texture) : gpu::INVALID_BINDLESS_HANDLE;
 		TransientSlice gsb = alloc(m_renderer.getUniformPool(), &m_global_state, sizeof(GlobalState));
 		stream.bindUniformBuffer(UniformBuffer::GLOBAL, gsb.buffer, gsb.offset, sizeof(GlobalState));
-	}
-
-	void endFrame3D() override {
-		m_sort_keys_group.end();
-		m_sort_keys_group.wait();
 	}
 
 	// The 3D frame is a script (render.evox, core:render/frame). Without it (e.g. while the scripts are still compiling) only the UI is drawn.
@@ -1598,11 +1249,14 @@ struct PipelineImpl final : Pipeline {
 		global_state.framebuffer_size = IVec2(m_viewport.w, m_viewport.h);
 		global_state.rcp_framebuffer_size = Vec2(1.f / m_viewport.w, 1.f / m_viewport.h);
 		global_state.cam_world_pos = Vec4(Vec3(m_viewport.pos), 1);
+		const GPUSceneView cam_view = makeGPUSceneView(m_viewport.pos);
+		memcpy(global_state.cam_p, cam_view.cam_p, sizeof(global_state.cam_p));
+		memcpy(global_state.cam_frac, cam_view.cam_frac, sizeof(global_state.cam_frac));
 		global_state.view_dir = Vec4(m_viewport.rot * Vec3(0, 0, -1), 0);
 		global_state.to_prev_frame_camera_translation = Vec4(Vec3(m_viewport.pos - m_prev_viewport.pos), 1);
 		m_prev_viewport = m_viewport;
 		m_scene_view_count = 0;
-		m_scene_cluster_cmd_cursor = 0;
+		m_scene_draw_cmd_cursor = 0;
 		pushSceneDrawClear();
 
 		if(m_module) {
@@ -1641,7 +1295,7 @@ struct PipelineImpl final : Pipeline {
 		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, gpu::INVALID_BUFFER, 0, 0);
 		stream.bindUniformBuffer(UniformBuffer::SHADOW, gpu::INVALID_BUFFER, 0, 0);
 
-		ASSERT(m_views.empty());
+		m_post_cull.active = false;
 		
 		if (only_2d) {
 			render2DOnly();
@@ -1654,98 +1308,69 @@ struct PipelineImpl final : Pipeline {
 
 		endBlock();
 
-		m_renderer.waitForCommandSetup();
-
 		if (m_type == PipelineType::GAME_VIEW && !only_2d) m_renderer.saveScreenshotIfRequested(getOutput(), m_display_size);
-
-		m_views.clear();
 
 		return true;
 	}
 
-	void renderDebugTriangles() {
-		const Array<DebugTriangle>& tris = m_module->getDebugTriangles();
-		if (tris.empty() || !m_debug_shape_shader->isReady()) return;
+	void renderDebugShapes(RenderBufferHandle output, RenderBufferHandle depth) override {
+		PROFILE_FUNCTION();
+		if (!m_debug_shape_shader->isReady()) return;
+		const bool has_tris = !m_module->getDebugTriangles().empty();
+		const bool has_lines = !m_module->getDebugLines().empty();
+		if (!has_tris && !has_lines) return;
 
-		m_renderer.pushJob("debug triangles", [this](DrawStream& stream){
-			struct BaseVertex {
-				Vec3 pos;
-				u32 color;
-			};
+		m_renderer.setRenderTargets(Span(&output, 1), depth);
+		DrawStream& stream = m_renderer.getDrawStream();
+		beginBlock("debug shapes");
+		struct DebugVertex {
+			Vec3 pos;
+			u32 color;
+		};
+		UniformPool& uniform_pool = m_renderer.getUniformPool();
+		TransientPool& transient_pool = m_renderer.getTransientPool();
+		auto emit = [&](u32 vertex_count, gpu::StateFlags state, gpu::PrimitiveType primitive, auto fill) {
+			const TransientSlice vb = alloc(transient_pool, sizeof(DebugVertex) * vertex_count);
+			fill((DebugVertex*)vb.ptr);
+			struct {
+				Matrix mtx;
+				u32 vertices; // bindless
+				u32 vertices_offset;
+			} ub_data = { Matrix::IDENTITY, gpu::getBindlessHandle(vb.buffer).value, vb.offset };
+			const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
+			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
+			stream.useProgram(m_debug_shape_shader->getProgram(state, primitive, 0, ""));
+			stream.bindIndexBuffer(gpu::INVALID_BUFFER);
+			stream.drawArrays(0, vertex_count);
+		};
+
+		if (has_tris) {
 			const Array<DebugTriangle>& tris = m_module->getDebugTriangles();
 			const gpu::StateFlags state = gpu::StateFlags::DEPTH_FN_GREATER | gpu::StateFlags::DEPTH_WRITE | gpu::StateFlags::CULL_BACK;
-			const gpu::ProgramHandle program = m_debug_shape_shader->getProgram(state, gpu::PrimitiveType::TRIANGLES, 0, "");
-			UniformPool& uniform_pool = m_renderer.getUniformPool();
-			TransientPool& transient_pool = m_renderer.getTransientPool();
-			const TransientSlice vb = alloc(transient_pool, sizeof(BaseVertex) * tris.size() * 3);
-			struct {
-				Matrix mtx;
-				u32 vertices; // bindless
-				u32 vertices_offset;
-			} ub_data = { Matrix::IDENTITY, gpu::getBindlessHandle(vb.buffer).value, vb.offset };
-			const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
-			BaseVertex* vertices = (BaseVertex*)vb.ptr;
-			for (u32 i = 0, c = tris.size(); i < c; ++i) {
-				vertices[3 * i + 0].color = tris[i].color.abgr();
-				vertices[3 * i + 0].pos = Vec3(tris[i].p0 - m_viewport.pos);
-				vertices[3 * i + 1].color = tris[i].color.abgr();
-				vertices[3 * i + 1].pos = Vec3(tris[i].p1 - m_viewport.pos);
-				vertices[3 * i + 2].color = tris[i].color.abgr();
-				vertices[3 * i + 2].pos = Vec3(tris[i].p2 - m_viewport.pos);
-			}
+			emit(tris.size() * 3, state, gpu::PrimitiveType::TRIANGLES, [&](DebugVertex* v) {
+				for (u32 i = 0, c = tris.size(); i < c; ++i) {
+					const u32 col = tris[i].color.abgr();
+					v[3 * i + 0] = { Vec3(tris[i].p0 - m_viewport.pos), col };
+					v[3 * i + 1] = { Vec3(tris[i].p1 - m_viewport.pos), col };
+					v[3 * i + 2] = { Vec3(tris[i].p2 - m_viewport.pos), col };
+				}
+			});
 			m_module->clearDebugTriangles();
+		}
 
-			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-			stream.useProgram(program);
-			stream.bindIndexBuffer(gpu::INVALID_BUFFER);
-			stream.drawArrays(0, vb.size / sizeof(BaseVertex));
-		});
-	}
-
-	void renderDebugLines()	{
-		const Array<DebugLine>& lines = m_module->getDebugLines();
-		if (lines.empty() || !m_debug_shape_shader->isReady()) return;
-
-		m_renderer.pushJob("debug lines", [this](DrawStream& stream){
-			struct BaseVertex {
-				Vec3 pos;
-				u32 color;
-			};
+		if (has_lines) {
 			const Array<DebugLine>& lines = m_module->getDebugLines();
 			const gpu::StateFlags state = gpu::StateFlags::DEPTH_FN_GREATER | gpu::StateFlags::DEPTH_WRITE;
-			const gpu::ProgramHandle program = m_debug_shape_shader->getProgram(state, gpu::PrimitiveType::LINES, 0, "");
-			UniformPool& uniform_pool = m_renderer.getUniformPool();
-			TransientPool& transient_pool = m_renderer.getTransientPool();
-			const TransientSlice vb = alloc(transient_pool, sizeof(BaseVertex) * lines.size() * 2);
-			struct {
-				Matrix mtx;
-				u32 vertices; // bindless
-				u32 vertices_offset;
-			} ub_data = { Matrix::IDENTITY, gpu::getBindlessHandle(vb.buffer).value, vb.offset };
-			const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
-			BaseVertex* vertices = (BaseVertex*)vb.ptr;
-			for (u32 i = 0, c = lines.size(); i < c; ++i) {
-				vertices[2 * i + 0].color = lines[i].color.abgr();
-				vertices[2 * i + 0].pos = Vec3(lines[i].from - m_viewport.pos);
-				vertices[2 * i + 1].color = lines[i].color.abgr();
-				vertices[2 * i + 1].pos = Vec3(lines[i].to - m_viewport.pos);
-			}
+			emit(lines.size() * 2, state, gpu::PrimitiveType::LINES, [&](DebugVertex* v) {
+				for (u32 i = 0, c = lines.size(); i < c; ++i) {
+					const u32 col = lines[i].color.abgr();
+					v[2 * i + 0] = { Vec3(lines[i].from - m_viewport.pos), col };
+					v[2 * i + 1] = { Vec3(lines[i].to - m_viewport.pos), col };
+				}
+			});
 			m_module->clearDebugLines();
-
-			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-			stream.useProgram(program);
-			stream.bindIndexBuffer(gpu::INVALID_BUFFER);
-			stream.drawArrays(0, vb.size / sizeof(BaseVertex));
-		});
-	}
-
-	void renderDebugShapes(RenderBufferHandle output, RenderBufferHandle depth) override {
-		if (m_debug_shape_shader->isReady() && (!m_module->getDebugTriangles().empty() || !m_module->getDebugLines().empty())) {
-			m_renderer.setRenderTargets(Span(&output, 1), depth);
 		}
-		renderDebugTriangles();
-		renderDebugLines();
-		//renderDebugPoints();
+		endBlock();
 	}
 
 	void render2D(RenderBufferHandle input) override {
@@ -1839,13 +1464,15 @@ struct PipelineImpl final : Pipeline {
 	RenderModule* getModule() const override { return m_module; }
 
 	void renderTerrains(const CameraParams& cp, gpu::StateFlags state, const char* define) override {
-		const u64 define_mask = define ? 1ull << m_renderer.getShaderDefineIdx(define) : 0;
-		m_renderer.pushJob("terrain", [this, cp, state, define_mask](DrawStream& stream){
-			UniformPool& uniform_pool = m_renderer.getUniformPool();
-			TransientPool& transient_pool = m_renderer.getTransientPool();
-			const HashMap<EntityRef, Terrain*>& terrains = m_module->getTerrains();
-			if(terrains.empty()) return;
+		PROFILE_FUNCTION();
+		const HashMap<EntityRef, Terrain*>& terrains = m_module->getTerrains();
+		if (terrains.empty()) return;
 
+		const u64 define_mask = define ? 1ull << m_renderer.getShaderDefineIdx(define) : 0;
+		DrawStream& stream = m_renderer.getDrawStream();
+		UniformPool& uniform_pool = m_renderer.getUniformPool();
+		beginBlock("terrain");
+		{
 			World& world = m_module->getWorld();
 			for (const Terrain* terrain : terrains) {
 				if (!terrain->m_heightmap) continue;
@@ -1934,7 +1561,8 @@ struct PipelineImpl final : Pipeline {
 					prev_from_to = IVec4(from / 2, to / 2);
 				}
 			}
-		});
+		}
+		endBlock();
 	}
 	
 	// Draws the meshes of the given entities like the main view draws them (the GPU scene culls them, selects the clusters and draws), with the state and the define of the call.
@@ -1942,35 +1570,33 @@ struct PipelineImpl final : Pipeline {
 	void renderEntities(Span<const EntityRef> entities, gpu::StateFlags state, const char* define) override {
 		PROFILE_FUNCTION();
 		if (entities.size() == 0) return;
-		const u64 define_mask = define ? 1ull << m_renderer.getShaderDefineIdx(define) : 0;
-		const u32 count = entities.size();
-		// the job runs later, so it gets its own copy of the list
-		EntityRef* list = (EntityRef*)m_renderer.getCurrentFrameAllocator().allocate(sizeof(EntityRef) * count, alignof(EntityRef));
-		for (u32 i = 0; i < count; ++i) list[i] = entities[i];
-		const CameraParams cp = getMainCamera();
+		GPUScene& scene = m_module->getGPUScene();
+		const u32 words = (getSceneCapacity(scene) + 31) / 32;
+		if (words == 0) return;
 
-		m_renderer.pushJob("render entities", [this, list, count, state, define_mask, cp](DrawStream& stream){
-			GPUScene& scene = m_module->getGPUScene();
-			const World& world = m_module->getWorld();
-			const u32 words = (getSceneCapacity(scene) + 31) / 32;
-			if (words == 0) return;
-			SceneEntityDraw draw;
-			draw.cp = cp;
-			draw.define_mask = define_mask;
-			draw.state = state;
-			draw.filter = alloc(m_renderer.getTransientPool(), words * sizeof(u32));
-			u32* bits = (u32*)draw.filter.ptr;
-			memset(bits, 0, words * sizeof(u32));
-			bool any = false;
-			for (u32 i = 0; i < count; ++i) {
-				if (!world.hasComponent(list[i], types::model_instance)) continue;
-				const u32 slot = m_module->getModelInstance(list[i])->gpu_slot;
-				if (slot >= getSceneCapacity(scene)) continue;
-				bits[slot >> 5] |= 1u << (slot & 31);
-				any = true;
-			}
-			if (any) runGPUSceneCulling(stream, nullptr, false, &draw);
-		});
+		const u64 define_mask = define ? 1ull << m_renderer.getShaderDefineIdx(define) : 0;
+		const World& world = m_module->getWorld();
+		ScenePassDesc pass;
+		pass.cp = getMainCamera();
+		pass.define_mask = define_mask;
+		pass.state = state;
+		pass.has_filter = true;
+		pass.filter = alloc(m_renderer.getTransientPool(), words * sizeof(u32));
+		u32* bits = (u32*)pass.filter.ptr;
+		memset(bits, 0, words * sizeof(u32));
+		bool any = false;
+		for (EntityRef e : entities) {
+			if (!world.hasComponent(e, types::model_instance)) continue;
+			const u32 slot = (u32)m_module->getModelInstance(e)->gpu_slot;
+			if (slot >= getSceneCapacity(scene)) continue;
+			bits[slot >> 5] |= 1u << (slot & 31);
+			any = true;
+		}
+		if (any) {
+			beginBlock("render entities");
+			runGPUSceneCulling(m_renderer.getDrawStream(), pass);
+			endBlock();
+		}
 	}
 
 	void renderGrass(CameraParams cp, gpu::StateFlags state = gpu::StateFlags::NONE, u64 define_mask = 0) override {
@@ -1986,7 +1612,9 @@ struct PipelineImpl final : Pipeline {
 
 		define_mask |= 1ull << m_renderer.getShaderDefineIdx("GRASS");
 
-		m_renderer.pushJob("grass", [this, cp, define_mask, state](DrawStream& stream){
+		DrawStream& stream = m_renderer.getDrawStream();
+		beginBlock("grass");
+		{
 			// instances are pulled by vertex shaders
 			const HashMap<EntityRef, Terrain*>& terrains = m_module->getTerrains();
 			const World& world = m_module->getWorld();
@@ -2070,103 +1698,165 @@ struct PipelineImpl final : Pipeline {
 			profiler::pushInt("Quad count", quad_count);
 			profiler::pushInt("Culled", culled_count);
 			profiler::pushInt("Instances", total_instance_count);
-
-		});
+		}
+		endBlock();
 	}
 
-	void setupParticles(View& view) {
+	void drawParticles(DrawStream& stream, const CameraParams& cp, u8 layer, u64 define_mask, gpu::StateFlags render_state) {
 		PROFILE_FUNCTION();
-
-		if (view.cp.is_shadow) return;
 
 		const auto& particle_systems = m_module->getParticleEmitters();
 		if (particle_systems.size() == 0) return;
-			
-		Sorter::Inserter inserter(view.sorter);
-		// TODO culling
+
+		auto resolveEmitterMaterial = [&](const ParticleSystem::Emitter& emitter) -> const Material* {
+			const Material* mat = emitter.resource_emitter.material;
+			if (!mat) {
+				const Model* model = emitter.resource_emitter.model;
+				if (!model || model->getMeshCount() < 1) return nullptr;
+				mat = model->getMeshMaterial(0).material;
+				if (!mat) return nullptr;
+			}
+			if (emitter.getParticlesDataSizeBytes() == 0) return nullptr;
+			if (mat->getLayer() != layer) return nullptr;
+			return mat;
+		};
 
 		TransientPool& transient_pool = m_renderer.getTransientPool();
 		jobs::forEach(particle_systems.capacity(), 1, [&](i32 idx, i32){
 			const ParticleSystem* system = particle_systems.getFromIndex(idx);
 			if (!system) return;
-			
+
 			PROFILE_BLOCK("setup particles");
 			for (ParticleSystem::Emitter& emitter : system->getEmitters()) {
-				const Material* material = emitter.resource_emitter.material;
-				const Model* model = emitter.resource_emitter.model; 
+				if (!resolveEmitterMaterial(emitter)) continue;
 
-				if (material) {
-					const u8 bucket_idx = view.layer_to_bucket[material->getLayer()];
-					if (bucket_idx == 0xff) continue;
-				}
-				else if (model) {
-					if (model->getMeshCount() < 1) continue;
-					const u8 layer = model->getMeshMaterial(0).material->getLayer();
-					const u8 bucket_idx = view.layer_to_bucket[layer];
-					if (bucket_idx == 0xff) continue;
-				}
-				else {
-					continue;
-				}
-
-				const u32 size = emitter.getParticlesDataSizeBytes();
-				if (size == 0) continue;
-
-				emitter.slice = alloc(transient_pool, size);
+				emitter.slice = alloc(transient_pool, emitter.getParticlesDataSizeBytes());
 				emitter.fillInstanceData((float*)emitter.slice.ptr, m_renderer.getEngine().getPageAllocator());
 			}
 		});
 
-		for (const ParticleSystem& system : particle_systems) {
-			for (ParticleSystem::Emitter& emitter : system.getEmitters()) {
-				const Material* material = emitter.resource_emitter.material;
-				const Model* model = emitter.resource_emitter.model; 
+		const World& world = m_module->getWorld();
+		const DVec3 camera_pos = cp.pos;
+		UniformPool& uniform_pool = m_renderer.getUniformPool();
+		const u64 mesh_particle_define_mask = define_mask | (1ull << m_mesh_particle_define_idx);
 
-				u8 bucket_idx;
-				if (material) {
-					bucket_idx = view.layer_to_bucket[material->getLayer()];
+		for (const ParticleSystem& system : particle_systems) {
+			for (const ParticleSystem::Emitter& emitter : system.getEmitters()) {
+				const Material* material = resolveEmitterMaterial(emitter);
+				if (!material) continue;
+
+				ASSERT(emitter.particles_count > 0);
+				const Transform tr = world.getTransform(*system.m_entity);
+				const Vec3 lpos = Vec3(tr.pos - camera_pos);
+				const gpu::StateFlags state = material->m_render_states | render_state;
+
+				if (!emitter.resource_emitter.material) {
+					const Model* model = emitter.resource_emitter.model;
+					const Mesh& mesh = model->getMesh(0);
+					const u64 defines = mesh_particle_define_mask | material->getDefineMask();
+					gpu::ProgramHandle program = material->getShader()->getProgram(state, mesh.primitive_type, defines, mesh.semantics_defines);
+
+					struct UBData {
+						Vec3 pos;
+						MaterialIndex material_index;
+						u32 particle_stride;
+					} ub_data = {
+						lpos,
+						material->getIndex(),
+						emitter.resource_emitter.vertex_stride
+					};
+
+					const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
+					stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
+					stream.useProgram(program);
+					stream.bindIndexBuffer(mesh.index_buffer_handle);
+					bindPulledBuffers(stream, mesh.vertex_buffer_handle, emitter.slice.buffer, emitter.slice.offset);
+					stream.drawIndexedInstanced(mesh.indices_count, emitter.particles_count, mesh.index_type);
 				}
-				else if (model) {
-					if (model->getMeshCount() < 1) continue;
-					const u8 layer = model->getMeshMaterial(0).material->getLayer();
-					bucket_idx = view.layer_to_bucket[layer];
+				else if (emitter.resource_emitter.max_ribbons) {
+					const bool is_tube = emitter.resource_emitter.tube_segments > 0;
+					const u32 tube_segments = emitter.resource_emitter.tube_segments;
+					gpu::ProgramHandle program = material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLE_STRIP, define_mask | material->getDefineMask(), "");
+					const TransientSlice point_slice = emitter.slice;
+					const Matrix mtx(lpos, tr.rot);
+
+					stream.useProgram(program);
+					stream.bindIndexBuffer(gpu::INVALID_BUFFER);
+
+					u32 points_offset = 0;
+					const u32 vertex_stride = emitter.resource_emitter.vertex_stride;
+					for (const auto& ribbon : emitter.ribbons) {
+						if (ribbon.length > 1) {
+							if (is_tube) {
+								struct {
+									Matrix mtx;
+									MaterialIndex material_index;
+									u32 tube_segments;
+									u32 points_buffer;
+									u32 points_offset;
+									u32 ribbon_offset;
+									u32 ribbon_max_length;
+								} ub_data = {
+									mtx,
+									material->getIndex(),
+									tube_segments,
+									gpu::getBindlessHandle(point_slice.buffer).value,
+									point_slice.offset + points_offset,
+									ribbon.offset,
+									emitter.resource_emitter.max_ribbon_length
+								};
+								const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
+								stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
+								stream.drawArraysInstanced((ribbon.length - 1) * (tube_segments + 1) * 2, 1);
+							}
+							else {
+								struct {
+									Matrix mtx;
+									MaterialIndex material_index;
+									u32 points_buffer;
+									u32 points_offset;
+									u32 ribbon_offset;
+									u32 ribbon_max_length;
+								} ub_data = {
+									mtx,
+									material->getIndex(),
+									gpu::getBindlessHandle(point_slice.buffer).value,
+									point_slice.offset + points_offset,
+									ribbon.offset,
+									ribbon.length
+								};
+								const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
+								stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
+								stream.drawArraysInstanced(2 * ribbon.length, 1);
+							}
+						}
+						points_offset += ribbon.length * vertex_stride;
+					}
 				}
 				else {
-					continue;
-				}
-				if (bucket_idx == 0xff) continue;
+					gpu::ProgramHandle program = material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLE_STRIP, define_mask | material->getDefineMask(), "");
+					const TransientSlice slice = emitter.slice;
+					const Matrix mtx(lpos, tr.rot);
 
-				const u32 size = emitter.getParticlesDataSizeBytes();
-				if (size == 0) continue;
-				
-				ASSERT(emitter.particles_count > 0);
+					struct {
+						Matrix mtx;
+						MaterialIndex material_index;
+						u32 particles_buffer;
+						u32 particles_offset;
+						u32 particles_stride;
+					} ub_data = {
+						mtx,
+						material->getIndex(),
+						gpu::getBindlessHandle(slice.buffer).value,
+						slice.offset,
+						emitter.resource_emitter.vertex_stride
+					};
 
-				const u32 emitter_idx = u32(&emitter - system.getEmitters().begin());
-				
-				if (material) {
-					if (emitter.resource_emitter.max_ribbons) {
-						if (emitter.resource_emitter.tube_segments > 0) {
-							SortValue value = makeRibbonTubesSortValue(system.m_entity, emitter_idx);
-							SortKey key = makeParticleSortKey(material, bucket_idx);
-							inserter.push(key, value);
-						}
-						else {
-							SortValue value = makeRibbonsSortValue(system.m_entity, emitter_idx);
-							SortKey key = makeParticleSortKey(material, bucket_idx);
-							inserter.push(key, value);
-						}
-					}
-					else {
-						SortValue value = makeParticleSortValue(system.m_entity, emitter_idx);
-						SortKey key = makeParticleSortKey(material, bucket_idx);
-						inserter.push(key, value);
-					}
-				}
-				else if (model) {
-					Material* mesh_mat = model->getMeshMaterial(0).material;
-					SortValue value = makeMeshParticleSortValue(system.m_entity, emitter_idx);
-					SortKey key = makeParticleSortKey(mesh_mat, bucket_idx);
-					inserter.push(key, value);
+					const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
+					stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
+					stream.useProgram(program);
+					stream.bindIndexBuffer(gpu::INVALID_BUFFER);
+					stream.drawArraysInstanced(4, emitter.particles_count);
 				}
 			}
 		}
@@ -2265,21 +1955,17 @@ struct PipelineImpl final : Pipeline {
 		Light lights[64];
 	};
 
-	void encodeProceduralGeometry(View& view) {
+	void drawProceduralGeometry(DrawStream& stream, const CameraParams& cp, u8 layer, u64 define_mask, gpu::StateFlags render_state) {
 		const World& world = m_module->getWorld();
 		const HashMap<EntityRef, ProceduralGeometry>& geometries = m_module->getProceduralGeometries();
-		const DVec3 camera_pos = view.cp.pos;
+		const DVec3 camera_pos = cp.pos;
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
 		for (auto iter = geometries.begin(), end = geometries.end(); iter != end; ++iter) {
 			const ProceduralGeometry& pg = iter.value();
 			if (!pg.vertex_buffer) continue;
 			if (!pg.material || !pg.material->isReady()) continue;
+			if (pg.material->getLayer() != layer) continue;
 
-			u8 bucket_idx = view.layer_to_bucket[pg.material->getLayer()];
-			if (bucket_idx == 0xff) continue;
-
-			Bucket& bucket = view.buckets[bucket_idx];
-			const gpu::StateFlags render_state = bucket.state;
 			struct {
 				Matrix mtx;
 				MaterialIndex material_index;
@@ -2291,37 +1977,24 @@ struct PipelineImpl final : Pipeline {
 			};
 			const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
 
-			bucket.stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
+			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
 			const gpu::StateFlags state = pg.material->m_render_states | render_state;
-			const gpu::ProgramHandle program = pg.material->getShader()->getProgram(state, pg.primitive_type, bucket.define_mask | pg.material->getDefineMask(), "");
+			const gpu::ProgramHandle program = pg.material->getShader()->getProgram(state, pg.primitive_type, define_mask | pg.material->getDefineMask(), "");
 
 			const u32 stride = pg.vertex_decl.getStride();
 			
-			bucket.stream.useProgram(program);
-			bucket.stream.bindIndexBuffer(pg.index_buffer);
+			stream.useProgram(program);
+			stream.bindIndexBuffer(pg.index_buffer);
 
 			if (pg.index_buffer) {
 				const u32 count = (u32)pg.index_data.size() / (pg.index_type == gpu::DataType::U16 ? 2 : 4);
-				bucket.stream.drawIndexed(0, count, pg.index_type);
+				stream.drawIndexed(0, count, pg.index_type);
 			}
 			else {
 				const u32 vertex_count = (u32)pg.vertex_data.size() / stride;
-				bucket.stream.drawArrays(0, vertex_count);
+				stream.drawArrays(0, vertex_count);
 			}
 		}	
-	}
-
-	void createClusterBuffers() {
-		// shared buffers owned by the cluster streamer, made now if this is the first pipeline (must be made when the frame is set up)
-		ClusterStreamer& streamer = m_renderer.getClusterStreamer();
-		streamer.getScratchBuffer();
-
-		// the counters of the work items and of the group cull (COUNTER_COUNT u32s of scene_layout.hlsli)
-		const Renderer::MemRef counter_mem = { 64, nullptr, false };
-		m_scene_cull_counter = m_renderer.createBuffer(counter_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cull counter");
-		// the groups of the indirect dispatches: model instances (0), flat items (16), variants (48), instances of chunks (64), candidate clusters (80), ranges of groups (96)
-		const Renderer::MemRef args_mem = { 112, nullptr, false };
-		m_scene_cull_args = m_renderer.createBuffer(args_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cull args");
 	}
 
 	// Lists of the work of clusters that the culling of instances generates, 16 bytes each. Buffers are created into the draw stream of the renderer
@@ -2341,13 +2014,14 @@ struct PipelineImpl final : Pipeline {
 		const Renderer::MemRef selected_mem = { 16 + (m_scene_selected_capacity + 64) * 16, nullptr, false };
 		m_scene_selected = m_renderer.createBuffer(selected_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene selected clusters");
 		m_scene_occluded = m_renderer.createBuffer(selected_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene occluded clusters");
-		const Renderer::MemRef counters_mem = { 64 + GPUSceneConst::MAX_VARIANTS * 12 + 256 * 32 * 12, nullptr, false };
-		m_scene_counters = m_renderer.createBuffer(counters_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene variant counters");
-		const Renderer::MemRef commands_mem = { SCENE_VIEWS * GPUSceneConst::MAX_VARIANTS * 24, nullptr, false };
-		m_scene_commands = m_renderer.createBuffer(commands_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene commands");
-		m_scene_cluster_cmd_slice = large ? SCENE_CLUSTER_CMD_SLICE : SCENE_CLUSTER_CMD_SLICE_SMALL;
-		const Renderer::MemRef cluster_cmds_mem = { SCENE_CLUSTER_CMD_SLICES * m_scene_cluster_cmd_slice * 24, nullptr, false };
-		m_scene_cluster_commands = m_renderer.createBuffer(cluster_cmds_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene cluster commands");
+		const Renderer::MemRef counters_mem = { 64 + GPUSceneConst::MAX_DRAW_GROUPS * 12 + 256 * 32 * 12, nullptr, false };
+		m_scene_counters = m_renderer.createBuffer(counters_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene group counters");
+		const Renderer::MemRef commands_mem = { SCENE_VIEWS * GPUSceneConst::MAX_DRAW_GROUPS * 4, nullptr, false };
+		m_scene_commands = m_renderer.createBuffer(commands_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene command counts");
+		m_scene_draw_cmd_slice = large ? SCENE_DRAW_CMD_SLICE : SCENE_DRAW_CMD_SLICE_SMALL;
+		m_scene_draw_cmd_slices = SCENE_DRAW_CMD_SLICES;
+		const Renderer::MemRef draw_cmds_mem = { m_scene_draw_cmd_slices * m_scene_draw_cmd_slice * 24, nullptr, false };
+		m_scene_draw_commands = m_renderer.createBuffer(draw_cmds_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene draw commands");
 		const Renderer::MemRef out_mem = { m_scene_draw_slots * 32, nullptr, false };
 		m_scene_out = m_renderer.createBuffer(out_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene draw instances");
 		// the bricks of voxel clusters of the views of a frame (voxel_bricks.hlsl), the views take their parts of the pool one after another, the counters have the end of the used part
@@ -2400,8 +2074,8 @@ struct PipelineImpl final : Pipeline {
 		gpu::RWBindlessHandle counters;
 		gpu::RWBindlessHandle commands;
 		gpu::BindlessHandle models;
-		gpu::BindlessHandle variants;
-		u32 variant_count;
+		gpu::BindlessHandle lod_meshes;
+		u32 group_count;
 		gpu::BindlessHandle group_base;
 		u32 group_base_offset;
 		gpu::RWBindlessHandle out;
@@ -2413,12 +2087,12 @@ struct PipelineImpl final : Pipeline {
 		u32 bone_table_offset;
 		gpu::BindlessHandle chunks;	// the chunks of instanced models
 		gpu::BindlessHandle cluster_data;
-		u32 cluster_cmd_capacity;
+		u32 draw_cmd_capacity;
 		u32 depth_bin_groups;
 		gpu::RWBindlessHandle scratch;
-		gpu::RWBindlessHandle cluster_commands;
-		u32 cluster_cmd_first_slice;
-		u32 cluster_cmd_slice_mask;
+		gpu::RWBindlessHandle draw_commands;
+		u32 draw_cmd_first_slice;
+		u32 draw_cmd_slice_mask;
 		u32 padding0;
 		u32 padding1;
 	};
@@ -2426,66 +2100,30 @@ struct PipelineImpl final : Pipeline {
 
 	// At the start of a frame all the instances of the draws of the GPU scene are free, the views of the frame take them one after another.
 	void pushSceneDrawClear() {
-		if (!m_scene_counters || !m_scene_variants_shader) return;
-		m_renderer.pushJob("clear scene draws", [this](DrawStream& stream) {
-			if (!m_scene_variants_shader->isReady()) return;
-			SceneVariantsUniforms ub;
-			memset(&ub, 0, sizeof(ub));
-			ub.counters = gpu::getRWBindlessHandle(m_scene_counters);
-			const TransientSlice ub_slice = alloc(m_renderer.getUniformPool(), &ub, sizeof(ub));
-			stream.barrier(m_scene_counters, gpu::BarrierType::WRITE);
-			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub_slice.buffer, ub_slice.offset, sizeof(ub));
-			stream.useProgram(m_scene_variants_shader->getProgram(1ull << m_renderer.getShaderDefineIdx("FRAME_CLEAR")));
+		if (!m_scene_counters || !m_scene_variants_shader || !m_scene_variants_shader->isReady()) return;
+		DrawStream& stream = m_renderer.getDrawStream();
+		beginBlock("clear scene draws");
+		SceneVariantsUniforms ub;
+		memset(&ub, 0, sizeof(ub));
+		ub.counters = stream.write(m_scene_counters);
+		const TransientSlice ub_slice = alloc(m_renderer.getUniformPool(), &ub, sizeof(ub));
+		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub_slice.buffer, ub_slice.offset, sizeof(ub));
+		stream.useProgram(m_scene_variants_shader->getProgram(1ull << m_renderer.getShaderDefineIdx("FRAME_CLEAR")));
+		stream.dispatch(1, 1, 1);
+		stream.uavBarrier();
+		// the pool of bricks of voxel clusters is empty too
+		if (m_voxel_bricks && m_voxel_counters && m_voxel_bricks_shader->isReady()) {
+			VoxelBrickUniforms voxel_ub;
+			memset(&voxel_ub, 0, sizeof(voxel_ub));
+			voxel_ub.counters = stream.write(m_voxel_counters);
+			voxel_ub.args = stream.write(m_voxel_args);
+			const TransientSlice voxel_ub_slice = alloc(m_renderer.getUniformPool(), &voxel_ub, sizeof(voxel_ub));
+			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, voxel_ub_slice.buffer, voxel_ub_slice.offset, sizeof(voxel_ub));
+			stream.useProgram(m_voxel_bricks_shader->getProgram(1ull << m_renderer.getShaderDefineIdx("FRAME_CLEAR")));
 			stream.dispatch(1, 1, 1);
-			stream.memoryBarrier(m_scene_counters);
-			// the pool of bricks of voxel clusters is empty too
-			if (m_voxel_bricks && m_voxel_counters && m_voxel_bricks_shader->isReady()) {
-				VoxelBrickUniforms voxel_ub;
-				memset(&voxel_ub, 0, sizeof(voxel_ub));
-				voxel_ub.counters = gpu::getRWBindlessHandle(m_voxel_counters);
-				voxel_ub.args = gpu::getRWBindlessHandle(m_voxel_args);
-				const TransientSlice voxel_ub_slice = alloc(m_renderer.getUniformPool(), &voxel_ub, sizeof(voxel_ub));
-				stream.barrier(m_voxel_counters, gpu::BarrierType::WRITE);
-				stream.barrier(m_voxel_args, gpu::BarrierType::WRITE);
-				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, voxel_ub_slice.buffer, voxel_ub_slice.offset, sizeof(voxel_ub));
-				stream.useProgram(m_voxel_bricks_shader->getProgram(1ull << m_renderer.getShaderDefineIdx("FRAME_CLEAR")));
-				stream.dispatch(1, 1, 1);
-				stream.memoryBarrier(m_voxel_counters);
-				stream.memoryBarrier(m_voxel_args);
-			}
-		});
-	}
-
-	struct SceneEntityDraw {
-		CameraParams cp;
-		TransientSlice filter;	// a bit for each slot
-		u64 define_mask;
-		gpu::StateFlags state;
-	};
-
-	// Says which draw groups of the scene the view draws (the ones with a layer that has a bucket in the view) and where their commands are: the commands of the
-	// groups that are drawn follow each other. For cluster groups, bit 31 is set and bits 16..30 hold the sequential cluster group index in this view.
-	TransientSlice makeSceneViewGroups(const View* view, const GPUSceneRegistry& res, u32& out_cluster_group_count) {
-		out_cluster_group_count = 0;
-		const u32 group_count = getDrawGroups(res).length();
-		if (!m_scene_variants_shader->isReady() || group_count == 0 || getVariantCount(res) == 0) return {};
-
-		const TransientSlice slice = alloc(m_renderer.getTransientPool(), group_count * sizeof(u32));
-		u32* group_base = (u32*)slice.ptr;
-		u32 commands = 0;
-		for (u32 g = 0; g < group_count; ++g) {
-			const GPUDrawGroup& group = getDrawGroups(res)[g];
-			// a free group has no variants
-			if (group.variant_count == 0 || (view && view->layer_to_bucket[group.layer] == 0xff)) {
-				group_base[g] = 0xffFFffFF;
-				continue;
-			}
-			u32 info = commands;
-			if (!group.lod) info |= (out_cluster_group_count++ << 16) | 0x80000000u;
-			group_base[g] = info;
-			commands += group.variant_count;
+			stream.uavBarrier();
 		}
-		return slice;
+		endBlock();
 	}
 
 	// Converts the poses of all the skinned instances of the GPU scene into dual quaternions once in a frame (all views draw from them): one buffer of bones
@@ -2511,7 +2149,7 @@ struct PipelineImpl final : Pipeline {
 			const ModelInstance& mi = instances[i];
 			if (mi.gpu_slot == GPUSceneConst::INVALID_SLOT || !mi.model || !mi.model->isReady() || !mi.pose || mi.pose->count == 0) continue;
 			if (!mi.model->hasSkinnedMeshes()) continue;
-			items.push({ &mi, mi.gpu_slot, total * (u32)sizeof(DualQuat) });
+			items.push({ &mi, (u32)mi.gpu_slot, total * (u32)sizeof(DualQuat) });
 			total += mi.pose->count;
 		}
 		if (items.empty()) return;
@@ -2536,8 +2174,7 @@ struct PipelineImpl final : Pipeline {
 
 	struct SceneCullContext {
 		DrawStream& stream;
-		View* view_ptr;
-		const SceneEntityDraw* entities;
+		const ScenePassDesc& pass;
 		GPUScene& scene;
 		const GPUSceneRegistry& res;
 		ClusterStreamer& streamer;
@@ -2547,18 +2184,18 @@ struct PipelineImpl final : Pipeline {
 		GPUSceneView cull_view;
 		gpu::BufferHandle model_table;
 		gpu::BufferHandle lod_table;
+		gpu::BufferHandle lod_mesh_table;
 		gpu::BufferHandle set_table;
-		gpu::BufferHandle variant_table;
 		gpu::BufferHandle cluster_scratch;
 		TransientSlice group_base;
-		u32 cluster_group_count;
-		u32 cluster_cmd_first_slice;
+		u32 draw_group_count;
+		u32 draw_cmd_first_slice;
 		u32 view_slot;
 		u32 command_base;
 		bool post;
 		bool frozen;
 		bool is_shadow;
-		bool occlusion_view;
+		bool current_hzb;
 		bool clear_occluded;
 	};
 
@@ -2573,39 +2210,29 @@ struct PipelineImpl final : Pipeline {
 		return 1ull << m_renderer.getShaderDefineIdx(name);
 	}
 
-	// the HZB block of the uniforms of the culling: mode 1 in the main view (the HZB of the previous frame), 2 in the post pass (the one of this frame), 0 without occlusion culling
+	// the HZB block of the uniforms of the culling: mode 1 in pass 1 of TWO_PASS (prev frame HZB), mode 2 in pass 2 or CURRENT_HZB (this frame's HZB), 0 without occlusion culling
 	void fillHZBUniforms(const SceneCullContext& ctx, HZBUniforms& hzb) {
-		if (!ctx.occlusion_view || (!ctx.post && ctx.view_cp.is_shadow)) return;
+		const HZBState& state = ctx.pass.hzb;
+		if (!state.valid || state.mode == OcclusionMode::NONE) return;
 		DrawStream& stream = ctx.stream;
-		View& view = *ctx.view_ptr;
-		hzb.mode = ctx.post ? 2 : 1;
+		const bool use_cur = ctx.post || ctx.current_hzb;
+		hzb.mode = use_cur ? 2 : 1;
 		const Matrix cur_vp = ctx.cull_cp.projection * ctx.cull_cp.view;
 		setMatrixRows(cur_vp, hzb.cur_vp);
-		for (u32 i = 0; i < 4; ++i) hzb.prev_vp[i] = view.hzb_prev_vp[i];
-		hzb.prev_delta = Vec4(Vec3(ctx.cull_cp.pos - view.hzb_prev_pos), 0);
-		hzb.prev = gpu::getBindlessHandle(view.hzb_prev);
-		hzb.cur = gpu::getBindlessHandle(view.hzb_cur);
-		hzb.mips = view.hzb_mips;
-		hzb.size[0] = (float)view.hzb_size.x;
-		hzb.size[1] = (float)view.hzb_size.y;
-		if (!ctx.post) stream.barrier(view.hzb_prev, gpu::BarrierType::READ);
-		if (ctx.post) stream.barrier(view.hzb_cur, gpu::BarrierType::READ);
+		for (u32 i = 0; i < 4; ++i) hzb.prev_vp[i] = state.prev_vp[i];
+		hzb.prev_delta = Vec4(Vec3(ctx.cull_cp.pos - state.prev_pos), 0);
+		hzb.prev = use_cur ? (state.prev ? gpu::getBindlessHandle(state.prev) : gpu::INVALID_BINDLESS_HANDLE) : stream.read(state.prev);
+		hzb.cur = use_cur ? stream.read(state.cur) : (state.cur ? gpu::getBindlessHandle(state.cur) : gpu::INVALID_BINDLESS_HANDLE);
+		hzb.mips = state.mips;
+		hzb.size[0] = (float)state.size.x;
+		hzb.size[1] = (float)state.size.y;
 	}
 
 	void cullSceneInstances(const SceneCullContext& ctx) {
 		DrawStream& stream = ctx.stream;
 		if (ctx.post) {
 			stream.beginProfileBlock(makeSceneScopeName(ctx, "cluster cull"), 0, false);
-			stream.barrier(getSceneInstances(ctx.scene), gpu::BarrierType::READ);
-			stream.barrier(getSceneChunkTable(ctx.scene), gpu::BarrierType::READ);
 			for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) stream.barrier(b.buffer, gpu::BarrierType::READ);
-			stream.barrier(ctx.model_table, gpu::BarrierType::READ);
-			stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-			stream.barrier(m_scene_cull_counter, gpu::BarrierType::WRITE);
-			stream.barrier(m_scene_selected, gpu::BarrierType::WRITE);
-			if (!ctx.entities && m_voxel_clusters) stream.barrier(m_voxel_clusters, gpu::BarrierType::WRITE);
-			stream.barrier(m_scene_occluded, gpu::BarrierType::WRITE);
-			stream.barrier(getSceneBounds(ctx.scene), gpu::BarrierType::READ);
 			return;
 		}
 
@@ -2651,33 +2278,32 @@ struct PipelineImpl final : Pipeline {
 		memcpy(ub.cam_frac, ctx.cull_view.cam_frac, sizeof(ub.cam_frac));
 		ub.unit = ctx.cull_view.unit;
 		ub.capacity = getSceneCapacity(ctx.scene);
-		ub.bounds = gpu::getBindlessHandle(getSceneBounds(ctx.scene));
-		ub.counter = gpu::getRWBindlessHandle(m_scene_cull_counter);
-		ub.args = gpu::getRWBindlessHandle(m_scene_cull_args);
-		ub.instances = gpu::getBindlessHandle(getSceneInstances(ctx.scene));
-		ub.models = gpu::getBindlessHandle(ctx.model_table);
-		ub.lod_models = gpu::getBindlessHandle(ctx.lod_table);
-		ub.chunk_bounds = gpu::getBindlessHandle(getSceneChunkBounds(ctx.scene));
-		ub.chunks = gpu::getBindlessHandle(getSceneChunkTable(ctx.scene));
+		ub.bounds = stream.read(getSceneBounds(ctx.scene));
+		ub.counter = stream.write(m_scene_cull_counter);
+		ub.args = stream.write(m_scene_cull_args);
+		ub.instances = stream.read(getSceneInstances(ctx.scene));
+		ub.models = stream.read(ctx.model_table);
+		ub.lod_models = stream.read(ctx.lod_table);
+		ub.chunk_bounds = stream.read(getSceneChunkBounds(ctx.scene));
+		ub.chunks = stream.read(getSceneChunkTable(ctx.scene));
 		ub.chunk_slots = getSceneChunkSlotCount(ctx.scene);
-		ub.tree_items = gpu::getRWBindlessHandle(m_scene_tree_items);
+		ub.tree_items = stream.write(m_scene_tree_items);
 		ub.item_capacity = m_scene_work_items;
 		ub.clear_occluded = ctx.clear_occluded ? 1 : 0;
-		ub.occluded = gpu::getRWBindlessHandle(m_scene_occluded);
-		ub.selected = gpu::getRWBindlessHandle(m_scene_selected);
-		if (!ctx.entities && m_voxel_clusters) ub.voxel_clusters = gpu::getRWBindlessHandle(m_voxel_clusters);
-		ub.chunk_items = gpu::getRWBindlessHandle(m_scene_chunk_items);
+		ub.occluded = ctx.clear_occluded ? stream.write(m_scene_occluded) : gpu::getRWBindlessHandle(m_scene_occluded);
+		ub.selected = stream.write(m_scene_selected);
+		if (!ctx.pass.has_filter && m_voxel_clusters) ub.voxel_clusters = stream.write(m_voxel_clusters);
+		ub.chunk_items = stream.write(m_scene_chunk_items);
 		ub.chunk_capacity = m_scene_chunk_capacity;
 		ub.selected_capacity = m_scene_selected_capacity;
 		ub.lod_k = clusterLodK(ctx);
 		ub.is_ortho = ctx.cull_cp.projection.columns[3].w == 1.f ? 1 : 0;
-		ub.cluster_data = gpu::getBindlessHandle(ctx.streamer.getDataBuffer());
-		ub.scratch = gpu::getRWBindlessHandle(ctx.cluster_scratch);
+		ub.cluster_data = stream.read(ctx.streamer.getDataBuffer());
+		ub.scratch = stream.write(ctx.cluster_scratch);
 		fillHZBUniforms(ctx, ub.hzb);
-		if (ctx.entities) {
-			ub.filter = gpu::getBindlessHandle(ctx.entities->filter.buffer);
-			ub.filter_offset = ctx.entities->filter.offset;
-			stream.barrier(ctx.entities->filter.buffer, gpu::BarrierType::READ);
+		if (ctx.pass.has_filter) {
+			ub.filter = stream.read(ctx.pass.filter.buffer);
+			ub.filter_offset = ctx.pass.filter.offset;
 		}
 		{
 			const Vec3 lod_ref = Vec3(m_viewport.pos - ctx.cull_cp.pos);
@@ -2689,70 +2315,40 @@ struct PipelineImpl final : Pipeline {
 		const TransientSlice ub_slice = alloc(m_renderer.getUniformPool(), &ub, sizeof(ub));
 
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "scene instance cull"), 0, false);
-		stream.barrier(getSceneBounds(ctx.scene), gpu::BarrierType::READ);
-		stream.barrier(getSceneInstances(ctx.scene), gpu::BarrierType::READ);
-		stream.barrier(getSceneChunkBounds(ctx.scene), gpu::BarrierType::READ);
-		stream.barrier(getSceneChunkTable(ctx.scene), gpu::BarrierType::READ);
-		stream.barrier(ctx.model_table, gpu::BarrierType::READ);
-		stream.barrier(ctx.lod_table, gpu::BarrierType::READ);
-		stream.barrier(m_scene_tree_items, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_chunk_items, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_cull_counter, gpu::BarrierType::WRITE);
-		stream.barrier(ctx.cluster_scratch, gpu::BarrierType::WRITE);
-		stream.barrier(ctx.streamer.getDataBuffer(), gpu::BarrierType::READ);
-		stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_selected, gpu::BarrierType::WRITE);
-		if (!ctx.entities && m_voxel_clusters) stream.barrier(m_voxel_clusters, gpu::BarrierType::WRITE);
-		if (ctx.clear_occluded) stream.barrier(m_scene_occluded, gpu::BarrierType::WRITE);
 		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub_slice.buffer, ub_slice.offset, sizeof(ub));
 		stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("PASS0")));
 		stream.dispatch(1, 1, 1);
-		stream.memoryBarrier(m_scene_cull_counter);
-		stream.memoryBarrier(m_scene_cull_args);
-		stream.memoryBarrier(m_scene_selected);
-		if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
-		if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
+		stream.uavBarrier();
+
 		const u64 occlusion_define = ctx.clear_occluded ? sceneDefine("INSTANCE_OCCLUSION") : 0;
-		stream.useProgram(m_scene_cull_shader->getProgram(occlusion_define | (ctx.entities ? sceneDefine("FILTER") : 0)));
+		stream.useProgram(m_scene_cull_shader->getProgram(occlusion_define | (ctx.pass.has_filter ? sceneDefine("FILTER") : 0)));
 		stream.bindIndirectBuffer(m_scene_cull_args);
 		stream.dispatchIndirect(ARGS_MODEL_INSTANCES);
 		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-		stream.memoryBarrier(m_scene_cull_counter);
-		stream.memoryBarrier(m_scene_tree_items);
-		stream.memoryBarrier(m_scene_chunk_items);
-		stream.memoryBarrier(m_scene_selected);
-		if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
-		stream.memoryBarrier(ctx.cluster_scratch);
+		stream.uavBarrier();
 
-		if (!ctx.entities && getSceneChunkSlotCount(ctx.scene) > 0) {
+		if (!ctx.pass.has_filter && getSceneChunkSlotCount(ctx.scene) > 0) {
 			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_CULL")));
 			const u32 chunk_groups = (getSceneChunkSlotCount(ctx.scene) + 63) / 64;
 			stream.dispatch(minimum(chunk_groups, 65535u), (chunk_groups + 65534) / 65535, 1);
-			stream.memoryBarrier(m_scene_cull_counter);
-			stream.memoryBarrier(m_scene_chunk_items);
+			stream.uavBarrier();
 		}
-		if (!ctx.entities && getSceneChunkInstanceBuffers(ctx.scene).length() > 0) {
+		if (!ctx.pass.has_filter && getSceneChunkInstanceBuffers(ctx.scene).length() > 0) {
 			for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) stream.barrier(b.buffer, gpu::BarrierType::READ);
 			stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
 			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_INSTANCE_ARGS")));
 			stream.dispatch(1, 1, 1);
-			stream.memoryBarrier(m_scene_cull_args);
+			stream.uavBarrier();
 			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_INSTANCE_CULL") | occlusion_define));
 			stream.bindIndirectBuffer(m_scene_cull_args);
 			stream.dispatchIndirect(ARGS_CHUNK_INSTANCES);
 			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-			stream.memoryBarrier(m_scene_cull_counter);
-			stream.memoryBarrier(m_scene_tree_items);
-			stream.memoryBarrier(m_scene_selected);
-			if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
-			stream.memoryBarrier(ctx.cluster_scratch);
+			stream.uavBarrier();
 		}
 
 		stream.endProfileBlock();	// scene instance cull
 
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "cluster cull"), 0, false);
-		stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_selected, gpu::BarrierType::WRITE);
 	}
 
 	// the camera of the culling - the camera of the drawing, added to the positions that the culling of clusters tests (cluster_cull.hlsl, cluster_tree.hlsli)
@@ -2776,128 +2372,82 @@ struct PipelineImpl final : Pipeline {
 		cu.cull_offset = clusterCullOffset(ctx);
 		cu.lod_k = clusterLodK(ctx);
 		cu.is_ortho = ctx.cull_cp.projection.columns[3].w == 1.f ? 1 : 0;
-		cu.scratch = gpu::getRWBindlessHandle(ctx.cluster_scratch);
+		cu.scratch = stream.write(ctx.cluster_scratch);
 		const bool has_clusters = hasClusterModels(ctx.res);
 		memcpy(cu.cam_p, ctx.cull_view.cam_p, sizeof(cu.cam_p));
 		memcpy(cu.cam_frac, ctx.cull_view.cam_frac, sizeof(cu.cam_frac));
 		cu.selected_capacity = m_scene_selected_capacity;
-		cu.models = gpu::getBindlessHandle(ctx.model_table);
-		cu.instances = gpu::getBindlessHandle(getSceneInstances(ctx.scene));
-		cu.chunks = gpu::getBindlessHandle(getSceneChunkTable(ctx.scene));
-		cu.selected = gpu::getRWBindlessHandle(m_scene_selected);
-		if (!ctx.entities && m_voxel_clusters) cu.voxel_clusters = gpu::getRWBindlessHandle(m_voxel_clusters);
-		cu.occluded = gpu::getRWBindlessHandle(m_scene_occluded);
-		cu.occluded_ro = gpu::getBindlessHandle(m_scene_occluded);
+		cu.models = stream.read(ctx.model_table);
+		cu.instances = stream.read(getSceneInstances(ctx.scene));
+		cu.chunks = stream.read(getSceneChunkTable(ctx.scene));
+		cu.selected = stream.write(m_scene_selected);
+		if (!ctx.pass.has_filter && m_voxel_clusters) cu.voxel_clusters = stream.write(m_voxel_clusters);
+		cu.occluded = ctx.post ? gpu::getRWBindlessHandle(m_scene_occluded) : (ctx.clear_occluded ? stream.write(m_scene_occluded) : gpu::getRWBindlessHandle(m_scene_occluded));
+		cu.occluded_ro = ctx.post ? stream.read(m_scene_occluded) : gpu::getBindlessHandle(m_scene_occluded);
 		cu.occluded_capacity = m_scene_selected_capacity;
-		cu.bounds = gpu::getBindlessHandle(getSceneBounds(ctx.scene));
-		cu.args = gpu::getRWBindlessHandle(m_scene_cull_args);
-		cu.counts = gpu::getRWBindlessHandle(m_scene_cull_counter);
-		cu.cluster_data = gpu::getBindlessHandle(ctx.streamer.getDataBuffer());
+		cu.bounds = stream.read(getSceneBounds(ctx.scene));
+		cu.args = stream.write(m_scene_cull_args);
+		cu.counts = stream.write(m_scene_cull_counter);
+		cu.cluster_data = stream.read(ctx.streamer.getDataBuffer());
 		const gpu::BufferHandle feedback = ctx.streamer.getFeedbackBuffer();
 		if (feedback) {
-			cu.feedback = gpu::getRWBindlessHandle(feedback);
+			cu.feedback = stream.write(feedback);
 			cu.feedback_capacity = ctx.streamer.getFeedbackCapacity();
-			stream.barrier(feedback, gpu::BarrierType::WRITE);
 		}
 
 		fillHZBUniforms(ctx, cu.hzb);
 
-		stream.barrier(ctx.streamer.getDataBuffer(), gpu::BarrierType::READ);
 		if (ctx.post) {
-			TransientSlice cu_slice = alloc(m_renderer.getUniformPool(), &cu, sizeof(cu));
+			const TransientSlice cu_slice = alloc(m_renderer.getUniformPool(), &cu, sizeof(cu));
 			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_slice.buffer, cu_slice.offset, sizeof(cu));
 			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("POST_ARGS")));
 			stream.dispatch(1, 1, 1);
-			stream.memoryBarrier(m_scene_selected);
-			if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
-			stream.memoryBarrier(m_scene_cull_counter);
-			stream.memoryBarrier(m_scene_cull_args);
+			stream.uavBarrier();
 
-			stream.barrier(ctx.cluster_scratch, gpu::BarrierType::WRITE);
-			stream.barrier(m_scene_occluded, gpu::BarrierType::READ);
 			stream.bindIndirectBuffer(m_scene_cull_args);
 			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("POST_OCCLUDED")));
 			stream.dispatchIndirect(ARGS_POST);
 			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-			stream.memoryBarrier(m_scene_selected);
-			if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
-
-			if (has_clusters) {
-				// the instances that pass 1 found hidden and POST_OCCLUDED found visible added the ranges of the groups of their levels, the groups are tested with the HZB of this frame
-				stream.memoryBarrier(m_scene_cull_counter);
-				stream.memoryBarrier(ctx.cluster_scratch);
-				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_ARGS")));
-				stream.dispatch(1, 1, 1);
-				stream.memoryBarrier(m_scene_cull_args);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_CULL_POST")));
-				stream.bindIndirectBuffer(m_scene_cull_args);
-				stream.dispatchIndirect(ARGS_GROUPS);
-				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-
-				// the clusters of the groups that pass 1 found hidden and POST_OCCLUDED found visible, and of the groups above, tested with the HZB of this frame
-				stream.memoryBarrier(m_scene_cull_counter);
-				stream.memoryBarrier(ctx.cluster_scratch);
-				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_ARGS")));
-				stream.dispatch(1, 1, 1);
-				stream.memoryBarrier(m_scene_cull_args);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_CULL_POST")));
-				stream.bindIndirectBuffer(m_scene_cull_args);
-				stream.dispatchIndirect(ARGS_LEAVES);
-				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-				stream.memoryBarrier(m_scene_selected);
-				if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
-			}
 		}
 		else {
-			stream.barrier(m_scene_tree_items, gpu::BarrierType::READ);
-			stream.barrier(m_scene_cull_counter, gpu::BarrierType::WRITE);
-			stream.barrier(ctx.cluster_scratch, gpu::BarrierType::WRITE);
-			stream.bindIndirectBuffer(m_scene_cull_args);
-
-			cu.items = gpu::getBindlessHandle(m_scene_tree_items);
+			cu.items = stream.read(m_scene_tree_items);
 			const TransientSlice cu_slice = alloc(m_renderer.getUniformPool(), &cu, sizeof(cu));
-
-			if (has_clusters) {
-				// the instance cull appended the ranges of groups of the needed levels, a thread group tests the groups of a range
-				// the args buffer is in the indirect state while it is bound, it is written as a UAV by GROUP_ARGS and LEAF_ARGS
-				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_slice.buffer, cu_slice.offset, sizeof(cu));
-				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_ARGS")));
-				stream.dispatch(1, 1, 1);
-				stream.memoryBarrier(m_scene_cull_args);
-				stream.bindIndirectBuffer(m_scene_cull_args);
-				// the HZB of the previous frame is tested (hzb.mode == 1) exactly when the occluded list is cleared and filled
-				const u64 hzb_define = ctx.clear_occluded ? sceneDefine("HZB_OCCLUSION") : 0;
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_CULL") | hzb_define));
-				stream.beginProfileBlock(makeSceneScopeName(ctx, "group cull"), 0, false);
-				stream.dispatchIndirect(ARGS_GROUPS);
-				stream.endProfileBlock();
-				stream.memoryBarrier(m_scene_cull_counter);
-				if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
-				stream.memoryBarrier(ctx.cluster_scratch);
-
-				// the clusters of the groups that were found, 1 thread each
-				stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-				stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_ARGS")));
-				stream.dispatch(1, 1, 1);
-				stream.memoryBarrier(m_scene_cull_args);
-				stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_CULL") | hzb_define));
-				stream.bindIndirectBuffer(m_scene_cull_args);
-				stream.beginProfileBlock(makeSceneScopeName(ctx, "leaf cull"), 0, false);
-				stream.dispatchIndirect(ARGS_LEAVES);
-				stream.endProfileBlock();
-			}
-
-			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-			stream.memoryBarrier(m_scene_selected);
-			if (!ctx.entities && m_voxel_clusters) stream.memoryBarrier(m_voxel_clusters);
-			if (ctx.clear_occluded) stream.memoryBarrier(m_scene_occluded);
-			stream.memoryBarrier(ctx.cluster_scratch);
+			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_slice.buffer, cu_slice.offset, sizeof(cu));
 		}
+
+		if (has_clusters) {
+			if (ctx.post) stream.uavBarrier();
+			const u64 hzb_define = ctx.clear_occluded ? sceneDefine("HZB_OCCLUSION") : (ctx.current_hzb ? sceneDefine("HZB_CURRENT") : 0);
+			const u64 group_define = ctx.post ? sceneDefine("GROUP_CULL_POST") : (sceneDefine("GROUP_CULL") | hzb_define);
+			const u64 leaf_define = ctx.post ? sceneDefine("LEAF_CULL_POST") : (sceneDefine("LEAF_CULL") | hzb_define);
+
+			// the instance cull (or POST_OCCLUDED) appended the ranges of groups of the needed levels, a thread group tests the groups of a range
+			stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
+			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_ARGS")));
+			stream.dispatch(1, 1, 1);
+			stream.uavBarrier();
+			stream.useProgram(m_cluster_shader->getProgram(group_define));
+			stream.bindIndirectBuffer(m_scene_cull_args);
+			if (!ctx.post) stream.beginProfileBlock(makeSceneScopeName(ctx, "group cull"), 0, false);
+			stream.dispatchIndirect(ARGS_GROUPS);
+			if (!ctx.post) stream.endProfileBlock();
+			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+			stream.uavBarrier();
+
+			// the clusters of the visible groups, 1 thread each
+			stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
+			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_ARGS")));
+			stream.dispatch(1, 1, 1);
+			stream.uavBarrier();
+			stream.useProgram(m_cluster_shader->getProgram(leaf_define));
+			stream.bindIndirectBuffer(m_scene_cull_args);
+			if (!ctx.post) stream.beginProfileBlock(makeSceneScopeName(ctx, "leaf cull"), 0, false);
+			stream.dispatchIndirect(ARGS_LEAVES);
+			if (!ctx.post) stream.endProfileBlock();
+			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+		}
+
+		stream.uavBarrier();
 		stream.endProfileBlock();	// cluster cull
 	}
 
@@ -2925,78 +2475,58 @@ struct PipelineImpl final : Pipeline {
 		memset(&draw_ub, 0, sizeof(draw_ub));
 		draw_ub.selected_capacity = m_scene_selected_capacity;
 		draw_ub.out_capacity = m_scene_draw_slots;
-		draw_ub.selected = gpu::getRWBindlessHandle(m_scene_selected);
-		draw_ub.instances = gpu::getBindlessHandle(getSceneInstances(ctx.scene));
-		draw_ub.chunks = gpu::getBindlessHandle(getSceneChunkTable(ctx.scene));
-		draw_ub.cluster_data = gpu::getBindlessHandle(cluster_data);
-		draw_ub.cluster_cmd_capacity = m_scene_cluster_cmd_slice;
-		draw_ub.depth_bin_groups = !ctx.is_shadow ? ctx.cluster_group_count : 0;
-		draw_ub.scratch = gpu::getRWBindlessHandle(ctx.cluster_scratch);
-		draw_ub.cluster_commands = gpu::getRWBindlessHandle(m_scene_cluster_commands);
-		draw_ub.cluster_cmd_first_slice = ctx.cluster_cmd_first_slice;
-		draw_ub.cluster_cmd_slice_mask = SCENE_CLUSTER_CMD_SLICES - 1;
-		draw_ub.counters = gpu::getRWBindlessHandle(m_scene_counters);
-		draw_ub.commands = gpu::getRWBindlessHandle(m_scene_commands);
-		draw_ub.models = gpu::getBindlessHandle(ctx.model_table);
-		draw_ub.variants = gpu::getBindlessHandle(ctx.variant_table);
-		draw_ub.variant_count = getVariantCount(ctx.res);
-		draw_ub.group_base = gpu::getBindlessHandle(ctx.group_base.buffer);
+		draw_ub.selected = stream.write(m_scene_selected);
+		draw_ub.instances = stream.read(getSceneInstances(ctx.scene));
+		draw_ub.chunks = stream.read(getSceneChunkTable(ctx.scene));
+		draw_ub.cluster_data = stream.read(cluster_data);
+		draw_ub.draw_cmd_capacity = m_scene_draw_cmd_slice;
+		draw_ub.depth_bin_groups = !ctx.is_shadow ? ctx.draw_group_count : 0;
+		draw_ub.scratch = stream.write(ctx.cluster_scratch);
+		draw_ub.draw_commands = stream.write(m_scene_draw_commands);
+		draw_ub.draw_cmd_first_slice = ctx.draw_cmd_first_slice;
+		draw_ub.draw_cmd_slice_mask = m_scene_draw_cmd_slices - 1;
+		draw_ub.counters = stream.write(m_scene_counters);
+		draw_ub.commands = stream.write(m_scene_commands);
+		draw_ub.models = stream.read(ctx.model_table);
+		draw_ub.lod_meshes = stream.read(ctx.lod_mesh_table);
+		draw_ub.group_count = getDrawGroups(ctx.res).length();
+		draw_ub.group_base = stream.read(ctx.group_base.buffer);
 		draw_ub.group_base_offset = ctx.group_base.offset;
-		draw_ub.out = gpu::getRWBindlessHandle(m_scene_out);
-		draw_ub.args = gpu::getRWBindlessHandle(m_scene_cull_args);
-		draw_ub.material_sets = gpu::getBindlessHandle(ctx.set_table);
-		draw_ub.lod_models = gpu::getBindlessHandle(ctx.lod_table);
+		draw_ub.out = stream.write(m_scene_out);
+		draw_ub.args = stream.write(m_scene_cull_args);
+		draw_ub.material_sets = stream.read(ctx.set_table);
+		draw_ub.lod_models = stream.read(ctx.lod_table);
 		draw_ub.command_base = ctx.command_base;
 		const GPUSceneFrameBones& frame_bones = getSceneFrameBones(ctx.scene);
 		if (frame_bones.table && frame_bones.bones) {
-			draw_ub.bone_table = gpu::getBindlessHandle(frame_bones.table);
+			draw_ub.bone_table = stream.read(frame_bones.table);
 			draw_ub.bone_table_offset = frame_bones.table_offset;
 		}
 		const TransientSlice draw_ub_slice = alloc(m_renderer.getUniformPool(), &draw_ub, sizeof(draw_ub));
 
 		auto program = [&](const char* name) { return m_scene_variants_shader->getProgram(sceneDefine(name)); };
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "scene variants"), 0, false);
-		stream.barrier(ctx.group_base.buffer, gpu::BarrierType::READ);
-		stream.barrier(ctx.variant_table, gpu::BarrierType::READ);
-		stream.barrier(ctx.model_table, gpu::BarrierType::READ);
-		stream.barrier(ctx.lod_table, gpu::BarrierType::READ);
-		stream.barrier(ctx.set_table, gpu::BarrierType::READ);
-		if (frame_bones.table) stream.barrier(frame_bones.table, gpu::BarrierType::READ);
-		stream.barrier(getSceneInstances(ctx.scene), gpu::BarrierType::READ);
-		stream.barrier(getSceneChunkTable(ctx.scene), gpu::BarrierType::READ);
-		stream.barrier(m_scene_selected, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_counters, gpu::BarrierType::WRITE);
-		stream.barrier(ctx.cluster_scratch, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_commands, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_cluster_commands, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_out, gpu::BarrierType::WRITE);
-		stream.barrier(m_scene_cull_args, gpu::BarrierType::WRITE);
 		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, draw_ub_slice.buffer, draw_ub_slice.offset, sizeof(draw_ub));
 
 		stream.useProgram(program("CLEAR"));
 		stream.dispatch(1, 1, 1);	// also the dispatch args of COUNT and SCATTER
-		stream.memoryBarrier(m_scene_counters);
-		stream.memoryBarrier(m_scene_cull_args);
+		stream.uavBarrier();
 
 		stream.useProgram(program("COUNT"));
 		stream.bindIndirectBuffer(m_scene_cull_args);
 		stream.dispatchIndirect(ARGS_BIN);
 		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-		stream.memoryBarrier(m_scene_counters);
-		stream.memoryBarrier(ctx.cluster_scratch);
+		stream.uavBarrier();
 
 		stream.useProgram(program("SCAN"));
-		stream.dispatch((draw_ub.variant_count + 63) / 64, 1, 1);	// a thread for each variant, GROUP_SIZE of scene_variants.hlsl
-		stream.memoryBarrier(m_scene_counters);
-		stream.memoryBarrier(m_scene_commands);
+		stream.dispatch((draw_ub.group_count + 63) / 64, 1, 1);	// a thread for each draw group, GROUP_SIZE of scene_variants.hlsl
+		stream.uavBarrier();
 
 		stream.useProgram(program("SCATTER"));
 		stream.bindIndirectBuffer(m_scene_cull_args);
 		stream.dispatchIndirect(ARGS_BIN);
 		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-		stream.memoryBarrier(m_scene_out);
-		stream.memoryBarrier(m_scene_cluster_commands);
-		stream.memoryBarrier(m_scene_counters);
+		stream.uavBarrier();
 		stream.endProfileBlock();	// scene variants
 
 		u64 mesh_instance_define = (1ull << m_mesh_instance_define_idx) | sceneDefine("INDIRECT_INSTANCE") | sceneDefine("CLUSTER_MESH");
@@ -3020,98 +2550,73 @@ struct PipelineImpl final : Pipeline {
 		};
 		static_assert(sizeof(SceneVertexBufferBinding) == 64);
 		SceneVertexBufferBinding vertex_buffer_binding = {};
-		vertex_buffer_binding.binding = { gpu::getBindlessHandle(cluster_data).value, gpu::getBindlessHandle(m_scene_out).value, 0, 0 };
-		vertex_buffer_binding.scene_instances = gpu::getBindlessHandle(getSceneInstances(ctx.scene)).value;
-		vertex_buffer_binding.scene_chunks = gpu::getBindlessHandle(getSceneChunkTable(ctx.scene)).value;
+		vertex_buffer_binding.binding = { stream.read(cluster_data).value, stream.read(m_scene_out).value, 0, 0 };
+		vertex_buffer_binding.scene_instances = stream.read(getSceneInstances(ctx.scene)).value;
+		vertex_buffer_binding.scene_chunks = stream.read(getSceneChunkTable(ctx.scene)).value;
 		vertex_buffer_binding.frame = m_renderer.frameNumber();
 		memcpy(vertex_buffer_binding.cam_p, ctx.scene_view.cam_p, sizeof(vertex_buffer_binding.cam_p));
 		memcpy(vertex_buffer_binding.cam_frac, ctx.scene_view.cam_frac, sizeof(vertex_buffer_binding.cam_frac));
+		for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) stream.barrier(b.buffer, gpu::BarrierType::READ);
+		if (frame_bones.bones) stream.barrier(frame_bones.bones, gpu::BarrierType::READ);
 
 		const u32* group_bases = (const u32*)ctx.group_base.ptr;
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
 		for (u32 g = 0, c = getDrawGroups(ctx.res).length(); g < c; ++g) {
 			if (group_bases[g] == 0xffFFffFF) continue;
 			const GPUDrawGroup& group = getDrawGroups(ctx.res)[g];
-			Bucket* bucket = ctx.entities ? nullptr : ctx.view_ptr->buckets.begin() + ctx.view_ptr->layer_to_bucket[group.layer];
-			DrawStream& draw = (ctx.post || ctx.entities) ? stream : bucket->stream;
-			const u64 define_mask = group.define_mask | (ctx.entities ? ctx.entities->define_mask : bucket->define_mask);
-			const gpu::StateFlags state = group.state | (ctx.entities ? ctx.entities->state : bucket->state);
-			const u32 command_offset = ctx.command_base + (group_bases[g] & 0xffffu) * 24;
-			if (group.lod) {
-				const bool skinned = (group.define_mask & (1ull << m_skinned_define_idx)) != 0;
-				const gpu::ProgramHandle lod_program = group.shader->getProgram(state, group.primitive_type, define_mask | (skinned ? (indirect_define | pooled_define) : lod_mesh_define), group.semantics_defines);
-				SceneVertexBufferBinding lod_binding = vertex_buffer_binding;
-				lod_binding.binding.bones_buffer = frame_bones.bones ? gpu::getBindlessHandle(frame_bones.bones).value : 0;
-				const TransientSlice layout_ub = alloc(uniform_pool, &lod_binding, sizeof(lod_binding));
-				draw.useProgram(lod_program);
-				draw.bindIndexBuffer(cluster_data);
-				draw.bindUniformBuffer(UniformBuffer::VERTEX_BUFFER, layout_ub.buffer, layout_ub.offset, layout_ub.size);
-				draw.barrier(m_scene_out, gpu::BarrierType::READ);
-				draw.barrier(getSceneInstances(ctx.scene), gpu::BarrierType::READ);
-				draw.barrier(getSceneChunkTable(ctx.scene), gpu::BarrierType::READ);
-				for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) draw.barrier(b.buffer, gpu::BarrierType::READ);
-				draw.barrier(cluster_data, gpu::BarrierType::READ);
-				if (skinned && frame_bones.bones) draw.barrier(frame_bones.bones, gpu::BarrierType::READ);
-				draw.bindIndirectBuffer(m_scene_commands);
-				draw.drawIndirect(group.index_type, command_offset, group.variant_count);
-				draw.bindIndirectBuffer(gpu::INVALID_BUFFER);
-				draw.bindIndexBuffer(gpu::INVALID_BUFFER);
-				continue;
-			}
-			const u32 cluster_group_idx = (group_bases[g] >> 16) & 0x7fffu;
-			const u32 cmd_slice = (ctx.cluster_cmd_first_slice + cluster_group_idx) & (SCENE_CLUSTER_CMD_SLICES - 1);
-			const u32 cmd_byte_offset = cmd_slice * m_scene_cluster_cmd_slice * 24;
+			const u64 define_mask = group.define_mask | ctx.pass.define_mask;
+			const gpu::StateFlags state = group.state | ctx.pass.state;
+			const u32 view_group_idx = group_bases[g] & 0x7fffFFffu;
+			const u32 count_offset = ctx.command_base + view_group_idx * 4;
+			const u32 cmd_slice = (ctx.draw_cmd_first_slice + view_group_idx) & (m_scene_draw_cmd_slices - 1);
+			const u32 cmd_byte_offset = cmd_slice * m_scene_draw_cmd_slice * 24;
 
-			const gpu::ProgramHandle cluster_program = group.shader->getProgram(state, group.primitive_type, define_mask | mesh_instance_define, group.semantics_defines);
-			const TransientSlice layout_ub = alloc(uniform_pool, &vertex_buffer_binding, sizeof(vertex_buffer_binding));
-			draw.useProgram(cluster_program);
-			draw.bindIndexBuffer(cluster_data);
-			draw.bindUniformBuffer(UniformBuffer::VERTEX_BUFFER, layout_ub.buffer, layout_ub.offset, layout_ub.size);
-			draw.barrier(m_scene_out, gpu::BarrierType::READ);
-			draw.barrier(m_scene_commands, gpu::BarrierType::READ);
-			draw.barrier(m_scene_cluster_commands, gpu::BarrierType::READ);
-			draw.barrier(getSceneInstances(ctx.scene), gpu::BarrierType::READ);
-			draw.barrier(getSceneChunkTable(ctx.scene), gpu::BarrierType::READ);
-			for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) draw.barrier(b.buffer, gpu::BarrierType::READ);
-			draw.barrier(cluster_data, gpu::BarrierType::READ);
-			draw.bindIndirectBuffer(m_scene_cluster_commands);
-			draw.drawIndirectCount(gpu::DataType::U16, cmd_byte_offset, m_scene_commands, command_offset, m_scene_cluster_cmd_slice);
-			draw.bindIndirectBuffer(gpu::INVALID_BUFFER);
-			draw.bindIndexBuffer(gpu::INVALID_BUFFER);
+			const bool skinned = group.lod && (group.define_mask & (1ull << m_skinned_define_idx)) != 0;
+			const u64 extra_defines = group.lod ? (skinned ? (indirect_define | pooled_define) : lod_mesh_define) : mesh_instance_define;
+			const gpu::ProgramHandle prog = group.shader->getProgram(state, group.primitive_type, define_mask | extra_defines, group.semantics_defines);
+			SceneVertexBufferBinding binding = vertex_buffer_binding;
+			if (group.lod) binding.binding.bones_buffer = frame_bones.bones ? gpu::getBindlessHandle(frame_bones.bones).value : 0;
+			const TransientSlice layout_ub = alloc(uniform_pool, &binding, sizeof(binding));
+
+			stream.useProgram(prog);
+			stream.bindIndexBuffer(cluster_data);
+			stream.bindUniformBuffer(UniformBuffer::VERTEX_BUFFER, layout_ub.buffer, layout_ub.offset, layout_ub.size);
+			stream.bindIndirectBuffer(m_scene_draw_commands);
+			stream.drawIndirectCount(group.index_type, cmd_byte_offset, m_scene_commands, count_offset, m_scene_draw_cmd_slice);
+			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+			stream.bindIndexBuffer(gpu::INVALID_BUFFER);
 		}
 	}
 
 	void expandAndDrawVoxels(const SceneCullContext& ctx, const ClusterViewUniforms& cu) {
-		if (ctx.entities || !ctx.view_ptr || !m_voxel_bricks || !m_voxel_bricks_shader->isReady() || !m_voxel_shader->isReady()) return;
-		const u8 voxel_bucket_idx = ctx.view_ptr->layer_to_bucket[m_renderer.getLayerIdx("default")];
+		if (ctx.pass.has_filter || !m_voxel_bricks || !m_voxel_bricks_shader->isReady() || !m_voxel_shader->isReady()) return;
 		const u64 voxel_pass_defines = sceneDefine("DEPTH") | sceneDefine("DEFERRED");
-		if (voxel_bucket_idx == 0xff || (ctx.view_ptr->buckets[voxel_bucket_idx].define_mask & voxel_pass_defines) == 0) return;
+		if (ctx.pass.layer != m_renderer.getLayerIdx("default") || (ctx.pass.define_mask & voxel_pass_defines) == 0) return;
 
 		DrawStream& stream = ctx.stream;
 		const gpu::BufferHandle cluster_data = ctx.streamer.getDataBuffer();
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
-		Bucket& voxel_bucket = ctx.view_ptr->buckets[voxel_bucket_idx];
 
 		VoxelBrickUniforms brick_ub;
 		memset(&brick_ub, 0, sizeof(brick_ub));
 		memcpy(brick_ub.planes, cu.planes, sizeof(brick_ub.planes));
 		brick_ub.hzb = cu.hzb;
-		brick_ub.occluded = gpu::getRWBindlessHandle(m_voxel_occluded);
+		brick_ub.occluded = stream.write(m_voxel_occluded);
 		brick_ub.occluded_capacity = m_voxel_occluded_capacity;
 		memcpy(brick_ub.cam_p, ctx.cull_view.cam_p, sizeof(brick_ub.cam_p));
 		memcpy(brick_ub.cam_frac, ctx.cull_view.cam_frac, sizeof(brick_ub.cam_frac));
-		brick_ub.instances = gpu::getBindlessHandle(getSceneInstances(ctx.scene));
-		brick_ub.chunks = gpu::getBindlessHandle(getSceneChunkTable(ctx.scene));
+		brick_ub.instances = stream.read(getSceneInstances(ctx.scene));
+		brick_ub.chunks = stream.read(getSceneChunkTable(ctx.scene));
 		brick_ub.selected_capacity = m_scene_selected_capacity;
 		brick_ub.brick_capacity = m_voxel_brick_capacity;
 		brick_ub.view_slot = ctx.view_slot;
-		brick_ub.selected = gpu::getBindlessHandle(m_voxel_clusters);
-		brick_ub.models = gpu::getBindlessHandle(ctx.model_table);
-		brick_ub.cluster_data = gpu::getBindlessHandle(cluster_data);
-		brick_ub.bricks = gpu::getRWBindlessHandle(m_voxel_bricks);
-		brick_ub.counters = gpu::getRWBindlessHandle(m_voxel_counters);
-		brick_ub.args = gpu::getRWBindlessHandle(m_voxel_args);
-		brick_ub.quads = gpu::getRWBindlessHandle(m_voxel_quads);
+		brick_ub.selected = stream.read(m_voxel_clusters);
+		brick_ub.models = stream.read(ctx.model_table);
+		brick_ub.cluster_data = stream.read(cluster_data);
+		brick_ub.bricks = stream.write(m_voxel_bricks);
+		brick_ub.counters = stream.write(m_voxel_counters);
+		brick_ub.args = stream.write(m_voxel_args);
+		brick_ub.quads = stream.write(m_voxel_quads);
 		setMatrixRows(ctx.view_cp.projection * ctx.view_cp.view, brick_ub.draw_vp);
 		brick_ub.draw_delta = Vec4(ctx.frozen ? Vec3(m_cluster_frozen_cp.pos - ctx.view_cp.pos) : Vec3(0, 0, 0), ctx.view_cp.projection.columns[3].w == 1.f ? 1.f : 0.f);
 		const TransientSlice brick_ub_slice = alloc(uniform_pool, &brick_ub, sizeof(brick_ub));
@@ -3119,36 +2624,21 @@ struct PipelineImpl final : Pipeline {
 		static const bool voxel_stats = CommandLineParser::isOn("-voxel_stats");
 		auto brick_program = [&](const char* name) { return m_voxel_bricks_shader->getProgram(sceneDefine(name) | (voxel_stats ? sceneDefine("VOXEL_STATS") : 0)); };
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "voxel bricks"), 0, false);
-		stream.barrier(m_voxel_clusters, gpu::BarrierType::READ);
-		stream.barrier(m_voxel_bricks, gpu::BarrierType::WRITE);
-		stream.barrier(m_voxel_quads, gpu::BarrierType::WRITE);
-		stream.barrier(m_voxel_counters, gpu::BarrierType::WRITE);
-		stream.barrier(m_voxel_occluded, gpu::BarrierType::WRITE);
-		stream.barrier(m_voxel_args, gpu::BarrierType::WRITE);
-		stream.barrier(getSceneInstances(ctx.scene), gpu::BarrierType::READ);
-		stream.barrier(getSceneChunkTable(ctx.scene), gpu::BarrierType::READ);
 		for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) stream.barrier(b.buffer, gpu::BarrierType::READ);
-		if (cu.hzb.mode == 1) stream.barrier(ctx.view_ptr->hzb_prev, gpu::BarrierType::READ);
-		if (cu.hzb.mode == 2) stream.barrier(ctx.view_ptr->hzb_cur, gpu::BarrierType::READ);
-		stream.barrier(ctx.model_table, gpu::BarrierType::READ);
-		stream.barrier(cluster_data, gpu::BarrierType::READ);
+		if (cu.hzb.mode == 1) stream.barrier(ctx.pass.hzb.prev, gpu::BarrierType::READ);
+		if (cu.hzb.mode == 2) stream.barrier(ctx.pass.hzb.cur, gpu::BarrierType::READ);
 		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, brick_ub_slice.buffer, brick_ub_slice.offset, sizeof(brick_ub));
 
 		stream.useProgram(brick_program("CLEAR"));
 		stream.dispatch(1, 1, 1);
-		stream.memoryBarrier(m_voxel_counters);
-		stream.memoryBarrier(m_voxel_args);
+		stream.uavBarrier();
 
-		stream.barrier(m_voxel_args, gpu::BarrierType::READ);
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "voxel expand"), 0, false);
 		stream.useProgram(brick_program("EXPAND"));
 		stream.bindIndirectBuffer(m_voxel_args);
 		stream.dispatchIndirect(VOXEL_ARGS_EXPAND);
 		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-		stream.memoryBarrier(m_voxel_counters);
-		stream.memoryBarrier(m_voxel_bricks);
-		stream.memoryBarrier(m_voxel_quads);
-		stream.memoryBarrier(m_voxel_occluded);
+		stream.uavBarrier();
 		stream.endProfileBlock();	// voxel expand
 		if (ctx.post) {
 			stream.beginProfileBlock(makeSceneScopeName(ctx, "voxel retest"), 0, false);
@@ -3156,16 +2646,13 @@ struct PipelineImpl final : Pipeline {
 			stream.bindIndirectBuffer(m_voxel_args);
 			stream.dispatchIndirect(VOXEL_ARGS_RETEST);
 			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-			stream.memoryBarrier(m_voxel_counters);
-			stream.memoryBarrier(m_voxel_bricks);
-			stream.memoryBarrier(m_voxel_quads);
+			stream.uavBarrier();
 			stream.endProfileBlock();	// voxel retest
 		}
 		if (cu.hzb.mode == 1) stream.barrier(m_voxel_args, gpu::BarrierType::WRITE);
 		stream.useProgram(brick_program("ARGS"));
 		stream.dispatch(1, 1, 1);
-		stream.memoryBarrier(m_voxel_counters);
-		if (cu.hzb.mode == 1) stream.memoryBarrier(m_voxel_args);
+		stream.uavBarrier();
 		stream.endProfileBlock();	// voxel bricks
 
 		const u32 view_counters_at = 64 + ctx.view_slot * 64;
@@ -3208,11 +2695,11 @@ struct PipelineImpl final : Pipeline {
 		static_assert(sizeof(VoxelDrawUniforms) == 48);
 		VoxelDrawUniforms voxel_ub;
 		memset(&voxel_ub, 0, sizeof(voxel_ub));
-		voxel_ub.bricks = gpu::getBindlessHandle(m_voxel_bricks);
-		voxel_ub.quads = gpu::getBindlessHandle(m_voxel_quads);
-		voxel_ub.cluster_data = gpu::getBindlessHandle(cluster_data);
-		voxel_ub.instances = gpu::getBindlessHandle(getSceneInstances(ctx.scene));
-		voxel_ub.chunks = gpu::getBindlessHandle(getSceneChunkTable(ctx.scene));
+		voxel_ub.bricks = stream.read(m_voxel_bricks);
+		voxel_ub.quads = stream.read(m_voxel_quads);
+		voxel_ub.cluster_data = stream.read(cluster_data);
+		voxel_ub.instances = stream.read(getSceneInstances(ctx.scene));
+		voxel_ub.chunks = stream.read(getSceneChunkTable(ctx.scene));
 		memcpy(voxel_ub.cam_p, ctx.scene_view.cam_p, sizeof(voxel_ub.cam_p));
 		memcpy(voxel_ub.cam_frac, ctx.scene_view.cam_frac, sizeof(voxel_ub.cam_frac));
 		const TransientSlice voxel_ub_slice = alloc(uniform_pool, &voxel_ub, sizeof(voxel_ub));
@@ -3222,32 +2709,25 @@ struct PipelineImpl final : Pipeline {
 		if (m_debug_show == DebugShow::MESH_TRIANGLES) voxel_debug_define = sceneDefine("CLUSTER_DEBUG") | sceneDefine("CLUSTER_DEBUG_TRIANGLES");
 		if (m_debug_show == DebugShow::VOXEL_BRICKS) voxel_debug_define = sceneDefine("CLUSTER_DEBUG") | sceneDefine("VOXEL_DEBUG_BRICKS");
 
-		DrawStream& voxel_draw = ctx.post ? stream : voxel_bucket.stream;
-		const u64 voxel_defines = voxel_bucket.define_mask | voxel_debug_define | (ctx.is_shadow && m_voxel_solid_shadow_depth ? sceneDefine("SOLID_DEPTH") : 0);
-		voxel_draw.beginProfileBlock(makeSceneScopeName(ctx, "voxel draw"), 0, false);
-		voxel_draw.useProgram(m_voxel_shader->getProgram(voxel_bucket.state | gpu::StateFlags::CULL_BACK, gpu::PrimitiveType::TRIANGLES, voxel_defines, ""));
-		voxel_draw.bindIndexBuffer(m_voxel_quad_ib);
-		voxel_draw.bindUniformBuffer(UniformBuffer::DRAWCALL, voxel_ub_slice.buffer, voxel_ub_slice.offset, sizeof(voxel_ub));
-		voxel_draw.barrier(m_voxel_bricks, gpu::BarrierType::READ);
-		voxel_draw.barrier(m_voxel_quads, gpu::BarrierType::READ);
-		voxel_draw.barrier(cluster_data, gpu::BarrierType::READ);
-		voxel_draw.barrier(getSceneInstances(ctx.scene), gpu::BarrierType::READ);
-		voxel_draw.barrier(getSceneChunkTable(ctx.scene), gpu::BarrierType::READ);
-		for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) voxel_draw.barrier(b.buffer, gpu::BarrierType::READ);
-		voxel_draw.barrier(m_voxel_counters, gpu::BarrierType::READ);
-		voxel_draw.bindIndirectBuffer(m_voxel_counters);
-		voxel_draw.drawIndirect(gpu::DataType::U16, view_counters_at + 16, 1);
-		voxel_draw.bindIndirectBuffer(gpu::INVALID_BUFFER);
-		voxel_draw.bindIndexBuffer(gpu::INVALID_BUFFER);
-		voxel_draw.endProfileBlock();	// voxel draw
+		const u64 voxel_defines = ctx.pass.define_mask | voxel_debug_define | (ctx.is_shadow && m_voxel_solid_shadow_depth ? sceneDefine("SOLID_DEPTH") : 0);
+		stream.beginProfileBlock(makeSceneScopeName(ctx, "voxel draw"), 0, false);
+		stream.useProgram(m_voxel_shader->getProgram(ctx.pass.state | gpu::StateFlags::CULL_BACK, gpu::PrimitiveType::TRIANGLES, voxel_defines, ""));
+		stream.bindIndexBuffer(m_voxel_quad_ib);
+		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, voxel_ub_slice.buffer, voxel_ub_slice.offset, sizeof(voxel_ub));
+		for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) stream.barrier(b.buffer, gpu::BarrierType::READ);
+		stream.bindIndirectBuffer(m_voxel_counters);
+		stream.drawIndirect(gpu::DataType::U16, view_counters_at + 16, 1);
+		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+		stream.bindIndexBuffer(gpu::INVALID_BUFFER);
+		stream.endProfileBlock();	// voxel draw
 	}
 
-	// Culls the instances of the GPU scene for a view, selects their clusters and sorts them into variants on the GPU, and records the draws of the groups.
-	void runGPUSceneCulling(DrawStream& stream, View* view_ptr, bool post = false, const SceneEntityDraw* entities = nullptr) {
+	// Culls the instances of the GPU scene for a pass, selects their clusters and sorts them into variants on the GPU, and records the draws of the matching groups.
+	void runGPUSceneCulling(DrawStream& stream, const ScenePassDesc& pass) {
 		GPUScene& scene = m_module->getGPUScene();
 		const GPUSceneRegistry& res = getSceneRegistry(scene);
 		ClusterStreamer& streamer = m_renderer.getClusterStreamer();
-		if (post && (!view_ptr || !view_ptr->occlusion || !view_ptr->hzb_prev_valid)) return;
+		if (pass.post && (pass.hzb.mode != OcclusionMode::TWO_PASS || !pass.hzb.valid)) return;
 		if (m_cluster_shader->isFailure() && !m_cluster_shader_failure_logged) {
 			m_cluster_shader_failure_logged = true;
 			logError("Cluster shader cluster_cull.hlsl failed to load, models with clusters are not drawn");
@@ -3257,36 +2737,61 @@ struct PipelineImpl final : Pipeline {
 
 		const gpu::BufferHandle model_table = getClusterModelTable(res);
 		const gpu::BufferHandle lod_table = getLodModelTable(res);
+		const gpu::BufferHandle lod_mesh_table = getLodMeshTable(res);
 		const gpu::BufferHandle set_table = getSetTable(res);
-		const gpu::BufferHandle variant_table = getVariantTable(res);
-		if (!model_table || !lod_table || !set_table || !variant_table) return;
-		if (!m_scene_tree_items || !m_scene_chunk_items || !m_scene_selected || !m_scene_occluded || !m_scene_counters || !m_scene_commands || !m_scene_cluster_commands || !m_scene_out) return;
+		if (!model_table || !lod_table || !lod_mesh_table || !set_table) return;
+		if (!m_scene_tree_items || !m_scene_chunk_items || !m_scene_selected || !m_scene_occluded || !m_scene_counters || !m_scene_commands || !m_scene_draw_commands || !m_scene_out) return;
 
 		const gpu::BufferHandle cluster_scratch = streamer.getScratchBuffer();
 		if (!cluster_scratch) return;
 
-		u32 cluster_group_count = 0;
-		const TransientSlice group_base = makeSceneViewGroups(view_ptr, res, cluster_group_count);
-		if (!group_base.buffer) return;
+		// Says which draw groups of the scene this pass draws (those matching pass.layer, or all active groups when pass.layer == 0xff) and assigns each a sequential index
+		// (used as its command count index, command slice offset, and depth bin group index). Bit 31 is set for cluster groups (!group.lod).
+		const u32 group_count = getDrawGroups(res).length();
+		if (group_count == 0) return;
+		const TransientSlice group_base = alloc(m_renderer.getTransientPool(), group_count * sizeof(u32));
+		u32* group_base_ptr = (u32*)group_base.ptr;
+		u32 draw_group_count = 0;
+		for (u32 g = 0; g < group_count; ++g) {
+			const GPUDrawGroup& group = getDrawGroups(res)[g];
+			if (group.refs == 0 || (pass.layer != 0xff && group.layer != pass.layer)) {
+				group_base_ptr[g] = 0xffFFffFF;
+				continue;
+			}
+			u32 info = draw_group_count++;
+			if (!group.lod) info |= 0x80000000u;
+			group_base_ptr[g] = info;
+		}
+		if (draw_group_count == 0) return;
 
-		const i32 view_slot = m_scene_view_count.inc();
+		const u32 view_slot = m_scene_view_count++;
 		if (view_slot >= SCENE_VIEWS) {
 			static bool reported = false;
 			if (!reported) logError("GPU scene: more than ", (u32)SCENE_VIEWS, " views in a frame, the model instances of the GPU scene are not drawn in the others");
 			reported = true;
 			return;
 		}
-		const u32 cluster_cmd_first_slice = (u32)m_scene_cluster_cmd_cursor.add((i32)cluster_group_count);
+		if (draw_group_count > m_scene_draw_cmd_slices) {
+			u32 slices = m_scene_draw_cmd_slices;
+			while (slices < draw_group_count) slices *= 2;
+			m_renderer.getEndFrameDrawStream().destroy(m_scene_draw_commands);
+			const Renderer::MemRef draw_cmds_mem = { slices * m_scene_draw_cmd_slice * 24, nullptr, false };
+			m_scene_draw_commands = m_renderer.createBuffer(draw_cmds_mem, gpu::BufferFlags::SHADER_BUFFER, "gpu scene draw commands");
+			m_scene_draw_cmd_slices = slices;
+			m_scene_draw_cmd_cursor = 0;
+		}
+		const u32 draw_cmd_first_slice = m_scene_draw_cmd_cursor;
+		m_scene_draw_cmd_cursor += draw_group_count;
 
-		const CameraParams& view_cp = entities ? entities->cp : view_ptr->cp;
-		const bool frozen = !entities && !view_cp.is_shadow && m_cluster_frozen;
+		const CameraParams& view_cp = pass.cp;
+		const bool frozen = !pass.has_filter && !view_cp.is_shadow && m_cluster_frozen;
 		const CameraParams& cull_cp = frozen ? m_cluster_frozen_cp : view_cp;
 		const GPUSceneView scene_view = makeGPUSceneView(view_cp.pos);
-		const bool occlusion_view = view_ptr && view_ptr->occlusion && view_ptr->hzb_prev_valid && view_ptr->hzb_prev && view_ptr->hzb_cur;
+		const bool two_pass_hzb = pass.hzb.mode == OcclusionMode::TWO_PASS && pass.hzb.valid && pass.hzb.prev && pass.hzb.cur;
+		const bool current_hzb = !pass.post && pass.hzb.mode == OcclusionMode::CURRENT_HZB && pass.hzb.valid && pass.hzb.cur;
 		const SceneCullContext ctx = {
 			stream,
-			view_ptr,
-			entities,
+			pass,
 			scene,
 			res,
 			streamer,
@@ -3296,19 +2801,19 @@ struct PipelineImpl final : Pipeline {
 			frozen ? makeGPUSceneView(cull_cp.pos) : scene_view,
 			model_table,
 			lod_table,
+			lod_mesh_table,
 			set_table,
-			variant_table,
 			cluster_scratch,
 			group_base,
-			cluster_group_count,
-			cluster_cmd_first_slice,
+			draw_group_count,
+			draw_cmd_first_slice,
 			(u32)view_slot,
-			(u32)view_slot * GPUSceneConst::MAX_VARIANTS * 24,
-			post,
+			(u32)view_slot * GPUSceneConst::MAX_DRAW_GROUPS * 4,
+			pass.post,
 			frozen,
 			view_cp.is_shadow,
-			occlusion_view,
-			occlusion_view && !post && !view_cp.is_shadow
+			current_hzb,
+			two_pass_hzb && !pass.post && !view_cp.is_shadow
 		};
 
 		ClusterViewUniforms cu;
@@ -3326,14 +2831,14 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	// Remembers the camera of the main view when the freezing of the camera of the clusters is turned on, forgets it when it is turned off.
-	void updateClusterFreeze(const View& view) {
-		if (view.cp.is_shadow) return;
+	void updateClusterFreeze(const CameraParams& cp) {
+		if (cp.is_shadow) return;
 		if (!m_cluster_freeze_camera) {
 			m_cluster_frozen = false;
 			return;
 		}
 		if (m_cluster_frozen) return;
-		m_cluster_frozen_cp = view.cp;
+		m_cluster_frozen_cp = cp;
 		m_cluster_frozen_height = m_viewport.h > 1 ? (float)m_viewport.h : 1.f;
 		m_cluster_frozen = true;
 	}
@@ -3404,348 +2909,114 @@ struct PipelineImpl final : Pipeline {
 		}
 	}
 
-	void createCommands(View& view)
-	{
+	void renderDecals(const CameraParams& cp, gpu::StateFlags render_state) override {
 		PROFILE_FUNCTION();
-		const u32 keys_count = (u32)view.sorter.keys.size();
-		profiler::pushInt("Count", keys_count);
-		if (keys_count == 0) return;
-		
-		const u64* LUMIX_RESTRICT renderables = view.sorter.values.begin();
-		const u64* LUMIX_RESTRICT sort_keys = view.sorter.keys.begin();
+		const GPUDecals& decals = m_module->getGPUDecals();
+		if (decals.data.count == 0 || decals.groups.empty() || !decals.data.buffer || !m_decal_cull_shader->isReady()) return;
 
-		const World& world = m_module->getWorld();
-		const ShiftedFrustum frustum = view.cp.frustum;
-		const Transform* LUMIX_RESTRICT transforms = world.getTransforms(); 
-		const DVec3 camera_pos = view.cp.pos;
-		
-		// instances are pulled by vertex shaders too
+		const u32 group_count = decals.groups.size();
+		const u32 slot_count = group_count * 2;
+		const u32 cmds_bytes = (slot_count * 24u + 15u) & ~15u;
+		const u32 out_bytes = (decals.total_out_bytes + 15u) & ~15u;
+		if (m_decal_commands.capacity < cmds_bytes) {
+			if (m_decal_commands.buffer) m_renderer.getEndFrameDrawStream().destroy(m_decal_commands.buffer);
+			const u32 cap = maximum(cmds_bytes, m_decal_commands.capacity * 2);
+			m_decal_commands.buffer = m_renderer.createBuffer({ cap, nullptr, false }, gpu::BufferFlags::SHADER_BUFFER, "decal_commands");
+			m_decal_commands.capacity = cap;
+		}
+		if (m_decal_out.capacity < out_bytes) {
+			if (m_decal_out.buffer) m_renderer.getEndFrameDrawStream().destroy(m_decal_out.buffer);
+			const u32 cap = maximum(out_bytes, m_decal_out.capacity * 2);
+			m_decal_out.buffer = m_renderer.createBuffer({ cap, nullptr, false }, gpu::BufferFlags::SHADER_BUFFER, "decal_instances");
+			m_decal_out.capacity = cap;
+		}
 
-		UniformPool& uniform_pool = m_renderer.getUniformPool();
-		TransientPool& transient_pool = m_renderer.getTransientPool();
+		const HZBState hzb = snapshotHZB(cp, OcclusionMode::CURRENT_HZB);
+		const TransientSlice offsets_slice = alloc(m_renderer.getTransientPool(), slot_count * sizeof(u32));
+		u32* offsets = (u32*)offsets_slice.ptr;
+		for (u32 g = 0; g < group_count; ++g) {
+			offsets[g * 2 + 0] = decals.groups[g].out_offset0;
+			offsets[g * 2 + 1] = decals.groups[g].out_offset1;
+		}
 
-		const u32 num_batches = lengthOf(view.buckets[0].substreams);
-		jobs::forEach(num_batches, 1, [&](u32 batch_idx, u32){
-			PROFILE_BLOCK("create commands");
-			const u32 step = (keys_count + num_batches - 1) / num_batches;
-			const u32 from = batch_idx * step;
-			u32 to = from + step;
-			if (from >= keys_count) return;
-			if (to > keys_count) to = keys_count;
+		DrawStream& stream = m_renderer.getDrawStream();
+		beginBlock("decals");
+		{
+			const CameraParams& cull_cp = !cp.is_shadow && m_cluster_frozen ? m_cluster_frozen_cp : cp;
+			const GPUSceneView view = makeGPUSceneView(cp.pos);
 
-			u64 define_mask;
-			u64 mesh_particle_define_mask;
-			gpu::StateFlags render_state;
-			DrawStream* stream = nullptr;
-			u8 prev_bucket = (sort_keys[from] >> SORT_KEY_BUCKET_SHIFT) + 1; // make sure it's different from the first bucket, so first iteration is properly initialized
+			struct DecalCullUniforms {
+				Vec4 planes[6];
+				i32 cam_p[3];
+				u32 decal_count;
+				float cam_frac[3];
+				u32 slot_count;
+				gpu::BindlessHandle decals;
+				gpu::BindlessHandle out_offsets;
+				u32 out_offsets_byte_offset;
+				gpu::RWBindlessHandle commands;
+				gpu::RWBindlessHandle out_buf;
+				float cull_offset[3];
+				HZBUniforms hzb;
+			};
+			static_assert(sizeof(DecalCullUniforms) == 336);
 
-			for (u32 i = from; i < to; ++i) {
-				const EntityRef entity {int(renderables[i] & 0xFFffFFff)};
-				const DrawCommandTypes type = DrawCommandTypes((renderables[i] >> SORT_VALUE_TYPE_SHIFT) & SORT_VALUE_TYPE_MASK);
-				const u8 bucket = sort_keys[i] >> SORT_KEY_BUCKET_SHIFT;
-
-				if (bucket != prev_bucket) {
-					prev_bucket = bucket;
-					stream = view.buckets[bucket].substreams[batch_idx];
-					define_mask = view.buckets[bucket].define_mask;
-					mesh_particle_define_mask = define_mask | (1ull << m_mesh_particle_define_idx);
-					render_state = view.buckets[bucket].state;
-				}
-
-				switch(type) {
-					case DrawCommandTypes::RIBBONS: {
-						const u32 emitter_idx = u32(renderables[i] >> SORT_VALUE_EMITTER_SHIFT);
-						const ParticleSystem& particle_system = m_module->getParticleEmitter(entity);
-						const ParticleSystem::Emitter& emitter = particle_system.getEmitter(emitter_idx);
-						const Material* material = emitter.resource_emitter.material;
-
-						const Transform tr = world.getTransform(*particle_system.m_entity);
-						const Vec3 lpos = Vec3(tr.pos - camera_pos);
-						const gpu::StateFlags state = material->m_render_states | render_state;
-						gpu::ProgramHandle program = material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLE_STRIP, define_mask | material->getDefineMask(), "");
-						const TransientSlice point_slice = emitter.slice;
-						const Matrix mtx(lpos, tr.rot);
-
-						stream->useProgram(program);
-						stream->bindIndexBuffer(gpu::INVALID_BUFFER);
-
-						// points are pulled by the vertex shader, see ribbon.hlsl
-						u32 points_offset = 0;
-						const u32 vertex_stride = emitter.resource_emitter.vertex_stride;
-						for (const auto& ribbon : emitter.ribbons) {
-							if (ribbon.length > 1) {
-								struct {
-									Matrix mtx;
-									MaterialIndex material_index;
-									u32 points_buffer;
-									u32 points_offset;
-									u32 ribbon_offset;
-									u32 ribbon_max_length;
-								} ub_data = {
-									mtx,
-									material->getIndex(),
-									gpu::getBindlessHandle(point_slice.buffer).value,
-									point_slice.offset + points_offset,
-									ribbon.offset,
-									ribbon.length
-								};
-								const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
-								stream->bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-								// TODO instanced draw / indirect instanced
-								stream->drawArraysInstanced(2 * ribbon.length, 1);
-							}
-							points_offset += ribbon.length * vertex_stride;
-						}
-						break;
-					}
-					case DrawCommandTypes::RIBBON_TUBES: {
-						const u32 emitter_idx = u32(renderables[i] >> SORT_VALUE_EMITTER_SHIFT);
-						const ParticleSystem& particle_system = m_module->getParticleEmitter(entity);
-						const ParticleSystem::Emitter& emitter = particle_system.getEmitter(emitter_idx);
-						const Material* material = emitter.resource_emitter.material;
-						const u32 tube_segments = emitter.resource_emitter.tube_segments;
-
-						const Transform tr = world.getTransform(*particle_system.m_entity);
-						const Vec3 lpos = Vec3(tr.pos - camera_pos);
-						const gpu::StateFlags state = material->m_render_states | render_state;
-						gpu::ProgramHandle program = material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLE_STRIP, define_mask | material->getDefineMask(), "");
-						const TransientSlice point_slice = emitter.slice;
-						const Matrix mtx(lpos, tr.rot);
-
-						stream->useProgram(program);
-						stream->bindIndexBuffer(gpu::INVALID_BUFFER);
-
-						// points are pulled by the vertex shader
-						u32 points_offset = 0;
-						const u32 vertex_stride = emitter.resource_emitter.vertex_stride;
-						for (const auto& ribbon : emitter.ribbons) {
-							if (ribbon.length > 1) {
-								struct {
-									Matrix mtx;
-									MaterialIndex material_index;
-									u32 tube_segments;
-									u32 points_buffer;
-									u32 points_offset;
-									u32 ribbon_offset;
-									u32 ribbon_max_length;
-								} ub_data = {
-									mtx,
-									material->getIndex(),
-									tube_segments,
-									gpu::getBindlessHandle(point_slice.buffer).value,
-									point_slice.offset + points_offset,
-									ribbon.offset,
-									emitter.resource_emitter.max_ribbon_length
-								};
-								const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
-								stream->bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-								// For tube: each ring transition needs (tube_segments + 1) * 2 vertices
-								const u32 ring_transitions = ribbon.length - 1;
-								const u32 vertex_count = ring_transitions * (tube_segments + 1) * 2;
-								stream->drawArraysInstanced(vertex_count, 1);
-							}
-							points_offset += ribbon.length * vertex_stride;
-						}
-						break;
-					}
-					case DrawCommandTypes::MESH_PARTICLES: {
-						const u32 emitter_idx = u32(renderables[i] >> SORT_VALUE_EMITTER_SHIFT);
-						const ParticleSystem& particle_system = m_module->getParticleEmitter(entity);
-						const ParticleSystem::Emitter& emitter = particle_system.getEmitter(emitter_idx);
-						const Model* model = emitter.resource_emitter.model;
-						const u32 particles_count = emitter.particles_count;
-						const MeshMaterial& mesh_mat = model->getMeshMaterial(0);
-						const Material* material = mesh_mat.material;
-						const Mesh& mesh = model->getMesh(0);
-
-						const Transform tr = world.getTransform(*particle_system.m_entity);
-						const Vec3 lpos = Vec3(tr.pos - camera_pos);
-						const gpu::StateFlags state = material->m_render_states | render_state;
-						const u64 defines = mesh_particle_define_mask | material->getDefineMask();
-						Shader* shader = material->getShader();
-						gpu::ProgramHandle program = shader->getProgram(state, mesh.primitive_type, defines, mesh.semantics_defines);
-
-						struct UBData {
-							Vec3 pos;
-							MaterialIndex material_index;
-							u32 particle_stride;
-						} ub_data = {
-							lpos,
-							material->getIndex(),
-							emitter.resource_emitter.vertex_stride
-						};
-
-						TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
-
-						stream->bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-						stream->useProgram(program);
-						stream->bindIndexBuffer(mesh.index_buffer_handle);
-						// particles are pulled instances
-						bindPulledBuffers(*stream, mesh.vertex_buffer_handle, emitter.slice.buffer, emitter.slice.offset);
-						stream->drawIndexedInstanced(mesh.indices_count, particles_count, mesh.index_type);
-						break;
-					}
-					case DrawCommandTypes::PARTICLES: {
-						const u32 emitter_idx = u32(renderables[i] >> SORT_VALUE_EMITTER_SHIFT);
-						const ParticleSystem& particle_system = m_module->getParticleEmitter(entity);
-						const ParticleSystem::Emitter& emitter = particle_system.getEmitter(emitter_idx);
-						const Material* material = emitter.resource_emitter.material;
-						const u32 particles_count = emitter.particles_count;
-
-						const Transform tr = world.getTransform(*particle_system.m_entity);
-						const Vec3 lpos = Vec3(tr.pos - camera_pos);
-						const gpu::StateFlags state = material->m_render_states | render_state;
-						gpu::ProgramHandle program = material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLE_STRIP, define_mask | material->getDefineMask(), "");
-						const TransientSlice slice = emitter.slice;
-						const Matrix mtx(lpos, tr.rot);
-
-						// particles are pulled by the vertex shader, see particles.hlsl
-						struct {
-							Matrix mtx;
-							MaterialIndex material_index;
-							u32 particles_buffer;
-							u32 particles_offset;
-							u32 particles_stride;
-						} ub_data = {
-							mtx,
-							material->getIndex(),
-							gpu::getBindlessHandle(slice.buffer).value,
-							slice.offset,
-							emitter.resource_emitter.vertex_stride
-						};
-
-						const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
-						stream->bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-						stream->useProgram(program);
-						stream->bindIndexBuffer(gpu::INVALID_BUFFER);
-						stream->drawArraysInstanced(4, particles_count);
-						break;
-					}
-					case DrawCommandTypes::DECAL: {
-						const Material* material = m_module->getDecal(entity).material;
-
-						int start_i = i;
-						const u64 key = sort_keys[i];
-						while (i < to && sort_keys[i] == key) {
-							++i;
-						}
-						const u32 count = i - start_i;
-						struct DecalData {
-							Vec3 pos;
-							Quat rot;
-							Vec3 half_extents;
-							Vec2 uv_scale;
-							MaterialIndex material_index;
-						};
-						const TransientSlice slice = alloc(transient_pool, count * (sizeof(DecalData)));
-
-						DecalData* beg = (DecalData*)slice.ptr;
-						DecalData* end = (DecalData*)(slice.ptr + (count - 1) * sizeof(DecalData));
-						for(u32 j = start_i; j < i; ++j) {
-							const EntityRef e {int(renderables[j] & 0x00ffFFff)};
-							const Transform& tr = transforms[e.index];
-							const Vec3 lpos = Vec3(tr.pos - camera_pos);
-							const Decal& decal = m_module->getDecal(e);
-							const float m = maximum(decal.half_extents.x, decal.half_extents.y, decal.half_extents.z);
-							const bool intersecting = frustum.intersectNearPlane(tr.pos, m * SQRT3);
-						
-							DecalData* iter = intersecting ? end : beg;
-							iter->pos = lpos;
-							iter->rot = tr.rot;
-							iter->half_extents = decal.half_extents;
-							iter->uv_scale = decal.uv_scale;
-							iter->material_index = material->getIndex();
-							intersecting ? --end : ++beg;
-						}
-
-						stream->bindIndexBuffer(m_cube_ib);
-
-						gpu::StateFlags state = material->m_render_states | render_state;
-						state = state & ~gpu::StateFlags::CULL_FRONT | gpu::StateFlags::CULL_BACK;
-						const u32 nonintersecting_count = u32(beg - (DecalData*)slice.ptr);
-						if (nonintersecting_count) {
-							stream->useProgram(material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLES, define_mask | material->getDefineMask(), m_cube_pulling_defines));
-							bindPulledBuffers(*stream, m_cube_vb, slice.buffer, slice.offset);
-							stream->drawIndexedInstanced(36, nonintersecting_count, gpu::DataType::U16);
-						}
-
-						if (count - nonintersecting_count) {
-							state = state & ~gpu::StateFlags::DEPTH_FUNCTION;
-							state = state & ~gpu::StateFlags::CULL_BACK;
-							state = state | gpu::StateFlags::CULL_FRONT;
-							stream->useProgram(material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLES, define_mask | material->getDefineMask(), m_cube_pulling_defines));
-							const u32 offs = slice.offset + sizeof(DecalData) * nonintersecting_count;
-							bindPulledBuffers(*stream, m_cube_vb, slice.buffer, offs);
-							stream->drawIndexedInstanced(36, count - nonintersecting_count, gpu::DataType::U16);
-						}
-						--i;
-						break;
-					}
-					case DrawCommandTypes::CURVE_DECAL: {
-						const Material* material = m_module->getCurveDecal(entity).material;
-
-						int start_i = i;
-						const u64 key = sort_keys[i];
-						while (i < to && sort_keys[i] == key) {
-							++i;
-						}
-						const u32 count = i - start_i;
-						struct DecalData {
-							Vec3 pos;
-							Quat rot;
-							Vec3 half_extents;
-							Vec2 uv_scale;
-							Vec4 bezier;
-							MaterialIndex material_index;
-						};
-						const TransientSlice slice = alloc(transient_pool, count * (sizeof(DecalData)));
-
-						DecalData* beg = (DecalData*)slice.ptr;
-						DecalData* end = (DecalData*)(slice.ptr + (count - 1) * sizeof(DecalData));
-						for(u32 j = start_i; j < i; ++j) {
-							const EntityRef e {int(renderables[j] & 0x00ffFFff)};
-							const Transform& tr = transforms[e.index];
-							const Vec3 lpos = Vec3(tr.pos - camera_pos);
-							const CurveDecal& decal = m_module->getCurveDecal(e);
-							const float m = maximum(decal.half_extents.x, decal.half_extents.y, decal.half_extents.z);
-							const bool intersecting = frustum.intersectNearPlane(tr.pos, m * SQRT3);
-						
-							DecalData* iter = intersecting ? end : beg;
-							iter->pos = lpos;
-							iter->rot = tr.rot;
-							iter->half_extents = decal.half_extents;
-							iter->uv_scale = decal.uv_scale;
-							iter->bezier = Vec4(decal.bezier_p0, decal.bezier_p2);
-							iter->material_index = material->getIndex();
-							intersecting ? --end : ++beg;
-						}
-
-						stream->bindIndexBuffer(m_cube_ib);
-
-						gpu::StateFlags state = material->m_render_states | render_state;
-						state = state & ~gpu::StateFlags::CULL_FRONT | gpu::StateFlags::CULL_BACK;
-						const u32 nonintersecting_count = u32(beg - (DecalData*)slice.ptr);
-						if (nonintersecting_count) {
-							stream->useProgram(material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLES, define_mask | material->getDefineMask(), m_cube_pulling_defines));
-							bindPulledBuffers(*stream, m_cube_vb, slice.buffer, slice.offset);
-							stream->drawIndexedInstanced(36, nonintersecting_count, gpu::DataType::U16);
-						}
-
-						if (count - nonintersecting_count) {
-							state = state & ~gpu::StateFlags::DEPTH_FUNCTION;
-							state = state & ~gpu::StateFlags::CULL_BACK;
-							state = state | gpu::StateFlags::CULL_FRONT;
-							stream->useProgram(material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLES, define_mask | material->getDefineMask(), m_cube_pulling_defines));
-							const u32 offs = slice.offset + sizeof(DecalData) * nonintersecting_count;
-							bindPulledBuffers(*stream, m_cube_vb, slice.buffer, offs);
-							stream->drawIndexedInstanced(36, count - nonintersecting_count, gpu::DataType::U16);
-						}
-						--i;
-						break;
-					}
-				}
+			DecalCullUniforms ub = {};
+			toPlanes(cull_cp, Span(ub.planes));
+			memcpy(ub.cam_p, view.cam_p, sizeof(ub.cam_p));
+			memcpy(ub.cam_frac, view.cam_frac, sizeof(ub.cam_frac));
+			const Vec3 cull_offset = Vec3(cp.pos - cull_cp.pos);
+			ub.cull_offset[0] = cull_offset.x;
+			ub.cull_offset[1] = cull_offset.y;
+			ub.cull_offset[2] = cull_offset.z;
+			ub.decal_count = decals.data.count;
+			ub.slot_count = slot_count;
+			ub.decals = stream.read(decals.data.buffer);
+			ub.out_offsets = stream.read(offsets_slice.buffer);
+			ub.out_offsets_byte_offset = offsets_slice.offset;
+			ub.commands = stream.write(m_decal_commands.buffer);
+			ub.out_buf = stream.write(m_decal_out.buffer);
+			if (hzb.valid && hzb.cur) {
+				ub.hzb.mode = 2;
+				setMatrixRows(cull_cp.projection * cull_cp.view, ub.hzb.cur_vp);
+				ub.hzb.cur = stream.read(hzb.cur);
+				ub.hzb.mips = hzb.mips;
+				ub.hzb.size[0] = (float)hzb.size.x;
+				ub.hzb.size[1] = (float)hzb.size.y;
 			}
-		});
+
+			const TransientSlice ub_slice = alloc(m_renderer.getUniformPool(), &ub, sizeof(ub));
+			stream.bindUniformBuffer(UniformBuffer::DRAWCALL2, ub_slice.buffer, ub_slice.offset, sizeof(ub));
+
+			stream.useProgram(m_decal_cull_shader->getProgram(sceneDefine("CLEAR")));
+			stream.dispatch((slot_count + 63) / 64, 1, 1);
+			stream.uavBarrier();
+
+			stream.useProgram(m_decal_cull_shader->getProgram(0));
+			stream.dispatch((decals.data.count + 63) / 64, 1, 1);
+			stream.barrier(m_decal_out.buffer, gpu::BarrierType::READ);
+
+			stream.bindIndexBuffer(m_cube_ib);
+			stream.bindIndirectBuffer(m_decal_commands.buffer);
+
+			for (u32 g = 0; g < group_count; ++g) {
+				const GPUDecalGroup& group = decals.groups[g];
+				const gpu::StateFlags base_state = group.render_states | render_state;
+
+				const gpu::StateFlags state_back = (base_state & ~gpu::StateFlags::CULL_FRONT) | gpu::StateFlags::CULL_BACK;
+				stream.useProgram(group.shader->getProgram(state_back, gpu::PrimitiveType::TRIANGLES, group.define_mask, m_cube_pulling_defines));
+				bindPulledBuffers(stream, m_cube_vb, m_decal_out.buffer, group.out_offset0);
+				stream.drawIndirect(gpu::DataType::U16, (g * 2 + 0) * 24, 1);
+
+				const gpu::StateFlags state_front = (base_state & ~gpu::StateFlags::DEPTH_FUNCTION & ~gpu::StateFlags::CULL_BACK) | gpu::StateFlags::CULL_FRONT;
+				stream.useProgram(group.shader->getProgram(state_front, gpu::PrimitiveType::TRIANGLES, group.define_mask, m_cube_pulling_defines));
+				bindPulledBuffers(stream, m_cube_vb, m_decal_out.buffer, group.out_offset1);
+				stream.drawIndirect(gpu::DataType::U16, (g * 2 + 1) * 24, 1);
+			}
+
+			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+		}
+		endBlock();
 	}
 
 	static float computeShadowPriority(float fov, float light_radius, const DVec3& light_pos, const DVec3& cam_pos) {
@@ -3753,96 +3024,25 @@ struct PipelineImpl final : Pipeline {
 		return float(fov * lr3 / length(cam_pos - light_pos));
 	};
 
-	void fillClusters(DrawStream& stream, const CameraParams& cp) {
+	ClusterData prepareLightsAndProbes() override {
 		PROFILE_FUNCTION();
+		const CameraParams cp = getMainCamera();
 		ASSERT(cp.frustum.xs[0] == cp.frustum.xs[0]);
 		ASSERT(cp.pos.x == cp.pos.x);
-		struct ClusterLight {
-			Vec3 pos;
-			float radius;
-			Quat rot;
-			Vec3 color;
-			float attenuation_param;
-			u32 atlas_idx;
-			float fov;
-			Vec2 padding;
-		};
 
-		struct Cluster {
-			u32 offset;
-			u32 lights_count;
-			u32 env_probes_count;
-			u32 refl_probes_count;
-		};
-
-		struct ClusterEnvProbe {
-			Vec3 pos;
-			float pad0;
-			Quat rot;
-			Vec3 inner_range;
-			float pad1;
-			Vec3 outer_range;
-			float pad2;
-			Vec4 sh_coefs[9];
-		};
-
-		struct ClusterReflProbe {
-			Vec3 pos;
-			u32 layer;
-			Quat rot;
-			Vec3 half_extents;
-			float pad1;
-		};
-
-		ArenaAllocator& frame_allocator = m_renderer.getCurrentFrameAllocator();
-		const IVec3 size(
-			(m_viewport.w + 63) / 64,
-			(m_viewport.h + 63) / 64,
-			16);
-
-		const u32 clusters_count = size.x * size.y * size.z;
-		Cluster* clusters = (Cluster*)frame_allocator.allocate(sizeof(Cluster) * clusters_count, alignof(Cluster));
-		memset(clusters, 0, sizeof(Cluster) * clusters_count);
-
+		const GPULightsAndProbes& gpu_lp = m_module->getGPULightsAndProbes();
 		const DVec3 cam_pos = cp.pos;
 		const World& world = m_module->getWorld();
-		CullResult* light_entities = m_module->getRenderables(cp.frustum, RenderableTypes::LOCAL_LIGHT);
-		const u32 lights_count = light_entities ? light_entities->count() : 0;
-		ClusterLight* lights = (ClusterLight*)frame_allocator.allocate(sizeof(ClusterLight) * lights_count, alignof(ClusterLight));
 
 		AtlasSorter atlas_sorter;
-		if (light_entities) {
-			u32 i = 0;
-			light_entities->forEach([&](EntityRef e){
-				PointLight& pl = m_module->getPointLight(e);
-				ClusterLight& light = lights[i];
-				light.radius = pl.range;
-				const DVec3 light_pos = world.getPosition(e);
-				light.pos = Vec3(light_pos - cam_pos);
-				light.rot = world.getRotation(e);
-				light.fov = pl.fov;
-				light.color = pl.color * pl.intensity;
-				light.attenuation_param = pl.attenuation_param;
-
-				auto iter = m_shadow_atlas.map.find(e);
-				if (pl.flags & PointLight::CAST_SHADOWS) {
-					light.atlas_idx = iter.isValid() ? iter.value() : -1;
-					atlas_sorter.push(i, computeShadowPriority(light.fov, light.radius, light_pos, cam_pos), e);
-				}
-				else {
-					light.atlas_idx = -1;
-					if(iter.isValid()) {
-						m_shadow_atlas.remove(e);
-					}
-				}
-				++i;
-			});
-			light_entities->free(m_renderer.getEngine().getPageAllocator());
+		for (const GPUShadowLight& sl : gpu_lp.shadow_lights) {
+			const PointLight& pl = m_module->getPointLights()[sl.entity];
+			const DVec3 light_pos = world.getPosition(sl.entity);
+			if (!cp.frustum.intersectsSphere(light_pos, pl.range)) continue;
+			atlas_sorter.push(sl.light_index, computeShadowPriority(pl.fov, pl.range, light_pos, cam_pos), sl.entity);
 		}
 
 		// release every slot whose light is not ranked into the same group this frame
-		// this includes lights that are not in the sorter at all (outside of the frustum, destroyed, shadows turned off, ...),
-		// otherwise their slots would never be freed
 		for (u32 slot = 0; slot < ShadowAtlas::SLOTS; ++slot) {
 			if (!m_shadow_atlas.inv_map[slot].isValid()) continue;
 
@@ -3856,479 +3056,64 @@ struct PipelineImpl final : Pipeline {
 			}
 			if (!keep) m_shadow_atlas.remove(slot_entity);
 		}
-		for (u32 i = 0; i < atlas_sorter.count; ++i) {
-			auto iter = m_shadow_atlas.map.find(atlas_sorter.lights[i].entity);
-			lights[atlas_sorter.lights[i].idx].atlas_idx = iter.isValid() ? iter.value() : -1;
-		}
 
 		if (!m_shadow_atlas.texture && atlas_sorter.count > 0) {
 			m_shadow_atlas.texture = m_renderer.createTexture(ShadowAtlas::SIZE, ShadowAtlas::SIZE, 1, gpu::TextureFormat::D32, gpu::TextureFlags::NO_MIPS | gpu::TextureFlags::COMPUTE_WRITE, Renderer::MemRef(), "shadow_atlas");
 		}
+
+		DrawStream& stream = m_renderer.getDrawStream();
+		m_global_state.light_atlas_indices_bindless = gpu::INVALID_BINDLESS_HANDLE;
+		m_global_state.light_atlas_indices_offset = 0;
+
 		Matrix shadow_atlas_matrices[128];
-		for (u32 i = 0; i < atlas_sorter.count && i < ShadowAtlas::SLOTS; ++i) {
-			ClusterLight& light = lights[atlas_sorter.lights[i].idx];
-			EntityRef e = atlas_sorter.lights[i].entity;
-			PointLight& pl = m_module->getPointLight(e);
-			if (light.atlas_idx == -1) {
-				light.atlas_idx = m_shadow_atlas.add(ShadowAtlas::getGroup(i), e);
-				if (light.atlas_idx == -1) continue;
+		if (atlas_sorter.count > 0 && gpu_lp.lights.count > 0) {
+			const TransientSlice atlas_idx_slice = alloc(m_renderer.getTransientPool(), gpu_lp.lights.count * sizeof(i32));
+			i32* atlas_indices = (i32*)atlas_idx_slice.ptr;
+			memset(atlas_indices, 0xff, gpu_lp.lights.count * sizeof(i32)); // -1
 
-				bakeShadow(pl, light.atlas_idx);
+			for (u32 i = 0; i < atlas_sorter.count && i < ShadowAtlas::SLOTS; ++i) {
+				const EntityRef e = atlas_sorter.lights[i].entity;
+				const PointLight& pl = m_module->getPointLights()[e];
+				auto iter = m_shadow_atlas.map.find(e);
+				u32 atlas_idx = iter.isValid() ? iter.value() : 0xffFFffFF;
+				if (atlas_idx == 0xffFFffFF) {
+					atlas_idx = m_shadow_atlas.add(ShadowAtlas::getGroup(i), e);
+					if (atlas_idx == 0xffFFffFF) continue;
+					if (!bakeShadow(pl, atlas_idx)) {
+						m_shadow_atlas.remove(e);
+						continue;
+					}
+				}
+				else if (pl.flags & PointLight::DYNAMIC) {
+					if (!bakeShadow(pl, atlas_idx)) continue;
+				}
+				atlas_indices[atlas_sorter.lights[i].idx] = (i32)atlas_idx;
+				shadow_atlas_matrices[atlas_idx] = getShadowMatrix(pl, atlas_idx);
 			}
-			else if (pl.flags & PointLight::DYNAMIC) {
-				bakeShadow(pl, light.atlas_idx);
-			}
-			shadow_atlas_matrices[light.atlas_idx] = getShadowMatrix(pl, light.atlas_idx);
+			m_global_state.light_atlas_indices_bindless = stream.read(atlas_idx_slice.buffer);
+			m_global_state.light_atlas_indices_offset = atlas_idx_slice.offset;
 		}
-		UniformPool& uniform_pool = m_renderer.getUniformPool();
 
+		UniformPool& uniform_pool = m_renderer.getUniformPool();
 		const TransientSlice shadow_matrices_ub = alloc(uniform_pool, &shadow_atlas_matrices, sizeof(shadow_atlas_matrices));
 		stream.bindUniformBuffer(UniformBuffer::SHADOW, shadow_matrices_ub.buffer, shadow_matrices_ub.offset, shadow_matrices_ub.size);
 
-		m_renderer.pushJob("fill clusters", [clusters_count, clusters, lights, lights_count, cam_pos, &world, size, cp, this, &frame_allocator](DrawStream& stream){
-			auto bind = [](auto& buffer, const void* data, u32 size, DrawStream& stream, const char* debug_name){
-				if (!size) return;
-				const u32 capacity = (size + 15) & ~15;
-				if (buffer.capacity < capacity) {
-					if (buffer.buffer) stream.destroy(buffer.buffer);
-					buffer.buffer = gpu::allocBufferHandle();
-					stream.createBuffer(buffer.buffer, gpu::BufferFlags::SHADER_BUFFER, capacity, nullptr, debug_name);
-					buffer.capacity = capacity;
-				}
-				stream.update(buffer.buffer, data, size);
-				stream.barrier(buffer.buffer, gpu::BarrierType::READ);
-			};
-			const Span<const ReflectionProbe> module_refl_probes = m_module->getReflectionProbes();
-			const Span<const EnvironmentProbe> module_env_probes = m_module->getEnvironmentProbes();
-	
-			ClusterEnvProbe* env_probes = (ClusterEnvProbe*)frame_allocator.allocate(sizeof(ClusterEnvProbe) * module_env_probes.length(), alignof(ClusterEnvProbe));
-			ClusterReflProbe* refl_probes = (ClusterReflProbe*)frame_allocator.allocate(sizeof(ClusterReflProbe) * module_refl_probes.length(), alignof(ClusterReflProbe));
-	
-			const ShiftedFrustum& frustum = cp.frustum;
-			Vec4 xplanes[65];
-			Vec4 yplanes[65];
-			Vec4 zplanes[17];
-	
-			const Vec3 cam_dir = normalize(cross(frustum.points[2] - frustum.points[0], frustum.points[1] - frustum.points[0]));
-		
-			for (i32 i = 0; i < size.z + 1; ++i) {
-				// TODO do not hardcode constants
-				float znear = 0.1f;
-				float zfar = 10000.0f;
-				const float z = znear * powf(zfar / znear, i / (float)size.z);
-				const Vec3 p = cam_dir * z;
-				zplanes[i] = makePlane(cam_dir, p);
-			}
-	
-			for (i32 i = 0; i < size.y + 1; ++i) {
-				const float t = i / (float)size.y;
-				const Vec3 a = lerp(frustum.points[0], frustum.points[3], t);
-				const Vec3 b = lerp(frustum.points[1], frustum.points[2], t);
-				const Vec3 c = lerp(frustum.points[4], frustum.points[7], t);
-				const Vec3 n = normalize(cross(b - a, c - a));
-				yplanes[i] = makePlane(n, a);
-			}
-	
-			for (i32 i = 0; i < size.x + 1; ++i) {
-				const float t = i / (float)size.x;
-				const Vec3 a = lerp(frustum.points[1], frustum.points[0], t);
-				const Vec3 b = lerp(frustum.points[2], frustum.points[3], t);
-				const Vec3 c = lerp(frustum.points[5], frustum.points[4], t);
-				const Vec3 n = normalize(cross(b - a, c - a));
-				xplanes[i] = makePlane(n, a);
-			}
-	
-			ASSERT(lengthOf(xplanes) >= (u32)size.x);
-			ASSERT(lengthOf(yplanes) >= (u32)size.y);
-	
-			const Span<EntityRef> refl_probe_entities = m_module->getReflectionProbesEntities();
-			for (u32 i = 0, c = module_refl_probes.length(); i < c; ++i) {
-				const ReflectionProbe& refl_probe = module_refl_probes[i];
-				if (!isFlagSet(refl_probe.flags, ReflectionProbe::ENABLED)) continue;
-				const EntityRef e = refl_probe_entities[i];
-				ClusterReflProbe& probe =  refl_probes[i];
-				probe.pos = Vec3(world.getPosition(e) - cam_pos);
-				probe.rot = world.getRotation(e).conjugated();
-				probe.half_extents = refl_probe.half_extents;
-				probe.layer = refl_probe.texture_id;
-			}
-	
-			sort(refl_probes, refl_probes + module_refl_probes.length(), [](const ClusterReflProbe& a, const ClusterReflProbe& b){
-				const float a3 = a.half_extents.x * a.half_extents.y * a.half_extents.z;
-				const float b3 = b.half_extents.x * b.half_extents.y * b.half_extents.z;
-				return a3 < b3;
-			});
+		ClusterData res;
+		for (u32 i = 0; i < 8; ++i) res.frustum_points[i] = Vec4(cp.frustum.points[i], 0);
+		res.cam_dir = Vec4(normalize(cross(cp.frustum.points[2] - cp.frustum.points[0], cp.frustum.points[1] - cp.frustum.points[0])), 0);
+		res.lights_count = gpu_lp.lights.count;
+		res.env_probes_count = gpu_lp.env_probes.count;
+		res.refl_probes_count = gpu_lp.refl_probes.count;
+		res.lights_buf = gpu_lp.lights.count ? stream.read(gpu_lp.lights.buffer) : gpu::INVALID_BINDLESS_HANDLE;
+		res.env_probes_buf = gpu_lp.env_probes.count ? stream.read(gpu_lp.env_probes.buffer) : gpu::INVALID_BINDLESS_HANDLE;
+		res.refl_probes_buf = gpu_lp.refl_probes.count ? stream.read(gpu_lp.refl_probes.buffer) : gpu::INVALID_BINDLESS_HANDLE;
 
-			const Span<EntityRef> env_probe_entities = m_module->getEnvironmentProbesEntities();
-			for (u32 probe_idx = 0, c = module_env_probes.length(); probe_idx < c; ++probe_idx) {
-				const EnvironmentProbe& env_probe = module_env_probes[probe_idx];
-				if (!isFlagSet(env_probe.flags, EnvironmentProbe::ENABLED)) continue;
-	
-				const EntityRef e = env_probe_entities[probe_idx];
-				ClusterEnvProbe& probe =  env_probes[probe_idx];
-				probe.pos = Vec3(world.getPosition(e) - cam_pos);
-				probe.rot = world.getRotation(e).conjugated();
-				probe.inner_range = env_probe.inner_range;
-				probe.outer_range = env_probe.outer_range;
-				for (u32 i = 0; i < 9; ++i) {
-					probe.sh_coefs[i] = Vec4(env_probe.sh_coefs[i], 0);
-				}
-			}
-	
-			sort(env_probes, env_probes + module_env_probes.length(), [](const ClusterEnvProbe& a, const ClusterEnvProbe& b){
-				const float a3 = a.outer_range.x * a.outer_range.y * a.outer_range.z;
-				const float b3 = b.outer_range.x * b.outer_range.y * b.outer_range.z;
-				return a3 < b3;
-			});
-	
-			auto range = [](const Vec3& p, float r, i32 size, const Vec4* planes){
-				IVec2 range = { -1, -1 };
-				if (planeDist(planes[0], p) < -r) return range;
-				
-				for (i32 i = 0; i < size; ++i) {
-					const float dist = planeDist(planes[i + 1], p);
-					if (dist > r) continue;
-	
-					range.x = i;
-					
-					for (i32 i2 = i + 1; i2 < size + 1; ++i2) {
-						const float d = planeDist(planes[i2], p);
-						if (d < -r) {
-							range.y = i2;
-							return range;
-						}
-					}
-					range.y = size;
-					return range;
-				}
-				return range;
-			};
-	
-			// TODO tighter fit
-			auto for_each_light_pair = [&](auto f){
-				for (i32 i = 0, c = lights_count; i < c; ++i) {
-					ClusterLight& light = lights[i];
-					const float r = light.radius;
-					const Vec3 p = light.pos;
-	
-					const IVec2 xrange = range(p, r, size.x, xplanes);
-					const IVec2 yrange = range(p, r, size.y, yplanes);
-					const IVec2 zrange = range(p, r, size.z, zplanes);
-	
-					for (i32 z = zrange.x; z < zrange.y; ++z) {
-						for (i32 y = yrange.x; y < yrange.y; ++y) {
-							for (i32 x = xrange.x; x < xrange.y; ++x) {
-								const u32 idx = x + y * size.x + z * size.x * size.y;
-								Cluster& cluster = clusters[idx];
-								f(cluster, i);
-							}
-						}
-					}
-				}
-			};
-		
-			auto for_each_env_probe_pair = [&](auto f){
-				for (i32 i = 0, c = module_env_probes.length(); i < c; ++i) {
-					const Vec3 p = env_probes[i].pos;
-					const float r = length(env_probes[i].outer_range);
-			
-					const IVec2 xrange = range(p, r, size.x, xplanes);
-					const IVec2 yrange = range(p, r, size.y, yplanes);
-					const IVec2 zrange = range(p, r, size.z, zplanes);
-	
-					for (i32 z = zrange.x; z < zrange.y; ++z) {
-						for (i32 y = yrange.x; y < yrange.y; ++y) {
-							for (i32 x = xrange.x; x < xrange.y; ++x) {
-								const u32 idx = x + y * size.x + z * size.x * size.y;
-								Cluster& cluster = clusters[idx];
-								f(cluster, i);
-							}
-						}
-					}
-				}
-			};
-	
-			auto for_each_refl_probe_pair = [&](auto f){
-				for (i32 i = 0, c = module_refl_probes.length(); i < c; ++i) {
-					const Vec3 p = refl_probes[i].pos;
-					const float r = length(refl_probes[i].half_extents);
-			
-					const IVec2 xrange = range(p, r, size.x, xplanes);
-					const IVec2 yrange = range(p, r, size.y, yplanes);
-					const IVec2 zrange = range(p, r, size.z, zplanes);
-	
-					for (i32 z = zrange.x; z < zrange.y; ++z) {
-						for (i32 y = yrange.x; y < yrange.y; ++y) {
-							for (i32 x = xrange.x; x < xrange.y; ++x) {
-								const u32 idx = x + y * size.x + z * size.x * size.y;
-								Cluster& cluster = clusters[idx];
-								f(cluster, i);
-							}
-						}
-					}
-				}
-			};
-	
-			for_each_light_pair([](Cluster& cluster, i32 light_idx){
-				++cluster.lights_count;
-			});
-	
-			for_each_env_probe_pair([](Cluster& cluster, i32){
-				++cluster.env_probes_count;
-			});
-	
-			for_each_refl_probe_pair([](Cluster& cluster, i32){
-				++cluster.refl_probes_count;
-			});
-	
-			u32 offset = 0;
-			for (u32 i = 0; i < clusters_count; ++i) {
-				Cluster& cluster = clusters[i];
-				cluster.offset = offset;
-				offset += cluster.lights_count + cluster.env_probes_count + cluster.refl_probes_count;
-			}
-		
-			i32* map = (i32*)frame_allocator.allocate(offset * sizeof(i32), alignof(i32));
-	
-			for_each_light_pair([&](Cluster& cluster, i32 light_idx){
-				map[cluster.offset] = light_idx;
-				++cluster.offset;
-			});
-	
-			for_each_env_probe_pair([&](Cluster& cluster, i32 probe_idx){
-				map[cluster.offset] = probe_idx;
-				++cluster.offset;
-			});
-	
-			for_each_refl_probe_pair([&](Cluster& cluster, i32 probe_idx){
-				map[cluster.offset] = probe_idx;
-				++cluster.offset;
-			});
-	
-			for (u32 i = 0; i < clusters_count; ++i) {
-				Cluster& cluster = clusters[i];
-				cluster.offset -= cluster.lights_count + cluster.env_probes_count + cluster.refl_probes_count;
-			}
-		
-			bind(m_cluster_buffers.lights, lights, lights_count * sizeof(lights[0]), stream, "lights");
-			bind(m_cluster_buffers.clusters, clusters, sizeof(clusters[0]) * clusters_count, stream, "clusters");
-			bind(m_cluster_buffers.maps, map, offset * sizeof(i32), stream, "cluster_map");
-			bind(m_cluster_buffers.env_probes, env_probes, module_env_probes.length() * sizeof(env_probes[0]), stream, "env_probes");
-			bind(m_cluster_buffers.refl_probes, refl_probes, module_refl_probes.length() * sizeof(refl_probes[0]), stream, "refl_probes");
-			gpu::BufferHandle sbs[] = {
-				m_cluster_buffers.lights.buffer,
-				m_cluster_buffers.clusters.buffer,
-				m_cluster_buffers.maps.buffer,
-				m_cluster_buffers.env_probes.buffer,
-				m_cluster_buffers.refl_probes.buffer,
-				m_renderer.getMaterialUniformBuffer()
-			};
-			const u32 strides[] = {
-				sizeof(ClusterLight),
-				sizeof(Cluster),
-				sizeof(i32),
-				sizeof(ClusterEnvProbe),
-				sizeof(ClusterReflProbe),
-				0 // material uniform buffer, not a StructuredBuffer
-			};
-			stream.bindShaderBuffers(sbs, strides);
-		});
-	}
-
-	void createSortKeys(PipelineImpl::View& view) {
-		PagedListIterator<const CullResult> iterator(view.renderables);
-
-		u32 bucket_map[255];
-		for (u32 i = 0; i < 255; ++i) {
-			bucket_map[i] = view.layer_to_bucket[i];
-			if (bucket_map[i] == 0xff) {
-				bucket_map[i] = 0xffFFffFF;
-			}
-			else if (view.buckets[bucket_map[i]].sort == BucketDesc::DEPTH) {
-				bucket_map[i] |= 0x100;
-			}
-		}
-
-		jobs::runOnWorkers([&](){
-			PROFILE_BLOCK("create keys");
-			
-			int total = 0;
-			Sorter::Inserter inserter(view.sorter);
-
-			for(;;) {
-				const CullResult* page = iterator.next();
-				if(!page) break;
-				total += page->header.count;
-				const EntityRef* LUMIX_RESTRICT renderables = page->entities;
-				const RenderableTypes type = (RenderableTypes)page->header.type;
-				
-				switch(type) {
-					case RenderableTypes::LOCAL_LIGHT: break;
-					case RenderableTypes::DECAL: {
-						for (int i = 0, c = page->header.count; i < c; ++i) {
-							const EntityRef e = renderables[i];
-							const Material* material = m_module->getDecal(e).material;
-							const int layer = material->getLayer();
-							const u8 bucket = bucket_map[layer];
-							if (bucket < 0xff) {
-								SortKey key = makeDecalSortKey(material, bucket);
-								SortValue value = makeDecalSortValue(e);
-								inserter.push(key, value);
-							}
-						}
-						break;
-					}
-					case RenderableTypes::CURVE_DECAL: {
-						for (int i = 0, c = page->header.count; i < c; ++i) {
-							const EntityRef e = renderables[i];
-							const Material* material = m_module->getCurveDecal(e).material;
-							const int layer = material->getLayer();
-							const u8 bucket = bucket_map[layer];
-							if (bucket < 0xff) {
-								SortKey key = makeDecalSortKey(material, bucket);
-								SortValue value = makeCurveDecalSortValue(e);
-								inserter.push(key, value);
-							}
-						}
-						break;
-					}
-					// meshes are drawn by the GPU, see runGPUSceneCulling, they are not in the culling system
-					case RenderableTypes::MESH:
-					case RenderableTypes::PARTICLES:
-					case RenderableTypes::COUNT:
-						ASSERT(false);
-						break;
-				}
-			}
-			profiler::pushInt("count", total);
-		});
-	}
-
-	struct Histogram {
-		static constexpr u32 BITS = 11;
-		static constexpr u32 SIZE = 1 << BITS;
-		static constexpr u32 BIT_MASK = SIZE - 1;
-		static constexpr i32 STEP = 512;
-		static constexpr i32 NUM_PASSES = 6;
-		static constexpr u32 SHIFTS[NUM_PASSES] = {
-			0, BITS, BITS * 2, BITS * 3, BITS * 4, BITS * 5
-		};
-
-		alignas(16) u32 m_histogram[NUM_PASSES][SIZE];
-		jobs::Mutex m_mutex[NUM_PASSES];
-		Local<AtomicI32> m_merge_idx[NUM_PASSES];
-
-		void compute(const u64* keys, const u64* values, i32 size) {
-			AtomicI32 counter = 0;
-			for (u32 i = 0; i < lengthOf(m_merge_idx); ++i) {
-				m_merge_idx[i].create(0);
-			}
-
-			AtomicI32 worker_idx_counter = 0;
-			auto work = [&](){
-				i32 worker_idx = worker_idx_counter.inc();
-				i32 begin = counter.add(STEP);
-				if (begin >= size) return; // other jobs were faster than us
-				
-				alignas(16) u32 histogram[NUM_PASSES][SIZE];
-				PROFILE_BLOCK("compute histogram");
-				memset(histogram, 0, sizeof(histogram));
-				do {
-					const i32 end = minimum(size, begin + STEP);
-
-					for (i32 i = begin; i < end; ++i) {
-						u64 key = keys[i];
-						
-						const u16 index0 = (key /*>> SHIFTS[0]*/) & BIT_MASK;
-						const u16 index1 = (key >> SHIFTS[1]) & BIT_MASK;
-						const u16 index2 = (key >> SHIFTS[2]) & BIT_MASK;
-						const u16 index3 = (key >> SHIFTS[3]) & BIT_MASK;
-						const u16 index4 = (key >> SHIFTS[4]) & BIT_MASK;
-						 // we don't need the & BIT_MASK here, since we shift 64bit number by 55 bits
-						const u16 index5 = u16(key >> SHIFTS[5]) /*& BIT_MASK*/;
-						++histogram[0][index0];
-						++histogram[1][index1];
-						++histogram[2][index2];
-						++histogram[3][index3];
-						++histogram[4][index4];
-						++histogram[5][index5];
-					}
-					begin = counter.add(STEP);
-				} while (begin < size);
-				
-				// each worker starts at different index to limit contention on the mutex
-				for (i32 j = worker_idx; j < worker_idx + NUM_PASSES; ++j) {
-					i32 pass = j % NUM_PASSES;
-					jobs::MutexGuard lock(m_mutex[pass]);
-					if (m_merge_idx[pass]->inc() == 0) { 
-						memcpy(m_histogram[pass], histogram[pass], sizeof(m_histogram[pass]));
-					}
-					else {
-						for (u32 i = 0; i < SIZE; i += 4) {
-							int4 a = i4Load(&m_histogram[pass][i]);
-							int4 b = i4Load(&histogram[pass][i]);
-							int4 c = i4Add(a, b);
-							i4Store(&m_histogram[pass][i], c);
-						}
-					}
-				}
-			};
-
-			if (size < STEP) {
-				work();
-			}
-			else {
-				jobs::runOnWorkers(work);
-			}
-		}
-	};
-
-
-	void radixSort(u64* _keys, u64* _values, int size) {
-		PROFILE_FUNCTION();
-		profiler::pushInt("count", size);
-		if (size == 0) return;
-
-		Array<u64> tmp_mem(m_allocator);
-		tmp_mem.resize(size * 2);
-
-		u64* keys = _keys;
-		u64* values = _values;
-		u64* tmp_keys = tmp_mem.begin();
-		u64* tmp_values = &tmp_mem[size];
-
-		Histogram histogram;
-		u16 shift = 0;
-		histogram.compute(keys, values, size);
-
-		for (int pass = 0; pass < 6; ++pass) {
-			u32 offset = 0;
-			for (int i = 0; i < Histogram::SIZE; ++i) {
-				const u32 count = histogram.m_histogram[pass][i];
-				histogram.m_histogram[pass][i] = offset;
-				offset += count;
-			}
-
-			if (histogram.m_histogram[pass][1] != size) {
-				for (int i = 0; i < size; ++i) {
-					const u64 key = keys[i];
-					const u16 index = (key >> shift) & Histogram::BIT_MASK;
-					const u32 dest = histogram.m_histogram[pass][index]++;
-					tmp_keys[dest] = key;
-					tmp_values[dest] = values[i];
-				}
-				swap(tmp_keys, keys);
-				swap(tmp_values, values);
-			}
-
-			shift += Histogram::BITS;
-		}
-
-		// the result is in the temporary memory if an odd number of passes was done (passes in which all keys have the same digit are skipped)
-		if (keys != _keys) {
-			memcpy(_keys, keys, size * sizeof(u64));
-			memcpy(_values, values, size * sizeof(u64));
-		}
+		m_global_state.lights_bindless = res.lights_buf;
+		m_global_state.env_probes_bindless = res.env_probes_buf;
+		m_global_state.refl_probes_bindless = res.refl_probes_buf;
+		m_global_state.clusters_bindless = gpu::INVALID_BINDLESS_HANDLE;
+		m_global_state.cluster_map_bindless = gpu::INVALID_BINDLESS_HANDLE;
+		return res;
 	}
 
 	void viewport(int x, int y, int w, int h) override {
@@ -4349,15 +3134,7 @@ struct PipelineImpl final : Pipeline {
 		DrawStream& stream = m_renderer.getDrawStream();
 		stream.endProfileBlock();
 	}
-	
-	bool environmentCastShadows() {
-		if (!m_module) return false;
-		const EntityPtr env = m_module->getActiveEnvironment();
-		if (!env.isValid()) return false;
-		return m_module->getEnvironmentCastShadows((EntityRef)env);
-	}
 
-	float getRenderToDisplayRatio() const override { return m_render_to_display_scale; }
 	void setRenderToDisplayRatio(float scale) override { m_render_to_display_scale = maximum(scale, 1.f); }
 
 	void clearDraw2D() override { m_draw2d.clear(); }
@@ -4375,15 +3152,13 @@ struct PipelineImpl final : Pipeline {
 	Renderer& m_renderer;
 	PipelineType m_type;
 	Vec3 m_clear_color = Vec3(0, 0, 0);
-	Array<gpu::StateFlags> m_render_states;
 	RenderModule* m_module;
 	Draw2D m_draw2d;
 	Shader* m_blit_shader = nullptr;
 	Shader* m_draw2d_shader = nullptr;
-	Shader* m_downscale_depth_shader = nullptr;
 	Shader* m_hzb_shader = nullptr;									// the pyramid of depths of the occlusion culling, see buildHZB
 
-	// Occlusion culling of the main view in two passes (see Pipeline::cull with `occlusion`). Two pyramids of depths: m_hzb[m_hzb_prev] was made by the frame before (at the end of its
+	// Occlusion culling of the main view in two passes (see renderScene with OcclusionMode::TWO_PASS). Two pyramids of depths: m_hzb[m_hzb_prev] was made by the frame before (at the end of its
 	// opaque geometry, with its camera), the other is made after the first pass of this frame and again at the end of the frame, when it becomes the previous one.
 	gpu::TextureHandle m_hzb[2] = { gpu::INVALID_TEXTURE, gpu::INVALID_TEXTURE };
 	u32 m_hzb_prev = 0;
@@ -4396,8 +3171,7 @@ struct PipelineImpl final : Pipeline {
 	bool m_hzb_frame_cp_valid = false;
 	bool m_hzb_cur_built = false;									// the pyramid after the first pass of this frame is made
 	gpu::ProgramHandle m_blit_screen_program = gpu::INVALID_PROGRAM;
-	Array<UniquePtr<View>> m_views;
-	jobs::Signal m_buckets_ready;
+	PostCullState m_post_cull;
 	Viewport m_viewport;
 	bool m_is_pixel_jitter_enabled = false;
 	Viewport m_prev_viewport;
@@ -4406,7 +3180,6 @@ struct PipelineImpl final : Pipeline {
 	float m_indirect_light_multiplier = 1;
 	bool m_first_set_viewport = true;
 	RenderBufferHandle m_output = INVALID_RENDERBUFFER;
-	RenderBufferHandle m_downscaled_depth = INVALID_RENDERBUFFER;
 	Shader* m_debug_shape_shader;
 	Shader* m_cluster_shader;
 	Shader* m_scene_variants_shader;									// sorts the selected clusters and meshes into variants of draws, see scene_variants.hlsl
@@ -4416,20 +3189,22 @@ struct PipelineImpl final : Pipeline {
 	gpu::BufferHandle m_scene_tree_items = gpu::INVALID_BUFFER;		// work items of clusters generated by the culling of instances, see scene_cull.hlsl
 	gpu::BufferHandle m_scene_chunk_items = gpu::INVALID_BUFFER;	// visible chunks of instanced models, 64 instances for each item, see scene_cull.hlsl
 	u32 m_scene_chunk_capacity = 0;
-	gpu::BufferHandle m_scene_counters = gpu::INVALID_BUFFER;			// counters of the variants, see scene_variants.hlsl
-	gpu::BufferHandle m_scene_commands = gpu::INVALID_BUFFER;	// a draw command for each variant of a view
-	gpu::BufferHandle m_scene_cluster_commands = gpu::INVALID_BUFFER;	// DrawIndexedIndirect commands for cluster draw groups (written directly by SCATTER)
-	u32 m_scene_cluster_cmd_slice = 0;
+	gpu::BufferHandle m_scene_counters = gpu::INVALID_BUFFER;			// counters of the draw groups, see scene_variants.hlsl
+	gpu::BufferHandle m_scene_commands = gpu::INVALID_BUFFER;			// draw count for each draw group of a view
+	gpu::BufferHandle m_scene_draw_commands = gpu::INVALID_BUFFER;		// DrawIndexedIndirect commands for all draw groups (written directly by SCATTER)
+	u32 m_scene_draw_cmd_slice = 0;
+	u32 m_scene_draw_cmd_slices = SCENE_DRAW_CMD_SLICES;
 	gpu::BufferHandle m_scene_out = gpu::INVALID_BUFFER;			// instance data of the draws
 	u32 m_scene_work_items = 0;										// capacities of the buffers of the GPU scene, set when they are created
 	u32 m_scene_selected_capacity = 0;
 	u32 m_scene_draw_slots = 0;
 	gpu::BufferHandle m_scene_selected = gpu::INVALID_BUFFER;		// clusters selected from the work items: three counters, then 16 bytes each (slot, mesh, cluster)
 	gpu::BufferHandle m_scene_occluded = gpu::INVALID_BUFFER;		// clusters hidden by pass 1 HZB, re-tested in pass 2 (POST_OCCLUDED)
-	AtomicI32 m_scene_view_count = 0;								// views drawn from the GPU scene in this frame
-	AtomicI32 m_scene_cluster_cmd_cursor = 0;						// cluster command slices allocated in this frame
+	u32 m_scene_view_count = 0;										// views drawn from the GPU scene in this frame
+	u32 m_scene_draw_cmd_cursor = 0;								// draw command slices allocated in this frame
 	Shader* m_voxel_bricks_shader;									// expands the selected voxel clusters to bricks, see voxel_bricks.hlsl
 	Shader* m_voxel_shader;											// draws the bricks, see voxels.hlsl
+	Shader* m_decal_cull_shader;									// culls and compacts decals on GPU, see decal_cull.hlsl
 	gpu::BufferHandle m_voxel_bricks = gpu::INVALID_BUFFER;			// the bricks of each view (16 bytes each)
 	gpu::BufferHandle m_voxel_quads = gpu::INVALID_BUFFER;			// precomputed screen-space quad bounds per brick (16 bytes each)
 	gpu::BufferHandle m_voxel_counters = gpu::INVALID_BUFFER;		// counters and draw commands of each view
@@ -4440,13 +3215,10 @@ struct PipelineImpl final : Pipeline {
 	gpu::BufferHandle m_voxel_args = gpu::INVALID_BUFFER;			// indirect dispatch args for EXPAND (0) and RETEST (16)
 	u32 m_voxel_occluded_capacity = 0;
 	Shader* m_flatten_shader;
-	Array<gpu::TextureHandle> m_textures;
-	Array<gpu::BufferHandle> m_buffers;
 	os::Timer m_timer;
 
 	// buffers of the clusters of the GPU scene, see runGPUSceneCulling
 	enum : u32 {
-		SCENE_TREE_GROUPS = 2048,					// groups of the dispatch of the trees of the clusters at most, each has a slice of the scratch buffer (two lists of the largest mesh)
 		SCENE_VIEWS = 32,							// views of a frame that are drawn from the GPU scene, each has its own commands
 		SCENE_DRAW_SLOTS = 1 << 20,					// compact entries of these draws (32 bytes each), scene and game views
 		SCENE_DRAW_SLOTS_SMALL = 1 << 16,			// the same for previews and other small pipelines
@@ -4460,9 +3232,9 @@ struct PipelineImpl final : Pipeline {
 		VOXEL_BRICKS_SMALL = 1 << 16,
 		VOXEL_OCCLUDED = 1 << 20,					// bricks that the main view finds hidden in the first pass, for the second one (16 bytes each)
 		VOXEL_OCCLUDED_SMALL = 1 << 14,
-		SCENE_CLUSTER_CMD_SLICES = 16,				// ring of per-draw-group slices in m_scene_cluster_commands (power of two)
-		SCENE_CLUSTER_CMD_SLICE = 1 << 17,			// 128K DrawIndexedIndirect commands per slice
-		SCENE_CLUSTER_CMD_SLICE_SMALL = 1 << 13,	// 8K for previews and small pipelines
+		SCENE_DRAW_CMD_SLICES = 32,					// ring of per-draw-group slices in m_scene_draw_commands (power of two)
+		SCENE_DRAW_CMD_SLICE = 1 << 17,				// 128K DrawIndexedIndirect commands per slice
+		SCENE_DRAW_CMD_SLICE_SMALL = 1 << 13,		// 8K for previews and small pipelines
 	};
 	bool m_cluster_shader_failure_logged = false;
 	bool m_cluster_frozen = false;									// the camera that chooses the clusters is m_cluster_frozen_cp, see m_cluster_freeze_camera
@@ -4472,24 +3244,15 @@ struct PipelineImpl final : Pipeline {
 	gpu::BufferHandle m_cube_vb;
 	gpu::BufferHandle m_cube_ib;
 	ShadowAtlas m_shadow_atlas;
-	CameraParams m_custom_camera_params;
 	HashMap<u32, void*> m_instance_data;
-	JobsGroup m_sort_keys_group;
 	u8 m_mesh_instance_define_idx;
 	u8 m_skinned_define_idx;
 	u8 m_mesh_particle_define_idx;
 
 	struct {
-		struct Buffer {
-			gpu::BufferHandle buffer = gpu::INVALID_BUFFER;
-			u32 capacity = 0;
-		};
-		Buffer lights;
-		Buffer clusters;
-		Buffer maps;
-		Buffer env_probes;
-		Buffer refl_probes;
-	} m_cluster_buffers;
+		gpu::BufferHandle buffer = gpu::INVALID_BUFFER;
+		u32 capacity = 0;
+	} m_decal_out, m_decal_commands;
 	Viewport m_shadow_camera_viewports[4];
 	GlobalState m_global_state;
 };

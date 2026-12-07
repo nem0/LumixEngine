@@ -1,16 +1,16 @@
 // Turns the selected clusters and meshes of a view (u.selected, from cluster_cull.hlsl) into the instances and commands of indirect draws.
 //
-// Every selected entry is drawn by a variant (a draw command: a mesh with a shader variant) of a draw group. The instances of the draws of all the views of a frame are
+// Every selected entry is drawn by a draw group. The instances of the draws of all the views of a frame are
 // in u.out_buffer, each view takes the next range of it (COUNTERS_OUT_CURSOR_AT).
 //
 //   FRAME_CLEAR             at the start of a frame: u.out_buffer is free
-//   CLEAR                   the counters of the variants and of the depth bins, and the dispatch of COUNT and SCATTER (a thread for each selected entry)
-//   COUNT                   finds the variant and the material of each entry (cached in u.scratch for SCATTER) and counts the entries of each variant and depth bin
-//   SCAN                    gives each variant (and depth bin) its range of u.out_buffer and writes the draw commands, a thread for each variant
-//   SCATTER                 writes each entry to a free slot of the range of its variant (or depth bin), and writes DrawIndexedIndirect commands directly for clusters
+//   CLEAR                   the counters of the draw groups and of the depth bins, and the dispatch of COUNT and SCATTER (a thread for each selected entry)
+//   COUNT                   finds the draw group and the material of each entry (cached in u.scratch for SCATTER) and counts the entries of each group and depth bin
+//   SCAN                    gives each draw group (and depth bin) its range of u.out_buffer and writes its draw count, a thread for each draw group
+//   SCATTER                 writes each entry to a free slot of the range of its draw group (or depth bin), and writes DrawIndexedIndirect commands directly
 //
 // Depth bins: in the main view the clusters of a cluster draw group are sorted front to back into DEPTH_BINS bins (the bin is in the selected entry, see cluster_cull.hlsl),
-// each bin has its own range in the range of the variant (a cluster draw group has a single variant).
+// each bin has its own range in the range of the draw group.
 
 #include "engine/shaders/common/common.hlsli"
 #include "engine/shaders/gpu_scene/scene_layout.hlsli"
@@ -21,27 +21,27 @@ struct UniformData {
 	RWBufferHandle selected;		// cluster_cull.hlsl: the count at SELECTED_COUNT, the entries (slot, model, cluster | depth bin, instance_ref) from SELECTED_HEADER
 	BufferHandle instances;			// the model instances of the GPU scene
 	RWBufferHandle counters;		// COUNTERS_*
-	RWBufferHandle commands;		// the commands of the variants, from command_base
+	RWBufferHandle commands;		// draw counts per group (u32 each), from command_base
 	BufferHandle models;			// GPUClusterModel[]
-	BufferHandle variants;			// VARIANT_STRIDE bytes each: group | index in the group << VARIANT_INDEX_SHIFT, first index, base vertex, index count
-	uint variant_count;
+	BufferHandle lod_meshes;		// GPULodMesh[], 12 bytes each: first index, base vertex, index count
+	uint group_count;
 	BufferHandle group_base;		// a u32 for each draw group (GROUP_BASE_*), from group_base_offset
 	uint group_base_offset;			// in bytes
 	RWBufferHandle out_buffer;		// the instances of the draws, DRAW_INSTANCE_STRIDE bytes each
 	RWBufferHandle args;			// ARGS_BIN
 	BufferHandle bone_table;		// a u32 for each slot: the byte offset of its bones (0: none), 0 if there are no bones
-	BufferHandle material_sets;		// SET_ENTRY_STRIDE bytes each: variant, material
+	BufferHandle material_sets;		// SET_ENTRY_STRIDE bytes each: group, material
 	BufferHandle lod_models;		// GPULodModel[]
-	uint command_base;				// byte offset of the commands of the view in commands
+	uint command_base;				// byte offset of the command counts of the view in commands
 	uint bone_table_offset;			// in bytes
 	BufferHandle chunks;			// GPUSceneChunk[]
 	BufferHandle cluster_data;		// the clusters and groups of all meshes (ClusterStreamer::getDataBuffer)
-	uint cluster_cmd_capacity;		// commands per slice in cluster_commands
-	uint depth_bin_groups;			// cluster draw groups that are depth binned (0: none, e.g. shadow views)
+	uint draw_cmd_capacity;			// commands per slice in draw_commands
+	uint depth_bin_groups;			// drawn groups that are depth binned (0: none, e.g. shadow views)
 	RWBufferHandle scratch;			// uint2 for each selected entry: what COUNT found for SCATTER
-	RWBufferHandle cluster_commands;	// DrawIndexedIndirect commands for cluster draw groups (slices of cluster_cmd_capacity commands)
-	uint cluster_cmd_first_slice;	// first slice index in cluster_commands for this view's cluster draw groups
-	uint cluster_cmd_slice_mask;	// (slice count - 1), power of two
+	RWBufferHandle draw_commands;	// DrawIndexedIndirect commands for all draw groups (slices of draw_cmd_capacity commands)
+	uint draw_cmd_first_slice;		// first slice index in draw_commands for this view's draw groups
+	uint draw_cmd_slice_mask;		// (slice count - 1), power of two
 	uint padding0;
 	uint padding1;
 };
@@ -99,10 +99,10 @@ void clear(uint thread) {
 		bindless_rw_buffers[u.args].Store3(ARGS_BIN, dispatchGroups((selected_count + GROUP_SIZE - 1) / GROUP_SIZE));
 	}
 	RWByteAddressBuffer counters = bindless_rw_buffers[u.counters];
-	for (uint v = thread; v < u.variant_count; v += GROUP_SIZE) {
-		counters.Store(COUNTERS_COUNTS_AT + v * 4, 0);
-		counters.Store(COUNTERS_CURSORS_AT + v * 4, 0);
-		counters.Store(COUNTERS_BASES_AT + v * 4, 0);
+	for (uint g = thread; g < u.group_count; g += GROUP_SIZE) {
+		counters.Store(COUNTERS_COUNTS_AT + g * 4, 0);
+		counters.Store(COUNTERS_CURSORS_AT + g * 4, 0);
+		counters.Store(COUNTERS_BASES_AT + g * 4, 0);
 	}
 	const uint bin_count = min(u.depth_bin_groups, (uint)MAX_DEPTH_BIN_GROUPS) * DEPTH_BINS;
 	for (uint b = thread; b < bin_count; b += GROUP_SIZE) {
@@ -128,8 +128,8 @@ uint findGroupBinGroup(bool binned, uint bin_group) {
 
 #if defined COUNT
 
-// The variant and the material that a selected entry is drawn with, from the material set of its instance (or the default set of its model).
-uint2 resolveVariant(uint4 entry) {
+// The draw group and the material that a selected entry is drawn with, from the material set of its instance (or the default set of its model).
+uint2 resolveGroup(uint4 entry) {
 	const bool in_chunk = entry.w != 0;
 	uint set_entry;
 	uint mesh;		// the mesh of a model without clusters, the material of a cluster
@@ -148,7 +148,7 @@ uint2 resolveVariant(uint4 entry) {
 	}
 	const uint instance_set = in_chunk ? NO_MATERIAL_SET : bindless_buffers[u.instances].Load(entry.x * INSTANCE_STRIDE + INSTANCE_MATERIAL_SET);
 	if (instance_set != NO_MATERIAL_SET) set_entry = instance_set + mesh;
-	return bindless_buffers[u.material_sets].Load2(set_entry * SET_ENTRY_STRIDE);	// variant, material
+	return bindless_buffers[u.material_sets].Load2(set_entry * SET_ENTRY_STRIDE);	// group, material
 }
 
 void count(uint index, uint lane) {
@@ -163,18 +163,17 @@ void count(uint index, uint lane) {
 	uint bin = 0;
 	if (index < selected_count) {
 		const uint4 entry = selected.Load4(SELECTED_HEADER + index * SELECTED_STRIDE);	// slot, model (mesh index for NO_CLUSTER), cluster | depth bin, instance_ref
-		const uint2 variant_material = resolveVariant(entry);
-		const uint variant = variant_material.x;
+		const uint2 group_material = resolveGroup(entry);
+		const uint group = group_material.x;
 		uint2 cached = uint2(NOT_DRAWN, 0);
-		if (variant != NO_VARIANT) {
-			const uint variant_header = bindless_buffers[u.variants].Load(variant * VARIANT_STRIDE);
-			const uint group_info = bindless_buffers[u.group_base].Load(u.group_base_offset + (variant_header & VARIANT_GROUP_MASK) * 4);
+		if (group != NO_GROUP) {
+			const uint group_info = bindless_buffers[u.group_base].Load(u.group_base_offset + group * 4);
 			if (group_info != NO_COMMAND_GROUP) {
-				bin_group = (group_info >> GROUP_BASE_CLUSTER_IDX_SHIFT) & GROUP_BASE_CLUSTER_IDX_MASK;
+				bin_group = group_info & GROUP_BASE_INDEX_MASK;
 				bin = entry.z >> SELECTED_DEPTH_BIN_SHIFT;
 				binned = (group_info & GROUP_BASE_CLUSTER_BIT) != 0 && entry.z != NO_CLUSTER && bin_group < u.depth_bin_groups && bin_group < MAX_DEPTH_BIN_GROUPS;
-				waveIncrement(counters, COUNTERS_COUNTS_AT + variant * 4);
-				cached = uint2(binned ? (BINNED | (bin_group * DEPTH_BINS + bin)) : (variant | (bin_group << 16)), variant_material.y);
+				waveIncrement(counters, COUNTERS_COUNTS_AT + group * 4);
+				cached = uint2(binned ? (BINNED | (bin_group * DEPTH_BINS + bin)) : (group | (bin_group << 16)), group_material.y);
 			}
 		}
 		bindless_rw_buffers[u.scratch].Store2(index * 8, cached);
@@ -193,18 +192,28 @@ void count(uint index, uint lane) {
 
 #else // SCATTER
 
-// a mesh without clusters is drawn with the first index of its variant, its vertices are found by the base vertex of the instance (POOLED_VERTICES)
-void writeMeshInstance(RWByteAddressBuffer output, uint o, uint4 entry, uint variant, uint material) {
-	const uint base_vertex = bindless_buffers[u.variants].Load(variant * VARIANT_STRIDE + VARIANT_BASE_VERTEX);
+// a mesh without clusters writes its instance and its DrawIndexedIndirect command directly into the draw group's slice of u.draw_commands
+void writeMeshInstance(RWByteAddressBuffer output, uint o, uint slot, uint draw_group, uint cmd_idx, uint4 entry, uint material) {
+	const uint model = entry.w != 0
+		? bindless_buffers[u.chunks].Load(entry.x * CHUNK_STRIDE + CHUNK_MODEL)
+		: bindless_buffers[u.instances].Load(entry.x * INSTANCE_STRIDE + INSTANCE_MODEL);
+	const uint first_mesh = bindless_buffers[u.lod_models].Load((model & ~MODEL_LOD_BIT) * LOD_MODEL_STRIDE + LOD_MODEL_FIRST_MESH);
+	const uint3 mesh_info = bindless_buffers[u.lod_meshes].Load3((first_mesh + entry.y) * LOD_MESH_STRIDE);	// first_index, base_vertex, index_count
 	uint bones = 0;
 	if (entry.w == 0 && u.bone_table != 0) bones = bindless_buffers[u.bone_table].Load(u.bone_table_offset + entry.x * 4);
-	output.Store4(o + DRAW_INSTANCE_SLOT, uint4(entry.x, entry.w, material, base_vertex));
+	output.Store4(o + DRAW_INSTANCE_SLOT, uint4(entry.x, entry.w, material, mesh_info.y));
 	output.Store(o + DRAW_INSTANCE_BONES, bones);
+
+	const uint slice = (u.draw_cmd_first_slice + draw_group) & u.draw_cmd_slice_mask;
+	const uint cmd_at = (slice * u.draw_cmd_capacity + cmd_idx) * COMMAND_STRIDE;
+	RWByteAddressBuffer cmds = bindless_rw_buffers[u.draw_commands];
+	cmds.Store4(cmd_at, uint4(slot, mesh_info.z, 1u, mesh_info.x));	// draw id, index count, instance count, first index
+	cmds.Store2(cmd_at + COMMAND_BASE_VERTEX, uint2(mesh_info.y, slot));	// base vertex, base instance (= draw id for Vulkan)
 }
 
 // the addresses of the stream, the indices and the header of a cluster are resolved once here, so the vertex pulling skips the chain of loads,
-// and the DrawIndexedIndirect command is written directly into the cluster draw group's slice of u.cluster_commands
-void writeClusterInstance(RWByteAddressBuffer output, uint o, uint slot, uint cluster_group, uint cmd_idx, uint4 entry, uint material) {
+// and the DrawIndexedIndirect command is written directly into the draw group's slice of u.draw_commands
+void writeClusterInstance(RWByteAddressBuffer output, uint o, uint slot, uint draw_group, uint cmd_idx, uint4 entry, uint material) {
 	const uint cluster = entry.z & SELECTED_CLUSTER_MASK;
 	const ClusterModel cm = bindless_buffers[u.models].Load<ClusterModel>(entry.y * CLUSTER_MODEL_STRIDE);
 	ByteAddressBuffer data = bindless_buffers[u.cluster_data];
@@ -218,9 +227,9 @@ void writeClusterInstance(RWByteAddressBuffer output, uint o, uint slot, uint cl
 	output.Store4(o + DRAW_INSTANCE_SLOT, uint4(entry.x, entry.w, material, cluster));
 	output.Store4(o + DRAW_INSTANCE_CLUSTER_DATA, uint4(group_address.x, index_address, header_address, index_count));
 
-	const uint slice = (u.cluster_cmd_first_slice + cluster_group) & u.cluster_cmd_slice_mask;
-	const uint cmd_at = (slice * u.cluster_cmd_capacity + cmd_idx) * COMMAND_STRIDE;
-	RWByteAddressBuffer cmds = bindless_rw_buffers[u.cluster_commands];
+	const uint slice = (u.draw_cmd_first_slice + draw_group) & u.draw_cmd_slice_mask;
+	const uint cmd_at = (slice * u.draw_cmd_capacity + cmd_idx) * COMMAND_STRIDE;
+	RWByteAddressBuffer cmds = bindless_rw_buffers[u.draw_commands];
 	cmds.Store4(cmd_at, uint4(slot, index_count, 1u, index_address >> 1));	// draw id, index count, instance count, first index
 	cmds.Store2(cmd_at + COMMAND_BASE_VERTEX, uint2(0u, slot));				// base vertex, base instance (= draw id for Vulkan)
 }
@@ -293,7 +302,7 @@ void scatter(uint index, uint lane) {
 
 	RWByteAddressBuffer output = bindless_rw_buffers[u.out_buffer];
 	const uint o = slot * DRAW_INSTANCE_STRIDE;
-	if (entry.z == NO_CLUSTER) writeMeshInstance(output, o, entry, key, material);
+	if (entry.z == NO_CLUSTER) writeMeshInstance(output, o, slot, cluster_group, cmd_idx, entry, material);
 	else writeClusterInstance(output, o, slot, cluster_group, cmd_idx, entry, material);
 }
 
@@ -338,26 +347,17 @@ void placeBins(RWByteAddressBuffer counters, bool has_bins, uint cluster_group, 
 	}
 }
 
-// A thread for each variant (ceil(variant_count / GROUP_SIZE) groups). The ranges of the variants do not need to be in any order (the commands are at fixed places,
-// a range is only referenced by its command and by the cursors of SCATTER), so each wave takes the slots of its variants from the out cursor with a single atomic
-// (the cursor is shared by the views of the frame, what the views before took is behind it). What does not fit into u.out_buffer is cut, the cursor can go past
-// the capacity.
-void scan(uint w) {
+// A thread for each draw group (ceil(group_count / GROUP_SIZE) groups). Each wave takes the slots of its groups from the out cursor with a single atomic.
+void scan(uint g) {
 	RWByteAddressBuffer counters = bindless_rw_buffers[u.counters];
 	RWByteAddressBuffer commands = bindless_rw_buffers[u.commands];
 
-	// the entries of the variant, 0 if there is no such variant, it is free or its draw group is not drawn in this view
-	uint4 v = uint4(NO_VARIANT, 0, 0, 0);	// group | index << VARIANT_INDEX_SHIFT, first index, base vertex, index count
 	uint group_info = NO_COMMAND_GROUP;
 	uint size = 0;
-	if (w < u.variant_count) {
-		v = bindless_buffers[u.variants].Load4(w * VARIANT_STRIDE);
-		if (v.x != NO_VARIANT) {
-			group_info = bindless_buffers[u.group_base].Load(u.group_base_offset + (v.x & VARIANT_GROUP_MASK) * 4);	// NO_COMMAND_GROUP if the variant is not drawn in this view
-			if (group_info != NO_COMMAND_GROUP) {
-				size = counters.Load(COUNTERS_COUNTS_AT + w * 4);
-				if ((group_info & GROUP_BASE_CLUSTER_BIT) != 0) size = min(size, u.cluster_cmd_capacity);
-			}
+	if (g < u.group_count) {
+		group_info = bindless_buffers[u.group_base].Load(u.group_base_offset + g * 4);	// NO_COMMAND_GROUP if the group is not drawn in this view
+		if (group_info != NO_COMMAND_GROUP) {
+			size = min(counters.Load(COUNTERS_COUNTS_AT + g * 4), u.draw_cmd_capacity);
 		}
 	}
 
@@ -370,20 +370,13 @@ void scan(uint w) {
 
 	// still all the lanes of the wave
 	const bool is_cluster = group_info != NO_COMMAND_GROUP && (group_info & GROUP_BASE_CLUSTER_BIT) != 0;
-	const uint cluster_group = (group_info >> GROUP_BASE_CLUSTER_IDX_SHIFT) & GROUP_BASE_CLUSTER_IDX_MASK;
-	placeBins(counters, is_cluster && cluster_group < u.depth_bin_groups && cluster_group < MAX_DEPTH_BIN_GROUPS, cluster_group, base, kept);
+	const uint view_group = group_info & GROUP_BASE_INDEX_MASK;
+	placeBins(counters, is_cluster && view_group < u.depth_bin_groups && view_group < MAX_DEPTH_BIN_GROUPS, view_group, base, kept);
 	if (group_info == NO_COMMAND_GROUP) return;
 
-	const uint command = u.command_base + ((group_info & GROUP_BASE_COMMAND_MASK) + (v.x >> VARIANT_INDEX_SHIFT)) * COMMAND_STRIDE;
-	if (is_cluster) {
-		commands.Store(command, kept);
-	}
-	else {
-		commands.Store4(command, uint4(base, v.w, kept, v.y));				// draw id, index count, instance count, first index
-		commands.Store2(command + COMMAND_BASE_VERTEX, uint2(v.z, base));	// base vertex, base instance (= draw id for Vulkan)
-	}
-	counters.Store(COUNTERS_COUNTS_AT + w * 4, kept);
-	counters.Store(COUNTERS_BASES_AT + w * 4, base);
+	commands.Store(u.command_base + view_group * 4, kept);
+	counters.Store(COUNTERS_COUNTS_AT + g * 4, kept);
+	counters.Store(COUNTERS_BASES_AT + g * 4, base);
 }
 
 #endif

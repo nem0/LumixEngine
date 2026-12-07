@@ -16,15 +16,35 @@ struct Transform;
 struct GPUSceneRegistry;
 struct GPUScene;
 
+enum class GPUSceneSlot : u32 {};
+enum class GPUSceneChunkSlot : u32 {};
+
 namespace GPUSceneConst {
-	constexpr u32 INVALID_SLOT = 0xffFFffFF;
-	constexpr u32 MAX_VARIANTS = 8192;
+	constexpr GPUSceneSlot INVALID_SLOT = GPUSceneSlot(0xffFFffFF);
+	constexpr GPUSceneChunkSlot INVALID_CHUNK_SLOT = GPUSceneChunkSlot(0xffFFffFF);
+	constexpr u32 MAX_DRAW_GROUPS = 2048;
 	constexpr u32 CHUNK_INSTANCES = 256;
+	constexpr double POS_UNIT = 1.0 / 1024.0;
+	constexpr double POS_LIMIT = 2147483647.0 * POS_UNIT;
+}
+
+inline i32 toGPUSceneFixedPos(double v) {
+	ASSERT(v > -GPUSceneConst::POS_LIMIT && v < GPUSceneConst::POS_LIMIT);
+	v = clamp(v, -GPUSceneConst::POS_LIMIT, GPUSceneConst::POS_LIMIT);
+	const double x = v / GPUSceneConst::POS_UNIT;
+	return (i32)(x < 0 ? x - 0.5 : x + 0.5);
+}
+
+inline void toGPUSceneFixedPos(const DVec3& v, i32 (&out)[3]) {
+	out[0] = toGPUSceneFixedPos(v.x);
+	out[1] = toGPUSceneFixedPos(v.y);
+	out[2] = toGPUSceneFixedPos(v.z);
 }
 
 bool hasClusterModels(const GPUSceneRegistry& res);	// some model with clusters is complete
 gpu::BufferHandle getClusterModelTable(const GPUSceneRegistry& res);	// GPUClusterModel[] by id
 gpu::BufferHandle getLodModelTable(const GPUSceneRegistry& res);	// GPULodModel[] by index
+gpu::BufferHandle getLodMeshTable(const GPUSceneRegistry& res);		// GPULodMesh[] (first_index, base_vertex, index_count)
 
 struct GPUMaterialOverride {
 	u32 mesh;
@@ -32,7 +52,7 @@ struct GPUMaterialOverride {
 	const Material* material;
 };
 
-// What one indirect call draws: variants of the same program, layer and mesh kind. A free group has variant_count 0.
+// What one indirect call draws: meshes of the same program, layer and mesh kind. A free group has refs 0.
 struct GPUDrawGroup {
 	Shader* shader;
 	u64 define_mask;				// of the material, plus SKINNED
@@ -42,18 +62,15 @@ struct GPUDrawGroup {
 	u8 layer;
 	bool lod;						// meshes without clusters, otherwise with
 	gpu::DataType index_type;		// of the commands
-	u32 variant_count;				// its commands are consecutive, an unused variant's command draws nothing
-	u32 live_variants;				// variants that are used
-	u32 free_variants;				// first unused variant (reused first, keeps its command)
+	u32 refs;						// set entries referencing this group (0: free)
+	u32 next_free;					// next free group when refs == 0
 };
 
 GPUSceneRegistry* createGPUSceneRegistry(Renderer& renderer, IAllocator& allocator);
 void destroyGPUSceneRegistry(GPUSceneRegistry* res);
 
 Span<const GPUDrawGroup> getDrawGroups(const GPUSceneRegistry& res);
-u32 getVariantCount(const GPUSceneRegistry& res);
-gpu::BufferHandle getSetTable(const GPUSceneRegistry& res);		// 8 bytes for each entry of the sets
-gpu::BufferHandle getVariantTable(const GPUSceneRegistry& res);	// 16 bytes for each variant
+gpu::BufferHandle getSetTable(const GPUSceneRegistry& res);		// 8 bytes for each entry of the sets (group, material index)
 
 struct GPUSceneView {
 	i32 cam_p[3];
@@ -83,13 +100,13 @@ const GPUSceneFrameBones& getSceneFrameBones(const GPUScene& scene);
 const GPUSceneRegistry& getSceneRegistry(const GPUScene& scene);
 
 // A slot is valid until freed and disabled until its first transform. It holds the model until freed.
-u32 allocSceneSlot(GPUScene& scene, const Model& model);
-void freeSceneSlot(GPUScene& scene, u32 slot);
+GPUSceneSlot allocSceneSlot(GPUScene& scene, const Model& model);
+void freeSceneSlot(GPUScene& scene, GPUSceneSlot slot);
 // `radius`: of the sphere around the instance position that contains it, world units
 // `forced_lod`: LOD override (-1: by distance), only for models without clusters
-void setSceneTransform(GPUScene& scene, u32 slot, const Transform& transform, float radius, i32 forced_lod);
+void setSceneTransform(GPUScene& scene, GPUSceneSlot slot, const Transform& transform, float radius, i32 forced_lod);
 // replaces the material overrides (sorted by mesh), none: the model's materials
-void setSceneOverrides(GPUScene& scene, u32 slot, Span<const GPUMaterialOverride> overrides);
+void setSceneOverrides(GPUScene& scene, GPUSceneSlot slot, Span<const GPUMaterialOverride> overrides);
 
 // Writes changes to the GPU buffers (also of the registry). Call during frame setup, safe to repeat in a frame.
 void uploadGPUScene(GPUScene& scene);
@@ -103,10 +120,10 @@ struct GPUSceneInstanceBuffer {
 };
 
 // A chunk of `count` instances from `first` in `buffer`, which must outlive the chunk. Not drawn until moved.
-u32 allocSceneChunk(GPUScene& scene, const Model& model, gpu::BufferHandle buffer, u32 first, u32 count);
-void freeSceneChunk(GPUScene& scene, u32 slot);
+GPUSceneChunkSlot allocSceneChunk(GPUScene& scene, const Model& model, gpu::BufferHandle buffer, u32 first, u32 count);
+void freeSceneChunk(GPUScene& scene, GPUSceneChunkSlot slot);
 // sets the chunk position (no rotation or scale) and the sphere around its instances
-void moveSceneChunk(GPUScene& scene, u32 slot, const DVec3& origin, const DVec3& bounds_center, float bounds_radius);
+void moveSceneChunk(GPUScene& scene, GPUSceneChunkSlot slot, const DVec3& origin, const DVec3& bounds_center, float bounds_radius);
 
 gpu::BufferHandle getSceneChunkBounds(const GPUScene& scene);	// GPUSceneBounds[] by slot
 gpu::BufferHandle getSceneChunkTable(const GPUScene& scene);	// GPUSceneChunk[] by slot

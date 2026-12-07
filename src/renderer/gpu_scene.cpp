@@ -1,12 +1,10 @@
 #include "gpu_scene.h"
 
-#include "core/arena_allocator.h"
 #include "core/array.h"
 #include "core/hash_map.h"
 #include "core/log.h"
 #include "core/path.h"
 #include "core/profiler.h"
-#include "core/span.h"
 #include "core/string.h"
 #include "engine/engine.h"
 #include "engine/resource_manager.h"
@@ -22,334 +20,570 @@
 
 namespace Lumix {
 
-namespace GPUSceneConst {
-	constexpr u32 INITIAL_CAPACITY = 1024;
-	constexpr u32 MAX_DRAW_GROUPS = 2048;
-	constexpr u32 INVALID_GROUP = 0xffFFffFF;
-	constexpr u32 INVALID_MODEL = 0xffFFffFF;
-	constexpr u32 INVALID_SET = 0xffFFffFF;
-	constexpr u32 INVALID_VARIANT = 0xffFFffFF;
-	// model id: index in the table of its kind, set for models without clusters
-	constexpr u32 LOD_MODEL_BIT = 0x80000000;
-	constexpr double POS_UNIT = 1.0 / 1024.0;
-	constexpr double POS_LIMIT = 2147483647.0 * POS_UNIT;
+using GPUSceneConst::INVALID_SLOT;
+using GPUSceneConst::INVALID_CHUNK_SLOT;
+using GPUSceneConst::MAX_DRAW_GROUPS;
+
+enum class GPUModelHandle : u32 {};
+enum class GPUMaterialSetHandle : u32 {};
+enum class GPUDrawGroupHandle : u32 {};
+
+static constexpr u32 INITIAL_CAPACITY = 1024;
+static constexpr u32 NO_PENDING = 0xffFFffFF;
+static constexpr GPUDrawGroupHandle INVALID_GROUP = GPUDrawGroupHandle(0xffFFffFF);
+static constexpr GPUModelHandle INVALID_MODEL = GPUModelHandle(0xffFFffFF);
+static constexpr GPUMaterialSetHandle INVALID_SET = GPUMaterialSetHandle(0xffFFffFF);
+// model handle: index in the table of its kind, set for models without clusters
+static constexpr u32 LOD_MODEL_BIT = 0x80000000;
+static bool isLodModel(GPUModelHandle id) {
+	ASSERT(id != INVALID_MODEL);
+	return ((u32)id & LOD_MODEL_BIT) != 0;
+}
+static u32 modelIndex(GPUModelHandle id) { return (u32)id & ~LOD_MODEL_BIT; }
+
+template <typename T>
+static u32 allocFromPool(Array<T>& items, u32& free_head) {
+	if (free_head != 0xffFFffFF) {
+		const u32 id = free_head;
+		free_head = items[id].next_free;
+		return id;
+	}
+	const u32 id = items.size();
+	items.emplace();
+	return id;
 }
 
-// Buffer to buffer copies, recorded by one renderer job.
-struct GPUUploadQueue {
-	struct Copy {
-		gpu::BufferHandle dst;
-		u32 dst_offset;
-		gpu::BufferHandle src;
-		u32 src_offset;
-		u32 size;
-		bool src_transient;		// slice of the transient pool, barrier before the copy
-	};
-
-	explicit GPUUploadQueue(IAllocator& allocator);
-	~GPUUploadQueue();
-
-	Array<Copy> copies;
-};
-
-
-GPUUploadQueue::GPUUploadQueue(IAllocator& allocator) : copies(allocator) {}
-GPUUploadQueue::~GPUUploadQueue() = default;
-
-static void queueCopy(GPUUploadQueue& queue, gpu::BufferHandle dst, u32 dst_offset, gpu::BufferHandle src, u32 src_offset, u32 size, bool src_transient) {
-	if (size == 0) return;
-	GPUUploadQueue::Copy& copy = queue.copies.emplace();
-	copy.dst = dst;
-	copy.dst_offset = dst_offset;
-	copy.src = src;
-	copy.src_offset = src_offset;
-	copy.size = size;
-	copy.src_transient = src_transient;
-}
-
-static void submitCopies(GPUUploadQueue& queue, Renderer& renderer, const char* name) {
-	const u32 count = queue.copies.size();
-	if (count == 0) return;
-	// the job runs later, it gets its own copy of the list
-	GPUUploadQueue::Copy* copies = (GPUUploadQueue::Copy*)renderer.getCurrentFrameAllocator().allocate(sizeof(GPUUploadQueue::Copy) * count, alignof(GPUUploadQueue::Copy));
-	memcpy(copies, queue.copies.begin(), sizeof(GPUUploadQueue::Copy) * count);
-	queue.copies.clear();
-	renderer.pushJob(name, [copies, count](DrawStream& stream) {
-		gpu::BufferHandle last_barrier = gpu::INVALID_BUFFER;
-		for (u32 i = 0; i < count; ++i) {
-			const GPUUploadQueue::Copy& copy = copies[i];
-			if (copy.src_transient && copy.src != last_barrier) {
-				stream.barrier(copy.src, gpu::BarrierType::READ);
-				last_barrier = copy.src;
-			}
-			stream.copy(copy.dst, copy.src, copy.dst_offset, copy.src_offset, copy.size);
-		}
-	});
-}
-
-// A GPU buffer mirrored in CPU memory. Writes mark dirty pages, mirrorUpload() sends only those.
+// A small GPU buffer backed by a CPU array. Tracks a dirty range and uploads via Renderer::uploadToBuffer.
 // The buffer is recreated when too small, so its handle can change on any upload.
-struct GPUMirror {
-	enum : u32 {
-		PAGE_SIZE = 4096,
-		MIN_GPU_SIZE = 256
-	};
+template <typename T>
+struct GPUTable {
+	static_assert(sizeof(T) % 4 == 0);
+	static constexpr u32 MIN_GPU_SIZE = 256;
 
-	GPUMirror(IAllocator& allocator, const char* name) : data(allocator), dirty(allocator), name(name) {}
+	GPUTable(IAllocator& allocator, const char* name) : data(allocator), name(name) {}
 
-	Array<u8> data;
-	Array<u32> dirty;		// a bit for each page
-	bool any_dirty = false;
+	void resize(u32 count) {
+		const u32 old_count = data.size();
+		ASSERT(count >= old_count);
+		if (count == old_count) return;
+		data.resize(count);
+		memset(data.begin() + old_count, 0, (count - old_count) * sizeof(T));
+		dirty_begin = minimum(dirty_begin, old_count);
+		dirty_end = maximum(dirty_end, count);
+	}
+
+	T& write(u32 index) {
+		dirty_begin = minimum(dirty_begin, index);
+		dirty_end = maximum(dirty_end, index + 1);
+		return data[index];
+	}
+
+	bool needsUpload() const { return !buffer || dirty_begin < dirty_end; }
+
+	void upload(Renderer& renderer) {
+		const u32 size = data.size() * sizeof(T);
+		const u32 needed = maximum(size, MIN_GPU_SIZE);
+		if (!buffer || gpu_size < needed) {
+			if (buffer) renderer.getEndFrameDrawStream().destroy(buffer);
+			u32 new_gpu_size = maximum(gpu_size, MIN_GPU_SIZE);
+			while (new_gpu_size < needed) new_gpu_size *= 2;
+			Renderer::MemRef mem = renderer.allocate(new_gpu_size);
+			memset(mem.data, 0, new_gpu_size);
+			if (size) memcpy(mem.data, data.begin(), size);
+			buffer = renderer.createBuffer(mem, gpu::BufferFlags::SHADER_BUFFER, name);
+			gpu_size = new_gpu_size;
+		}
+		else if (dirty_begin < dirty_end) {
+			const u32 offset = dirty_begin * sizeof(T);
+			const u32 bytes = (dirty_end - dirty_begin) * sizeof(T);
+			renderer.uploadToBuffer(buffer, offset, data.begin() + dirty_begin, bytes, bytes);
+		}
+		dirty_begin = 0xffFFffFF;
+		dirty_end = 0;
+	}
+
+	void destroy(Renderer& renderer) {
+		if (buffer) renderer.getEndFrameDrawStream().destroy(buffer);
+		buffer = gpu::INVALID_BUFFER;
+		gpu_size = 0;
+	}
+
+	Array<T> data;
+	u32 dirty_begin = 0xffFFffFF;
+	u32 dirty_end = 0;
 	gpu::BufferHandle buffer = gpu::INVALID_BUFFER;
 	u32 gpu_size = 0;
 	const char* name;
 };
 
-static void markDirty(GPUMirror& mirror, u32 offset, u32 size) {
-	if (size == 0) return;
-	const u32 first = offset / GPUMirror::PAGE_SIZE;
-	const u32 last = (offset + size - 1) / GPUMirror::PAGE_SIZE;
-	for (u32 page = first; page <= last; ++page) mirror.dirty[page >> 5] |= 1u << (page & 31);
-	mirror.any_dirty = true;
-}
+// Registry
 
-static bool isDirty(const GPUMirror& mirror, u32 page) {
-	return (mirror.dirty[page >> 5] & (1u << (page & 31))) != 0;
-}
-
-static void mirrorResize(GPUMirror& mirror, u32 bytes) {
-	const u32 old_size = mirror.data.size();
-	if (bytes == old_size) return;
-	mirror.data.resize(bytes);
-	const u32 pages = (bytes + GPUMirror::PAGE_SIZE - 1) / GPUMirror::PAGE_SIZE;
-	const u32 old_words = mirror.dirty.size();
-	const u32 words = (pages + 31) / 32;
-	mirror.dirty.resize(words);
-	for (u32 i = old_words; i < words; ++i) mirror.dirty[i] = 0;
-	if (bytes > old_size) {
-		// the buffer can have old data there
-		memset(mirror.data.begin() + old_size, 0, bytes - old_size);
-		markDirty(mirror, old_size, bytes - old_size);
-	}
-}
-
-static u8* mirrorWrite(GPUMirror& mirror, u32 offset, u32 size) {
-	ASSERT(offset + size <= (u32)mirror.data.size());
-	markDirty(mirror, offset, size);
-	return mirror.data.begin() + offset;
-}
-
-static void mirrorUpload(GPUMirror& mirror, Renderer& renderer, GPUUploadQueue& queue) {
-	const u32 size = mirror.data.size();
-	const u32 needed = maximum(size, (u32)GPUMirror::MIN_GPU_SIZE);
-	if (!mirror.buffer || mirror.gpu_size < needed) {
-		// a new buffer with the whole content
-		if (mirror.buffer) renderer.getEndFrameDrawStream().destroy(mirror.buffer);
-		u32 gpu_size = maximum(mirror.gpu_size, (u32)GPUMirror::MIN_GPU_SIZE);
-		while (gpu_size < needed) gpu_size *= 2;
-		Renderer::MemRef mem = renderer.allocate(gpu_size);
-		memset(mem.data, 0, gpu_size);
-		if (size) memcpy(mem.data, mirror.data.begin(), size);
-		mirror.buffer = renderer.createBuffer(mem, gpu::BufferFlags::SHADER_BUFFER, mirror.name);
-		mirror.gpu_size = gpu_size;
-		for (u32& word : mirror.dirty) word = 0;
-		mirror.any_dirty = false;
-		return;
-	}
-	if (!mirror.any_dirty) return;
-
-	// the runs of dirty pages
-	TransientPool& pool = renderer.getTransientPool();
-	const u32 pages = (size + GPUMirror::PAGE_SIZE - 1) / GPUMirror::PAGE_SIZE;
-	u32 page = 0;
-	while (page < pages) {
-		if (!isDirty(mirror, page)) {
-			++page;
-			continue;
-		}
-		u32 end = page;
-		while (end < pages && isDirty(mirror, end)) ++end;
-		const u32 from = page * GPUMirror::PAGE_SIZE;
-		const u32 to = minimum(end * GPUMirror::PAGE_SIZE, size);
-		const TransientSlice slice = alloc(pool, to - from);
-		memcpy(slice.ptr, mirror.data.begin() + from, to - from);
-		queueCopy(queue, mirror.buffer, from, slice.buffer, slice.offset, to - from, true);
-		page = end;
-	}
-	for (u32& word : mirror.dirty) word = 0;
-	mirror.any_dirty = false;
-}
-
-static bool mirrorNeedsUpload(const GPUMirror& mirror) {
-	return !mirror.buffer || mirror.any_dirty;
-}
-
-static void mirrorDestroy(GPUMirror& mirror, Renderer& renderer) {
-	if (mirror.buffer) renderer.getEndFrameDrawStream().destroy(mirror.buffer);
-	mirror.buffer = gpu::INVALID_BUFFER;
-	mirror.gpu_size = 0;
-}
-
-struct GPUSetEntry {
-	const Material* material;	// non-null: override (no reference held), null: use the model's mesh material
+struct GPUSetTableEntry {
+	GPUDrawGroupHandle group;
 	u32 material_index;
-	u32 variant;
 };
+static_assert(sizeof(GPUSetTableEntry) == 8);
 
 struct GPUMaterialSet {
-	u32 model_id;	// INVALID_MODEL: the id is free
+	GPUModelHandle model_id;	// INVALID_MODEL: the id is free
 	const Model* model;
-	u32 first;		// in set_entries
+	union {
+		u32 first;		// in set_table (when used)
+		u32 next_free;	// in free_sets (when free)
+	};
 	u32 count;		// the meshes of the model
 };
 
-struct GPUVariant {
-	u32 group;				// INVALID_GROUP: the id is free
-	u32 index_in_group;
-	const Mesh* mesh;		// for meshes without clusters
-	u32 refs;				// entries of sets
-	u32 next_free;			// in the free list of its group or of free ids
+// Static data of a model with clusters, 32 bytes. The DAG is the one of the first LOD (all submeshes baked into one). All zeros if the model can't be drawn.
+// The table of the model (Mesh::cluster_table_offset) is MeshClusterGPU[cluster_count], MeshLodGPU[lod_count], then 16 byte aligned MeshClusterVertexGPU[cluster_count].
+struct GPUClusterModel {
+	u32 clusters;			// byte offset of the table of the model in the cluster data buffer (ClusterStreamer::getDataBuffer)
+	u32 group_table;		// byte offset of MeshGroupGPU[] in the same buffer (vertices and cluster local u16 indices of each group, see MeshClusterGPU::first_index)
+	u32 cluster_count;
+	u32 lod_count;			// levels of the DAG
+	u32 padding0;
+	u32 padding1;
+	u32 material_entry;		// first entry of the default material set (GPUSceneRegistry::set_table), a cluster uses material_entry + its material index
+	u32 padding2;
 };
+static_assert(sizeof(GPUClusterModel) == 32);
+static_assert(sizeof(MeshClusterGPU) == 32);
+static_assert(sizeof(MeshLodGPU) == 32);
+static_assert(sizeof(MeshClusterVertexGPU) == 48);
 
-static u64 hashBegin() { return 1469598103934665603ull; }
-static u64 hashMix(u64 hash, u64 value) { return (hash ^ value) * 1099511628211ull; }
-
-// What identifies a used variant: its group and mesh (nullptr for meshes with clusters).
-struct VariantKey {
-	u32 group;
-	const Mesh* mesh;
-
-	bool operator==(const VariantKey& o) const { return group == o.group && mesh == o.mesh; }
+// 48 bytes, layout of scene_cull.hlsl and scene_variants.hlsl. No LODs and no default set if the model can't be drawn.
+// lod[l] are the meshes of LOD l: first in the low 16 bits, last + 1 in the high 16 bits (0: none). An instance uses the first LOD with
+// squared distance < lod_distance[l], or lod4 if there is none, see emitLod in scene_cull.hlsl.
+struct GPULodModel {
+	u32 default_first;		// first entry of the default material set (GPUSceneRegistry::set_table)
+	u32 first_mesh;			// first entry in GPUSceneRegistry::lod_meshes
+	u32 lod4;
+	u32 lod[4];
+	float lod_distance[4];
+	u32 padding;
 };
+static_assert(sizeof(GPULodModel) == 48);
 
-template <> struct HashFunc<VariantKey> {
-	static u32 get(const VariantKey& key) {
-		const u64 hash = hashMix(hashMix(hashBegin(), key.group), (u64)(uintptr)key.mesh);
-		return (u32)(hash ^ (hash >> 32));
-	}
+// 12 bytes, layout of scene_variants.hlsl: geometry slice of one mesh of a LOD model in ClusterStreamer::getDataBuffer().
+struct GPULodMesh {
+	u32 first_index;
+	u32 base_vertex;
+	u32 index_count;
 };
+static_assert(sizeof(GPULodMesh) == 12);
 
 struct GPUClusterModelEntry {
 	const Model* model;		// null: the id is free
-	u32 refs;
-	u32 default_set;
-};
-
-struct GPUClusterModels {
-	explicit GPUClusterModels(IAllocator& allocator)
-		: entries(allocator)
-		, free_entries(allocator)
-		, model_table(allocator, "gpu scene cluster models")
-	{}
-
-	Array<GPUClusterModelEntry> entries;	// by id
-	Array<u32> free_entries;
-	GPUMirror model_table;				// GPUClusterModel[] by id
-	u32 built_count = 0;				// models of the table that are complete
-};
-
-// the vertices and indices of a mesh, a copy in the buffer of cluster data (the model keeps its own buffers for the other uses of it)
-struct GPUMeshPool {
-	u32 vertex_offset;
-	u32 vertex_size;
-	u32 index_offset;
-	u32 index_size;
+	union {
+		u32 refs;
+		u32 next_free;
+	};
+	GPUMaterialSetHandle default_set;
 };
 
 struct GPULodModelEntry {
 	const Model* model;		// null: the id is free
-	u32 refs;
-	u32 default_set;
-	GPUMeshPool* pools;		// for each mesh
-	u32 pool_count;
+	union {
+		u32 refs;
+		u32 next_free;
+	};
+	GPUMaterialSetHandle default_set;
+	u32 pool_offset;		// in ClusterStreamer::getDataBuffer()
+	u32 pool_size;
+	u32 first_mesh;			// in GPUSceneRegistry::lod_meshes
+	u32 mesh_count;
 };
 
-struct GPULodModels {
-	explicit GPULodModels(IAllocator& allocator)
-		: entries(allocator)
-		, free_entries(allocator)
-		, model_table(allocator, "gpu scene lod models")
-	{}
+template <typename Entry, typename GPUData>
+struct GPUModelTable {
+	GPUModelTable(IAllocator& allocator, const char* name)
+		: entries(allocator), model_table(allocator, name) {}
 
-	Array<GPULodModelEntry> entries;	// by index
-	Array<u32> free_entries;
-	GPUMirror model_table;				// GPULodModel[] by index
-};
-
-// What identifies a draw group, see GPUDrawGroup.
-struct DrawGroupKey {
-	Shader* shader;
-	u64 define_mask;
-	gpu::StateFlags state;
-	gpu::PrimitiveType primitive_type;
-	const char* semantics_defines;
-	u8 layer;
-	bool lod;
-	gpu::DataType index_type;
-
-	explicit DrawGroupKey(const GPUDrawGroup& g)
-		: shader(g.shader), define_mask(g.define_mask), state(g.state), primitive_type(g.primitive_type)
-		, semantics_defines(g.semantics_defines ? g.semantics_defines : ""), layer(g.layer), lod(g.lod), index_type(g.index_type) {}
-
-	bool operator==(const DrawGroupKey& o) const {
-		return shader == o.shader && define_mask == o.define_mask && state == o.state && primitive_type == o.primitive_type && layer == o.layer
-			&& lod == o.lod && index_type == o.index_type && equalStrings(semantics_defines, o.semantics_defines);
+	u32 alloc(const Model& model) {
+		const u32 id = allocFromPool(entries, free_entries);
+		model_table.resize(entries.size());
+		Entry& entry = entries[id];
+		entry = {};
+		entry.model = &model;
+		entry.refs = 1;
+		entry.default_set = INVALID_SET;
+		model_table.write(id) = {};
+		return id;
 	}
-};
 
-template <> struct HashFunc<DrawGroupKey> {
-	static u32 get(const DrawGroupKey& key) {
-		u64 hash = hashBegin();
-		hash = hashMix(hash, (u64)(uintptr)key.shader);
-		hash = hashMix(hash, key.define_mask);
-		hash = hashMix(hash, (u64)key.state);
-		hash = hashMix(hash, (u64)key.primitive_type);
-		hash = hashMix(hash, key.layer);
-		hash = hashMix(hash, key.lod);
-		hash = hashMix(hash, (u64)key.index_type);
-		for (const char* c = key.semantics_defines; *c; ++c) hash = hashMix(hash, (u8)*c);
-		return (u32)(hash ^ (hash >> 32));
+	void free(u32 id) {
+		model_table.write(id) = {};
+		entries[id] = {};
+		entries[id].default_set = INVALID_SET;
+		entries[id].next_free = free_entries;
+		free_entries = id;
 	}
+
+	Array<Entry> entries;
+	u32 free_entries = 0xffFFffFF;
+	GPUTable<GPUData> model_table;
 };
 
-// Shared by the GPU scenes of all worlds, owned by the renderer: models with instances, material sets, draw groups and variants.
-// Entries have stable ids while used and are written in place, flush uploads only changed pages. Main thread only.
+// Shared by the GPU scenes of all worlds, owned by the renderer: models with instances, material sets and draw groups.
+// Entries have stable ids while used and are written in place, flush uploads only changed ranges. Main thread only.
 struct GPUSceneRegistry {
-	GPUSceneRegistry(Renderer& renderer, IAllocator& allocator);
+	GPUSceneRegistry(Renderer& renderer, IAllocator& allocator)
+		: renderer(renderer)
+		, allocator(allocator)
+		, model_map(allocator)
+		, clusters(allocator, "gpu scene cluster models")
+		, lod(allocator, "gpu scene lod models")
+		, lod_mesh_ranges(allocator)
+		, lod_meshes(allocator, "gpu scene lod meshes")
+		, sets(allocator)
+		, set_ranges(allocator)
+		, set_override_materials(allocator)
+		, set_table(allocator, "gpu scene material sets")
+		, draw_groups(allocator)
+	{
+		skinned_define_idx = renderer.getShaderDefineIdx("SKINNED");
+		reload_counter = renderer.getMaterialReloadCounter();
+	}
 
 	Renderer& renderer;
 	IAllocator& allocator;
 	u32 skinned_define_idx = 0;
 	u32 reload_counter = 0;
-	GPUUploadQueue queue;
 
-	HashMap<const Model*, u32> model_map;	// model -> model_id (LOD_MODEL_BIT for models without clusters)
-	GPUClusterModels clusters;
-	GPULodModels lod;
+	HashMap<const Model*, GPUModelHandle> model_map;	// model -> model_id (LOD_MODEL_BIT for models without clusters)
+	GPUModelTable<GPUClusterModelEntry, GPUClusterModel> clusters;
+	u32 built_cluster_models = 0;			// models of the cluster table that are complete
+	GPUModelTable<GPULodModelEntry, GPULodModel> lod;
+	RangeAllocator lod_mesh_ranges;
+	GPUTable<GPULodMesh> lod_meshes;
 
 	Array<GPUMaterialSet> sets;
-	Array<u32> free_sets;
+	u32 free_sets = 0xffFFffFF;
 	RangeAllocator set_ranges;
-	Array<GPUSetEntry> set_entries;
-	// 8 bytes per set entry: variant (INVALID_VARIANT: not drawn), material index. Holds the default set of each model
+	Array<const Material*> set_override_materials;	// non-null: override (no reference held), null: model's mesh material
+	// 8 bytes per set entry: group (INVALID_GROUP: not drawn), material index. Holds the default set of each model
 	// (GPUClusterModel::material_entry, GPULodModel::default_first) and the override sets.
-	GPUMirror set_table;
+	GPUTable<GPUSetTableEntry> set_table;
 
 	Array<GPUDrawGroup> draw_groups;
-	Array<u32> free_groups;
-	HashMap<DrawGroupKey, u32> draw_group_map;
-	Array<GPUVariant> variants;
-	u32 free_variants = GPUSceneConst::INVALID_VARIANT;	// ids without a group
-	HashMap<VariantKey, u32> variant_map;
-	// 16 bytes per variant: x = group | index in group << 16 (0xffffffff: free), first index, base vertex, index count
-	GPUMirror variant_table;
+	u32 free_groups = 0xffFFffFF;
 };
 
-static u32 acquireGPUModel(GPUSceneRegistry& res, const Model& model);
-static void releaseGPUModel(GPUSceneRegistry& res, u32 model_id);
-static u32 updateGPUMaterialSet(GPUSceneRegistry& res, u32 set, u32 model_id, Span<const GPUMaterialOverride> overrides);
-static void releaseGPUMaterialSet(GPUSceneRegistry& res, u32 set);
-static void flushGPUSceneRegistry(GPUSceneRegistry& res);
+static void freePools(GPUSceneRegistry& res, GPULodModelEntry& entry) {
+	if (entry.pool_size == 0) return;
+
+	res.renderer.getClusterStreamer().freeData(entry.pool_offset, entry.pool_size);
+	rangeFree(res.lod_mesh_ranges, entry.first_mesh, entry.mesh_count);
+	entry.pool_offset = 0;
+	entry.pool_size = 0;
+	entry.first_mesh = 0;
+	entry.mesh_count = 0;
+}
+
+static bool allocPools(GPUSceneRegistry& res, GPULodModelEntry& entry, const Model& model) {
+	ASSERT(entry.pool_size == 0 && model.getMeshCount() > 0);
+	const u32 count = (u32)model.getMeshCount();
+	u32 total_size = 0;
+	for (u32 i = 0; i < count; ++i) {
+		const Mesh& mesh = model.getMesh(i);
+		ASSERT(mesh.vb_stride > 0 && mesh.vertices.size() > 0 && mesh.indices.size() > 0);
+		total_size += (mesh.vb_stride - 1) + mesh.vertices.size() * mesh.vb_stride;
+		total_size += 3 + (u32)mesh.indices.size();
+	}
+
+	ClusterStreamer& streamer = res.renderer.getClusterStreamer();
+	if (!streamer.allocRange(total_size, entry.pool_offset)) {
+		logError("GPU scene: no space for the meshes of ", model.getPath(), ", it is not drawn");
+		return false;
+	}
+	entry.pool_size = total_size;
+	entry.mesh_count = count;
+	entry.first_mesh = rangeAlloc(res.lod_mesh_ranges, count);
+	if (res.lod_mesh_ranges.size > (u32)res.lod_meshes.data.size()) res.lod_meshes.resize(res.lod_mesh_ranges.size);
+
+	DrawStream& stream = res.renderer.getDrawStream();
+	const gpu::BufferHandle pool = streamer.getDataBuffer();
+	u32 cursor = entry.pool_offset;
+	for (u32 i = 0; i < count; ++i) {
+		const Mesh& mesh = model.getMesh(i);
+		const u32 vertex_size = mesh.vertices.size() * mesh.vb_stride;
+		const u32 index_size = (u32)mesh.indices.size();
+		// vertices are addressed by the base vertex of a command, so they start at a multiple of their stride
+		const u32 vertex_offset = ((cursor + mesh.vb_stride - 1) / mesh.vb_stride) * mesh.vb_stride;
+		cursor = vertex_offset + vertex_size;
+		const u32 index_offset = (cursor + 3u) & ~3u;
+		cursor = index_offset + index_size;
+
+		stream.copy(pool, mesh.vertex_buffer_handle, vertex_offset, 0, vertex_size);
+		stream.copy(pool, mesh.index_buffer_handle, index_offset, 0, index_size);
+		res.lod_meshes.write(entry.first_mesh + i) = {
+			index_offset / (mesh.areIndices16() ? 2 : 4),
+			vertex_offset / mesh.vb_stride,
+			(u32)mesh.indices_count
+		};
+	}
+	ASSERT(cursor <= entry.pool_offset + entry.pool_size);
+	return true;
+}
+
+GPUSceneRegistry* createGPUSceneRegistry(Renderer& renderer, IAllocator& allocator) {
+	return LUMIX_NEW(allocator, GPUSceneRegistry)(renderer, allocator);
+}
+
+void destroyGPUSceneRegistry(GPUSceneRegistry* ptr) {
+	GPUSceneRegistry& res = *ptr;
+	res.clusters.model_table.destroy(res.renderer);
+	for (GPULodModelEntry& entry : res.lod.entries) freePools(res, entry);
+	res.lod.model_table.destroy(res.renderer);
+	res.lod_meshes.destroy(res.renderer);
+	res.set_table.destroy(res.renderer);
+	LUMIX_DELETE(res.allocator, ptr);
+}
+
+bool hasClusterModels(const GPUSceneRegistry& res) { return res.built_cluster_models > 0; }
+gpu::BufferHandle getClusterModelTable(const GPUSceneRegistry& res) { return res.clusters.model_table.buffer; }
+gpu::BufferHandle getLodModelTable(const GPUSceneRegistry& res) { return res.lod.model_table.buffer; }
+gpu::BufferHandle getLodMeshTable(const GPUSceneRegistry& res) { return res.lod_meshes.buffer; }
+Span<const GPUDrawGroup> getDrawGroups(const GPUSceneRegistry& res) { return res.draw_groups; }
+gpu::BufferHandle getSetTable(const GPUSceneRegistry& res) { return res.set_table.buffer; }
+
+static GPUDrawGroupHandle acquireDrawGroup(GPUSceneRegistry& res, GPUModelHandle model_id, const Model& model, u32 mesh_idx, const Material* material) {
+	if (!material || !material->isReady() || !material->getShader()) return INVALID_GROUP;
+	ASSERT(mesh_idx < (u32)model.getMeshCount());
+
+	const Mesh& mesh = model.getMesh(mesh_idx);
+	const bool lod = isLodModel(model_id);
+	if (lod) {
+		const GPULodModelEntry& lod_entry = res.lod.entries[modelIndex(model_id)];
+		if (lod_entry.pool_size == 0) return INVALID_GROUP;
+		ASSERT(mesh_idx < lod_entry.mesh_count);
+	}
+	else if ((i32)mesh_idx > model.getClusterMeshesEnd()) {
+		return INVALID_GROUP;
+	}
+
+	Shader* shader = material->getShader();
+	u64 define_mask = material->getDefineMask();
+	if (lod && mesh.type == Mesh::SKINNED) define_mask |= 1ull << res.skinned_define_idx;
+	const gpu::StateFlags state = material->m_render_states;
+	const gpu::PrimitiveType primitive_type = mesh.primitive_type;
+	const char* semantics_defines = mesh.semantics_defines ? mesh.semantics_defines : "";
+	const u8 layer = (u8)material->getLayer();
+	const gpu::DataType index_type = lod ? mesh.index_type : gpu::DataType::U16;
+
+	for (u32 i = 0, c = res.draw_groups.size(); i < c; ++i) {
+		GPUDrawGroup& g = res.draw_groups[i];
+		if (g.refs == 0) continue;
+		if (g.shader == shader && g.define_mask == define_mask && g.state == state && g.primitive_type == primitive_type
+			&& g.layer == layer && g.lod == lod && g.index_type == index_type && equalStrings(g.semantics_defines, semantics_defines)) {
+			++g.refs;
+			return GPUDrawGroupHandle(i);
+		}
+	}
+
+	if (res.free_groups == 0xffFFffFF && res.draw_groups.size() >= (i32)MAX_DRAW_GROUPS) {
+		static bool reported = false;
+		if (!reported) logError("GPU scene: more than ", MAX_DRAW_GROUPS, " different programs of meshes, the meshes of the other ones are not drawn");
+		reported = true;
+		return INVALID_GROUP;
+	}
+
+	const u32 id = allocFromPool(res.draw_groups, res.free_groups);
+	GPUDrawGroup& group = res.draw_groups[id];
+	group = {};
+	group.shader = shader;
+	group.define_mask = define_mask;
+	group.state = state;
+	group.primitive_type = primitive_type;
+	group.semantics_defines = semantics_defines;
+	group.layer = layer;
+	group.lod = lod;
+	group.index_type = index_type;
+	group.refs = 1;
+	return GPUDrawGroupHandle(id);
+}
+
+static void releaseDrawGroup(GPUSceneRegistry& res, GPUDrawGroupHandle id) {
+	if (id == INVALID_GROUP) return;
+
+	GPUDrawGroup& group = res.draw_groups[(u32)id];
+	ASSERT(group.refs > 0);
+	if (--group.refs > 0) return;
+
+	group = {};
+	group.next_free = res.free_groups;
+	res.free_groups = (u32)id;
+}
+
+// the draw groups of the entries of the set from their materials (the materials of the model for entries without an override)
+static void resolveMaterialSet(GPUSceneRegistry& res, GPUMaterialSetHandle set_id) {
+	const GPUMaterialSet& set = res.sets[(u32)set_id];
+	const Model* model = set.model;
+	for (u32 i = 0; i < set.count; ++i) {
+		const u32 index = set.first + i;
+		const Material* material = res.set_override_materials[index];
+		u32 material_index = res.set_table.data[index].material_index;
+		if (!material) {
+			const MeshMaterial& mesh_material = model->getMeshMaterial(i);
+			material = mesh_material.material;
+			material_index = (u32)mesh_material.material_index;
+		}
+		// the new one first, so that a group that both use is not freed in between
+		const GPUDrawGroupHandle group = acquireDrawGroup(res, set.model_id, *model, i, material);
+		releaseDrawGroup(res, res.set_table.data[index].group);
+		res.set_table.write(index) = { group, material_index };
+	}
+}
+
+static GPUMaterialSetHandle createMaterialSet(GPUSceneRegistry& res, GPUModelHandle model_id, const Model& model) {
+	const u32 count = (u32)model.getMeshCount();
+	const u32 id = allocFromPool(res.sets, res.free_sets);
+	GPUMaterialSet& set = res.sets[id];
+	set.model_id = model_id;
+	set.model = &model;
+	set.first = rangeAlloc(res.set_ranges, count);
+	set.count = count;
+	if (res.set_ranges.size > (u32)res.set_override_materials.size()) {
+		res.set_override_materials.resize(res.set_ranges.size);
+		res.set_table.resize(res.set_ranges.size);
+	}
+	for (u32 i = 0; i < count; ++i) {
+		res.set_override_materials[set.first + i] = nullptr;
+		res.set_table.data[set.first + i] = { INVALID_GROUP, 0 };
+	}
+	return GPUMaterialSetHandle(id);
+}
+
+static void releaseMaterialSet(GPUSceneRegistry& res, GPUMaterialSetHandle set_id) {
+	if (set_id == INVALID_SET) return;
+
+	GPUMaterialSet& set = res.sets[(u32)set_id];
+	for (u32 i = 0; i < set.count; ++i) {
+		const u32 index = set.first + i;
+		releaseDrawGroup(res, res.set_table.data[index].group);
+		res.set_override_materials[index] = nullptr;
+		res.set_table.write(index) = { INVALID_GROUP, 0 };
+	}
+	rangeFree(res.set_ranges, set.first, set.count);
+	set.model_id = INVALID_MODEL;
+	set.model = nullptr;
+	set.count = 0;
+	res.sets[(u32)set_id].next_free = res.free_sets;
+	res.free_sets = (u32)set_id;
+}
+
+static GPUModelHandle acquireGPUModel(GPUSceneRegistry& res, const Model& model) {
+	ASSERT(model.isReady() && model.canUseGPUScene() && model.getMeshCount() > 0);
+	// the kind of a model is the one it had when it was acquired first
+	const auto iter = res.model_map.find(&model);
+	if (iter.isValid()) {
+		const GPUModelHandle id = iter.value();
+		if (isLodModel(id)) ++res.lod.entries[modelIndex(id)].refs;
+		else ++res.clusters.entries[(u32)id].refs;
+		return id;
+	}
+
+	// clustered models
+	if (model.hasClusters()) {
+		ASSERT(model.getClusterMeshesEnd() >= 0);
+		const Mesh::MeshClusterData& mc = model.getMesh(0).clusters;
+		ASSERT(mc.table_size > 0 && mc.cluster_count > 0 && mc.group_size > 0);
+
+		const u32 index = res.clusters.alloc(model);
+		const GPUModelHandle id = GPUModelHandle(index);
+		res.model_map.insert(&model, id);
+
+		GPUClusterModelEntry& entry = res.clusters.entries[index];
+		entry.default_set = createMaterialSet(res, id, model);
+		resolveMaterialSet(res, entry.default_set);
+		GPUClusterModel& m = res.clusters.model_table.write(index);
+		m.clusters = mc.table_offset;
+		m.group_table = mc.group_offset;
+		m.cluster_count = mc.cluster_count;
+		m.lod_count = mc.lod_count;
+		m.material_entry = res.sets[(u32)entry.default_set].first;
+		// the shaders derive these
+		ASSERT(m.clusters + m.cluster_count * sizeof(MeshClusterGPU) == mc.lod_table_offset);
+		ASSERT(m.clusters + ((m.cluster_count * sizeof(MeshClusterGPU) + m.lod_count * sizeof(MeshLodGPU) + 15) & ~15u) == mc.header_offset);
+		++res.built_cluster_models;
+		return id;
+	}
+
+	// lod models
+	const u32 index = res.lod.alloc(model);
+	const GPUModelHandle id = GPUModelHandle(index | LOD_MODEL_BIT);
+	res.model_map.insert(&model, id);
+	GPULodModelEntry& entry = res.lod.entries[index];
+	if (!allocPools(res, entry, model)) return id;
+
+	// the set has the draw groups of the meshes, which need the pools
+	entry.default_set = createMaterialSet(res, id, model);
+	resolveMaterialSet(res, entry.default_set);
+	GPULodModel& gm = res.lod.model_table.write(index);
+	gm.default_first = res.sets[(u32)entry.default_set].first;
+	gm.first_mesh = entry.first_mesh;
+	// all the meshes of all the LODs
+	const LODMeshIndices* lods = model.getLODIndices();
+	auto pack = [&](u32 l) { return lods[l].to >= lods[l].from && lods[l].from >= 0 ? u32(lods[l].from) | (u32(lods[l].to + 1) << 16) : 0u; };
+	for (u32 l = 0; l < 4; ++l) {
+		gm.lod[l] = pack(l);
+		gm.lod_distance[l] = model.getLODDistances()[l];
+	}
+	gm.lod4 = pack(4);
+	return id;
+}
+
+static void releaseGPUModel(GPUSceneRegistry& res, GPUModelHandle model_id) {
+	ASSERT(model_id != INVALID_MODEL);
+	if (isLodModel(model_id)) {
+		const u32 index = modelIndex(model_id);
+		GPULodModelEntry& entry = res.lod.entries[index];
+		ASSERT(entry.refs > 0);
+		--entry.refs;
+		if (entry.refs > 0) return;
+
+		releaseMaterialSet(res, entry.default_set);
+		freePools(res, entry);
+		res.model_map.erase(entry.model);
+		res.lod.free(index);
+		return;
+	}
+
+	const u32 index = (u32)model_id;
+	GPUClusterModelEntry& entry = res.clusters.entries[index];
+	ASSERT(entry.refs > 0);
+	--entry.refs;
+	if (entry.refs > 0) return;
+
+	ASSERT(entry.default_set != INVALID_SET && res.built_cluster_models > 0);
+	--res.built_cluster_models;
+	releaseMaterialSet(res, entry.default_set);
+	res.model_map.erase(entry.model);
+	res.clusters.free(index);
+}
+
+static void flushGPUSceneRegistry(GPUSceneRegistry& res) {
+	// a material that was unloaded (reloaded) can have another program now, the sets get the draw groups again (the models that depend on it are released and acquired
+	// again by their instances, this is for the materials of overrides)
+	const u32 reload_counter = res.renderer.getMaterialReloadCounter();
+	if (reload_counter != res.reload_counter) {
+		res.reload_counter = reload_counter;
+		for (u32 i = 0, c = res.sets.size(); i < c; ++i) {
+			if (res.sets[i].model_id != INVALID_MODEL) resolveMaterialSet(res, GPUMaterialSetHandle(i));
+		}
+	}
+
+	if (!res.clusters.model_table.needsUpload() && !res.lod.model_table.needsUpload() && !res.lod_meshes.needsUpload() && !res.set_table.needsUpload()) {
+		return;
+	}
+
+	PROFILE_FUNCTION();
+
+	res.clusters.model_table.upload(res.renderer);
+	res.lod.model_table.upload(res.renderer);
+	res.lod_meshes.upload(res.renderer);
+	res.set_table.upload(res.renderer);
+}
 
 // Hot part of a model instance, read for every instance: the sphere around all of it. radius < 0: free or disabled slot.
 // Same layout in gpu_scene.hlsl and scene_cull.hlsl.
@@ -366,7 +600,6 @@ struct GPUSceneInstance {
 		FORCED_LOD = 1 << 0		// the LOD is in bits 1..3
 	};
 	static constexpr u32 NO_MATERIAL_SET = 0xffFFffFF;
-	static constexpr u32 NO_STATE = 0xffFFffFF;	// moved_frame of a slot without a transform
 
 	Quat rot;
 	i32 p[3];
@@ -380,14 +613,6 @@ struct GPUSceneInstance {
 	u32 moved_frame;		// frame of the last transform change
 };
 static_assert(sizeof(GPUSceneInstance) == 96);
-
-static i32 toFixedPosition(double v) {
-	ASSERT(v > -GPUSceneConst::POS_LIMIT && v < GPUSceneConst::POS_LIMIT);
-	const double limit = GPUSceneConst::POS_LIMIT;
-	v = v < -limit ? -limit : (v > limit ? limit : v);
-	const double x = v / GPUSceneConst::POS_UNIT;
-	return (i32)(x < 0 ? x - 0.5 : x + 0.5);	// round half away from zero
-}
 
 // One change of a slot, 64 bytes, layout of gpu_scene.hlsl. Only the parts in `mask` are written.
 struct GPUSceneEntry {
@@ -410,31 +635,16 @@ struct GPUSceneEntry {
 };
 static_assert(sizeof(GPUSceneEntry) == 64);
 
-struct GPUScene {
-	GPUScene(Renderer& renderer, IAllocator& allocator);
-
-	Renderer& renderer;
-	IAllocator& allocator;
-	GPUSceneRegistry& registry;
-	Shader* shader = nullptr;
-	gpu::BufferHandle bounds = gpu::INVALID_BUFFER;		// GPUSceneBounds[capacity]
-	gpu::BufferHandle instances = gpu::INVALID_BUFFER;	// GPUSceneInstance[capacity]
-	u32 capacity = 0;			// slots the buffers need
-	u32 gpu_capacity = 0;		// slots they have
-	Array<u32> free_slots;
-	Array<GPUSceneEntry> entries;	// pending, at most one for a slot
-	Array<u32> pending;				// for each slot: its index in entries or INVALID_SLOT
-	Array<u32> slot_model;			// for each slot: its id in the table of models, INVALID_MODEL if the slot is free
-	Array<u32> slot_set;			// for each slot: its material set or INVALID_SET
-	GPUSceneFrameBones frame_bones;
-
-	Array<u32> chunk_free_slots;
-	Array<u32> chunk_slot_model;			// for each chunk slot: its id in the table of models, INVALID_MODEL if the slot is free
-	Array<gpu::BufferHandle> chunk_slot_buffers;	// for each chunk slot: its buffer of instances
-	Array<GPUSceneInstanceBuffer> instance_buffers;
-	GPUMirror chunk_bounds;					// GPUSceneBounds[] by chunk slot
-	GPUMirror chunk_table;					// GPUSceneChunk[] by chunk slot
+// The hot part of a chunk is GPUSceneBounds, the sphere around its instances, radius < 0: free chunk. Same layout in scene_cull.hlsl, cluster_cull.hlsl, scene_variants.hlsl.
+struct GPUSceneChunk {
+	i32 p[3];				// chunk position, fixed point (instances are relative to it)
+	u32 model;				// model id (acquireGPUModel)
+	u32 instance_buffer;	// bindless handle of the instance buffer
+	u32 first_instance;		// instances are [first_instance, first_instance + instance_count) of the buffer
+	u32 instance_count;
+	float instance_radius;	// of the sphere around an instance origin, for scale 1
 };
+static_assert(sizeof(GPUSceneChunk) == 32);
 
 struct GPUSceneScatterUniforms {
 	gpu::BindlessHandle entries;
@@ -447,64 +657,89 @@ struct GPUSceneScatterUniforms {
 };
 static_assert(sizeof(GPUSceneScatterUniforms) == 32);
 
+struct GPUScene {
+	struct Slot {
+		GPUModelHandle model = INVALID_MODEL;	// id in the table of models, INVALID_MODEL if the slot is free
+		union {
+			GPUMaterialSetHandle set = INVALID_SET;	// material set or INVALID_SET (when used)
+			u32 next_free;							// in free_slots (when free)
+		};
+		u32 pending = NO_PENDING;					// index in entries or NO_PENDING
+	};
+	struct ChunkSlot {
+		GPUModelHandle model = INVALID_MODEL;
+		union {
+			gpu::BufferHandle buffer = gpu::INVALID_BUFFER;
+			u32 next_free;
+		};
+	};
+
+	GPUScene(Renderer& renderer, IAllocator& allocator)
+		: renderer(renderer)
+		, allocator(allocator)
+		, registry(renderer.getGPUSceneRegistry())
+		, entries(allocator)
+		, slots(allocator)
+		, chunk_slots(allocator)
+		, instance_buffers(allocator)
+		, chunk_bounds(allocator, "gpu scene chunk bounds")
+		, chunk_table(allocator, "gpu scene chunks")
+	{
+		shader = renderer.getEngine().getResourceManager().load<Shader>(Path("engine/shaders/gpu_scene/gpu_scene.hlsl"));
+	}
+
+	Renderer& renderer;
+	IAllocator& allocator;
+	GPUSceneRegistry& registry;
+	Shader* shader = nullptr;
+	gpu::BufferHandle bounds = gpu::INVALID_BUFFER;		// GPUSceneBounds[capacity]
+	gpu::BufferHandle instances = gpu::INVALID_BUFFER;	// GPUSceneInstance[capacity]
+	u32 capacity = INITIAL_CAPACITY;	// slots the buffers need
+	u32 gpu_capacity = 0;				// slots they have
+	u32 free_slots = 0xffFFffFF;
+	Array<GPUSceneEntry> entries;		// pending, at most one for a slot
+	Array<Slot> slots;
+	GPUSceneFrameBones frame_bones;
+
+	u32 chunk_free_slots = 0xffFFffFF;
+	Array<ChunkSlot> chunk_slots;
+	Array<GPUSceneInstanceBuffer> instance_buffers;
+	GPUTable<GPUSceneBounds> chunk_bounds;	// GPUSceneBounds[] by chunk slot
+	GPUTable<GPUSceneChunk> chunk_table;	// GPUSceneChunk[] by chunk slot
+};
+
 GPUSceneView makeGPUSceneView(const DVec3& camera) {
-	GPUSceneView r;
-	r.cam_p[0] = toFixedPosition(camera.x);
-	r.cam_p[1] = toFixedPosition(camera.y);
-	r.cam_p[2] = toFixedPosition(camera.z);
+	GPUSceneView r = {};
+	toGPUSceneFixedPos(camera, r.cam_p);
 	r.unit = (float)GPUSceneConst::POS_UNIT;
 	// the remainder is in [-unit / 2, unit / 2], a double has the precision for it
 	r.cam_frac[0] = (float)(camera.x - (double)r.cam_p[0] * GPUSceneConst::POS_UNIT);
 	r.cam_frac[1] = (float)(camera.y - (double)r.cam_p[1] * GPUSceneConst::POS_UNIT);
 	r.cam_frac[2] = (float)(camera.z - (double)r.cam_p[2] * GPUSceneConst::POS_UNIT);
-	r.padding = 0;
 	return r;
 }
 
-GPUScene::GPUScene(Renderer& renderer, IAllocator& allocator)
-	: renderer(renderer)
-	, allocator(allocator)
-	, registry(renderer.getGPUSceneRegistry())
-	, free_slots(allocator)
-	, entries(allocator)
-	, pending(allocator)
-	, slot_model(allocator)
-	, slot_set(allocator)
-	, chunk_free_slots(allocator)
-	, chunk_slot_model(allocator)
-	, chunk_slot_buffers(allocator)
-	, instance_buffers(allocator)
-	, chunk_bounds(allocator, "gpu scene chunk bounds")
-	, chunk_table(allocator, "gpu scene chunks")
-{
-	capacity = GPUSceneConst::INITIAL_CAPACITY;
-	shader = renderer.getEngine().getResourceManager().load<Shader>(Path("engine/shaders/gpu_scene/gpu_scene.hlsl"));
+GPUScene* createGPUScene(Renderer& renderer, IAllocator& allocator) {
+	return LUMIX_NEW(allocator, GPUScene)(renderer, allocator);
 }
 
 void destroyGPUScene(GPUScene* ptr) {
 	GPUScene& scene = *ptr;
-	for (u32 slot = 0, c = scene.slot_model.size(); slot < c; ++slot) {
-		if (scene.slot_model[slot] == GPUSceneConst::INVALID_MODEL) continue;
-		releaseGPUMaterialSet(scene.registry, scene.slot_set[slot]);
-		releaseGPUModel(scene.registry, scene.slot_model[slot]);
-		scene.slot_model[slot] = GPUSceneConst::INVALID_MODEL;
-		scene.slot_set[slot] = GPUSceneConst::INVALID_SET;
+	for (const GPUScene::Slot& s : scene.slots) {
+		if (s.model == INVALID_MODEL) continue;
+		releaseMaterialSet(scene.registry, s.set);
+		releaseGPUModel(scene.registry, s.model);
 	}
-	for (u32 slot = 0, c = scene.chunk_slot_model.size(); slot < c; ++slot) {
-		if (scene.chunk_slot_model[slot] == GPUSceneConst::INVALID_MODEL) continue;
-		releaseGPUModel(scene.registry, scene.chunk_slot_model[slot]);
+	for (const GPUScene::ChunkSlot& c : scene.chunk_slots) {
+		if (c.model != INVALID_MODEL) releaseGPUModel(scene.registry, c.model);
 	}
-	mirrorDestroy(scene.chunk_bounds, scene.renderer);
-	mirrorDestroy(scene.chunk_table, scene.renderer);
+	scene.chunk_bounds.destroy(scene.renderer);
+	scene.chunk_table.destroy(scene.renderer);
 	DrawStream& stream = scene.renderer.getEndFrameDrawStream();
 	if (scene.bounds) stream.destroy(scene.bounds);
 	if (scene.instances) stream.destroy(scene.instances);
 	scene.shader->decRefCount();
 	LUMIX_DELETE(scene.allocator, ptr);
-}
-
-GPUScene* createGPUScene(Renderer& renderer, IAllocator& allocator) {
-	return LUMIX_NEW(allocator, GPUScene)(renderer, allocator);
 }
 
 u32 getSceneCapacity(const GPUScene& scene) { return scene.capacity; }
@@ -514,95 +749,113 @@ GPUSceneFrameBones& getSceneFrameBones(GPUScene& scene) { return scene.frame_bon
 const GPUSceneFrameBones& getSceneFrameBones(const GPUScene& scene) { return scene.frame_bones; }
 const GPUSceneRegistry& getSceneRegistry(const GPUScene& scene) { return scene.registry; }
 
-static GPUSceneEntry& entryFor(GPUScene& scene, u32 slot) {
-	ASSERT(slot < (u32)scene.slot_model.size());
-	if (scene.pending[slot] != GPUSceneConst::INVALID_SLOT) return scene.entries[scene.pending[slot]];
-	scene.pending[slot] = scene.entries.size();
+static GPUSceneEntry& entryFor(GPUScene& scene, GPUSceneSlot slot) {
+	GPUScene::Slot& s = scene.slots[(u32)slot];
+	if (s.pending != NO_PENDING) return scene.entries[s.pending];
+	s.pending = scene.entries.size();
 	GPUSceneEntry& e = scene.entries.emplace();
-	memset(&e, 0, sizeof(e));
-	e.slot = slot;
+	e = {};
+	e.slot = (u32)slot;
 	return e;
 }
 
-u32 allocSceneSlot(GPUScene& scene, const Model& model) {
-	const u32 model_id = acquireGPUModel(scene.registry, model);
-
-	u32 slot;
-	if (!scene.free_slots.empty()) {
-		slot = scene.free_slots.back();
-		scene.free_slots.pop();
-	}
-	else {
-		slot = scene.slot_model.size();
-		scene.pending.push(GPUSceneConst::INVALID_SLOT);
-		scene.slot_model.push(GPUSceneConst::INVALID_MODEL);
-		scene.slot_set.push(GPUSceneConst::INVALID_SET);
-		while ((u32)scene.slot_model.size() > scene.capacity) scene.capacity *= 2;
-	}
-	scene.slot_model[slot] = model_id;
-	scene.slot_set[slot] = GPUSceneConst::INVALID_SET;
+GPUSceneSlot allocSceneSlot(GPUScene& scene, const Model& model) {
+	const GPUModelHandle model_id = acquireGPUModel(scene.registry, model);
+	const u32 index = allocFromPool(scene.slots, scene.free_slots);
+	const GPUSceneSlot slot = GPUSceneSlot(index);
+	while ((u32)scene.slots.size() > scene.capacity) scene.capacity *= 2;
+	scene.slots[index].model = model_id;
+	scene.slots[index].set = INVALID_SET;
 
 	// a slot that was freed and allocated again in the same frame gets a new entry, the old one is for its previous user
 	GPUSceneEntry& e = entryFor(scene, slot);
-	memset(&e, 0, sizeof(e));
-	e.slot = slot;
+	e = {};
+	e.slot = index;
 	e.mask = GPUSceneEntry::DISABLE | GPUSceneEntry::FRESH | GPUSceneEntry::STATIC | GPUSceneEntry::MATERIAL_SET;
-	e.model = model_id;
+	e.model = (u32)model_id;
 	e.material_set = GPUSceneInstance::NO_MATERIAL_SET;
 	return slot;
 }
 
-void freeSceneSlot(GPUScene& scene, u32 slot) {
-	ASSERT(slot < (u32)scene.slot_model.size() && scene.slot_model[slot] != GPUSceneConst::INVALID_MODEL);
-	releaseGPUMaterialSet(scene.registry, scene.slot_set[slot]);
-	releaseGPUModel(scene.registry, scene.slot_model[slot]);
-	scene.slot_model[slot] = GPUSceneConst::INVALID_MODEL;
-	scene.slot_set[slot] = GPUSceneConst::INVALID_SET;
+void freeSceneSlot(GPUScene& scene, GPUSceneSlot slot) {
+	const u32 index = (u32)slot;
+	GPUScene::Slot& s = scene.slots[index];
+	ASSERT(s.model != INVALID_MODEL);
+	releaseMaterialSet(scene.registry, s.set);
+	releaseGPUModel(scene.registry, s.model);
+	s.model = INVALID_MODEL;
 
-	GPUSceneEntry& e = entryFor(scene, slot);
-	e.mask = GPUSceneEntry::DISABLE;
-	scene.free_slots.push(slot);
+	entryFor(scene, slot).mask = GPUSceneEntry::DISABLE;
+	scene.slots[index].next_free = scene.free_slots;
+	scene.free_slots = index;
 }
 
-void setSceneTransform(GPUScene& scene, u32 slot, const Transform& tr, float radius, i32 forced_lod) {
+void setSceneTransform(GPUScene& scene, GPUSceneSlot slot, const Transform& tr, float radius, i32 forced_lod) {
 	GPUSceneEntry& e = entryFor(scene, slot);
 	e.mask = (e.mask & ~GPUSceneEntry::DISABLE) | GPUSceneEntry::TRANSFORM | GPUSceneEntry::STATIC;
 	e.rot = tr.rot;
-	e.p[0] = toFixedPosition(tr.pos.x);
-	e.p[1] = toFixedPosition(tr.pos.y);
-	e.p[2] = toFixedPosition(tr.pos.z);
+	toGPUSceneFixedPos(tr.pos, e.p);
 	e.radius = radius;
 	e.scale = tr.scale;
-	e.model = scene.slot_model[slot];
+	e.model = (u32)scene.slots[(u32)slot].model;
 	e.flags = forced_lod >= 0 ? GPUSceneInstance::FORCED_LOD | (u32(minimum(forced_lod, 4)) << 1) : 0;
 }
 
-void setSceneOverrides(GPUScene& scene, u32 slot, Span<const GPUMaterialOverride> overrides) {
-	ASSERT(slot < (u32)scene.slot_model.size());
-	const u32 old = scene.slot_set[slot];
-	const u32 set = updateGPUMaterialSet(scene.registry, old, scene.slot_model[slot], overrides);
-	if (set == old) return;
-	scene.slot_set[slot] = set;
+void setSceneOverrides(GPUScene& scene, GPUSceneSlot slot, Span<const GPUMaterialOverride> overrides) {
+	GPUScene::Slot& s = scene.slots[(u32)slot];
+	ASSERT(s.model != INVALID_MODEL);
+	GPUSceneRegistry& res = scene.registry;
+	GPUMaterialSetHandle set_id = s.set;
+	if (overrides.length() == 0) {
+		releaseMaterialSet(res, set_id);
+		set_id = INVALID_SET;
+	}
+	else {
+		if (set_id == INVALID_SET) {
+			const Model* model = isLodModel(s.model) ? res.lod.entries[modelIndex(s.model)].model : res.clusters.entries[(u32)s.model].model;
+			ASSERT(model->getMeshCount() > 0);
+			set_id = createMaterialSet(res, s.model, *model);
+		}
+
+		const GPUMaterialSet& set = res.sets[(u32)set_id];
+		for (u32 i = 0; i < set.count; ++i) {
+			const u32 index = set.first + i;
+			res.set_override_materials[index] = nullptr;
+			res.set_table.data[index].material_index = 0;
+		}
+
+		for (const GPUMaterialOverride& o : overrides) {
+			ASSERT(o.material && o.mesh < set.count);
+
+			const u32 index = set.first + o.mesh;
+			res.set_override_materials[index] = o.material;
+			res.set_table.data[index].material_index = o.material_index;
+		}
+
+		resolveMaterialSet(res, set_id);
+	}
+	if (set_id == s.set) return;
+
+	s.set = set_id;
 
 	GPUSceneEntry& e = entryFor(scene, slot);
 	e.mask |= GPUSceneEntry::MATERIAL_SET;
-	e.material_set = set == GPUSceneConst::INVALID_SET ? GPUSceneInstance::NO_MATERIAL_SET : scene.registry.sets[set].first;
+	e.material_set = set_id == INVALID_SET ? GPUSceneInstance::NO_MATERIAL_SET : res.sets[(u32)set_id].first;
 }
 
 bool isGPUSceneUploaded(const GPUScene& scene) {
-	return scene.bounds && scene.instances && scene.entries.empty()
-		&& !mirrorNeedsUpload(scene.chunk_bounds) && !mirrorNeedsUpload(scene.chunk_table);
+	return scene.bounds && scene.instances && scene.entries.empty() && !scene.chunk_bounds.needsUpload() && !scene.chunk_table.needsUpload();
 }
 
 void uploadGPUScene(GPUScene& scene) {
 	flushGPUSceneRegistry(scene.registry);
-	mirrorUpload(scene.chunk_bounds, scene.renderer, scene.registry.queue);
-	mirrorUpload(scene.chunk_table, scene.renderer, scene.registry.queue);
-	submitCopies(scene.registry.queue, scene.renderer, "gpu scene uploads");
+	scene.chunk_bounds.upload(scene.renderer);
+	scene.chunk_table.upload(scene.renderer);
 	if (!scene.shader->isReady()) return;
 
 	const bool grown = scene.gpu_capacity != scene.capacity;
 	if (scene.entries.empty() && !grown) return;
+
 	PROFILE_FUNCTION();
 	Renderer& renderer = scene.renderer;
 
@@ -632,24 +885,23 @@ void uploadGPUScene(GPUScene& scene) {
 		slice = alloc(renderer.getTransientPool(), count * sizeof(GPUSceneEntry));
 		memcpy(slice.ptr, scene.entries.begin(), count * sizeof(GPUSceneEntry));
 	}
-	for (const GPUSceneEntry& e : scene.entries) scene.pending[e.slot] = GPUSceneConst::INVALID_SLOT;
+	for (const GPUSceneEntry& e : scene.entries) scene.slots[e.slot].pending = NO_PENDING;
 	scene.entries.clear();
 
 	const gpu::BufferHandle bounds = scene.bounds;
 	const gpu::BufferHandle instances = scene.instances;
 	const gpu::ProgramHandle program = scene.shader->getProgram(0);
 	const u32 frame = renderer.frameNumber();
-	renderer.pushJob("gpu scene", [=, &renderer](DrawStream& stream) {
-		if (old_bounds) {
-			stream.copy(bounds, old_bounds, 0, 0, old_capacity * sizeof(GPUSceneBounds));
-			stream.copy(instances, old_instances, 0, 0, old_capacity * sizeof(GPUSceneInstance));
-			stream.destroy(old_bounds);
-			stream.destroy(old_instances);
-		}
-		if (count == 0) return;
-
-		GPUSceneScatterUniforms ub;
-		memset(&ub, 0, sizeof(ub));
+	DrawStream& stream = renderer.getDrawStream();
+	stream.beginProfileBlock("gpu scene", 0, false);
+	if (old_bounds) {
+		stream.copy(bounds, old_bounds, 0, 0, old_capacity * sizeof(GPUSceneBounds));
+		stream.copy(instances, old_instances, 0, 0, old_capacity * sizeof(GPUSceneInstance));
+		stream.destroy(old_bounds);
+		stream.destroy(old_instances);
+	}
+	if (count > 0) {
+		GPUSceneScatterUniforms ub = {};
 		ub.entries = gpu::getBindlessHandle(slice.buffer);
 		ub.entries_offset = slice.offset;
 		ub.entry_count = count;
@@ -665,664 +917,76 @@ void uploadGPUScene(GPUScene& scene) {
 		stream.useProgram(program);
 		const u32 groups = (count + 63) / 64;
 		stream.dispatch(minimum(groups, 65535u), (groups + 65534) / 65535, 1);
-		stream.memoryBarrier(bounds);
-		stream.memoryBarrier(instances);
-	});
+		stream.uavBarrier();
+	}
+	stream.endProfileBlock();
 }
 
-// Static data of a model with clusters, 32 bytes. The DAG is the one of the first LOD (all submeshes baked into one). All zeros if the model can't be drawn.
-// The rest is derived with the functions below (same formulas in cluster_cull.hlsl, scene_cull.hlsl, vertex_pulling.hlsli). The table of the model
-// (Mesh::cluster_table_offset) is MeshClusterGPU[cluster_count], MeshLodGPU[lod_count], then 16 byte aligned MeshClusterVertexGPU[cluster_count].
-struct GPUClusterModel {
-	u32 clusters;			// byte offset of the table of the model in the cluster data buffer (ClusterStreamer::getDataBuffer)
-	u32 group_table;		// byte offset of MeshGroupGPU[] in the same buffer (vertices and cluster local u16 indices of each group, see MeshClusterGPU::first_index)
-	u32 cluster_count;
-	u32 lod_count;			// levels of the DAG
-	u32 padding0;
-	u32 padding1;
-	u32 material_entry;		// first entry of the default material set (GPUSceneRegistry::set_table), a cluster uses material_entry + its material index
-	u32 padding2;
-};
-static_assert(sizeof(GPUClusterModel) == 32);
-
-constexpr u32 CLUSTER_GPU_SIZE = 32;		// sizeof(MeshClusterGPU)
-constexpr u32 CLUSTER_LOD_GPU_SIZE = 32;	// sizeof(MeshLodGPU)
-constexpr u32 CLUSTER_HEADER_GPU_SIZE = 48;	// sizeof(MeshClusterVertexGPU)
-
-static_assert(CLUSTER_GPU_SIZE == sizeof(MeshClusterGPU));
-static_assert(CLUSTER_LOD_GPU_SIZE == sizeof(MeshLodGPU));
-static_assert(CLUSTER_HEADER_GPU_SIZE == sizeof(MeshClusterVertexGPU));
-
-bool hasClusterModels(const GPUSceneRegistry& res) {
-	return res.clusters.built_count > 0;
-}
-
-gpu::BufferHandle getClusterModelTable(const GPUSceneRegistry& res) {
-	return res.clusters.model_table.buffer;
-}
-
-// 40 bytes, layout of scene_cull.hlsl and scene_variants.hlsl. No LODs and no default set if the model can't be drawn.
-// lod[l] are the meshes of LOD l: first in the low 16 bits, last + 1 in the high 16 bits (0: none). An instance uses the first LOD with
-// squared distance < lod_distance[l], or lod4 if there is none, see emitLod in scene_cull.hlsl.
-struct GPULodModel {
-	u32 default_first;		// first entry of the default material set (GPUSceneRegistry::set_table)
-	u32 lod4;
-	u32 lod[4];
-	float lod_distance[4];
-};
-static_assert(sizeof(GPULodModel) == 40);
-
-gpu::BufferHandle getLodModelTable(const GPUSceneRegistry& res) {
-	return res.lod.model_table.buffer;
-}
-
-static void freePools(GPUSceneRegistry& res, u32 index) {
-	GPULodModelEntry& entry = res.lod.entries[index];
-	if (!entry.pools) return;
-	ClusterStreamer& streamer = res.renderer.getClusterStreamer();
-	for (u32 i = 0; i < entry.pool_count; ++i) {
-		streamer.freeData(entry.pools[i].vertex_offset, entry.pools[i].vertex_size);
-		streamer.freeData(entry.pools[i].index_offset, entry.pools[i].index_size);
-	}
-	res.allocator.deallocate(entry.pools);
-	entry.pools = nullptr;
-	entry.pool_count = 0;
-}
-
-static bool allocPools(GPUSceneRegistry& res, u32 index, const Model& model) {
-	GPULodModelEntry& entry = res.lod.entries[index];
-	ASSERT(!entry.pools && model.getMeshCount() > 0);
-	const u32 count = (u32)model.getMeshCount();
-	ClusterStreamer& streamer = res.renderer.getClusterStreamer();
-	entry.pools = (GPUMeshPool*)res.allocator.allocate(sizeof(GPUMeshPool) * count, alignof(GPUMeshPool));
-	entry.pool_count = 0;
-	for (u32 i = 0; i < count; ++i) {
-		const Mesh& mesh = model.getMesh(i);
-		GPUMeshPool& p = entry.pools[i];
-		memset(&p, 0, sizeof(p));
-		p.vertex_size = mesh.vertices.size() * mesh.vb_stride;
-		p.index_size = (u32)mesh.indices.size();
-		// vertices are addressed by the base vertex of a command, so they start at a multiple of their size
-		if (!streamer.allocRange(p.vertex_size, mesh.vb_stride, p.vertex_offset)) {
-			freePools(res, index);
-			logError("GPU scene: no space for the meshes of ", model.getPath(), ", it is not drawn");
-			return false;
-		}
-		if (!streamer.allocRange(p.index_size, 4, p.index_offset)) {
-			streamer.freeData(p.vertex_offset, p.vertex_size);
-			freePools(res, index);
-			logError("GPU scene: no space for the meshes of ", model.getPath(), ", it is not drawn");
-			return false;
-		}
-		++entry.pool_count;
-	}
-	const gpu::BufferHandle pool = streamer.getDataBuffer();
-	for (u32 i = 0; i < count; ++i) {
-		const Mesh& mesh = model.getMesh(i);
-		queueCopy(res.queue, pool, entry.pools[i].vertex_offset, mesh.vertex_buffer_handle, 0, entry.pools[i].vertex_size, false);
-		queueCopy(res.queue, pool, entry.pools[i].index_offset, mesh.index_buffer_handle, 0, entry.pools[i].index_size, false);
-	}
-	return true;
-}
-
-static bool isLodModelId(u32 id) { return id != GPUSceneConst::INVALID_MODEL && (id & GPUSceneConst::LOD_MODEL_BIT) != 0; }
-static u32 modelIndex(u32 id) { return id & ~GPUSceneConst::LOD_MODEL_BIT; }
-
-GPUSceneRegistry::GPUSceneRegistry(Renderer& renderer, IAllocator& allocator)
-	: renderer(renderer)
-	, allocator(allocator)
-	, queue(allocator)
-	, model_map(allocator)
-	, clusters(allocator)
-	, lod(allocator)
-	, sets(allocator)
-	, free_sets(allocator)
-	, set_ranges(allocator)
-	, set_entries(allocator)
-	, set_table(allocator, "gpu scene material sets")
-	, draw_groups(allocator)
-	, free_groups(allocator)
-	, draw_group_map(allocator)
-	, variants(allocator)
-	, variant_map(allocator)
-	, variant_table(allocator, "gpu scene variants")
-{
-	skinned_define_idx = renderer.getShaderDefineIdx("SKINNED");
-	reload_counter = renderer.getMaterialReloadCounter();
-}
-
-void destroyGPUSceneRegistry(GPUSceneRegistry* ptr) {
-	GPUSceneRegistry& res = *ptr;
-	mirrorDestroy(res.clusters.model_table, res.renderer);
-	for (u32 i = 0, c = res.lod.entries.size(); i < c; ++i) freePools(res, i);
-	mirrorDestroy(res.lod.model_table, res.renderer);
-	mirrorDestroy(res.set_table, res.renderer);
-	mirrorDestroy(res.variant_table, res.renderer);
-	LUMIX_DELETE(res.allocator, ptr);
-}
-
-GPUSceneRegistry* createGPUSceneRegistry(Renderer& renderer, IAllocator& allocator) {
-	return LUMIX_NEW(allocator, GPUSceneRegistry)(renderer, allocator);
-}
-
-Span<const GPUDrawGroup> getDrawGroups(const GPUSceneRegistry& res) { return res.draw_groups; }
-u32 getVariantCount(const GPUSceneRegistry& res) { return res.variants.size(); }
-gpu::BufferHandle getSetTable(const GPUSceneRegistry& res) { return res.set_table.buffer; }
-gpu::BufferHandle getVariantTable(const GPUSceneRegistry& res) { return res.variant_table.buffer; }
-
-static void writeVariant(GPUSceneRegistry& res, u32 id, u32 first_index, u32 base_vertex, u32 index_count) {
-	const GPUVariant& v = res.variants[id];
-	u32* out = (u32*)mirrorWrite(res.variant_table, id * 16, 16);
-	if (v.group == GPUSceneConst::INVALID_GROUP) {
-		out[0] = 0xffFFffFF;
-		out[1] = out[2] = out[3] = 0;
-		return;
-	}
-	out[0] = v.group | (v.index_in_group << 16);
-	out[1] = first_index;
-	out[2] = base_vertex;
-	out[3] = index_count;
-}
-
-// A group without variants is free: its variants (all of them are in its list of free variants) become free ids, the commands of the group are gone.
-static void freeDrawGroup(GPUSceneRegistry& res, u32 group_id) {
-	GPUDrawGroup& group = res.draw_groups[group_id];
-	ASSERT(group.live_variants == 0);
-	u32 v = group.free_variants;
-	while (v != GPUSceneConst::INVALID_VARIANT) {
-		GPUVariant& variant = res.variants[v];
-		const u32 next = variant.next_free;
-		variant.group = GPUSceneConst::INVALID_GROUP;
-		variant.mesh = nullptr;
-		variant.next_free = res.free_variants;
-		res.free_variants = v;
-		writeVariant(res, v, 0, 0, 0);
-		v = next;
-	}
-	res.draw_group_map.erase(DrawGroupKey(group));
-	memset(&group, 0, sizeof(group));
-	group.free_variants = GPUSceneConst::INVALID_VARIANT;
-	res.free_groups.push(group_id);
-}
-
-static u32 findOrAddDrawGroup(GPUSceneRegistry& res, const GPUDrawGroup& key) {
-	const DrawGroupKey group_key(key);
-	const auto iter = res.draw_group_map.find(group_key);
-	if (iter.isValid()) return iter.value();
-	u32 id;
-	if (!res.free_groups.empty()) {
-		id = res.free_groups.back();
-		res.free_groups.pop();
-	}
-	else {
-		if (res.draw_groups.size() >= (i32)GPUSceneConst::MAX_DRAW_GROUPS) {
-			static bool reported = false;
-			if (!reported) logError("GPU scene: more than ", GPUSceneConst::MAX_DRAW_GROUPS, " different programs of meshes, the meshes of the other ones are not drawn");
-			reported = true;
-			return GPUSceneConst::INVALID_GROUP;
-		}
-		id = res.draw_groups.size();
-		res.draw_groups.emplace();
-	}
-	GPUDrawGroup& group = res.draw_groups[id];
-	group = key;
-	group.variant_count = 0;
-	group.live_variants = 0;
-	group.free_variants = GPUSceneConst::INVALID_VARIANT;
-	res.draw_group_map.insert(group_key, id);
-	return id;
-}
-
-// The variant (what one command of an indirect draw draws) of a mesh of a model with a material, counted.
-static u32 acquireVariant(GPUSceneRegistry& res, u32 model_id, const Model& model, u32 mesh_idx, const Material* material) {
-	if (!material || !material->isReady() || !material->getShader()) return GPUSceneConst::INVALID_VARIANT;
-	if (mesh_idx >= (u32)model.getMeshCount()) return GPUSceneConst::INVALID_VARIANT;
-	const Mesh& mesh = model.getMesh(mesh_idx);
-	const bool lod = isLodModelId(model_id);
-	const GPUMeshPool* pool = nullptr;
-	if (lod) {
-		const GPULodModelEntry& lod_entry = res.lod.entries[modelIndex(model_id)];
-		if (lod_entry.pools && mesh_idx < lod_entry.pool_count) pool = &lod_entry.pools[mesh_idx];
-		if (!pool) return GPUSceneConst::INVALID_VARIANT;
-	}
-	else if ((i32)mesh_idx > model.getClusterMeshesEnd()) {
-		return GPUSceneConst::INVALID_VARIANT;
-	}
-
-	GPUDrawGroup key;
-	memset(&key, 0, sizeof(key));
-	key.shader = material->getShader();
-	key.define_mask = material->getDefineMask();
-	if (lod && mesh.type == Mesh::SKINNED) key.define_mask |= 1ull << res.skinned_define_idx;
-	key.state = material->m_render_states;
-	key.primitive_type = mesh.primitive_type;
-	key.semantics_defines = mesh.semantics_defines;
-	key.layer = (u8)material->getLayer();
-	key.lod = lod;
-	key.index_type = lod ? mesh.index_type : gpu::DataType::U16;
-	const u32 group_id = findOrAddDrawGroup(res, key);
-	if (group_id == GPUSceneConst::INVALID_GROUP) return GPUSceneConst::INVALID_VARIANT;
-
-	// meshes with clusters share the variant of their group; its index count is not used by the draws (every selected cluster has its own command with its own
-	// index count, scene_variants.hlsl)
-	const Mesh* mesh_key = lod ? &mesh : nullptr;
-	const VariantKey variant_key = { group_id, mesh_key };
-	const auto iter = res.variant_map.find(variant_key);
-	if (iter.isValid()) {
-		const u32 id = iter.value();
-		++res.variants[id].refs;
-		return id;
-	}
-
-	// a new one: a free variant of the group keeps its command, otherwise the group gets one more command
-	u32 id = GPUSceneConst::INVALID_VARIANT;
-	GPUDrawGroup& group = res.draw_groups[group_id];
-	if (group.free_variants != GPUSceneConst::INVALID_VARIANT) {
-		id = group.free_variants;
-		group.free_variants = res.variants[id].next_free;
-	}
-	else {
-		if (res.free_variants != GPUSceneConst::INVALID_VARIANT) {
-			id = res.free_variants;
-			res.free_variants = res.variants[id].next_free;
-		}
-		else {
-			if (res.variants.size() >= (i32)GPUSceneConst::MAX_VARIANTS) {
-				static bool reported = false;
-				if (!reported) logError("GPU scene: more than ", GPUSceneConst::MAX_VARIANTS, " different meshes with materials, the other ones are not drawn");
-				reported = true;
-				if (group.live_variants == 0) freeDrawGroup(res, group_id);
-				return GPUSceneConst::INVALID_VARIANT;
-			}
-			id = res.variants.size();
-			res.variants.emplace();
-			mirrorResize(res.variant_table, res.variants.size() * 16);
-		}
-		res.variants[id].group = group_id;
-		res.variants[id].index_in_group = group.variant_count++;
-	}
-	GPUVariant& variant = res.variants[id];
-	variant.mesh = mesh_key;
-	variant.refs = 1;
-	variant.next_free = GPUSceneConst::INVALID_VARIANT;
-	++group.live_variants;
-	res.variant_map.insert(variant_key, id);
-	const u32 first_index = lod ? pool->index_offset / (mesh.areIndices16() ? 2 : 4) : 0;
-	const u32 base_vertex = lod ? pool->vertex_offset / mesh.vb_stride : 0;
-	const u32 index_count = lod ? (u32)mesh.indices_count : 0;
-	writeVariant(res, id, first_index, base_vertex, index_count);
-	return id;
-}
-
-static void releaseVariant(GPUSceneRegistry& res, u32 id) {
-	if (id == GPUSceneConst::INVALID_VARIANT) return;
-	GPUVariant& variant = res.variants[id];
-	ASSERT(variant.refs > 0);
-	if (--variant.refs > 0) return;
-	res.variant_map.erase(VariantKey{ variant.group, variant.mesh });
-	// it keeps its command (nothing counts into it, it draws nothing) for the next variant of the group
-	const u32 group_id = variant.group;
-	GPUDrawGroup& group = res.draw_groups[group_id];
-	variant.next_free = group.free_variants;
-	group.free_variants = id;
-	ASSERT(group.live_variants > 0);
-	if (--group.live_variants == 0) freeDrawGroup(res, group_id);
-}
-
-// the variants of the entries of the set from their materials (the materials of the model for entries without an override)
-static void resolveSet(GPUSceneRegistry& res, u32 set_id) {
-	const GPUMaterialSet& set = res.sets[set_id];
-	const Model* model = set.model;
-	for (u32 i = 0; i < set.count; ++i) {
-		const u32 index = set.first + i;
-		GPUSetEntry& e = res.set_entries[index];
-		const Material* material = e.material;
-		u32 material_index = e.material_index;
-		if (!material) {
-			const MeshMaterial& mesh_material = model->getMeshMaterial(i);
-			material = mesh_material.material;
-			material_index = (u32)mesh_material.material_index;
-		}
-		// the new one first, so that a group that both use is not freed in between
-		const u32 variant = acquireVariant(res, set.model_id, *model, i, material);
-		releaseVariant(res, e.variant);
-		e.variant = variant;
-		u32* out = (u32*)mirrorWrite(res.set_table, index * 8, 8);
-		out[0] = variant;
-		out[1] = material_index;
-	}
-}
-
-// the entries of the set are the materials of the model, except for the overrides
-static void setOverrides(GPUSceneRegistry& res, const GPUMaterialSet& set, Span<const GPUMaterialOverride> overrides) {
-	for (u32 i = 0; i < set.count; ++i) {
-		GPUSetEntry& e = res.set_entries[set.first + i];
-		e.material = nullptr;
-		e.material_index = 0;
-	}
-	for (const GPUMaterialOverride& o : overrides) {
-		ASSERT(o.material);
-		if (o.mesh >= set.count) continue;
-		GPUSetEntry& e = res.set_entries[set.first + o.mesh];
-		e.material = o.material;
-		e.material_index = o.material_index;
-	}
-}
-
-static u32 makeSet(GPUSceneRegistry& res, u32 model_id, const Model& model, Span<const GPUMaterialOverride> overrides) {
-	const u32 count = (u32)model.getMeshCount();
-	u32 id;
-	if (!res.free_sets.empty()) {
-		id = res.free_sets.back();
-		res.free_sets.pop();
-	}
-	else {
-		id = res.sets.size();
-		res.sets.emplace();
-	}
-	GPUMaterialSet& set = res.sets[id];
-	set.model_id = model_id;
-	set.model = &model;
-	set.first = rangeAlloc(res.set_ranges, count);
-	set.count = count;
-	if (res.set_ranges.size > (u32)res.set_entries.size()) {
-		res.set_entries.resize(res.set_ranges.size);
-		mirrorResize(res.set_table, res.set_ranges.size * 8);
-	}
-	for (u32 i = 0; i < count; ++i) res.set_entries[set.first + i].variant = GPUSceneConst::INVALID_VARIANT;
-	setOverrides(res, set, overrides);
-	resolveSet(res, id);
-	return id;
-}
-
-static void releaseGPUMaterialSet(GPUSceneRegistry& res, u32 set_id) {
-	if (set_id == GPUSceneConst::INVALID_SET) return;
-	GPUMaterialSet& set = res.sets[set_id];
-	for (u32 i = 0; i < set.count; ++i) {
-		const u32 index = set.first + i;
-		GPUSetEntry& e = res.set_entries[index];
-		releaseVariant(res, e.variant);
-		e.variant = GPUSceneConst::INVALID_VARIANT;
-		e.material = nullptr;
-		u32* out = (u32*)mirrorWrite(res.set_table, index * 8, 8);
-		out[0] = GPUSceneConst::INVALID_VARIANT;
-		out[1] = 0;
-	}
-	rangeFree(res.set_ranges, set.first, set.count);
-	set.model_id = GPUSceneConst::INVALID_MODEL;
-	set.model = nullptr;
-	set.count = 0;
-	res.free_sets.push(set_id);
-}
-
-static u32 updateGPUMaterialSet(GPUSceneRegistry& res, u32 set_id, u32 model_id, Span<const GPUMaterialOverride> overrides) {
-	if (model_id == GPUSceneConst::INVALID_MODEL || overrides.length() == 0) {
-		releaseGPUMaterialSet(res, set_id);
-		return GPUSceneConst::INVALID_SET;
-	}
-	if (set_id != GPUSceneConst::INVALID_SET) {
-		setOverrides(res, res.sets[set_id], overrides);
-		resolveSet(res, set_id);
-		return set_id;
-	}
-	const Model* model = isLodModelId(model_id) ? res.lod.entries[modelIndex(model_id)].model : res.clusters.entries[model_id].model;
-	if (model->getMeshCount() == 0) return GPUSceneConst::INVALID_SET;
-	return makeSet(res, model_id, *model, overrides);
-}
-
-// models
-
-static u32 acquireGPUModel(GPUSceneRegistry& res, const Model& model) {
-	// the kind of a model is the one it had when it was acquired first
-	const auto iter = res.model_map.find(&model);
-	if (iter.isValid()) {
-		const u32 id = iter.value();
-		if (isLodModelId(id)) ++res.lod.entries[modelIndex(id)].refs;
-		else ++res.clusters.entries[id].refs;
-		return id;
-	}
-	if (model.hasClusters()) {
-		GPUClusterModels& models = res.clusters;
-		u32 id;
-		if (!models.free_entries.empty()) {
-			id = models.free_entries.back();
-			models.free_entries.pop();
-		}
-		else {
-			id = models.entries.size();
-			models.entries.emplace();
-			mirrorResize(models.model_table, models.entries.size() * sizeof(GPUClusterModel));
-		}
-		GPUClusterModelEntry& entry = models.entries[id];
-		memset(&entry, 0, sizeof(entry));
-		entry.model = &model;
-		entry.refs = 1;
-		entry.default_set = GPUSceneConst::INVALID_SET;
-		res.model_map.insert(&model, id);
-
-		// Writes the entry of the model in the table. A model that can not be drawn (not complete) is all zeros.
-		GPUClusterModel& m = *(GPUClusterModel*)mirrorWrite(models.model_table, id * sizeof(GPUClusterModel), sizeof(GPUClusterModel));
-		memset(&m, 0, sizeof(m));
-
-		if (model.getMeshCount() == 0 || !model.isReady()) return id;
-		// a model that is not complete is not in the table rather than partially
-		const i32 end = model.getClusterMeshesEnd();
-		if (end < 0) return id;
-		const Mesh::MeshClusterData& mc = model.getMesh(0).clusters;
-		if (mc.table_size == 0 || mc.cluster_count == 0 || mc.group_size == 0) return id;
-
-		entry.default_set = makeSet(res, id, model, {});
-		m.clusters = mc.table_offset;
-		m.group_table = mc.group_offset;
-		m.cluster_count = mc.cluster_count;
-		m.lod_count = mc.lod_count;
-		m.material_entry = res.sets[entry.default_set].first;
-		// the shaders derive these
-		ASSERT(m.clusters + m.cluster_count * CLUSTER_GPU_SIZE == mc.lod_table_offset);
-		ASSERT(m.clusters + ((m.cluster_count * CLUSTER_GPU_SIZE + m.lod_count * CLUSTER_LOD_GPU_SIZE + 15) & ~15u) == mc.header_offset);
-		++models.built_count;
-		return id;
-	}
-
-	GPULodModels& models = res.lod;
-	u32 index;
-	if (!models.free_entries.empty()) {
-		index = models.free_entries.back();
-		models.free_entries.pop();
-	}
-	else {
-		index = models.entries.size();
-		models.entries.emplace();
-		mirrorResize(models.model_table, models.entries.size() * sizeof(GPULodModel));
-	}
-	GPULodModelEntry& entry = models.entries[index];
-	memset(&entry, 0, sizeof(entry));
-	entry.model = &model;
-	entry.refs = 1;
-	entry.default_set = GPUSceneConst::INVALID_SET;
-	const u32 id = index | GPUSceneConst::LOD_MODEL_BIT;
-	res.model_map.insert(&model, id);
-
-	// Writes the entry of the model. A model that can not be drawn (not complete, no room for its meshes) has no LODs.
-	GPULodModel& gm = *(GPULodModel*)mirrorWrite(models.model_table, index * sizeof(GPULodModel), sizeof(GPULodModel));
-	memset(&gm, 0, sizeof(gm));
-
-	if (model.getMeshCount() == 0 || !model.isReady()) return id;
-	if (!model.canUseGPUScene() || !allocPools(res, index, model)) return id;
-
-	// the set has the variants of the meshes, which need the pools
-	entry.default_set = makeSet(res, id, model, {});
-	gm.default_first = res.sets[entry.default_set].first;
-
-	// all the meshes of all the LODs
-	const LODMeshIndices* lods = model.getLODIndices();
-	auto pack = [&](u32 l) { return lods[l].to >= lods[l].from && lods[l].from >= 0 ? u32(lods[l].from) | (u32(lods[l].to + 1) << 16) : 0u; };
-	for (u32 l = 0; l < 4; ++l) {
-		gm.lod[l] = pack(l);
-		gm.lod_distance[l] = model.getLODDistances()[l];
-	}
-	gm.lod4 = pack(4);
-	return id;
-}
-
-static void releaseGPUModel(GPUSceneRegistry& res, u32 model_id) {
-	if (model_id == GPUSceneConst::INVALID_MODEL) return;
-	if (isLodModelId(model_id)) {
-		const u32 index = modelIndex(model_id);
-		GPULodModels& models = res.lod;
-		GPULodModelEntry& entry = models.entries[index];
-		ASSERT(entry.refs > 0);
-		if (--entry.refs > 0) return;
-
-		if (entry.default_set != GPUSceneConst::INVALID_SET) releaseGPUMaterialSet(res, entry.default_set);
-		freePools(res, index);
-		memset(mirrorWrite(models.model_table, index * sizeof(GPULodModel), sizeof(GPULodModel)), 0, sizeof(GPULodModel));
-		res.model_map.erase(entry.model);
-		memset(&entry, 0, sizeof(entry));
-		entry.default_set = GPUSceneConst::INVALID_SET;
-		models.free_entries.push(index);
-	}
-	else {
-		GPUClusterModels& models = res.clusters;
-		GPUClusterModelEntry& entry = models.entries[model_id];
-		ASSERT(entry.refs > 0);
-		if (--entry.refs > 0) return;
-
-		if (entry.default_set != GPUSceneConst::INVALID_SET) {	// the model was built
-			ASSERT(models.built_count > 0);
-			--models.built_count;
-			releaseGPUMaterialSet(res, entry.default_set);
-		}
-		memset(mirrorWrite(models.model_table, model_id * sizeof(GPUClusterModel), sizeof(GPUClusterModel)), 0, sizeof(GPUClusterModel));
-		res.model_map.erase(entry.model);
-		memset(&entry, 0, sizeof(entry));
-		entry.default_set = GPUSceneConst::INVALID_SET;
-		models.free_entries.push(model_id);
-	}
-}
-
-static void flushGPUSceneRegistry(GPUSceneRegistry& res) {
-	// a material that was unloaded (reloaded) can have another program now, the sets get the variants again (the models that depend on it are released and acquired
-	// again by their instances, this is for the materials of overrides)
-	const u32 reload_counter = res.renderer.getMaterialReloadCounter();
-	if (reload_counter != res.reload_counter) {
-		res.reload_counter = reload_counter;
-		for (u32 i = 0, c = res.sets.size(); i < c; ++i) {
-			if (res.sets[i].model_id != GPUSceneConst::INVALID_MODEL) resolveSet(res, i);
-		}
-	}
-
-	if (!mirrorNeedsUpload(res.clusters.model_table) && !mirrorNeedsUpload(res.lod.model_table)
-		&& !mirrorNeedsUpload(res.set_table) && !mirrorNeedsUpload(res.variant_table)) {
-		return;
-	}
-	PROFILE_FUNCTION();
-
-	mirrorUpload(res.clusters.model_table, res.renderer, res.queue);
-	mirrorUpload(res.lod.model_table, res.renderer, res.queue);
-	mirrorUpload(res.set_table, res.renderer, res.queue);
-	mirrorUpload(res.variant_table, res.renderer, res.queue);
-}
-
-// The hot part of a chunk is GPUSceneBounds, the sphere around its instances, radius < 0: free chunk. Same layout in scene_cull.hlsl, cluster_cull.hlsl, scene_variants.hlsl.
-struct GPUSceneChunk {
-	i32 p[3];				// chunk position, fixed point (instances are relative to it)
-	u32 model;				// model id (acquireGPUModel)
-	u32 instance_buffer;	// bindless handle of the instance buffer
-	u32 first_instance;		// instances are [first_instance, first_instance + instance_count) of the buffer
-	u32 instance_count;
-	float instance_radius;	// of the sphere around an instance origin, for scale 1
-};
-static_assert(sizeof(GPUSceneChunk) == 32);
-
-static GPUSceneBounds& boundsOf(GPUScene& scene, u32 slot) {
-	return *(GPUSceneBounds*)mirrorWrite(scene.chunk_bounds, slot * sizeof(GPUSceneBounds), sizeof(GPUSceneBounds));
-}
-
-static GPUSceneChunk& chunkOf(GPUScene& scene, u32 slot) {
-	return *(GPUSceneChunk*)mirrorWrite(scene.chunk_table, slot * sizeof(GPUSceneChunk), sizeof(GPUSceneChunk));
-}
-
-u32 allocSceneChunk(GPUScene& scene, const Model& model, gpu::BufferHandle buffer, u32 first, u32 count) {
+GPUSceneChunkSlot allocSceneChunk(GPUScene& scene, const Model& model, gpu::BufferHandle buffer, u32 first, u32 count) {
 	ASSERT(buffer);
-	const u32 model_id = acquireGPUModel(scene.registry, model);
-	bool buffer_found = false;
-	for (GPUSceneInstanceBuffer& ib : scene.instance_buffers) {
-		if (ib.buffer != buffer) continue;
-		++ib.refs;
-		buffer_found = true;
-		break;
+	const GPUModelHandle model_id = acquireGPUModel(scene.registry, model);
+	GPUSceneInstanceBuffer* ib = nullptr;
+	for (GPUSceneInstanceBuffer& cur : scene.instance_buffers) {
+		if (cur.buffer == buffer) {
+			ib = &cur;
+			break;
+		}
 	}
-	if (!buffer_found) scene.instance_buffers.push({ buffer, 1 });
+	if (ib) ++ib->refs;
+	else scene.instance_buffers.push({ buffer, 1 });
 
-	u32 slot;
-	if (!scene.chunk_free_slots.empty()) {
-		slot = scene.chunk_free_slots.back();
-		scene.chunk_free_slots.pop();
-	}
-	else {
-		slot = scene.chunk_slot_model.size();
-		scene.chunk_slot_model.push(GPUSceneConst::INVALID_MODEL);
-		scene.chunk_slot_buffers.push(gpu::INVALID_BUFFER);
-		mirrorResize(scene.chunk_bounds, scene.chunk_slot_model.size() * sizeof(GPUSceneBounds));
-		mirrorResize(scene.chunk_table, scene.chunk_slot_model.size() * sizeof(GPUSceneChunk));
-	}
-	scene.chunk_slot_model[slot] = model_id;
-	scene.chunk_slot_buffers[slot] = buffer;
+	const u32 index = allocFromPool(scene.chunk_slots, scene.chunk_free_slots);
+	scene.chunk_bounds.resize(scene.chunk_slots.size());
+	scene.chunk_table.resize(scene.chunk_slots.size());
+	scene.chunk_slots[index] = { model_id, buffer };
 
-	GPUSceneBounds& b = boundsOf(scene, slot);
-	memset(&b, 0, sizeof(b));
+	GPUSceneBounds& b = scene.chunk_bounds.write(index);
+	b = {};
 	b.radius = -1.f;
-	GPUSceneChunk& c = chunkOf(scene, slot);
-	memset(&c, 0, sizeof(c));
-	c.model = model_id;
+	GPUSceneChunk& c = scene.chunk_table.write(index);
+	c = {};
+	c.model = (u32)model_id;
 	c.instance_buffer = gpu::getBindlessHandle(buffer).value;
 	c.first_instance = first;
 	c.instance_count = count;
 	c.instance_radius = model.getOriginBoundingRadius();
-	return slot;
+	return GPUSceneChunkSlot(index);
 }
 
-void freeSceneChunk(GPUScene& scene, u32 slot) {
-	ASSERT(slot < (u32)scene.chunk_slot_model.size() && scene.chunk_slot_model[slot] != GPUSceneConst::INVALID_MODEL);
-	if (scene.chunk_slot_buffers[slot]) {
-		const gpu::BufferHandle buffer = scene.chunk_slot_buffers[slot];
-		bool found = false;
-		for (u32 i = 0, c = scene.instance_buffers.size(); i < c; ++i) {
-			if (scene.instance_buffers[i].buffer != buffer) continue;
-			if (--scene.instance_buffers[i].refs == 0) scene.instance_buffers.swapAndPop(i);
-			found = true;
-			break;
-		}
-		ASSERT(found);
+void freeSceneChunk(GPUScene& scene, GPUSceneChunkSlot slot) {
+	const u32 index = (u32)slot;
+	GPUScene::ChunkSlot& cs = scene.chunk_slots[index];
+	ASSERT(cs.model != INVALID_MODEL && cs.buffer);
+	bool found = false;
+	for (u32 i = 0, c = scene.instance_buffers.size(); i < c; ++i) {
+		if (scene.instance_buffers[i].buffer != cs.buffer) continue;
+		if (--scene.instance_buffers[i].refs == 0) scene.instance_buffers.swapAndPop(i);
+		found = true;
+		break;
 	}
-	releaseGPUModel(scene.registry, scene.chunk_slot_model[slot]);
-	scene.chunk_slot_model[slot] = GPUSceneConst::INVALID_MODEL;
-	scene.chunk_slot_buffers[slot] = gpu::INVALID_BUFFER;
+	ASSERT(found);
+	releaseGPUModel(scene.registry, cs.model);
+	cs = {};
 
-	GPUSceneBounds& b = boundsOf(scene, slot);
-	memset(&b, 0, sizeof(b));
+	GPUSceneBounds& b = scene.chunk_bounds.write(index);
+	b = {};
 	b.radius = -1.f;
-	memset(&chunkOf(scene, slot), 0, sizeof(GPUSceneChunk));
-	scene.chunk_free_slots.push(slot);
+	scene.chunk_table.write(index) = {};
+	scene.chunk_slots[index].next_free = scene.chunk_free_slots;
+	scene.chunk_free_slots = index;
 }
 
-void moveSceneChunk(GPUScene& scene, u32 slot, const DVec3& origin, const DVec3& bounds_center, float bounds_radius) {
-	ASSERT(slot < (u32)scene.chunk_slot_model.size());
-	GPUSceneBounds& b = boundsOf(scene, slot);
-	b.p[0] = toFixedPosition(bounds_center.x);
-	b.p[1] = toFixedPosition(bounds_center.y);
-	b.p[2] = toFixedPosition(bounds_center.z);
+void moveSceneChunk(GPUScene& scene, GPUSceneChunkSlot slot, const DVec3& origin, const DVec3& bounds_center, float bounds_radius) {
+	const u32 index = (u32)slot;
+	GPUSceneBounds& b = scene.chunk_bounds.write(index);
+	toGPUSceneFixedPos(bounds_center, b.p);
 	b.radius = bounds_radius;
-	GPUSceneChunk& c = chunkOf(scene, slot);
-	c.p[0] = toFixedPosition(origin.x);
-	c.p[1] = toFixedPosition(origin.y);
-	c.p[2] = toFixedPosition(origin.z);
+	toGPUSceneFixedPos(origin, scene.chunk_table.write(index).p);
 }
 
 gpu::BufferHandle getSceneChunkBounds(const GPUScene& scene) { return scene.chunk_bounds.buffer; }
 gpu::BufferHandle getSceneChunkTable(const GPUScene& scene) { return scene.chunk_table.buffer; }
-u32 getSceneChunkSlotCount(const GPUScene& scene) { return scene.chunk_slot_model.size(); }
+u32 getSceneChunkSlotCount(const GPUScene& scene) { return scene.chunk_slots.size(); }
 Span<const GPUSceneInstanceBuffer> getSceneChunkInstanceBuffers(const GPUScene& scene) { return scene.instance_buffers; }
 
 } // namespace Lumix

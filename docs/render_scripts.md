@@ -94,8 +94,9 @@ Functions are called with the context as the first argument, e.g. `ctx.width()`.
 | `mainCamera(ctx)`, `pass(ctx, camera)` | A handle to the pipeline camera (valid during the script call) and the call that sets its matrices for following draws. |
 | `viewport(ctx, x, y, w, h)` | Sets the viewport. |
 | `setRenderTargets(ctx, colors, depth, flags)` | Up to 4 color targets and an optional depth buffer. |
-| `renderBucket(ctx, view, bucket)` | Draws a bucket of the view returned by `cull`. |
-| `addBucket(ctx, layer, define, sort, state)`, `cull(ctx, camera)` | Add buckets (render object layers with a state and shader define), then cull the scene for the camera into them, `cull` returns the view for `renderBucket`. |
+| `renderScene(ctx, camera, layer, define, state, occlusion)` | Draws all scene drawables on `layer` (GPU scene meshes/voxels, procedural geometry, particles) with `define`, `state`, and `OcclusionMode` (`.NONE`, `.TWO_PASS`, `.CURRENT_HZB`). |
+| `renderDecals(ctx, camera, state)` | Draws decals and curve decals into the current G-buffer targets. |
+| `buildHZB(ctx, depth, final)`, `renderPostCull(ctx)` | Builds the depth pyramid and runs pass 2 of the last `.TWO_PASS` `renderScene`. |
 | `shadowCamera(ctx, slice)`, `shadowsEnabled(ctx)` | Camera of a shadow cascade (0..3), and whether the active environment casts shadows. |
 | `customOrthoCamera(ctx, pos, dir, up, ortho_size, width, height, far)` | Orthographic camera for custom shadow maps. `ortho_size` is half of the view volume height, the width follows from `width / height`, the volume reaches from `pos` to `far` along `dir`. Culled and drawn as a shadow view. |
 | `renderGrass(ctx, camera, state, defines)`, `renderTerrains(ctx, camera, state, define)` | Draw grass and terrains. |

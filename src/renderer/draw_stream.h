@@ -58,8 +58,28 @@ struct DrawStream {
 	
 	void barrier(gpu::TextureHandle texture, gpu::BarrierType type);
 	void barrier(gpu::BufferHandle buffer, gpu::BarrierType type);
-	void memoryBarrier(gpu::BufferHandle buffer);
-	void memoryBarrier(gpu::TextureHandle texture);
+	void uavBarrier();
+
+	gpu::BindlessHandle read(gpu::BufferHandle buffer) {
+		if (!buffer) return gpu::INVALID_BINDLESS_HANDLE;
+		barrier(buffer, gpu::BarrierType::READ);
+		return gpu::getBindlessHandle(buffer);
+	}
+	gpu::RWBindlessHandle write(gpu::BufferHandle buffer) {
+		if (!buffer) return gpu::INVALID_RW_BINDLESS_HANDLE;
+		barrier(buffer, gpu::BarrierType::WRITE);
+		return gpu::getRWBindlessHandle(buffer);
+	}
+	gpu::BindlessHandle read(gpu::TextureHandle texture) {
+		if (!texture) return gpu::INVALID_BINDLESS_HANDLE;
+		barrier(texture, gpu::BarrierType::READ);
+		return gpu::getBindlessHandle(texture);
+	}
+	gpu::RWBindlessHandle write(gpu::TextureHandle texture) {
+		if (!texture) return gpu::INVALID_RW_BINDLESS_HANDLE;
+		barrier(texture, gpu::BarrierType::WRITE);
+		return gpu::getRWBindlessHandle(texture);
+	}
 	
 	void copy(gpu::BufferHandle dst, gpu::TextureHandle src);
 	void copy(gpu::TextureHandle dst, gpu::TextureHandle src, u32 dst_x, u32 dst_y);
@@ -72,9 +92,7 @@ struct DrawStream {
 	
 	void update(gpu::TextureHandle texture, u32 mip, u32 x, u32 y, u32 z, u32 w, u32 h, gpu::TextureFormat format, const void* buf, u32 size);
 	void update(gpu::BufferHandle buffer, const void* data, size_t size);
-	DrawStream& createSubstream();
 
-	u8* userAlloc(u32 size);
 	void freeMemory(void* data, IAllocator& allocator);
 	void freeAlignedMemory(void* data, IAllocator& allocator);
 	u8* pushFunction(void (*func)(void*), u32 payload_size);

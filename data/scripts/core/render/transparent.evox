@@ -9,12 +9,13 @@ struct TransparentTextures {
 	color_copy : u32;
 }
 
-// Water and transparent geometry, port of Pipeline::transparentPass. Draws buckets 1 (water) and 2 (transparent) of the geometry
-// pass `view` into the lit image `hdr`.
-fn transparentPass(ctx : Context, gbuffer : GBuffer, shadowmap : RenderBuffer, view : u32, hdr : RenderBuffer) : void {
+// Water and transparent geometry, port of Pipeline::transparentPass. Draws water and transparent layers into the lit image `hdr`.
+fn transparentPass(ctx : Context, gbuffer : GBuffer, shadowmap : RenderBuffer, hdr : RenderBuffer) : void {
 	const width = ctx.width();
 	const height = ctx.height();
 	const camera = ctx.mainCamera();
+	const depth_test = StateFlags.DEPTH_FUNCTION as u64;
+	const blend = blendState(.SRC_ALPHA, .ONE_MINUS_SRC_ALPHA, .SRC_ALPHA, .ONE_MINUS_SRC_ALPHA);
 
 	ctx.beginBlock("water_evox");
 	// water and transparent materials sample what was rendered so far, a target can't be read while it's drawn to
@@ -29,7 +30,7 @@ fn transparentPass(ctx : Context, gbuffer : GBuffer, shadowmap : RenderBuffer, v
 		ctx.reflectionProbesBindless(),
 		ctx.bindless(color_copy)
 	});
-	ctx.renderBucket(view, 1);
+	ctx.renderScene(camera, "water", "", depth_test, .CURRENT_HZB);
 	ctx.endBlock();
 
 	ctx.beginBlock("transparent_pass_evox");
@@ -41,7 +42,7 @@ fn transparentPass(ctx : Context, gbuffer : GBuffer, shadowmap : RenderBuffer, v
 		ctx.bindless(color_copy)
 	});
 	ctx.pass(camera);
-	ctx.renderBucket(view, 2);
+	ctx.renderScene(camera, "transparent", "", depth_test | blend, .CURRENT_HZB);
 	ctx.renderTransparentPlugins();
 	ctx.releaseBuffer(color_copy);
 	ctx.endBlock();

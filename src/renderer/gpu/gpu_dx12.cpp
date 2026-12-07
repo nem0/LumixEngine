@@ -239,6 +239,9 @@ static u32 calcSubresource(u32 mip, u32 array, u32 mip_count) {
 	return mip + array * mip_count;
 }
 
+static void flushBarriers(ID3D12GraphicsCommandList* cmd_list);
+static void pushBarrier(ID3D12GraphicsCommandList* cmd_list, const D3D12_RESOURCE_BARRIER& barrier);
+
 static void switchState(ID3D12GraphicsCommandList* cmd_list, ID3D12Resource* resource, D3D12_RESOURCE_STATES old_state, D3D12_RESOURCE_STATES new_state) {
 	D3D12_RESOURCE_BARRIER barrier;
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -247,7 +250,7 @@ static void switchState(ID3D12GraphicsCommandList* cmd_list, ID3D12Resource* res
 	barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 	barrier.Transition.StateBefore = old_state;
 	barrier.Transition.StateAfter = new_state;
-	cmd_list->ResourceBarrier(1, &barrier);
+	pushBarrier(cmd_list, barrier);
 }
 
 struct Query {
@@ -1217,6 +1220,8 @@ struct D3D {
 	Array<Frame> frames;
 	Frame* frame;
 	ID3D12GraphicsCommandList* cmd_list = nullptr;
+	D3D12_RESOURCE_BARRIER pending_barriers[32];
+	u32 pending_barriers_count = 0;
 	HMODULE d3d_dll;
 	HMODULE dxgi_dll;
 	SRVUAVHeap srv_heap;
@@ -1307,21 +1312,42 @@ void barrier(TextureHandle texture, BarrierType type) {
 	}
 }
 
-void memoryBarrier(BufferHandle buffer) {
-	D3D12_RESOURCE_BARRIER barrier;
-	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-	barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-	barrier.UAV.pResource = buffer->resource;
-	d3d->cmd_list->ResourceBarrier(1, &barrier);
+static void flushBarriers(ID3D12GraphicsCommandList* cmd_list) {
+	if (d3d->pending_barriers_count == 0) return;
+	cmd_list->ResourceBarrier(d3d->pending_barriers_count, d3d->pending_barriers);
+	d3d->pending_barriers_count = 0;
 }
 
-void memoryBarrier(TextureHandle texture) {
-	ASSERT(isFlagSet(texture->flags, TextureFlags::COMPUTE_WRITE));
+static void pushBarrier(ID3D12GraphicsCommandList* cmd_list, const D3D12_RESOURCE_BARRIER& barrier) {
+	if (d3d->pending_barriers_count == lengthOf(d3d->pending_barriers)) {
+		flushBarriers(cmd_list);
+	}
+	if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+		for (u32 i = 0; i < d3d->pending_barriers_count; ++i) {
+			const D3D12_RESOURCE_BARRIER& prev = d3d->pending_barriers[i];
+			if (prev.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && prev.Transition.pResource == barrier.Transition.pResource) {
+				flushBarriers(cmd_list);
+				break;
+			}
+		}
+	}
+	else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+		for (u32 i = 0; i < d3d->pending_barriers_count; ++i) {
+			const D3D12_RESOURCE_BARRIER& prev = d3d->pending_barriers[i];
+			if (prev.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && (prev.UAV.pResource == nullptr || prev.UAV.pResource == barrier.UAV.pResource)) {
+				return;
+			}
+		}
+	}
+	d3d->pending_barriers[d3d->pending_barriers_count++] = barrier;
+}
+
+void uavBarrier() {
 	D3D12_RESOURCE_BARRIER barrier;
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
 	barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-	barrier.UAV.pResource = texture->resource;
-	d3d->cmd_list->ResourceBarrier(1, &barrier);
+	barrier.UAV.pResource = nullptr;
+	pushBarrier(d3d->cmd_list, barrier);
 }
 
 static const char* getDredName(const char* name, const wchar_t* wide_name, Span<char> buffer) {
@@ -1479,6 +1505,7 @@ void Frame::end(ID3D12CommandQueue* cmd_queue, ID3D12GraphicsCommandList* cmd_li
 		cmd_list->ResolveQueryData(stats_query_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, q->idx, 1, stats_query_buffer, i * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
 	}
 
+	flushBarriers(cmd_list);
 	HRESULT hr = cmd_list->Close();
 	CHECK(hr == S_OK);
 	// fence_value is 0 the first time this frame is used; waiting for 0 is a no-op and triggers a D3D12 warning
@@ -1775,6 +1802,7 @@ void update(TextureHandle texture, u32 mip, u32 x, u32 y, u32 z, u32 w, u32 h, T
 	D3D12_TEXTURE_COPY_LOCATION dst = {texture->resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
 	dst.SubresourceIndex = z * mip_count + mip;
 	D3D12_TEXTURE_COPY_LOCATION src = {staging, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {layout}};
+	flushBarriers(d3d->cmd_list);
 	d3d->cmd_list->CopyTextureRegion(&dst, x, y, 0, &src, &box);
 
 	texture->setState(d3d->cmd_list, prev_state);
@@ -1814,6 +1842,7 @@ void copy(BufferHandle dst_handle, TextureHandle src_handle) {
 	
 	const u32 src_mip_count = no_mips ? 1 : 1 + log2(maximum(src_handle->w, src_handle->h));
 
+	flushBarriers(d3d->cmd_list);
 	for (int i = 0; i < (is_cubemap ? 6 : 1); ++i) {
 		srcLocation.SubresourceIndex = calcSubresource(0, i, src_mip_count);
 		dstLocation.PlacedFootprint.Offset = i * src_pitch * src_handle->h;
@@ -1840,6 +1869,7 @@ void copy(TextureHandle dst, TextureHandle src, u32 dst_x, u32 dst_y) {
 
 	const D3D12_RESOURCE_STATES src_prev_state = src->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_COPY_SOURCE);
 	const D3D12_RESOURCE_STATES dst_prev_state = dst->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_COPY_DEST);
+	flushBarriers(d3d->cmd_list);
 
 	u32 mip = 0;
 	while ((src->w >> mip) != 0 || (src->h >> mip) != 0) {
@@ -1914,6 +1944,7 @@ void readTexture(TextureHandle texture, TextureReadCallback callback) {
 		return;
 	}
 	const D3D12_RESOURCE_STATES prev_state = texture->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	flushBarriers(d3d->cmd_list);
 	
 	D3D12_TEXTURE_COPY_LOCATION src_location = {};
 	src_location.pResource = texture->resource;
@@ -1983,6 +2014,7 @@ void readBuffer(BufferHandle buffer, u32 offset, u32 size, BufferReadCallback ca
 		return;
 	}
 	const D3D12_RESOURCE_STATES prev_state = buffer->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	flushBarriers(d3d->cmd_list);
 	d3d->cmd_list->CopyBufferRegion(dst, dst_offset, buffer->resource, offset, size);
 	buffer->setState(d3d->cmd_list, prev_state);
 
@@ -2622,6 +2654,7 @@ void setFramebuffer(const TextureHandle* attachments, u32 num, TextureHandle dep
 }
 
 void clear(ClearFlags flags, const float* color, float depth) {
+	flushBarriers(d3d->cmd_list);
 	if (u32(flags & ClearFlags::COLOR)) {
 		for (u32 i = 0; i < d3d->current_framebuffer.count; ++i) {
 			d3d->cmd_list->ClearRenderTargetView(d3d->current_framebuffer.render_targets[i], color, 0, nullptr);
@@ -2959,6 +2992,7 @@ void createBuffer(BufferHandle buffer, BufferFlags flags, size_t size, const voi
 		ID3D12Resource* upload_buffer = createBuffer(d3d->device, data, size, D3D12_HEAP_TYPE_UPLOAD, "upload");
 		if (upload_buffer) {
 			D3D12_RESOURCE_STATES old_state = buffer->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_COPY_DEST);
+			flushBarriers(d3d->cmd_list);
 			d3d->cmd_list->CopyResource(buffer->resource, upload_buffer);
 			buffer->setState(d3d->cmd_list, old_state);
 			d3d->frame->to_release.push(upload_buffer);
@@ -3364,6 +3398,7 @@ static void applyComputeUniformBlocks() {
 }
 
 [[nodiscard]] static bool setPipelineStateCompute() {
+	flushBarriers(d3d->cmd_list);
 	if (d3d->last_program != d3d->current_program) {
 		ID3D12PipelineState* pso = d3d->pso_cache.getPipelineStateCompute(d3d->device, d3d->root_signature, d3d->current_program);
 		if (!pso) return false;
@@ -3378,6 +3413,7 @@ static void applyComputeUniformBlocks() {
 }
 
 [[nodiscard]] static bool setPipelineStateGraphics() {
+	flushBarriers(d3d->cmd_list);
 	if (d3d->last_program != d3d->current_program) {
 		const u8 stencil_ref = u8(u64(d3d->current_program->state) >> 35);
 		d3d->cmd_list->OMSetStencilRef(stencil_ref);
@@ -3609,6 +3645,7 @@ void drawIndirectCount(DataType index_type, u32 indirect_buffer_offset, BufferHa
 	d3d->cmd_list->IASetPrimitiveTopology(d3d->current_program->primitive_topology);
 
 	count_buffer->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+	flushBarriers(d3d->cmd_list);
 
 	static ID3D12CommandSignature* signature = [&]() {
 		// a command is: draw id (root constant b6 = cluster slot), indexed draw arguments (24 bytes)
@@ -3634,6 +3671,7 @@ void drawIndirectCount(DataType index_type, u32 indirect_buffer_offset, BufferHa
 
 void draw(const Drawcall& draw) {
 	D3D* d = d3d.get();
+	flushBarriers(d->cmd_list);
 	d->current_program = draw.program;
 
 	if (!setPipelineStateGraphics()) return;
@@ -3720,6 +3758,7 @@ void copy(BufferHandle dst, BufferHandle src, u32 dst_offset, u32 src_offset, u3
 	CHECK(dst);
 	D3D12_RESOURCE_STATES prev_dst = dst->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_COPY_DEST);
 	D3D12_RESOURCE_STATES prev_src = src->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_GENERIC_READ);
+	flushBarriers(d3d->cmd_list);
 	d3d->cmd_list->CopyBufferRegion(dst->resource, dst_offset, src->resource, src_offset, size);
 	dst->setState(d3d->cmd_list, prev_dst);
 	src->setState(d3d->cmd_list, prev_src);
@@ -3735,6 +3774,7 @@ void update(BufferHandle buffer, const void* data, size_t size) {
 	memcpy(dst, data, size);
 	UINT64 src_offset = dst - d3d->frame->scratch_buffer_begin;
 	D3D12_RESOURCE_STATES prev_state = buffer->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_COPY_DEST);
+	flushBarriers(d3d->cmd_list);
 	d3d->cmd_list->CopyBufferRegion(buffer->resource, 0, d3d->frame->scratch_buffer, src_offset, size);
 	buffer->setState(d3d->cmd_list, prev_state);
 

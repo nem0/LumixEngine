@@ -1,0 +1,96 @@
+import "core:render"
+import "core:vec4"
+
+struct ClusterState {
+	clusters : Storage;
+	maps : Storage;
+	counter : Storage;
+	clusters_capacity : u32;
+	maps_capacity : u32;
+}
+
+// Matches UniformData in engine/shaders/lighting/fill_clusters.hlsl (208 bytes).
+struct FillClustersUniform {
+	frustum_points : [8]Vec4;
+	cam_dir : Vec4;
+	grid_x : u32;
+	grid_y : u32;
+	grid_z : u32;
+	map_capacity : u32;
+	lights_count : u32;
+	env_probes_count : u32;
+	refl_probes_count : u32;
+	counter_buf : u32;
+	lights_buf : u32;
+	env_probes_buf : u32;
+	refl_probes_buf : u32;
+	clusters_buf : u32;
+	maps_buf : u32;
+	pad0 : u32;
+	pad1 : u32;
+	pad2 : u32;
+}
+
+// Updates the local shadow atlas, uploads active lights & probes, and builds the 3D light/probe cluster grid on GPU.
+fn fillClusters(ctx : Context) : void {
+	const data = ctx.prepareLightsAndProbes();
+	const shader = ctx.loadShader("engine/shaders/lighting/fill_clusters.hlsl");
+	if not shader.isReady() {
+		ctx.setClusterBuffers(0, 0);
+		return;
+	}
+
+	const tiles_x = (ctx.width() + 63) / 64;
+	const tiles_y = (ctx.height() + 63) / 64;
+	const tiles_z : u32 = 16;
+	const clusters_count = tiles_x * tiles_y * tiles_z;
+	var map_capacity = clusters_count * 16;
+	if map_capacity < 65536 {
+		map_capacity = 65536;
+	}
+
+	var state = ctx.state(ClusterState);
+	if state.counter.id == 0 {
+		state.counter = ctx.createStorage(16);
+	}
+	if state.clusters.id == 0 or state.clusters_capacity < clusters_count {
+		if state.clusters.id != 0 {
+			ctx.releaseStorage(state.clusters);
+		}
+		state.clusters = ctx.createStorage(clusters_count * 16);
+		state.clusters_capacity = clusters_count;
+	}
+	if state.maps.id == 0 or state.maps_capacity < map_capacity {
+		if state.maps.id != 0 {
+			ctx.releaseStorage(state.maps);
+		}
+		state.maps = ctx.createStorage(map_capacity * 4);
+		state.maps_capacity = map_capacity;
+	}
+
+	ctx.beginBlock("fill_clusters_evox");
+	const ub = FillClustersUniform {
+		data.frustum_points,
+		data.cam_dir,
+		tiles_x,
+		tiles_y,
+		tiles_z,
+		map_capacity,
+		data.lights_count,
+		data.env_probes_count,
+		data.refl_probes_count,
+		ctx.rwBindlessStorage(state.counter),
+		data.lights_buf,
+		data.env_probes_buf,
+		data.refl_probes_buf,
+		ctx.rwBindlessStorage(state.clusters),
+		ctx.rwBindlessStorage(state.maps),
+		0,
+		0,
+		0
+	};
+	ctx.dispatchDefine(shader, "CLEAR", ub, 1, 1, 1);
+	ctx.dispatch(shader, ub, (tiles_x + 3) / 4, (tiles_y + 3) / 4, (tiles_z + 3) / 4);
+	ctx.setClusterBuffers(ctx.bindlessStorage(state.clusters), ctx.bindlessStorage(state.maps));
+	ctx.endBlock();
+}

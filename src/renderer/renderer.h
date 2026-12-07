@@ -87,7 +87,6 @@ struct LUMIX_RENDERER_API Renderer : ISystem {
 	virtual void frame() = 0;
 	virtual u32 frameNumber() const = 0;
 	virtual void waitForRender() = 0;
-	virtual void waitForCommandSetup() = 0;
 	virtual void waitCanSetup() = 0;
 	virtual struct Engine& getEngine() = 0;
 
@@ -183,13 +182,8 @@ struct LUMIX_RENDERER_API Renderer : ISystem {
 	virtual DrawStream& getDrawStream() = 0;
 	virtual DrawStream& getEndFrameDrawStream() = 0;
 
-	template <typename T> void pushJob(const char* name, const T& func);
-
 	virtual void beginProfileBlock(const char* name, i64 link, bool stats = false) = 0;
 	virtual void endProfileBlock() = 0;
-
-protected:
-	virtual void setupJob(void* user_ptr, void(*task)(void*)) = 0;
 }; 
 
 struct UniformPool;
@@ -198,44 +192,6 @@ struct TransientPool;
 LUMIX_RENDERER_API TransientSlice alloc(UniformPool& pool, u32 size);
 LUMIX_RENDERER_API TransientSlice alloc(UniformPool& pool, const void* data, u32 size);
 LUMIX_RENDERER_API TransientSlice alloc(TransientPool& pool, u32 size);
-
-template <typename T>
-void Renderer::pushJob(const char* name, const T& func) {
-	struct Context {
-		Context(DrawStream& stream, T func, const char* name) 
-			: stream(stream)
-			, func(func)
-			, name(name)
-		{}
-
-		static void run(void* ptr) {
-			Context* that = (Context*)ptr;
-			if (that->name) {
-				profiler::beginBlock(that->name);
-				const i64 link = profiler::createNewLinkID();
-				profiler::link(link);
-				profiler::blockColor(Color(0x7f, 0, 0x7f, 0xff).abgr());
-				that->stream.beginProfileBlock(that->name, link, false);
-			}
-			that->func(that->stream);
-			if (that->name) {
-				that->stream.endProfileBlock();
-				profiler::endBlock();
-			}
-			that->~Context();
-		}
-
-		DrawStream& stream;
-		T func;
-		const char* name;
-	};
-	
-	DrawStream& parent = getDrawStream();
-	u8* mem = parent.userAlloc(sizeof(Context));
-	DrawStream& stream = parent.createSubstream();
-	Context* ctx = new (NewPlaceholder(), mem) Context(stream, func, name);
-	setupJob(ctx, &Context::run);
-}
 
 } // namespace Lumix
 
