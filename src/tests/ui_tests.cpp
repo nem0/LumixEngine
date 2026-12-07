@@ -1652,6 +1652,68 @@ bool testActionEventEmittedViaGrandparentOnClick() {
 	return true;
 }
 
+bool testActionEventNotEmittedWhenPressedOutsideAndReleasedInside() {
+	MockDocument doc;
+	ASSERT_PARSE(doc, "[box width=100 height=100 on-click=foo]");
+	doc.computeLayout(Vec2(800, 600));
+
+	MockMouseDevice mouse;
+	injectMouseButton(doc, mouse, true, 400, 400);
+	injectMouseButton(doc, mouse, false, 50, 50);
+
+	for (const ui::Event& e : doc.getEvents()) {
+		if (e.type == ui::EventType::ACTION) {
+			logError("Unexpected ACTION event when pressed outside and released inside");
+			return false;
+		}
+	}
+	return true;
+}
+
+bool testActionEventNotEmittedWhenDraggedBetweenBoxes() {
+	MockDocument doc;
+	ASSERT_PARSE(doc, "[box width=100 height=100 on-click=foo] [box width=100 height=100 on-click=bar]");
+	doc.computeLayout(Vec2(800, 600));
+
+	MockMouseDevice mouse;
+	injectMouseButton(doc, mouse, true, 50, 50);
+	injectMouseButton(doc, mouse, false, 50, 150);
+
+	for (const ui::Event& e : doc.getEvents()) {
+		if (e.type == ui::EventType::ACTION) {
+			logError("Unexpected ACTION event when dragged from one box to another");
+			return false;
+		}
+	}
+	return true;
+}
+
+bool testActionEventNotEmittedForRightClick() {
+	MockDocument doc;
+	ASSERT_PARSE(doc, "[box width=100 height=100 on-click=foo]");
+	doc.computeLayout(Vec2(800, 600));
+
+	MockMouseDevice mouse;
+	InputSystem::Event ev;
+	ev.device = &mouse;
+	ev.type = InputEventType::MOUSE_BUTTON;
+	ev.data.mouse_button.button = (os::MouseButton)1;
+	ev.data.mouse_button.x = 50;
+	ev.data.mouse_button.y = 50;
+	ev.data.mouse_button.down = true;
+	doc.injectEvent(ev);
+	ev.data.mouse_button.down = false;
+	doc.injectEvent(ev);
+
+	for (const ui::Event& e : doc.getEvents()) {
+		if (e.type == ui::EventType::ACTION) {
+			logError("Unexpected ACTION event for right mouse button");
+			return false;
+		}
+	}
+	return true;
+}
+
 static void injectMouseMove(MockDocument& doc, MockMouseDevice& mouse, float x, float y) {
 	InputSystem::Event ev;
 	ev.device = &mouse;
@@ -2528,6 +2590,9 @@ void runUITests() {
 	RUN_TEST(testActionEventMultipleBoxesTargeting);
 	RUN_TEST(testActionEventEmittedViaAncestorOnClick);
 	RUN_TEST(testActionEventEmittedViaGrandparentOnClick);
+	RUN_TEST(testActionEventNotEmittedWhenPressedOutsideAndReleasedInside);
+	RUN_TEST(testActionEventNotEmittedWhenDraggedBetweenBoxes);
+	RUN_TEST(testActionEventNotEmittedForRightClick);
 	RUN_TEST(testHoverEvents);
 	RUN_TEST(testHoverUsesCurrentLayoutAfterMutation);
 	RUN_TEST(testHoverIgnoresHiddenElements);

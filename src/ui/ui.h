@@ -560,6 +560,8 @@ struct LUMIX_UI_API Document {
 	void blur();
 	// index of the focused [input], Event::INVALID_ELEMENT_INDEX if none; key and text events are delivered with it as element_index
 	u32 m_focus = Event::INVALID_ELEMENT_INDEX;
+	// index of the on-click target under the cursor when the left mouse button was pressed, Event::INVALID_ELEMENT_INDEX if none
+	u32 m_pressed_action_element = Event::INVALID_ELEMENT_INDEX;
 
 private:
 	// drops every cached sprite reference, the sprite manager must be alive: a document has to be destroyed before the managers it was created with
