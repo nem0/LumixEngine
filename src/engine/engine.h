@@ -11,6 +11,13 @@ struct Path;
 
 namespace os { using WindowHandle = void*; }
 
+// the main window of the standalone app
+//@ enum
+enum class WindowMode : u32 {
+	WINDOWED,	// 80 % of the monitor, centered
+	BORDERLESS	// borderless fullscreen on the window's monitor
+};
+
 enum class DeserializeProjectResult {
 	SUCCESS,
 	CORRUPTED_FILE,
@@ -76,6 +83,11 @@ struct LUMIX_ENGINE_API Engine {
 	virtual bool isQuitRequested() const = 0;
 	virtual int getQuitCode() const = 0;
 	virtual void clearQuitRequest() = 0;
+	// Requests a window mode. Standalone app: applies it to its window, only a change does anything. Editor: ignored.
+	//@ function
+	virtual void setWindowMode(WindowMode mode) = 0;
+	// The last requested window mode; the app seeds it with the mode it starts in.
+	virtual WindowMode getWindowMode() const = 0;
 	virtual bool decompress(Span<const u8> src, Span<u8> dst) = 0;
 	virtual bool compress(Span<const u8> src, OutputMemoryStream& dst) = 0;
 

@@ -5066,6 +5066,12 @@ namespace Lumix::Evox::generated {
 		object->quit(exit_code);
 	}
 	
+	static void evox_object_Engine_setWindowMode_9740668028397764661(ex_runtime* runtime, ex_call_frame frame) {
+		EX_ARG(frame, Engine*, object);
+		EX_ARG(frame, u32, mode_value);
+		object->setWindowMode((WindowMode)mode_value);
+	}
+	
 	static void evox_resource_load_PrefabResource(ex_runtime* runtime, ex_call_frame frame) {
 		EX_ARG(frame, Engine*, engine);
 		EX_STRING_ARG(frame, path);
@@ -6453,6 +6459,7 @@ namespace Lumix::Evox::generated {
 		functions.insert({StringView("core:engine/engine"), StringView("instantiatePrefab")}, &evox_object_Engine_instantiatePrefab_17117969483096900978);
 		functions.insert({StringView("core:engine/engine"), StringView("setTimeMultiplier")}, &evox_object_Engine_setTimeMultiplier_4469831530226950084);
 		functions.insert({StringView("core:engine/engine"), StringView("quit")}, &evox_object_Engine_quit_6439751202468863570);
+		functions.insert({StringView("core:engine/engine"), StringView("setWindowMode")}, &evox_object_Engine_setWindowMode_9740668028397764661);
 		functions.insert({StringView("core:engine/prefabresource"), StringView("load")}, &evox_resource_load_PrefabResource);
 		functions.insert({StringView("core:engine/prefabresource"), StringView("unload")}, &evox_resource_unload_PrefabResource);
 		functions.insert({StringView("core:engine/prefabresource"), StringView("isReady")}, &evox_resource_isReady_PrefabResource);

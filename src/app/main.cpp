@@ -183,9 +183,11 @@ struct Runner final
 		m_engine->init();
 		
 		if (!CommandLineParser::isOn("-window")) {
-			os::setFullscreen(m_engine->getMainWindow());
+			m_windowed_state = os::setFullscreen(m_engine->getMainWindow());
+			m_window_mode = WindowMode::BORDERLESS;
 			captureMouse(true);
 		}
+		m_engine->setWindowMode(m_window_mode);   // scripts change it from here
 
 		m_world = &m_engine->createWorld();
 		initRenderPipeline();
@@ -216,9 +218,40 @@ struct Runner final
 		m_world = nullptr;
 	}
 
+	// the window mode a script asked for (Engine::setWindowMode)
+	void applyWindowMode() {
+		const WindowMode mode = m_engine->getWindowMode();
+		if (mode == m_window_mode) return;
+		const os::WindowHandle win = m_engine->getMainWindow();
+		if (mode == WindowMode::BORDERLESS) {
+			m_windowed_state = os::setFullscreen(win);
+		}
+		else {
+			// the style the window had before borderless; a window created windowed (-window) already has it
+			if (m_windowed_state.style != 0) os::restore(win, m_windowed_state);
+			// 80 % of the monitor the window is on, centered
+			os::Monitor monitors[16];
+			const u32 count = os::getMonitors(Span(monitors));
+			const os::Rect current = os::getWindowScreenRect(win);
+			const i32 cx = current.left + current.width / 2;
+			const i32 cy = current.top + current.height / 2;
+			os::Rect area = { 0, 0, 1280, 720 };
+			for (u32 i = 0; i < count; ++i) {
+				const os::Rect& r = monitors[i].work_rect;
+				if (i == 0 || monitors[i].primary) area = r;
+				if (cx >= r.left && cx < r.left + r.width && cy >= r.top && cy < r.top + r.height) { area = r; break; }
+			}
+			const i32 w = area.width * 4 / 5;
+			const i32 h = area.height * 4 / 5;
+			os::setWindowScreenRect(win, { area.left + (area.width - w) / 2, area.top + (area.height - h) / 2, w, h });
+		}
+		m_window_mode = mode;
+		captureMouse(mode == WindowMode::BORDERLESS);   // a window is free to leave, a borderless one keeps the cursor on its monitor
+	}
+
 	void captureMouse(bool capture) {
 		m_mouse_captured = capture;
-		if (m_focused) {
+		if (m_focused && m_mouse_captured) {
 			os::Rect r = os::getWindowScreenRect(m_engine->getMainWindow());
 			os::clipCursor(m_engine->getMainWindow(), r);
 		}
@@ -253,7 +286,7 @@ struct Runner final
 		switch (event.type) {
 			case os::Event::Type::FOCUS:
 				m_focused = event.focus.gained;
-				captureMouse(m_focused);
+				captureMouse(m_mouse_captured);
 				break;
 			case os::Event::Type::QUIT:
 			case os::Event::Type::WINDOW_CLOSE: 
@@ -262,7 +295,7 @@ struct Runner final
 			case os::Event::Type::WINDOW_MOVE:
 			case os::Event::Type::WINDOW_SIZE:
 				onResize();
-				captureMouse(m_focused);
+				captureMouse(m_mouse_captured);
 				break;
 			default: break;
 		}
@@ -270,6 +303,7 @@ struct Runner final
 
 
 	void onIdle() {
+		applyWindowMode();
 		if (m_mouse_captured) {
 			os::Rect r = os::getWindowScreenRect(m_engine->getMainWindow());
 			os::clipCursor(m_engine->getMainWindow(), r);
@@ -317,6 +351,8 @@ struct Runner final
 	bool m_focused = true;
 	u32 m_pressed_buttons = 0;
 	bool m_mouse_captured = false;
+	WindowMode m_window_mode = WindowMode::WINDOWED;   // the mode the window is in
+	os::WindowState m_windowed_state = {};   // the window's style and rect before it went borderless
 	bool m_is_ingame_cursor = false;
 
 	ImGuiIntegration m_imgui;
