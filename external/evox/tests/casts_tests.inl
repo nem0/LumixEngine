@@ -21,7 +21,7 @@ TEST(BytecodeExplicitCastNumeric) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_FLOAT_EQ(1.0f, ex_task_to_f32(runtime, -1));
@@ -45,7 +45,7 @@ TEST(BytecodeExplicitCastLargeIntegerToI64) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_TRUE(ex_task_to_i64(runtime, -1) == 2147483648ll);
@@ -78,7 +78,7 @@ TEST(BytecodeExplicitCastLargeIntegerToI64LocalAndArg) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("local")));
 	EXPECT_TRUE(ex_task_to_i64(runtime, -1) == 2147483648ll);
@@ -109,7 +109,7 @@ TEST(BytecodeExplicitCastEnumToInteger) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(1, ex_task_to_i32(runtime, -1));

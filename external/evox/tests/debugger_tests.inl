@@ -248,7 +248,7 @@ TEST(DebugUnitsAndSourceLocationsOutliveModule) {
 		ex_module_destroy(module);
 	} // Release all compiler-owned storage before inspecting metadata or running.
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(3u, ex_debug_unit_count(test_vm(runtime)));
 	const u32 main_unit = ex_debug_find_unit(test_vm(runtime), toLs("main.evox"));

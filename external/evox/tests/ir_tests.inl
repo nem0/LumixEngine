@@ -22,7 +22,7 @@ TEST(ir_inline_aggregate_parameter_address) {
 		options.optimize = optimize;
 		ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
 		EXPECT_TRUE(bytecode != nullptr);
-		ex_runtime* runtime = ex_runtime_create(bytecode, &module_host);
+		ex_runtime* runtime = ex_runtime_create(bytecode, &module_host, nullptr);
 		EXPECT_TRUE(runtime != nullptr);
 		EXPECT_EQ(test_call(runtime, toLs("main")), EX_CALL_RESULT_OK);
 		EXPECT_EQ(ex_task_to_i32(runtime, -1), 39);
@@ -258,7 +258,7 @@ static i32 inlineRun(const char* source, ex_call_result expected_result, bool op
 	options.optimize = optimize;
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
 	if (!bytecode) return -1001;
-	ex_runtime* runtime = ex_runtime_create(bytecode, &module_host);
+	ex_runtime* runtime = ex_runtime_create(bytecode, &module_host, nullptr);
 	if (!runtime) return -1002;
 	if (expected_result != EX_CALL_RESULT_OK) diagnostics.diagnostics.output_enabled = false;
 	const ex_call_result result = test_call(runtime, toLs("main"));

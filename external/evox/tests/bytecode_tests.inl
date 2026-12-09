@@ -27,7 +27,7 @@ TEST(BytecodeCompileAndRunMain) {
 	EXPECT_TRUE(bytecode->functions[1].source_map_count > 0u);
 	EXPECT_EQ(0u, bytecode->functions[1].source_map[0].code_offset);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
@@ -54,7 +54,7 @@ TEST(BytecodePanic) {
 		if (bytecode->functions[1].code[i] == (u8)EX_OP_PANIC) has_panic = true;
 	}
 	EXPECT_TRUE(has_panic);
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ((int)EX_CALL_RESULT_PANIC, (int)test_call(runtime, toLs("main")));
 	EXPECT_TRUE(diagnostics.diagnostics.size > 0u);
@@ -137,7 +137,7 @@ TEST(BytecodeThreeByteStructUndefinedLocalCanBeFullyAssigned) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
@@ -704,7 +704,7 @@ TEST(BytecodeAddTwoConstants) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(3, ex_task_to_i32(runtime, -1));
@@ -728,7 +728,7 @@ TEST(BytecodeFloatArithmetic) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_FLOAT_EQ(3.75f, ex_task_to_f32(runtime, -1));
@@ -754,7 +754,7 @@ TEST(BytecodeConstPropagationThroughCastAndArithmetic) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_FLOAT_EQ(0.015625, ex_task_to_f64(runtime, -1));
@@ -778,7 +778,7 @@ TEST(BytecodeF64Arithmetic) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_FLOAT_EQ(3.75f, (float)ex_task_to_f64(runtime, -1));
@@ -802,7 +802,7 @@ TEST(BytecodeMultiplyExpression) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
@@ -826,7 +826,7 @@ TEST(BytecodeDivideExpression) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(21, ex_task_to_i32(runtime, -1));
@@ -850,7 +850,7 @@ TEST(BytecodeModuloExpression) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(2, ex_task_to_i32(runtime, -1));
@@ -876,7 +876,7 @@ TEST(BytecodeMultiplyAssignment) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
@@ -902,7 +902,7 @@ TEST(BytecodeDivideAssignment) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(21, ex_task_to_i32(runtime, -1));
@@ -929,7 +929,7 @@ TEST(BytecodeDeferRunsOnReturn) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -964,7 +964,7 @@ TEST(BytecodeDeferLifoAcrossScopes) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1071,7 +1071,7 @@ TEST(BytecodeFunctionTypedLocalCanBeCalled) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1096,7 +1096,7 @@ TEST(BytecodeRunFunctionWithF64ParameterFromStack) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	test_push_f64(runtime, 41.5);
@@ -1130,7 +1130,7 @@ TEST(BytecodeF64Comparisons) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("is_gt")));
@@ -1178,7 +1178,7 @@ TEST(ADLResolvesViaFirstParameterNamespace) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &diagnostics.host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1251,7 +1251,7 @@ TEST(BytecodeStructsBasic) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1285,7 +1285,7 @@ TEST(BytecodeNestedStructs) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1319,7 +1319,7 @@ TEST(BytecodeStructParameterPassing) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1354,7 +1354,7 @@ TEST(BytecodeChainedFieldAccess) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1390,7 +1390,7 @@ TEST(BytecodeChainedFieldAssignment) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1421,7 +1421,7 @@ TEST(BytecodeStructFieldAssignment) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1452,7 +1452,7 @@ TEST(BytecodeStructFieldCompoundAssignment) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1484,7 +1484,7 @@ TEST(BytecodeStructFieldAssignmentGlobal) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1520,7 +1520,7 @@ TEST(BytecodeStructFieldAssignmentParameterLocalCopy) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1553,7 +1553,7 @@ TEST(BytecodeEnumBasicUsage) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1592,7 +1592,7 @@ TEST(BytecodeIntegerOverflowWraps) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("add_i8_wrap")));
@@ -1621,7 +1621,7 @@ TEST(BytecodeRunFunctionWithParameterFromStack) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	test_push_i32(runtime, 41);
@@ -1653,7 +1653,7 @@ TEST(BytecodeFunctionCallWorks) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1713,7 +1713,7 @@ TEST(BytecodeWhileBreakContinue) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1758,7 +1758,7 @@ TEST(BytecodeNamedLabelBreakContinue) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1784,7 +1784,7 @@ TEST(BytecodeLocalVariable) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1813,7 +1813,7 @@ TEST(BytecodeGlobalVariable) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1983,7 +1983,7 @@ TEST(BytecodeGlobalInitializationOrder) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -2023,7 +2023,7 @@ TEST(BytecodeShortCircuitingWithGlobals) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("false_and_touch")));
@@ -2070,7 +2070,7 @@ TEST(BytecodeNestedShortCircuitingWithGlobals) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("false_and_nested")));
@@ -2104,7 +2104,7 @@ TEST(BytecodeAssignLocalVariable) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -2132,7 +2132,7 @@ TEST(BytecodeCompoundAssignLocalPlusEqual) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -2160,7 +2160,7 @@ TEST(BytecodeCompoundAssignLocalMinusEqual) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -2206,7 +2206,7 @@ TEST(BytecodeExtendedIntegerReturnWidths) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("ret_i8")));
@@ -2245,7 +2245,7 @@ TEST(BytecodeIfElse) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	test_push_bool(runtime, 1);
@@ -2281,7 +2281,7 @@ TEST(BytecodeIfElseIf) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	test_push_i32(runtime, -1);
@@ -2331,7 +2331,7 @@ TEST(DivisionAndModuloSemanticsRuntime) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("q_pos")));
@@ -3097,7 +3097,7 @@ TEST(BytecodeSaveLoadRoundTrip) {
 	EXPECT_EQ(original->global_size, loaded->global_size);
 	EXPECT_EQ(original->location_count, loaded->location_count);
 
-	ex_runtime* runtime = ex_runtime_create(loaded, nullptr);
+	ex_runtime* runtime = ex_runtime_create(loaded, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(7 + 60 + 5, ex_task_to_i32(runtime, -1));
@@ -3146,7 +3146,7 @@ static bool testSerializedStringArray(const char* source) {
 	TestContext context;
 	ex_bytecode* loaded = ex_bytecode_load(&context.host, image.data(), image.size());
 	EXPECT_TRUE(loaded != nullptr);
-	ex_runtime* runtime = ex_runtime_create(loaded, nullptr);
+	ex_runtime* runtime = ex_runtime_create(loaded, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	for (i32 i = 0; i < 2; ++i) {
 		test_push_i32(runtime, i);
@@ -3228,7 +3228,7 @@ static bool testSerializedI32Slices(const char* source) {
 	TestContext context;
 	ex_bytecode* loaded = ex_bytecode_load(&context.host, image.data(), image.size());
 	EXPECT_TRUE(loaded != nullptr);
-	ex_runtime* runtime = ex_runtime_create(loaded, nullptr);
+	ex_runtime* runtime = ex_runtime_create(loaded, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(42, ex_task_to_i32(test_task_for_runtime(runtime), -1));

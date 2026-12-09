@@ -1031,7 +1031,7 @@ bool testEvoxRenderDefaults() {
 	ASSERT_EQ(EX_RESULT_OK, ex_module_compile(module, {source, (i64)stringLength(source)}, {"render.evox", 11}, &CoreScripts::resolve, &scripts));
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &host.host, nullptr);
 	ASSERT_TRUE(bytecode);
-	ex_runtime* runtime = ex_runtime_create(bytecode, &host.host);
+	ex_runtime* runtime = ex_runtime_create(bytecode, &host.host, nullptr);
 	ASSERT_TRUE(runtime);
 	EvoxRender::NativeFunctions functions(getGlobalAllocator());
 	Evox::registerRenderFunctions(functions);

@@ -1100,7 +1100,7 @@ void ParticleSystem::processChunk(ChunkProcessorContext& ctx) {
 					i32 particle_index = from + i32(cond - beg) * 4;
 					for (i32 i = 0; i < 4; ++i) {
 						single_ctx.particle_idx = particle_index;
-						single_ctx.register_access_idx = particle_index;
+						single_ctx.register_access_idx = particle_index - from;
 						const bool is_true = (m & (1 << i)) && particle_index < ctx.to;
 						single_ctx.instructions = is_true ? true_block_ip : false_block_ip;
 						single_ctx.output_memory = ctx.output_memory + particle_index * emitter.resource_emitter.outputs_count;
@@ -1156,7 +1156,7 @@ void ParticleSystem::processChunk(ChunkProcessorContext& ctx) {
 						if ((m & (1 << i)) && particle_index < ctx.to) {
 							single_ctx.instructions = true_block_ip;
 							single_ctx.particle_idx = particle_index;
-							single_ctx.register_access_idx = particle_index;
+							single_ctx.register_access_idx = particle_index - from;
 							single_ctx.output_memory = ctx.output_memory + particle_index * emitter.resource_emitter.outputs_count;
 							if (run(single_ctx, m_allocator) == RunResult::KILLED) {
 								for (u32 ch = 0; ch < num_channels; ++ch) {

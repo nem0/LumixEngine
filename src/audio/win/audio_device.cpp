@@ -96,6 +96,7 @@ struct AudioDeviceImpl final : AudioDevice
 		PROFILE_FUNCTION();
 		m_engine = &engine;
 
+		// on failure, the destructor releases whatever was created
 		m_library = LoadLibrary("dsound.dll");
 		if (!m_library) {
 			logError("Failed to load dsound.dll.");
@@ -105,7 +106,6 @@ struct AudioDeviceImpl final : AudioDevice
 		if (!dsoundCreate) {
 			logError("Failed to get DirectSoundCreate8 from dsound.dll.");
 			ASSERT(false);
-			FreeLibrary(m_library);
 			return false;
 		}
 
@@ -113,7 +113,7 @@ struct AudioDeviceImpl final : AudioDevice
 		if (!SUCCEEDED(create_result)) {
 			logError("Failed to create DirectSound. Error code: ", (u32)create_result);
 			ASSERT(false);
-			FreeLibrary(m_library);
+			m_direct_sound = nullptr;
 			return false;
 		}
 
@@ -123,8 +123,6 @@ struct AudioDeviceImpl final : AudioDevice
 		if (!result || !initPrimaryBuffer()) {
 			logError("Failed to initialize the primary buffer.");
 			ASSERT(false);
-			m_direct_sound->Release();
-			FreeLibrary(m_library);
 			return false;
 		}
 
@@ -577,11 +575,22 @@ struct NullAudioDevice final : AudioDevice
 };
 
 
+AudioDevice* createXAudio2Device(IAllocator& allocator); // xaudio2_device.cpp
+
+
 UniquePtr<AudioDevice> AudioDevice::create(Engine& engine, IAllocator& allocator)
 {
 	if (CommandLineParser::isOn("-nullaudio")) {
 		logInfo("Using null audio device because it was requested on command line");
 		return UniquePtr<NullAudioDevice>::create(engine.getAllocator());
+	}
+
+	if (CommandLineParser::isOn("-dsound")) {
+		logInfo("Using DirectSound audio device because it was requested on command line");
+	}
+	else {
+		if (AudioDevice* device = createXAudio2Device(allocator)) return UniquePtr<AudioDevice>(device, &allocator);
+		logWarning("Failed to initialize XAudio2, trying DirectSound");
 	}
 
 	UniquePtr<AudioDeviceImpl> device = UniquePtr<AudioDeviceImpl>::create(allocator);

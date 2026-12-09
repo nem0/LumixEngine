@@ -511,6 +511,8 @@ typedef struct ex_runtime {
 	u8* string_ring;
 	u32 string_ring_size;
 	u32 string_ring_cursor;
+
+	struct ex_jit_state* jit;
 } ex_runtime;
 
 // Public task handle. Execution state is stored directly on the task; the
@@ -547,6 +549,8 @@ typedef struct ex_task {
 
 	ex_task_state state;
 	bool executing;
+	u32 jit_trap_depth;
+	bool jit_trap_from_vm;
 } ex_task;
 
 // Re-enters the interpreter at the task's suspended frame. Internal entry

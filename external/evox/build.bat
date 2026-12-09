@@ -72,8 +72,8 @@ if /I "%TARGET%"=="tests" (
     set CXXFLAGS=%CXXFLAGS% /Od /MDd /DEX_TESTS
 ) else (
     if /I "%CONFIG%"=="release" (
-        set CFLAGS=%CFLAGS% /O2 /MD /DNDEBUG
-        set CXXFLAGS=%CXXFLAGS% /O2 /MD /DNDEBUG
+        set CFLAGS=%CFLAGS% /O2 /Gy /Gw /MD /DNDEBUG
+        set CXXFLAGS=%CXXFLAGS% /O2 /Gy /Gw /MD /DNDEBUG
     ) else (
         set CFLAGS=%CFLAGS% /Od /MDd
         set CXXFLAGS=%CXXFLAGS% /Od /MDd
@@ -93,17 +93,21 @@ del /q /f "%SCRIPT_DIR%..\*.obj" >nul 2>&1
 if /I "%TARGET%"=="tests" (
 	%COMPILER% %CXXFLAGS% /c "%SCRIPT_DIR%tests/main.cpp" "%SCRIPT_DIR%parser.cpp" "%SCRIPT_DIR%formatter.cpp" "%SCRIPT_DIR%types.cpp" "%SCRIPT_DIR%compiler.cpp" "%SCRIPT_DIR%ir.cpp" "%SCRIPT_DIR%ssa_verify.cpp" "%SCRIPT_DIR%ssa_lower.cpp" "%SCRIPT_DIR%ssa_opt.cpp" "%SCRIPT_DIR%ssa_emit_bc.cpp" "%SCRIPT_DIR%capi.cpp" "%SCRIPT_DIR%platform.cpp"
 	if errorlevel 1 exit /b !errorlevel!
-	%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%runtime.c" "%SCRIPT_DIR%debugger.c"
+	%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%runtime.c" "%SCRIPT_DIR%debugger.c" "%SCRIPT_DIR%jit_x64.c" "%SCRIPT_DIR%aot_coff.c"
 	if errorlevel 1 exit /b !errorlevel!
-	%COMPILER% "main.obj" "parser.obj" "formatter.obj" "types.obj" "compiler.obj" "ir.obj" "ssa_verify.obj" "ssa_lower.obj" "ssa_opt.obj" "ssa_emit_bc.obj" "runtime.obj" "debugger.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
+	%COMPILER% "main.obj" "parser.obj" "formatter.obj" "types.obj" "compiler.obj" "ir.obj" "ssa_verify.obj" "ssa_lower.obj" "ssa_opt.obj" "ssa_emit_bc.obj" "runtime.obj" "debugger.obj" "jit_x64.obj" "aot_coff.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
 ) else (
 	%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%evoxc.c"
 	if errorlevel 1 exit /b !errorlevel!
+	%COMPILER% %CFLAGS% /DEX_AOT_MAIN /c "%SCRIPT_DIR%aot_main.c"
+	if errorlevel 1 exit /b !errorlevel!
 	%COMPILER% %CXXFLAGS% /c "%SCRIPT_DIR%parser.cpp" "%SCRIPT_DIR%formatter.cpp" "%SCRIPT_DIR%types.cpp" "%SCRIPT_DIR%compiler.cpp" "%SCRIPT_DIR%ir.cpp" "%SCRIPT_DIR%ssa_verify.cpp" "%SCRIPT_DIR%ssa_lower.cpp" "%SCRIPT_DIR%ssa_opt.cpp" "%SCRIPT_DIR%ssa_emit_bc.cpp" "%SCRIPT_DIR%capi.cpp" "%SCRIPT_DIR%platform.cpp"
 	if errorlevel 1 exit /b !errorlevel!
-	%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%runtime.c" "%SCRIPT_DIR%debugger.c"
+	%COMPILER% %CFLAGS% /c "%SCRIPT_DIR%runtime.c" "%SCRIPT_DIR%debugger.c" "%SCRIPT_DIR%jit_x64.c" "%SCRIPT_DIR%aot_coff.c"
 	if errorlevel 1 exit /b !errorlevel!
-	%COMPILER% "evoxc.obj" "parser.obj" "formatter.obj" "types.obj" "compiler.obj" "ir.obj" "ssa_verify.obj" "ssa_lower.obj" "ssa_opt.obj" "ssa_emit_bc.obj" "runtime.obj" "debugger.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
+	%COMPILER% "evoxc.obj" "parser.obj" "formatter.obj" "types.obj" "compiler.obj" "ir.obj" "ssa_verify.obj" "ssa_lower.obj" "ssa_opt.obj" "ssa_emit_bc.obj" "runtime.obj" "debugger.obj" "jit_x64.obj" "aot_coff.obj" "capi.obj" "platform.obj" /link %LDFLAGS%
+	if errorlevel 1 exit /b !errorlevel!
+	lib /NOLOGO /OUT:"%OUT_DIR%\evox_rt.lib" "aot_main.obj" "runtime.obj" "debugger.obj" "jit_x64.obj" "aot_coff.obj" "capi.obj" "platform.obj" "parser.obj" "formatter.obj" "types.obj" "compiler.obj" "ir.obj" "ssa_verify.obj" "ssa_lower.obj" "ssa_opt.obj" "ssa_emit_bc.obj"
 )
 
 set RESULT=%errorlevel%

@@ -325,7 +325,7 @@ static bool runEvoxBlock(IAllocator& allocator, StringView body, const char* fil
 	else if (!(bytecode = ex_bytecode_compile(module, &host, nullptr))) {
 		stage = "[evox] failed to generate bytecode";
 	}
-	else if (!(runtime = ex_runtime_create(bytecode, &host))) {
+	else if (!(runtime = ex_runtime_create(bytecode, &host, nullptr))) {
 		stage = "[evox] failed to create runtime";
 	}
 	else if (!(task = ex_task_create(runtime))) {

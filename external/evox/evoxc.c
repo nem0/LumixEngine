@@ -16,6 +16,11 @@
 #include <stdarg.h>
 #include "arena.h"
 #include "bytecode.h"
+#include "jit.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 /* Private formatter entry point; intentionally not part of the public API. */
 extern ex_result evoxc_format_source(ex_string_view source, ex_arena* arena, ex_string_view* formatted);
@@ -589,11 +594,15 @@ int main(int argc, char** argv) {
 		return 0;
 	}
 	if (argc < 2) {
-		fputs("Usage: evoxc [--import-dir DIR] [--core-dir DIR] [--typecheck-only] [--dump-bytecode] <script.evox> [function_name] [args...]\n"
+		fputs("Usage: evoxc [--import-dir DIR] [--core-dir DIR] [--typecheck-only] [--dump-bytecode] [--no-jit] [--emit-obj FILE] [--emit-exe FILE] [--aot-dll FILE] <script.evox> [function_name] [args...]\n"
 			"  --import-dir DIR  Root directory for ordinary Evox imports\n"
 			"  --core-dir DIR    Root containing core/ and std/ import directories\n"
 			"  --typecheck-only  Typecheck without generating bytecode or running the script\n"
 			"  --dump-bytecode   Compile and print human-readable bytecode\n"
+			"  --no-jit          Disable x64 JIT and run on the bytecode VM interpreter\n"
+			"  --emit-obj FILE   Emit AOT x64 COFF .obj exporting ex_aot_image\n"
+			"  --emit-exe FILE   Pack script + runtime into a standalone single .exe\n"
+			"  --aot-dll FILE    Load AOT-compiled .dll and attach ex_aot_image\n"
 			"  evoxc fmt FILE     Format source and write it to stdout\n"
 			"  script.evox      - Path to Evox source file\n"
 			"  function_name  - Function to call (default: main)\n"
@@ -612,6 +621,13 @@ int main(int argc, char** argv) {
 
 	int dump_bytecode = 0;
 	int typecheck_only = 0;
+	int enable_jit = 1;
+	const char* emit_obj_path = NULL;
+	const char* emit_exe_path = NULL;
+	const char* aot_dll_path = NULL;
+#ifdef _WIN32
+	HMODULE aot_dll_handle = NULL;
+#endif
 	const char* import_directory = ".";
 	const char* core_directory = NULL;
 	const char* plugins_directory = NULL;
@@ -623,6 +639,21 @@ int main(int argc, char** argv) {
 		} else if (strcmp(argv[script_arg], "--typecheck-only") == 0) {
 			typecheck_only = 1;
 			++script_arg;
+		} else if (strcmp(argv[script_arg], "--no-jit") == 0) {
+			enable_jit = 0;
+			++script_arg;
+		} else if (strcmp(argv[script_arg], "--emit-obj") == 0) {
+			if (script_arg + 1 >= argc) { fputs("Error: --emit-obj requires a file path\n", stderr); return 1; }
+			emit_obj_path = argv[script_arg + 1];
+			script_arg += 2;
+		} else if (strcmp(argv[script_arg], "--emit-exe") == 0) {
+			if (script_arg + 1 >= argc) { fputs("Error: --emit-exe requires a file path\n", stderr); return 1; }
+			emit_exe_path = argv[script_arg + 1];
+			script_arg += 2;
+		} else if (strcmp(argv[script_arg], "--aot-dll") == 0) {
+			if (script_arg + 1 >= argc) { fputs("Error: --aot-dll requires a file path\n", stderr); return 1; }
+			aot_dll_path = argv[script_arg + 1];
+			script_arg += 2;
 		} else if (strcmp(argv[script_arg], "--import-dir") == 0) {
 			if (script_arg + 1 >= argc) { fputs("Error: --import-dir requires a directory\n", stderr); return 1; }
 			import_directory = argv[script_arg + 1];
@@ -704,12 +735,114 @@ int main(int argc, char** argv) {
 		rc = 0;
 		goto cleanup;
 	}
+	if (emit_obj_path) {
+		if (!ex_jit_emit_coff_obj(ctx.bytecode, emit_obj_path, "ex_aot_image")) {
+			fprintf(stderr, "Error: Failed to emit AOT object '%s'\n", emit_obj_path);
+			goto cleanup;
+		}
+		rc = 0;
+		goto cleanup;
+	}
+	if (emit_exe_path) {
+#ifdef _WIN32
+		char exe_dir[MAX_PATH];
+		DWORD dir_len = GetModuleFileNameA(NULL, exe_dir, MAX_PATH);
+		if (dir_len == 0 || dir_len >= MAX_PATH) {
+			fputs("Error: Failed to locate evoxc.exe directory\n", stderr);
+			goto cleanup;
+		}
+		char* last_sep = strrchr(exe_dir, '\\');
+		if (!last_sep) last_sep = strrchr(exe_dir, '/');
+		if (last_sep) last_sep[1] = '\0';
+		else exe_dir[0] = '\0';
+
+		char rt_lib[MAX_PATH + 32];
+		int rt_len = snprintf(rt_lib, sizeof(rt_lib), "%sevox_rt.lib", exe_dir);
+		if (rt_len <= 0 || (size_t)rt_len >= sizeof(rt_lib)) {
+			fputs("Error: Runtime library path is too long\n", stderr);
+			goto cleanup;
+		}
+		FILE* check_lib = fopen(rt_lib, "rb");
+		if (!check_lib) {
+			fprintf(stderr, "Error: Missing runtime library '%s' (rebuild evoxc via build.bat)\n", rt_lib);
+			goto cleanup;
+		}
+		fclose(check_lib);
+
+		if (strpbrk(emit_exe_path, "\"&|<>%^!\r\n") || strpbrk(rt_lib, "\"&|<>%^!\r\n")) {
+			fputs("Error: Output or runtime path contains unsupported shell characters\n", stderr);
+			goto cleanup;
+		}
+
+		char tmp_obj[MAX_PATH + 32];
+		int obj_len = snprintf(tmp_obj, sizeof(tmp_obj), "%s.tmp.obj", emit_exe_path);
+		if (obj_len <= 0 || (size_t)obj_len >= sizeof(tmp_obj)) {
+			fputs("Error: Output path is too long\n", stderr);
+			goto cleanup;
+		}
+		if (!ex_jit_emit_coff_obj(ctx.bytecode, tmp_obj, "ex_aot_image")) {
+			fprintf(stderr, "Error: Failed to emit temporary AOT object '%s'\n", tmp_obj);
+			goto cleanup;
+		}
+
+		// Invoke link.exe directly if on PATH, otherwise bootstrap via vswhere + vcvars64.bat
+		char cmd[4096];
+		int cmd_len = snprintf(cmd, sizeof(cmd),
+			"where link.exe >nul 2>&1 && "
+			"link /NOLOGO /OPT:REF /OPT:ICF /SUBSYSTEM:CONSOLE /INCLUDE:main \"%s\" \"%s\" /OUT:\"%s\" || "
+			"(for /f \"usebackq delims=\" %%I in (`\"%%ProgramFiles(x86)%%\\Microsoft Visual Studio\\Installer\\vswhere.exe\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do "
+			"@call \"%%I\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul && "
+			"link /NOLOGO /OPT:REF /OPT:ICF /SUBSYSTEM:CONSOLE /INCLUDE:main \"%s\" \"%s\" /OUT:\"%s\")",
+			tmp_obj, rt_lib, emit_exe_path,
+			tmp_obj, rt_lib, emit_exe_path);
+		if (cmd_len <= 0 || (size_t)cmd_len >= sizeof(cmd)) {
+			remove(tmp_obj);
+			fputs("Error: Link command exceeds maximum length\n", stderr);
+			goto cleanup;
+		}
+		int link_rc = system(cmd);
+		remove(tmp_obj);
+		if (link_rc != 0) {
+			fprintf(stderr, "Error: Linking '%s' failed (exit code %d)\n", emit_exe_path, link_rc);
+			goto cleanup;
+		}
+		rc = 0;
+		goto cleanup;
+#else
+		fputs("Error: --emit-exe is currently supported on Windows only\n", stderr);
+		goto cleanup;
+#endif
+	}
 
 	ctx.host.native_resolver = &evoxc_native_resolver;
-	ctx.runtime = ex_runtime_create(ctx.bytecode, &ctx.host);
-	if (!ctx.runtime) {
-		fprintf(stderr, "Error: Failed to create bytecode runtime\n");
+	if (aot_dll_path) {
+#ifdef _WIN32
+		aot_dll_handle = LoadLibraryA(aot_dll_path);
+		if (!aot_dll_handle) {
+			fprintf(stderr, "Error: Failed to load AOT DLL '%s'\n", aot_dll_path);
+			goto cleanup;
+		}
+		const ex_aot_module* aot_mod = (const ex_aot_module*)GetProcAddress(aot_dll_handle, "ex_aot_image");
+		if (!aot_mod) {
+			fprintf(stderr, "Error: Missing symbol 'ex_aot_image' in AOT DLL '%s'\n", aot_dll_path);
+			goto cleanup;
+		}
+		ctx.runtime = ex_runtime_create_aot(ctx.bytecode, &ctx.host, aot_mod);
+		if (!ctx.runtime) {
+			fprintf(stderr, "Error: Failed to initialize AOT runtime from '%s' (hash/ABI mismatch)\n", aot_dll_path);
+			goto cleanup;
+		}
+#else
+		fprintf(stderr, "Error: --aot-dll is currently supported on Windows only\n");
 		goto cleanup;
+#endif
+	} else {
+		ex_runtime_options rt_opts = { .enable_jit = enable_jit != 0 };
+		ctx.runtime = ex_runtime_create(ctx.bytecode, &ctx.host, &rt_opts);
+		if (!ctx.runtime) {
+			fprintf(stderr, "Error: Failed to create bytecode runtime\n");
+			goto cleanup;
+		}
 	}
 	ctx.task = ex_task_create(ctx.runtime);
 	if (!ctx.task) {
@@ -773,6 +906,9 @@ cleanup:
 	free(call_args);
 	if (ctx.task) ex_task_destroy(ctx.task);
 	if (ctx.runtime) ex_runtime_destroy(ctx.runtime);
+#ifdef _WIN32
+	if (aot_dll_handle) FreeLibrary(aot_dll_handle);
+#endif
 	if (ctx.bytecode) ex_bytecode_destroy(ctx.bytecode);
 	if (ctx.module) ex_module_destroy(ctx.module);
 	free(ctx.source);

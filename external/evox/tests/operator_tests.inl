@@ -623,7 +623,7 @@ TEST(NotBindsLooserThanEquality) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -651,7 +651,7 @@ TEST(NotBindsLooserThanComparison) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -679,7 +679,7 @@ TEST(NotBindsTighterThanAnd) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -707,7 +707,7 @@ TEST(NotBindsTighterThanAndOnRight) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -734,7 +734,7 @@ TEST(NotIsRightAssociative) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -1565,7 +1565,7 @@ TEST(NegationPushThroughAddSubRuntime) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
 	EXPECT_TRUE(bytecode != nullptr);
 	if (bytecode) {
-		ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+		ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 		EXPECT_TRUE(runtime != nullptr);
 		if (runtime) {
 			struct Case {
@@ -1615,7 +1615,7 @@ TEST(FusedMultiplyOpsRuntime) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
 	EXPECT_TRUE(bytecode != nullptr);
 	if (bytecode) {
-		ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+		ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 		EXPECT_TRUE(runtime != nullptr);
 		if (runtime) {
 			struct F64Case {

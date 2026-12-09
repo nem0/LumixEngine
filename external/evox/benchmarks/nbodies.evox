@@ -155,7 +155,7 @@ fn sim_system(iters : i32) : f64 {
 	combinations(5, pairs);
 
 	offset_momentum(bodies);
-	sum_energy(bodies, pairs);
+	_ = sum_energy(bodies, pairs);
 	advance(0.01, iters, bodies, pairs);
 	return sum_energy(bodies, pairs);
 }

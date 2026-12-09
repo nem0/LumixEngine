@@ -509,7 +509,7 @@ TEST(BytecodeNullableLocalNullCheck) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -542,7 +542,7 @@ TEST(BytecodeNullableStructComparison) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
@@ -567,7 +567,7 @@ TEST(BytecodeNullableReturnNull) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	// A nullable is a flag byte followed by the packed payload.
@@ -599,7 +599,7 @@ TEST(BytecodeNullableReturnValue) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	// A nullable is a flag byte followed by the packed payload.
@@ -649,7 +649,7 @@ TEST(BytecodeNullableThreeBytePayloadNullReturnHasFullSize) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));

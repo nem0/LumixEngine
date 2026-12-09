@@ -242,7 +242,7 @@ TEST(OptimizedPointerParameterWrite) {
 	options.optimize = true;
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
 	EXPECT_TRUE(bytecode != nullptr);
-	ex_runtime* runtime = ex_runtime_create(bytecode, &module_host);
+	ex_runtime* runtime = ex_runtime_create(bytecode, &module_host, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(3, ex_task_to_i32(runtime, -1));
@@ -285,7 +285,7 @@ TEST(OptimizedVertexMapPointerCallback) {
 	options.optimize = true;
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
 	EXPECT_TRUE(bytecode != nullptr);
-	ex_runtime* runtime = ex_runtime_create(bytecode, &module_host);
+	ex_runtime* runtime = ex_runtime_create(bytecode, &module_host, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));

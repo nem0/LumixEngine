@@ -76,7 +76,9 @@ struct UniquePtr {
 	{}
 	
 	template <typename T2>
-	UniquePtr(UniquePtr<T2>&& rhs) 
+	UniquePtr(UniquePtr<T2>&& rhs)
+		: m_ptr(nullptr)
+		, m_allocator(nullptr)
 	{
 		*this = static_cast<UniquePtr<T2>&&>(rhs);
 	}

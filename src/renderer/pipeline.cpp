@@ -796,7 +796,17 @@ struct PipelineImpl final : Pipeline {
 
 		DrawStream& stream = m_renderer.getDrawStream();
 		beginBlock("render scene");
-		if (!cp.is_shadow) updateClusterFreeze(cp);
+		// remember the camera of the main view when cluster camera freezing is turned on, forget it when it's turned off
+		if (!cp.is_shadow) {
+			if (!m_cluster_freeze_camera) {
+				m_cluster_frozen = false;
+			}
+			else if (!m_cluster_frozen) {
+				m_cluster_frozen_cp = cp;
+				m_cluster_frozen_height = m_viewport.h > 1 ? (float)m_viewport.h : 1.f;
+				m_cluster_frozen = true;
+			}
+		}
 
 		ScenePassDesc pass;
 		pass.cp = cp;
@@ -2724,6 +2734,7 @@ struct PipelineImpl final : Pipeline {
 
 	// Culls the instances of the GPU scene for a pass, selects their clusters and sorts them into variants on the GPU, and records the draws of the matching groups.
 	void runGPUSceneCulling(DrawStream& stream, const ScenePassDesc& pass) {
+		PROFILE_FUNCTION();
 		GPUScene& scene = m_module->getGPUScene();
 		const GPUSceneRegistry& res = getSceneRegistry(scene);
 		ClusterStreamer& streamer = m_renderer.getClusterStreamer();
@@ -2828,19 +2839,6 @@ struct PipelineImpl final : Pipeline {
 	// `instances` is pulled instance data of the draw (from the offset in bytes), if there is any
 	void bindPulledBuffers(DrawStream& stream, gpu::BufferHandle vertices, gpu::BufferHandle instances, u32 instances_offset, gpu::BufferHandle bones = gpu::INVALID_BUFFER) {
 		Lumix::bindPulledBuffers(stream, m_renderer.getUniformPool(), vertices, instances, instances_offset, bones);
-	}
-
-	// Remembers the camera of the main view when the freezing of the camera of the clusters is turned on, forgets it when it is turned off.
-	void updateClusterFreeze(const CameraParams& cp) {
-		if (cp.is_shadow) return;
-		if (!m_cluster_freeze_camera) {
-			m_cluster_frozen = false;
-			return;
-		}
-		if (m_cluster_frozen) return;
-		m_cluster_frozen_cp = cp;
-		m_cluster_frozen_height = m_viewport.h > 1 ? (float)m_viewport.h : 1.f;
-		m_cluster_frozen = true;
 	}
 
 	void computeSkeletonDualQuats(const ModelInstance* mi, DualQuat* output) {

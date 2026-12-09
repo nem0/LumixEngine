@@ -1106,7 +1106,7 @@ TEST(ExternImport) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &diagnostics.host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_TRUE(ex_runtime_set_native_resolver(test_vm(runtime), [](ex_runtime*, ex_native_function_desc, void*) -> ex_native_fn {
 		return [](ex_runtime*, ex_call_frame frame) {
@@ -1386,7 +1386,7 @@ TEST(ExternFnSecondImportCorrectIndex) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &diagnostics.host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_TRUE(ex_runtime_set_native_resolver(test_vm(runtime), [](ex_runtime*, ex_native_function_desc function, void*) -> ex_native_fn {
 		if (equalStrings(function.unit_path, "lib_a") && equalStrings(function.name, "add")) {

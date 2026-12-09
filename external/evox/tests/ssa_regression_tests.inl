@@ -263,7 +263,7 @@ TEST(ssa_reg_comptime_nullable_and_union_slice_reloc) {
 	TestContext load_ctx;
 	ex_bytecode* loaded = ex_bytecode_load(&load_ctx.host, saved.data(), (u32)saved.size());
 	EXPECT_TRUE(loaded != nullptr);
-	ex_runtime* rt = ex_runtime_create(loaded, &load_ctx.host);
+	ex_runtime* rt = ex_runtime_create(loaded, &load_ctx.host, nullptr);
 	EXPECT_TRUE(rt != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(rt, toLs("main")));
 	// "hello": len 5, 'h' = 104 -> 604; "world!": len 6, 'w' = 119 -> 179; total = 783
@@ -358,7 +358,7 @@ TEST(ssa_reg_bounds_check_before_rhs_side_effect) {
 		opts.optimize = optimize;
 		ex_bytecode* bc = ex_bytecode_compile(module, &module_host, &opts);
 		EXPECT_TRUE(bc != nullptr);
-		ex_runtime* rt = ex_runtime_create(bc, &module_host);
+		ex_runtime* rt = ex_runtime_create(bc, &module_host, nullptr);
 		EXPECT_TRUE(rt != nullptr);
 		EXPECT_EQ(EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS, test_call(rt, toLs("main")));
 		EXPECT_EQ(0, test_global_i32(rt, 0));
@@ -652,7 +652,7 @@ TEST(ssa_reg_cstr_literal_does_not_clobber_next_slot) {
 		options.optimize = optimize;
 		ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
 		EXPECT_TRUE(bytecode != nullptr);
-		ex_runtime* runtime = ex_runtime_create(bytecode, &module_host);
+		ex_runtime* runtime = ex_runtime_create(bytecode, &module_host, nullptr);
 		EXPECT_TRUE(runtime != nullptr);
 		EXPECT_TRUE(ex_runtime_set_native_resolver(runtime, [](ex_runtime*, ex_native_function_desc, void*) -> ex_native_fn {
 			return [](ex_runtime*, ex_call_frame) {};

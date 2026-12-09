@@ -311,7 +311,7 @@ struct EvoxSystemImpl : EvoxSystem {
 		// the resolver must be known before the runtime runs global initializers, they can call extern functions
 		m_host.native_resolver = &resolveCoreFunction;
 		m_host.native_resolver_userdata = &m_native_registry;
-		m_runtime = ex_runtime_create(m_bytecode, &m_host);
+		m_runtime = ex_runtime_create(m_bytecode, &m_host, nullptr);
 		if (!m_runtime) {
 			logError("Evox failed to create runtime of ", m_resource->getPath(), ", a global initializer probably failed");
 			return false;

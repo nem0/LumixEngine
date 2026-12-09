@@ -1810,7 +1810,7 @@ TEST(BytecodeTupleUnpackTemporaryOrderAndLifetime) {
 		options.optimize = optimize;
 		ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &options);
 		EXPECT_TRUE(bytecode != nullptr);
-		ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+		ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 		EXPECT_TRUE(runtime != nullptr);
 		ex_task* task = ex_task_create(runtime);
 		EXPECT_TRUE(task != nullptr);

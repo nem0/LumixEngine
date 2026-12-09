@@ -10,6 +10,7 @@
 #include "../arena.h"
 #include "../utils.h"
 #include "../bytecode.h"
+#include "../jit.h"
 #include "../capi.h"
 #include "../ssa_ir.h"
 
@@ -170,7 +171,7 @@ static std::unordered_map<ex_task*, std::vector<u8>>& test_task_args() {
 struct RuntimeGuard {
 	explicit RuntimeGuard(ex_module* module, ex_host* host, bool optimize = false)
 		: bytecode(compile(module, host, optimize))
-		, runtime(bytecode ? ex_runtime_create(bytecode, nullptr) : nullptr)
+		, runtime(bytecode ? ex_runtime_create(bytecode, nullptr, nullptr) : nullptr)
 		, task(runtime ? ex_task_create(runtime) : nullptr) {
 		if (runtime && task) test_tasks()[runtime] = task;
 	}
@@ -426,6 +427,7 @@ static void nativeReenter(ex_runtime* runtime, ex_call_frame) {
 #include "evaluation_order_tests.inl"
 #include "ssa_regression_tests.inl"
 #include "audit_regression_tests.inl"
+#include "jit_tests.inl"
 
 int main(int argc, char** argv) {
 	const char* test_name = nullptr;

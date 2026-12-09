@@ -947,9 +947,18 @@ struct BcEmitter {
 			}
 		}
 
-		// 4. Liveness-based slot reuse for SSA scalar temporaries (always in low 1KB window!)
-		struct LiveInterval { u32 offset; u32 size; u32 end_pos; };
+		// 4. Liveness-based slot reuse for SSA scalar temporaries (always in low 2KB window!)
+		// Keep separate recycled slot classes (i32 / i64 / f32 / f64) while frame_cursor < 1800
+		// so the JIT can statically pin hot registers to XMM or GPR without type conflicts.
+		struct LiveInterval { u32 offset; u32 size; u32 end_pos; u8 reg_class; };
 		ExpArray<LiveInterval> scalar_pool(scratch);
+		auto scalarRegClass = [&](SsaTypeId tid) -> u8 {
+			SsaTypeKind k = mod.getType(tid).kind;
+			if (k == SsaTypeKind::F32) return 2;
+			if (k == SsaTypeKind::F64) return 3;
+			if (k == SsaTypeKind::I64 || k == SsaTypeKind::U64 || k == SsaTypeKind::PTR) return 1;
+			return 0;
+		};
 
 		auto isAllocaCleanUntil = [&](SsaVal a, u32 from_pos, u32 to_pos) -> bool {
 			if (alloca_needs_ptr[(i32)a]) return false;
@@ -1003,13 +1012,22 @@ struct BcEmitter {
 			}
 
 			u32 sz = slotAllocSize(inst.type);
+			u8 rcls = scalarRegClass(inst.type);
 			u32 dpos = def_pos[(i32)id];
 			u32 epos = last_use[(i32)id];
 			i32 best = -1;
 			for (i32 k = 0; k < scalar_pool.size(); ++k) {
-				if (scalar_pool[k].end_pos < dpos && scalar_pool[k].size == sz) {
+				if (scalar_pool[k].end_pos < dpos && scalar_pool[k].size == sz && scalar_pool[k].reg_class == rcls) {
 					best = k;
 					break;
+				}
+			}
+			if (best < 0 && frame_cursor >= 1800u) {
+				for (i32 k = 0; k < scalar_pool.size(); ++k) {
+					if (scalar_pool[k].end_pos < dpos && scalar_pool[k].size == sz) {
+						best = k;
+						break;
+					}
 				}
 			}
 			if (best >= 0) {
@@ -1019,7 +1037,7 @@ struct BcEmitter {
 				reserveScratchBefore(sz);
 				u32 off = allocFrame(sz, 8u);
 				val_slot[(i32)id] = off;
-				scalar_pool.push({off, sz, epos});
+				scalar_pool.push({off, sz, epos, rcls});
 			}
 		}
 
@@ -1371,12 +1389,16 @@ struct BcEmitter {
 			case SsaOp::INDEX_PTR: {
 				u8 br = loadReg(inst.op0, 0);
 				u8 ir = loadReg(inst.op1, 1);
-				u32 tmp = scratchSlot(16);
-				u8 tr = regOfOff(tmp);
 				u8 dr = dstReg(dst, 3);
-				emitLoadConstVal(tmp, SSA_TYPE_U64, inst.aux_u32);
-				emitWord(EX_INSN_ABC(EX_OP_MUL_I64, tr, ir, tr));
-				emitWord(EX_INSN_ABC(EX_OP_ADD_I64, dr, br, tr));
+				if (inst.aux_u32 == 1u) {
+					emitWord(EX_INSN_ABC(EX_OP_ADD_I64, dr, br, ir));
+				} else {
+					u32 tmp = scratchSlot(16);
+					u8 tr = regOfOff(tmp);
+					emitLoadConstVal(tmp, SSA_TYPE_U64, inst.aux_u32);
+					emitWord(EX_INSN_ABC(EX_OP_MUL_I64, tr, ir, tr));
+					emitWord(EX_INSN_ABC(EX_OP_ADD_I64, dr, br, tr));
+				}
 				flushDst(dst, 8u, 3);
 				break;
 			}
@@ -1498,9 +1520,15 @@ struct BcEmitter {
 				break;
 			}
 
-			case SsaOp::EXTRACT:
-				emitCopy(dst, val_slot[(i32)inst.op0] + inst.aux_u32, sz);
+			case SsaOp::EXTRACT: {
+				u32 src_off = val_slot[(i32)inst.op0] + inst.aux_u32;
+				if (sz == 8u && fitsInReg(dst) && src_off <= 65535u && ((src_off & 7u) != 0 || (src_off >> 3) >= 256u)) {
+					emitWord(EX_INSN_AD(EX_OP_LOAD_F64, regOfOff(dst), (u16)src_off));
+				} else {
+					emitCopy(dst, src_off, sz);
+				}
 				break;
+			}
 
 			case SsaOp::INSERT: {
 				u32 agg_sz = typeSize(inst.type);

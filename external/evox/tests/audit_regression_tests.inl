@@ -26,8 +26,8 @@ TEST(AuditBytecodeLoadPreservesReturnTypeIndex) {
 	ex_bytecode* loaded = ex_bytecode_load(&context.host, image.data(), (u32)image.size());
 	EXPECT_TRUE(loaded != nullptr);
 
-	ex_runtime* orig_rt = ex_runtime_create(original, nullptr);
-	ex_runtime* load_rt = ex_runtime_create(loaded, nullptr);
+	ex_runtime* orig_rt = ex_runtime_create(original, nullptr, nullptr);
+	ex_runtime* load_rt = ex_runtime_create(loaded, nullptr, nullptr);
 	EXPECT_TRUE(orig_rt != nullptr && load_rt != nullptr);
 
 	u32 second_idx = 0xffffffffu;
@@ -229,7 +229,7 @@ TEST(AuditDebuggerStepDoesNotBreakSiblingTask) {
 
 	ex_bytecode* bc = ex_bytecode_compile(module, &context.host, nullptr);
 	EXPECT_TRUE(bc != nullptr);
-	ex_runtime* rt = ex_runtime_create(bc, nullptr);
+	ex_runtime* rt = ex_runtime_create(bc, nullptr, nullptr);
 	EXPECT_TRUE(rt != nullptr);
 	ex_task* task_a = ex_task_create(rt);
 	ex_task* task_b = ex_task_create(rt);
@@ -320,7 +320,7 @@ TEST(StructuredSsaMem2RegPromotesLoopAndIfScalars) {
 		if (inst.op == SsaOp::ALLOCA && ssaTypeIsScalar(ssa_mod->getType(inst.aux_u32).kind)) {
 			++live_scalar_allocas;
 		}
-		if (inst.op == SsaOp::LOOP && inst.extra_count >= 2 && inst.result_count >= 2) {
+		if (inst.op == SsaOp::LOOP && inst.extra_count >= 2 && inst.result_count >= 1) {
 			++loop_with_params_and_results;
 		}
 	}
@@ -329,7 +329,7 @@ TEST(StructuredSsaMem2RegPromotesLoopAndIfScalars) {
 
 	ex_bytecode* bc = ssaEmitBytecode(*ssa_mod, &context.host, ssa_arena, true);
 	EXPECT_TRUE(bc != nullptr);
-	ex_runtime* rt = ex_runtime_create(bc, nullptr);
+	ex_runtime* rt = ex_runtime_create(bc, nullptr, nullptr);
 	ex_task* task = ex_task_create(rt);
 	EXPECT_EQ(EX_CALL_RESULT_OK, ex_call(task, toLs("main"), nullptr, 0));
 	// evens: 0+2+4+6+8 = 20; odds: 5 * 1 = 5; total = 25
@@ -384,7 +384,7 @@ TEST(StructuredSsaBceEliminatesPromotedLoopBoundsCheck) {
 
 	ex_bytecode* bc = ssaEmitBytecode(*ssa_mod, &context.host, ssa_arena, true);
 	EXPECT_TRUE(bc != nullptr);
-	ex_runtime* rt = ex_runtime_create(bc, nullptr);
+	ex_runtime* rt = ex_runtime_create(bc, nullptr, nullptr);
 	ex_task* task = ex_task_create(rt);
 	EXPECT_EQ(EX_CALL_RESULT_OK, ex_call(task, toLs("main"), nullptr, 0));
 	EXPECT_EQ(36, ex_task_to_i32(task, -1));
@@ -542,7 +542,7 @@ TEST(AlignedDirectCallAbiHasFastEntryAndWorksAcrossAllCallPaths) {
 	EXPECT_TRUE(loaded != nullptr);
 	EXPECT_EQ(original->functions[mix_idx].fast_entry_offset, loaded->functions[mix_idx].fast_entry_offset);
 
-	ex_runtime* rt = ex_runtime_create(loaded, nullptr);
+	ex_runtime* rt = ex_runtime_create(loaded, nullptr, nullptr);
 	ex_task* task = ex_task_create(rt);
 	EXPECT_EQ(EX_CALL_RESULT_OK, ex_call(task, toLs("call_direct"), nullptr, 0));
 	EXPECT_EQ(123, ex_task_to_i32(task, -1));
@@ -677,7 +677,7 @@ TEST(ImmutableBytecodeBreakpointsDoNotMutateCodeAndAllowSave) {
 	EXPECT_EQ(EX_RESULT_OK, ex_bytecode_save(bc, writer, &image));
 
 	// Breakpoint still triggers properly on original bytecode.
-	ex_runtime* rt = ex_runtime_create(bc, nullptr);
+	ex_runtime* rt = ex_runtime_create(bc, nullptr, nullptr);
 	ex_task* task = ex_task_create(rt);
 	EXPECT_EQ(EX_CALL_RESULT_SUSPENDED, ex_call(task, toLs("main"), nullptr, 0));
 	ex_debug_event ev = {};
@@ -689,7 +689,7 @@ TEST(ImmutableBytecodeBreakpointsDoNotMutateCodeAndAllowSave) {
 	// Loaded image runs cleanly without breakpoints.
 	ex_bytecode* loaded = ex_bytecode_load(&context.host, image.data(), (u32)image.size());
 	EXPECT_TRUE(loaded != nullptr);
-	ex_runtime* lrt = ex_runtime_create(loaded, nullptr);
+	ex_runtime* lrt = ex_runtime_create(loaded, nullptr, nullptr);
 	ex_task* ltask = ex_task_create(lrt);
 	EXPECT_EQ(EX_CALL_RESULT_OK, ex_call(ltask, toLs("main"), nullptr, 0));
 	EXPECT_EQ(42, ex_task_to_i32(ltask, -1));

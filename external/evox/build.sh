@@ -30,6 +30,8 @@ compile_cpp() { "$CXX" "${CXXFLAGS[@]}" -c "$1" -o "$2"; }
 
 compile_c "$ROOT/runtime.c" "$OUT/runtime.o"
 compile_c "$ROOT/debugger.c" "$OUT/debugger.o"
+compile_c "$ROOT/jit_x64.c" "$OUT/jit_x64.o"
+compile_c "$ROOT/aot_coff.c" "$OUT/aot_coff.o"
 compile_cpp "$ROOT/parser.cpp" "$OUT/parser.o"
 compile_cpp "$ROOT/formatter.cpp" "$OUT/formatter.o"
 compile_cpp "$ROOT/types.cpp" "$OUT/types.o"
@@ -46,12 +48,12 @@ if [[ "$MODE" == tests ]]; then
     compile_cpp "$ROOT/tests/main.cpp" "$OUT/tests_main.o"
     "$CXX" "$OUT/tests_main.o" "$OUT/parser.o" "$OUT/formatter.o" "$OUT/types.o" "$OUT/compiler.o" "$OUT/ir.o" \
         "$OUT/ssa_verify.o" "$OUT/ssa_lower.o" "$OUT/ssa_opt.o" "$OUT/ssa_emit_bc.o" \
-        "$OUT/capi.o" "$OUT/platform.o" "$OUT/runtime.o" "$OUT/debugger.o" -lm -o "$OUT/tests"
+        "$OUT/capi.o" "$OUT/platform.o" "$OUT/runtime.o" "$OUT/debugger.o" "$OUT/jit_x64.o" "$OUT/aot_coff.o" -lm -o "$OUT/tests"
 else
     compile_c "$ROOT/evoxc.c" "$OUT/evoxc.o"
     "$CXX" "$OUT/evoxc.o" "$OUT/parser.o" "$OUT/formatter.o" "$OUT/types.o" "$OUT/compiler.o" "$OUT/ir.o" \
         "$OUT/ssa_verify.o" "$OUT/ssa_lower.o" "$OUT/ssa_opt.o" "$OUT/ssa_emit_bc.o" \
-        "$OUT/capi.o" "$OUT/platform.o" "$OUT/runtime.o" "$OUT/debugger.o" -lm -o "$OUT/evoxc"
+        "$OUT/capi.o" "$OUT/platform.o" "$OUT/runtime.o" "$OUT/debugger.o" "$OUT/jit_x64.o" "$OUT/aot_coff.o" -lm -o "$OUT/evoxc"
 fi
 
 if [[ "$MODE" == tests ]]; then

@@ -247,7 +247,7 @@ beginProject(ENGINE_NAME, LIB_KIND)
 		"../external/imgui/imgui_demo.cpp", "../external/imgui/imgui.cpp", "../external/imgui/imgui_tables.cpp",
 		"../external/imgui/imgui_draw.cpp", "../external/imgui/imgui_widgets.cpp", "../external/imgui/imgui_freetype.cpp",
 		-- evoxc is the command line compiler, tests and benchmarks are not part of the library
-		"../external/evox/evoxc.c", "../external/evox/tests/*.cpp", "../external/evox/benchmarks/**.*"
+		"../external/evox/evoxc.c", "../external/evox/aot_main.c", "../external/evox/tests/*.cpp", "../external/evox/benchmarks/**.*"
 	}
 	filter "system:linux"
 		buildoptions { "`pkg-config --cflags gtk+-3.0`" }

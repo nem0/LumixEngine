@@ -171,7 +171,7 @@ struct Recipe {
 
 		host.native_resolver = &resolveNativeFunction;
 		host.native_resolver_userdata = this;
-		runtime = ex_runtime_create(bytecode, &host);
+		runtime = ex_runtime_create(bytecode, &host, nullptr);
 		if (!runtime) return false;
 
 		task = ex_task_create(runtime);

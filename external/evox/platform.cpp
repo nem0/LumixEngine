@@ -45,6 +45,22 @@ void ex_platform_release(void* address, size_t size) {
 	if (address) VirtualFree(address, 0, MEM_RELEASE);
 }
 
+void* ex_platform_alloc_exec(size_t size) {
+	return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+bool ex_platform_protect_exec(void* address, size_t size) {
+	DWORD old_protect = 0;
+	if (!VirtualProtect(address, size, PAGE_EXECUTE_READ, &old_protect)) return false;
+	FlushInstructionCache(GetCurrentProcess(), address, size);
+	return true;
+}
+
+void ex_platform_free_exec(void* address, size_t size) {
+	(void)size;
+	if (address) VirtualFree(address, 0, MEM_RELEASE);
+}
+
 static LARGE_INTEGER frequency;
 static bool initialized;
 
@@ -77,6 +93,19 @@ bool ex_platform_commit(void* address, size_t size) {
 }
 
 void ex_platform_release(void* address, size_t size) {
+	if (address) munmap(address, size);
+}
+
+void* ex_platform_alloc_exec(size_t size) {
+	void* address = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	return address == MAP_FAILED ? NULL : address;
+}
+
+bool ex_platform_protect_exec(void* address, size_t size) {
+	return mprotect(address, size, PROT_READ | PROT_EXEC) == 0;
+}
+
+void ex_platform_free_exec(void* address, size_t size) {
 	if (address) munmap(address, size);
 }
 

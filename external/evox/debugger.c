@@ -23,18 +23,24 @@ static int debug_string_equals(ex_string_view a, ex_string_view b) {
 // handler on its thread) has the native's caller pushed on call_stack, so all
 // its frames are there; a task that is neither suspended nor executing has
 // call_depth 0.
+static u32 debug_clamped_call_depth(const ex_task* task) {
+	return task->call_depth <= task->call_stack_capacity ? task->call_depth : task->call_stack_capacity;
+}
+
 static u32 debug_active_frame_count(ex_task* task) {
-	if (task->is_suspended) return 1u + task->call_depth;
-	return task->call_depth;
+	const u32 depth = debug_clamped_call_depth(task);
+	if (task->is_suspended) return 1u + depth;
+	return depth;
 }
 
 static const runtime_call_frame* debug_active_frame(ex_task* task, u32 frame_index) {
+	const u32 depth = debug_clamped_call_depth(task);
 	if (task->is_suspended) {
 		if (frame_index == 0u) return &task->suspended_frame;
-		const u32 call_stack_index = task->call_depth - frame_index;
+		const u32 call_stack_index = depth - frame_index;
 		return &task->call_stack[call_stack_index];
 	}
-	return &task->call_stack[task->call_depth - 1u - frame_index];
+	return &task->call_stack[depth - 1u - frame_index];
 }
 
 u32 ex_debug_stack_depth(ex_task* task) {

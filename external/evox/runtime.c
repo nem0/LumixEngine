@@ -1,4 +1,5 @@
 ﻿#include "bytecode.h"
+#include "jit.h"
 #include "platform.h"
 
  // TODO lot of silent failures here, should be handled better
@@ -330,15 +331,21 @@ static const ex_bytecode_breakpoint* runtime_find_breakpoint(const ex_bytecode* 
 	return NULL;
 }
 
-static bool runtime_grow_call_stack(ex_task* task) {
+static bool runtime_grow_call_stack(ex_task* task, u32 min_capacity) {
 	const u32 max_cap = EX_MAX_CALL_DEPTH + 1u;
-	if (task->call_stack_capacity >= max_cap) return false;
+	if (min_capacity > max_cap) return false;
+	if (task->call_stack_capacity >= min_capacity) return true;
 	u32 new_cap = task->call_stack_capacity == 0u ? EX_INITIAL_CALL_STACK_CAPACITY : task->call_stack_capacity * 2u;
+	while (new_cap < min_capacity && new_cap < max_cap) new_cap *= 2u;
 	if (new_cap > max_cap) new_cap = max_cap;
 	runtime_call_frame* grown = (runtime_call_frame*)runtime_allocate_host(task->host, sizeof(runtime_call_frame) * (size_t)new_cap, sizeof(void*));
 	if (!grown) return false;
-	if (task->call_stack && task->call_depth > 0u) {
-		memcpy(grown, task->call_stack, sizeof(runtime_call_frame) * (size_t)task->call_depth);
+	const u32 copy_count = task->call_depth < task->call_stack_capacity ? task->call_depth : task->call_stack_capacity;
+	if (task->call_stack && copy_count > 0u) {
+		memcpy(grown, task->call_stack, sizeof(runtime_call_frame) * (size_t)copy_count);
+	}
+	if (new_cap > copy_count) {
+		memset(grown + copy_count, 0, sizeof(runtime_call_frame) * (size_t)(new_cap - copy_count));
 	}
 	runtime_deallocate_host(task->host, task->call_stack);
 	task->call_stack = grown;
@@ -347,7 +354,7 @@ static bool runtime_grow_call_stack(ex_task* task) {
 }
 
 static EX_FORCE_INLINE bool runtime_ensure_call_stack(ex_task* task) {
-	return task->call_depth < task->call_stack_capacity || runtime_grow_call_stack(task);
+	return task->call_depth < task->call_stack_capacity || runtime_grow_call_stack(task, task->call_depth + 1u);
 }
 
 static EX_FORCE_INLINE ex_call_result runtime_enter_script_call(
@@ -358,6 +365,7 @@ static EX_FORCE_INLINE ex_call_result runtime_enter_script_call(
 	u8* callee_frame,
 	u8* caller_stack_top
 ) {
+	if (!callee || !callee->code || callee->code_size == 0u) return EX_CALL_RESULT_INVALID_FUNCTION_CALL;
 	if (task->call_depth >= EX_MAX_CALL_DEPTH) return EX_CALL_RESULT_CALL_DEPTH;
 	if (!runtime_ensure_call_stack(task)) return EX_CALL_RESULT_OUT_OF_MEMORY;
 	u8* callee_stack_top = callee_frame + callee->frame_size;
@@ -399,6 +407,55 @@ static EX_FORCE_INLINE bool runtime_invoke_native(ex_task* task, u32 function_in
 	if (panic_message->begin) return false;
 	if (result_stack_top) *result_stack_top = stack_top;
 	return true;
+}
+
+ex_call_result ex_jit_call_native(ex_task* task, u8* caller_frame, u64 callee_and_arg_off, u64 caller_and_bc_off, u32 jit_depth) {
+	const u32 callee_index = (u32)(callee_and_arg_off >> 32);
+	const u32 arg_off = (u32)(callee_and_arg_off & 0xffffffffull);
+	const u32 caller_index = (u32)(caller_and_bc_off >> 32);
+	const u32 caller_bc_off = (u32)(caller_and_bc_off & 0xffffffffull);
+
+	task->jit_trap_from_vm = false;
+	if (callee_index == 0u || callee_index >= task->bytecode->function_count) {
+		return EX_CALL_RESULT_INVALID_FUNCTION_CALL;
+	}
+	if (!runtime_grow_call_stack(task, jit_depth + 1u)) {
+		return EX_CALL_RESULT_OUT_OF_MEMORY;
+	}
+
+	const ex_function_bc* callee = &task->bytecode->functions[callee_index];
+	const ex_function_bc* caller_fn = caller_index < task->bytecode->function_count
+		? &task->bytecode->functions[caller_index] : NULL;
+	const u32 saved_depth = task->call_depth;
+	u8* const saved_frame = task->frame;
+	u8* const saved_top = task->stack_top;
+	u8* const caller_top = caller_fn ? caller_frame + caller_fn->frame_size : saved_top;
+	const u8* const caller_ip = (caller_fn && caller_fn->code && caller_bc_off <= caller_fn->code_size)
+		? caller_fn->code + caller_bc_off : (caller_fn ? caller_fn->code : NULL);
+
+	if (jit_depth > saved_depth) {
+		memset(task->call_stack + saved_depth, 0, sizeof(runtime_call_frame) * (size_t)(jit_depth - saved_depth));
+	}
+	task->frame = caller_frame;
+	task->stack_top = caller_top;
+	task->call_stack[jit_depth] = (runtime_call_frame){ caller_fn, caller_ip, caller_frame, caller_top };
+	task->call_depth = jit_depth + 1u;
+
+	ex_string_view panic_message = { NULL, 0 };
+	const bool native_ok = runtime_invoke_native(task, callee_index, callee, caller_frame + arg_off, NULL, &panic_message);
+
+	task->call_depth = saved_depth;
+	task->frame = saved_frame;
+	task->stack_top = saved_top;
+
+	if (!native_ok) {
+		if (panic_message.begin) {
+			task->pause_event.message = panic_message;
+			return EX_CALL_RESULT_PANIC;
+		}
+		return EX_CALL_RESULT_INVALID_FUNCTION_CALL;
+	}
+	return EX_CALL_RESULT_OK;
 }
 
 typedef union ex_reg {
@@ -502,7 +559,8 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 	ex_op op = (ex_op)0;
 	ex_string_view panic_message = {NULL, 0};
 	ex_call_result call_result = EX_CALL_RESULT_SUSPENDED;
-	ex_call_result failure_result = EX_CALL_RESULT_RUNTIME_ERROR;
+	ex_call_result failure_result = EX_CALL_RESULT_OK;
+	bool trap_already_reified = false;
 	const ex_function_bc* const functions = task->bytecode->functions;
 	u8* const stack_end = task->stack_end;
 	runtime_restore_point* initial;
@@ -557,6 +615,35 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 
 		u8* frame_stack_top = args + fn->frame_size;
 		if (frame_stack_top > task->stack_end) goto runtime_execute_function_fail;
+
+		if (task->runtime->jit && task->step_action == EX_DEBUG_CONTINUE && task->bytecode->breakpoint_count == 0u) {
+			const u32 fn_idx = (u32)(fn - task->bytecode->functions);
+			if (fn_idx < task->runtime->jit->function_count && task->runtime->jit->entries[fn_idx]) {
+				task->frame = args;
+				task->stack_top = frame_stack_top;
+				task->jit_trap_from_vm = false;
+				const ex_call_result jres = task->runtime->jit->trampoline(task, args, task->runtime->jit->entries[fn_idx]);
+				if (jres == EX_CALL_RESULT_OK) {
+					task->step_action = EX_DEBUG_CONTINUE;
+					task->stack_top = args + fn->return_size;
+					task->result_size = fn->return_size;
+					task->frame = initial->frame;
+					task->call_depth = initial->call_depth;
+					task->has_call_start = false;
+					return EX_CALL_RESULT_OK;
+				}
+				fn = task->suspended_frame.function;
+				ip = task->suspended_frame.ip;
+				task->frame = task->suspended_frame.frame;
+				task->stack_top = task->suspended_frame.stack_top;
+				task->call_depth = task->jit_trap_depth;
+				trap_already_reified = task->jit_trap_from_vm;
+				task->jit_trap_from_vm = false;
+				if (jres == EX_CALL_RESULT_PANIC) panic_message = task->pause_event.message;
+				failure_result = jres;
+				goto runtime_execute_function_fail;
+			}
+		}
 
 		task->frame = args;
 		task->stack_top = frame_stack_top;
@@ -895,6 +982,27 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 					failure_result = EX_CALL_RESULT_STACK_OVERFLOW;
 					goto runtime_execute_function_fail;
 				}
+				if (task->runtime->jit && task->step_action == EX_DEBUG_CONTINUE && task->bytecode->breakpoint_count == 0u
+					&& callee_index < task->runtime->jit->function_count && task->runtime->jit->fast_entries[callee_index]) {
+					const u32 saved_depth = task->call_depth;
+					task->call_stack[task->call_depth++] = (runtime_call_frame){ fn, ip, frame, task->stack_top };
+					task->jit_trap_from_vm = false;
+					const ex_call_result jres = task->runtime->jit->trampoline(task, callee_frame, task->runtime->jit->fast_entries[callee_index]);
+					if (jres != EX_CALL_RESULT_OK) {
+						fn = task->suspended_frame.function;
+						ip = task->suspended_frame.ip;
+						task->frame = task->suspended_frame.frame;
+						task->stack_top = task->suspended_frame.stack_top;
+						task->call_depth = task->jit_trap_depth;
+						trap_already_reified = task->jit_trap_from_vm;
+						task->jit_trap_from_vm = false;
+						if (jres == EX_CALL_RESULT_PANIC) panic_message = task->pause_event.message;
+						failure_result = jres;
+						goto runtime_execute_function_fail;
+					}
+					task->call_depth = saved_depth;
+					break;
+				}
 				task->call_stack[task->call_depth++] = (runtime_call_frame){ fn, ip, frame, task->stack_top };
 				fn = callee;
 				ip = callee->code + callee->fast_entry_offset;
@@ -921,6 +1029,27 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 				if (callee_stack_top > stack_end) {
 					failure_result = EX_CALL_RESULT_STACK_OVERFLOW;
 					goto runtime_execute_function_fail;
+				}
+				if (task->runtime->jit && task->step_action == EX_DEBUG_CONTINUE && task->bytecode->breakpoint_count == 0u
+					&& callee_index < task->runtime->jit->function_count && task->runtime->jit->fast_entries[callee_index]) {
+					const u32 saved_depth = task->call_depth;
+					task->call_stack[task->call_depth++] = (runtime_call_frame){ fn, ip, frame, task->stack_top };
+					task->jit_trap_from_vm = false;
+					const ex_call_result jres = task->runtime->jit->trampoline(task, callee_frame, task->runtime->jit->fast_entries[callee_index]);
+					if (jres != EX_CALL_RESULT_OK) {
+						fn = task->suspended_frame.function;
+						ip = task->suspended_frame.ip;
+						task->frame = task->suspended_frame.frame;
+						task->stack_top = task->suspended_frame.stack_top;
+						task->call_depth = task->jit_trap_depth;
+						trap_already_reified = task->jit_trap_from_vm;
+						task->jit_trap_from_vm = false;
+						if (jres == EX_CALL_RESULT_PANIC) panic_message = task->pause_event.message;
+						failure_result = jres;
+						goto runtime_execute_function_fail;
+					}
+					task->call_depth = saved_depth;
+					break;
 				}
 				task->call_stack[task->call_depth++] = (runtime_call_frame){ fn, ip, frame, task->stack_top };
 				fn = callee;
@@ -1006,7 +1135,11 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 				const u32 dst_reg = EX_DEC_A(insn);
 				u8* src_ptr = frame + ((u32)EX_DEC_B(insn) << 3);
 				switch (dst_kind) {
-					case EX_TYPE_BOOL: W_U32(dst_reg, runtime_numeric_to_u64(src_ptr, src_kind) != 0u ? 1u : 0u); break;
+					case EX_TYPE_BOOL:
+						if (src_kind == EX_TYPE_F32) { f32 v = 0; memcpy(&v, src_ptr, 4); W_U32(dst_reg, v != 0.0f ? 1u : 0u); }
+						else if (src_kind == EX_TYPE_F64) { f64 v = 0; memcpy(&v, src_ptr, 8); W_U32(dst_reg, v != 0.0 ? 1u : 0u); }
+						else W_U32(dst_reg, runtime_numeric_to_u64(src_ptr, src_kind) != 0u ? 1u : 0u);
+						break;
 					case EX_TYPE_I8:   W_I8(dst_reg,  (i8)runtime_numeric_to_i64(src_ptr, src_kind)); break;
 					case EX_TYPE_U8:   W_U8(dst_reg,  (u8)runtime_numeric_to_u64(src_ptr, src_kind)); break;
 					case EX_TYPE_I16:  W_I16(dst_reg, (i16)runtime_numeric_to_i64(src_ptr, src_kind)); break;
@@ -1206,7 +1339,7 @@ static ex_call_result runtime_execute_function(ex_task* task, const ex_function_
 #undef W_PTR
 
 runtime_execute_function_fail:
-	{
+	if (!trap_already_reified) {
 		const u32 code_offset = (u32)(ip - fn->code);
 		const ex_bytecode_source_map_entry* entry = NULL;
 		for (u32 i = 0; i < fn->source_map_count; ++i) {
@@ -1221,8 +1354,8 @@ runtime_execute_function_fail:
 					: (op == EX_OP_CALL_DIRECT || op == EX_OP_CALL_NATIVE || op == EX_OP_CALL_INDIRECT) ? EX_CALL_RESULT_INVALID_FUNCTION_CALL
 					: EX_CALL_RESULT_RUNTIME_ERROR;
 	if (panic_message.begin) failure_result = EX_CALL_RESULT_PANIC;
-	if (failure_result != EX_CALL_RESULT_RUNTIME_ERROR) call_result = failure_result;
-	if (call_result == EX_CALL_RESULT_PANIC) runtime_report_error(task, fn, ip, panic_message);
+	if (failure_result != EX_CALL_RESULT_OK) call_result = failure_result;
+	if (call_result == EX_CALL_RESULT_PANIC && !trap_already_reified) runtime_report_error(task, fn, ip, panic_message);
 	// A task error suspends using the same reified frame as EX_OP_BREAK;
 	// state is left exactly as-is instead of being unwound.
 	task->pause_event.reason = EX_DEBUG_PAUSE_ERROR;
@@ -1259,7 +1392,75 @@ runtime_execute_function_suspend:
 	return call_result;
 }
 
-ex_runtime* ex_runtime_create(ex_bytecode* bytecode, ex_host* host) {
+u32 ex_jit_slice_equal(const u8* lhs, const u8* rhs, u32 element_size, u32 element_kind) {
+	ex_runtime_slice a = {NULL, 0}, b = {NULL, 0};
+	memcpy(&a, lhs, sizeof(a));
+	memcpy(&b, rhs, sizeof(b));
+	return runtime_slice_equal(a, b, element_size, (ex_type_kind)element_kind) ? 1u : 0u;
+}
+
+ex_call_result ex_jit_call_indirect_fallback(ex_task* task, u8* caller_frame, u64 callee_and_arg_off, u64 caller_and_bc_off, u32 jit_depth) {
+	const u32 callee_index = (u32)(callee_and_arg_off >> 32);
+	const u32 arg_off = (u32)(callee_and_arg_off & 0xffffffffull);
+	const u32 caller_index = (u32)(caller_and_bc_off >> 32);
+	const u32 caller_bc_off = (u32)(caller_and_bc_off & 0xffffffffull);
+
+	task->jit_trap_from_vm = false;
+	if (callee_index >= task->bytecode->function_count) {
+		return EX_CALL_RESULT_INVALID_FUNCTION_CALL;
+	}
+	const ex_function_bc* callee = &task->bytecode->functions[callee_index];
+	if (callee->kind == EX_FUNCTION_NATIVE) {
+		return ex_jit_call_native(task, caller_frame, callee_and_arg_off, caller_and_bc_off, jit_depth);
+	}
+	if (!callee->code || callee->code_size == 0u) {
+		return EX_CALL_RESULT_INVALID_FUNCTION_CALL;
+	}
+	if (jit_depth >= EX_MAX_CALL_DEPTH) return EX_CALL_RESULT_CALL_DEPTH;
+	if (!runtime_grow_call_stack(task, jit_depth + 1u)) return EX_CALL_RESULT_OUT_OF_MEMORY;
+
+	u8* const arg_ptr = caller_frame + arg_off;
+	if (arg_ptr + callee->frame_size > task->stack_end) return EX_CALL_RESULT_STACK_OVERFLOW;
+
+	const u32 saved_depth = task->call_depth;
+	const bool saved_has = task->has_call_start;
+	const runtime_restore_point saved_start = task->call_start;
+	u8* const saved_frame = task->frame;
+	u8* const saved_top = task->stack_top;
+	const u32 saved_result = task->result_size;
+
+	// Clear any unpopulated JIT frames between saved_depth and jit_depth, and populate
+	// call_stack[jit_depth] with the immediate JIT caller so VM/native stack walks stay valid.
+	if (jit_depth > saved_depth) {
+		memset(task->call_stack + saved_depth, 0, sizeof(runtime_call_frame) * (size_t)(jit_depth - saved_depth));
+	}
+	const ex_function_bc* caller_fn = caller_index < task->bytecode->function_count
+		? &task->bytecode->functions[caller_index] : NULL;
+	u8* const caller_top = caller_fn ? caller_frame + caller_fn->frame_size : saved_top;
+	const u8* const caller_ip = (caller_fn && caller_fn->code && caller_bc_off <= caller_fn->code_size)
+		? caller_fn->code + caller_bc_off : (caller_fn ? caller_fn->code : NULL);
+	task->call_stack[jit_depth] = (runtime_call_frame){ caller_fn, caller_ip, caller_frame, caller_top };
+
+	task->call_depth = jit_depth + 1u;
+	task->has_call_start = false;
+	task->stack_top = arg_ptr + callee->param_size;
+	const ex_call_result res = runtime_execute_function(task, callee, NULL);
+
+	task->has_call_start = saved_has;
+	task->call_start = saved_start;
+	if (res == EX_CALL_RESULT_OK) {
+		task->call_depth = saved_depth;
+		task->frame = saved_frame;
+		task->stack_top = saved_top;
+		task->result_size = saved_result;
+	} else {
+		task->jit_trap_depth = task->call_depth;
+		task->jit_trap_from_vm = true;
+	}
+	return res;
+}
+
+static ex_runtime* runtime_create_base(ex_bytecode* bytecode, ex_host* host) {
 	if (!bytecode) return NULL;
 	if (!host) host = bytecode->host;
 	if (!host || !host->arena.allocate) return NULL;
@@ -1292,24 +1493,53 @@ ex_runtime* ex_runtime_create(ex_bytecode* bytecode, ex_host* host) {
 		runtime->native_callback_count = bytecode->function_count;
 		runtime_bind_builtin_callbacks(runtime);
 	}
+	return runtime;
+}
 
+static bool runtime_run_global_init(ex_runtime* runtime) {
+	const ex_bytecode* bytecode = runtime->bytecode;
 	if (bytecode->has_global_init && bytecode->function_count > 0u) {
 		// Global initialization gets a private stack, but its writes target the
 		// runtime-global storage. A suspension during creation is unsupported.
 		ex_task* init_task = ex_task_create(runtime);
 		if (!init_task || runtime_execute_function(init_task, &bytecode->functions[bytecode->function_count - 1u], NULL) != EX_CALL_RESULT_OK) {
 			if (init_task) ex_task_destroy(init_task);
-			ex_runtime_destroy(runtime);
-			return NULL;
+			return false;
 		}
 		ex_task_destroy(init_task);
 	}
+	return true;
+}
 
+ex_runtime* ex_runtime_create(ex_bytecode* bytecode, ex_host* host, const ex_runtime_options* options) {
+	ex_runtime* runtime = runtime_create_base(bytecode, host);
+	if (!runtime) return NULL;
+	const bool enable_jit = options ? options->enable_jit : true;
+	if (enable_jit) {
+		runtime->jit = ex_jit_compile_runtime(runtime);
+	}
+	if (!runtime_run_global_init(runtime)) {
+		ex_runtime_destroy(runtime);
+		return NULL;
+	}
+	return runtime;
+}
+
+ex_runtime* ex_runtime_create_aot(ex_bytecode* bytecode, ex_host* host, const ex_aot_module* mod) {
+	if (!mod) return NULL;
+	ex_runtime* runtime = runtime_create_base(bytecode, host);
+	if (!runtime) return NULL;
+	runtime->jit = ex_jit_attach_aot(runtime, mod);
+	if (!runtime->jit || !runtime_run_global_init(runtime)) {
+		ex_runtime_destroy(runtime);
+		return NULL;
+	}
 	return runtime;
 }
 
 void ex_runtime_destroy(ex_runtime* runtime) {
 	if (!runtime) return;
+	ex_jit_destroy(runtime->jit, runtime->host);
 	runtime_deallocate_host(runtime->host, runtime->string_ring);
 	runtime_deallocate_host(runtime->host, runtime->globals);
 	runtime_deallocate_host(runtime->host, runtime->native_callbacks);

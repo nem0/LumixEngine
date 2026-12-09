@@ -629,7 +629,7 @@ TEST(SliceImplicitConversionFromTemporaryArray) {
 	ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, nullptr);
 	EXPECT_TRUE(bytecode != nullptr);
 
-	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr);
+	ex_runtime* runtime = ex_runtime_create(bytecode, nullptr, nullptr);
 	EXPECT_TRUE(runtime != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
@@ -1569,6 +1569,139 @@ TEST(SliceOfArrayFieldThroughPointerParameter) {
 	CAPI_RUNTIME(module, runtime);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
 	EXPECT_EQ(32, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(SliceLoopBCEEliminatesSliceRef) {
+	const char* source = R"(
+		fn sum_slice(s : []const i32) : i32 {
+			var acc : i32 = 0;
+			var i : isize = 0;
+			const n = s.length;
+			while i < n {
+				acc += s[i];
+				i += 1;
+			}
+			return acc;
+		}
+
+		fn main() : i32 {
+			var arr : [5]i32 = undefined;
+			arr[0] = 10; arr[1] = 20; arr[2] = 30; arr[3] = 40; arr[4] = 50;
+			return sum_slice(arr[0:5]);
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	ex_bytecode_compile_options opts = { true };
+	ex_bytecode* bc = ex_bytecode_compile(module, &module_host, &opts);
+	EXPECT_TRUE(bc != nullptr);
+
+	bool found_fn = false;
+	for (u32 fi = 1; fi < bc->function_count; ++fi) {
+		const ex_function_bc* fn = &bc->functions[fi];
+		if (fn->name.length == 9 && memcmp(fn->name.begin, "sum_slice", 9) == 0) {
+			found_fn = true;
+			for (u32 off = 0; off < fn->code_size; ) {
+				u32 insn = 0;
+				memcpy(&insn, fn->code + off, 4);
+				ex_op op = EX_DEC_OP(insn);
+				EXPECT_TRUE(op != EX_OP_SLICE_REF);
+				off += (1u + ex_op_extra_words(op)) * 4u;
+			}
+		}
+	}
+	EXPECT_TRUE(found_fn);
+
+	ex_runtime* rt = ex_runtime_create(bc, &module_host, nullptr);
+	EXPECT_TRUE(rt != nullptr);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(rt, toLs("main")));
+	EXPECT_EQ(150, ex_task_to_i32(rt, -1));
+	ex_runtime_destroy(rt);
+	ex_bytecode_destroy(bc);
+	CAPI_END(module);
+	return true;
+}
+
+TEST(SliceLoopBCEGuardedMultiSlice) {
+	const char* source = R"(
+		fn add_slices(dst : []i32, src : []const i32) : void {
+			const n = src.length;
+			if dst.length < n { return; }
+			var i : isize = 0;
+			while i < n {
+				dst[i] += src[i];
+				i += 1;
+			}
+		}
+
+		fn main() : i32 {
+			var a : [4]i32 = undefined;
+			a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4;
+			var b : [4]i32 = undefined;
+			b[0] = 10; b[1] = 20; b[2] = 30; b[3] = 40;
+			add_slices(a[0:4], b[0:4]);
+			return a[0] + a[1] + a[2] + a[3];
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	ex_bytecode_compile_options opts = { true };
+	ex_bytecode* bc = ex_bytecode_compile(module, &module_host, &opts);
+	EXPECT_TRUE(bc != nullptr);
+
+	bool found_fn = false;
+	for (u32 fi = 1; fi < bc->function_count; ++fi) {
+		const ex_function_bc* fn = &bc->functions[fi];
+		if (fn->name.length == 10 && memcmp(fn->name.begin, "add_slices", 10) == 0) {
+			found_fn = true;
+			for (u32 off = 0; off < fn->code_size; ) {
+				u32 insn = 0;
+				memcpy(&insn, fn->code + off, 4);
+				ex_op op = EX_DEC_OP(insn);
+				EXPECT_TRUE(op != EX_OP_SLICE_REF);
+				off += (1u + ex_op_extra_words(op)) * 4u;
+			}
+		}
+	}
+	EXPECT_TRUE(found_fn);
+
+	ex_runtime* rt = ex_runtime_create(bc, &module_host, nullptr);
+	EXPECT_TRUE(rt != nullptr);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(rt, toLs("main")));
+	EXPECT_EQ(110, ex_task_to_i32(rt, -1));
+	ex_runtime_destroy(rt);
+	ex_bytecode_destroy(bc);
+	CAPI_END(module);
+	return true;
+}
+
+TEST(SliceLoopBCEStillTrapsOutOfBounds) {
+	const char* source = R"(
+		fn sum_mismatch(a : []const i32, b : []const i32) : i32 {
+			var acc : i32 = 0;
+			var i : isize = 0;
+			const n = a.length;
+			while i < n {
+				acc += a[i] + b[i];
+				i += 1;
+			}
+			return acc;
+		}
+
+		fn main() : i32 {
+			var a : [4]i32 = undefined;
+			a[0] = 1; a[1] = 2; a[2] = 3; a[3] = 4;
+			var b : [2]i32 = undefined;
+			b[0] = 10; b[1] = 20;
+			return sum_mismatch(a[0:4], b[0:2]);
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS, test_call(runtime, toLs("main")));
 	CAPI_END(module);
 	return true;
 }

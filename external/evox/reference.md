@@ -3267,7 +3267,7 @@ ex_bytecode* bytecode = ex_bytecode_compile(module, &compile_host);
 ex_arena runtime_arena;
 ex_default_arena_create(&runtime_arena);
 ex_host runtime_host = {runtime_arena};
-ex_runtime* runtime = bytecode ? ex_runtime_create(bytecode, &runtime_host) : nullptr;
+ex_runtime* runtime = bytecode ? ex_runtime_create(bytecode, &runtime_host, nullptr) : nullptr;
 ex_task* task = runtime ? ex_task_create(runtime) : nullptr;
 if (task) {
 	ex_string_view main_name = { "main", 4 };
@@ -3299,7 +3299,7 @@ if (ex_module_compile(module, source, source_name, nullptr, nullptr) == EX_RESUL
 	// and may call native functions
 	host.native_resolver = &resolve_native;
 	host.native_resolver_userdata = nullptr;
-	ex_runtime* runtime = bytecode ? ex_runtime_create(bytecode, &host) : nullptr;
+	ex_runtime* runtime = bytecode ? ex_runtime_create(bytecode, &host, nullptr) : nullptr;
 }
 ex_runtime_destroy(runtime);
 ex_bytecode_destroy(bytecode);

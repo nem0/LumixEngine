@@ -394,13 +394,22 @@ EVOX_API ex_bytecode* ex_bytecode_load(ex_host* host, const void* data, u64 size
 EVOX_API u32 ex_bytecode_type_count(const ex_bytecode* bytecode);
 EVOX_API const ex_type* ex_bytecode_type(const ex_bytecode* bytecode, u32 index);
 
+typedef struct ex_runtime_options {
+	bool enable_jit;
+} ex_runtime_options;
+
 // Bytecode VM lifetime.
 //
 // An ex_runtime owns VM-wide state such as bytecode, globals, and native
 // bindings. It is not an execution context: script execution happens only
 // through ex_task. The runtime must outlive every task created from it;
 // destroy tasks before destroying their runtime.
-EVOX_API ex_runtime* ex_runtime_create(ex_bytecode* bytecode, ex_host* host);
+// Passing NULL for `options` uses defaults (JIT enabled on supported targets).
+EVOX_API ex_runtime* ex_runtime_create(
+	ex_bytecode* bytecode,
+	ex_host* host,
+	const ex_runtime_options* options
+);
 EVOX_API void ex_runtime_destroy(ex_runtime* runtime);
 
 // Task lifetime and execution.
