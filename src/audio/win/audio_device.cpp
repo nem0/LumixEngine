@@ -104,16 +104,13 @@ struct AudioDeviceImpl final : AudioDevice
 		auto* dsoundCreate = (decltype(DirectSoundCreate8)*)GetProcAddress(m_library, "DirectSoundCreate8");
 		if (!dsoundCreate) {
 			logError("Failed to get DirectSoundCreate8 from dsound.dll.");
-			ASSERT(false);
-			FreeLibrary(m_library);
 			return false;
 		}
 
 		auto create_result = dsoundCreate(0, &m_direct_sound, nullptr);
 		if (!SUCCEEDED(create_result)) {
 			logError("Failed to create DirectSound. Error code: ", (u32)create_result);
-			ASSERT(false);
-			FreeLibrary(m_library);
+			m_direct_sound = nullptr;
 			return false;
 		}
 
@@ -122,9 +119,6 @@ struct AudioDeviceImpl final : AudioDevice
 		const bool result = wnd == os::INVALID_WINDOW ? true : SUCCEEDED(m_direct_sound->SetCooperativeLevel(hwnd, DSSCL_PRIORITY));
 		if (!result || !initPrimaryBuffer()) {
 			logError("Failed to initialize the primary buffer.");
-			ASSERT(false);
-			m_direct_sound->Release();
-			FreeLibrary(m_library);
 			return false;
 		}
 
