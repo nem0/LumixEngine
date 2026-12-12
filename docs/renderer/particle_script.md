@@ -1,464 +1,202 @@
 # Particle Scripts
 
-Particle scripts in Lumix Engine define particle system behavior using a custom scripting language. Scripts are compiled to bytecode and executed on the CPU for high-performance particle simulation.
+Particle systems are scripted in [Evox](../evox.md) (see the [language reference](../../external/evox/reference.md)). The asset compiler compiles each script to bytecode, and the engine runs it on the CPU. On supported targets (x64) the bytecode is JIT-compiled to native code, and elsewhere it is interpreted.
+
+The API is in `engine/scripts/core/particles.evox`. The demo has more examples in `demo/maps/particles/*.ptx`.
 
 ## File Extension
 
-Particle script files use the `.pat` extension. Particle script files can import other files with `.pai` extension.
+Particle scripts use the `.ptx` extension. A script can import other Evox files, e.g. `import "core:particles"` or a shared file of your own.
 
 ## Basic Structure
 
-A particle script consists of one or more emitters. Each emitter defines the behavior of a particle system.
+A `.ptx` file declares each emitter as a global made with `emitter(Particle, Input, Output, descriptor)`:
 
-```hlsl
-emitter EmitterName {
-    material "/path/to/material.mat"
-    init_emit_count 10
-    emit_per_second 5
+```cpp
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
 
-    // Output channels (required)
-    out position : float3
-    out scale : float
-    out color : float4
-
-    // Variables
-    var velocity : float3
-    var lifetime : float
-
-    // Functions
-    fn emit() {
-        // Initialize new particles
-    }
-
-    fn update() {
-        // Update existing particles
-    }
-
-    fn output() {
-        // Set output values for rendering
-    }
+// per-particle data, only accessed by the script
+struct Spark {
+	pos : Vec3;
+	t : f32;
 }
+
+var sparks = emitter(Spark, NoInput, BuiltinOut, {
+	.draw = material("/maps/particles/spark.mat"),
+	.spawn = rate(10.0),
+	// called for each new particle
+	.emit = fn(p : *Spark, input : NoInput, ctx : *Context) : void {
+		p.t = 0.0;
+		p.pos = ctx.sphere(1.0);
+	},
+	// called every frame, returning false kills the particle
+	.update = fn(p : *Spark, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		return p.t < 1.0;
+	},
+	// writes the data the material's shader reads
+	.output = fn(p : *const Spark, o : *BuiltinOut, ctx : *Context) : void {
+		o.position = p.pos;
+		o.scale = 0.1 * (1.0 - p.t);
+		o.color = { 1.0, 0.5, 0.0, 1.0 };
+		o.rot = 0.0;
+		o.frame = 0.0;
+		o.emission = 10.0;
+	},
+});
 ```
 
-## Data Types
+One file can declare several emitters. The engine finds them by their type, in declaration order, and that order is the `emitter_index` used by `emitRibbons` and `killRibbon`.
 
-- `float` - Single floating-point value
-- `float2` - 2-component vector (x, y)
-- `float3` - 3-component vector (x, y, z)
-- `float4` - 4-component vector (x, y, z, w)
+The descriptor is a compile-time value, so the compiler calls the particle functions directly and can inline them into the emitter's loops. Use `def` (an alias of `comptime`) for constants:
 
-## Keywords
-
-### Declaration Keywords
-- `emitter` - Defines a particle emitter. Single file can contain multiple emitters.
-- `out` - Declares output channels for rendering. This can be accessed from shaders.
-- `in` - Declares input parameters for emitter instantiation.
-- `var` - Declares per-particle data.
-- `let` - Declares block-local variables.
-- `const` - Declares global constants.
-- `global` - Declares global variables. This can be set from outside the particle system, e.g., by a Evox script.
-- `fn` - Defines a function.
-
-## Global Constants
-
-Global constants are compile-time evaluated values that are accessible throughout the particle script. They are declared using the `const` keyword and must be initialized with a constant expression.
-
-### Declaration
-
-```hlsl
-const PI = 3.14159;
-const GRAVITY = 9.8;
-const MAX_SPEED = 100.0;
+```cpp
+def G = 9.8;
 ```
 
-Constants can use expressions, including function calls, as long as they can be evaluated at compile time:
+## The Three Types
 
-```hlsl
-const HALF_PI = PI / 2;
-const GRAVITY_SQUARED = GRAVITY * GRAVITY;
-const MAX_DISTANCE = sqrt(MAX_SPEED * MAX_SPEED + GRAVITY_SQUARED);
-```
+- **Particle** (`P`) is a struct holding per-particle data. Fields can be of any type.
+- **Input** (`In`) is the data passed when another emitter emits into this one, see [Emitting From Another Emitter](#emitting-from-another-emitter). Use `NoInput` if nothing emits into it.
+- **Output** (`O`) is written once per particle in `output`. It is the vertex data the emitter's material reads, so its fields must be `f32`, `Vec3` or `Vec4`.
+  - `BuiltinOut` is read by the built-in sprite shader (`shaders/materials/particles.hlsl`): `position`, `scale`, `color`, `rot`, `frame` and `emission`.
+  - `BuiltinRibbonOut` is read by the built-in ribbon shader (`shaders/materials/ribbon.hlsl`): `position`, `scale`, `color` and `emission`.
+  - For a custom shader, or for meshes, declare your own struct. For example, mesh particles write `rot_lod : Vec4` and `pos_scale : Vec4` (see `demo/maps/particles/mesh_particle.ptx`).
 
-### Usage
+## Emitter Descriptor
 
-Constants can be used anywhere in the script where a literal value is expected:
+| Field | Type | Meaning |
+|---|---|---|
+| `draw` | `Draw` | what the emitter draws |
+| `spawn` | `Spawn` | when the emitter emits particles on its own |
+| `emit` | `fn(*P, In, *Context) : void` | initializes a new particle |
+| `update` | `fn(*P, *Context) : bool` | updates a particle; `false` kills it |
+| `output` | `fn(*const P, *O, *Context) : void` | writes the particle's output |
 
-```hlsl
-fn update() {
-    velocity.y = velocity.y - GRAVITY * dt;
-    if speed > MAX_SPEED {
-        // clamp speed
-        speed = MAX_SPEED;
-    }
-}
-```
+### Draw
 
-Constants are evaluated once during compilation and cannot be modified at runtime.
+- `material(path)`: sprites drawn with a material.
+- `mesh(path)`: instances of a model drawn with the model's material.
+- `ribbons(path, max_ribbons, max_length, init_ribbons)`: particles connected into flat strips.
+- `tubes(path, segments, max_ribbons, max_length, init_ribbons)`: ribbons that the material's shader draws as tubes with `segments` sides.
 
-### Control Flow
-- `if` / `else` - Conditional statements
+Positions are in the entity's space by default. Materials with `define "WORLD_SPACE"` (e.g. `demo/maps/particles/world_space_particle.mat`) treat them as world-space positions, in which case use `ctx.entity_position` to emit particles at the entity.
 
-### Other
-- `import` - Import other scripts
+### Spawn
 
-## Control Flow
+- `burst(count)`: emits `count` particles when the particle system starts.
+- `rate(per_second)`: emits continuously.
+- `onMove(distance)`: emits one particle each time the entity moves `distance`.
+- `noSpawn()`: never emits on its own, only when another emitter emits into it.
 
-Particle scripts support conditional execution using `if`/`else` statements.
-### If/Else Statements
+`Spawn` is a struct with the fields `init_emit_count`, `emit_per_second` and `emit_move_distance`, so you can also combine these, e.g. `{ 10, 5.0, 0.0 }`.
 
-```hlsl
-if condition {
-    // Code executed if condition is true
-} else {
-    // Code executed if condition is false (optional)
-}
-```
+## Context
 
-Conditions can use comparison operators (`<`, `>`) and boolean expressions:
+Every particle function gets `ctx : *Context`:
 
-```hlsl
-fn update() {
-    if life > 1.0 {
-        kill(); // Kill particle if lifetime exceeded
-    } else {
-        scale = scale * 1.1; // Grow particle
-    }
-}
-```
-
-Note: If/else statements are not SIMD-friendly, as branching is not vectorized in particle simulations.
-
-
-
-## Emitter Properties
-
-- `material` - Path to the material file (for sprite/ribbon particles)
-- `mesh` - Path to the mesh file (for mesh particles)
-- `init_emit_count` - Initial number of particles to emit
-- `emit_per_second` - Particles emitted per second
-- `emit_move_distance` - Emit particles when emitter moves by this distance (negative value disables)
-- `max_ribbons` - Maximum number of ribbons
-- `max_ribbon_length` - Maximum ribbon length
-- `init_ribbons_count` - Initial ribbon count
-
-## Input Variables
-
-Input variables (`in`) declare parameters that can be passed when instantiating particles from another emitter. They allow emitters to communicate data between each other.
-
-Input variables are **only accessible in the `emit()` function** and are used to initialize particle state when spawned from another emitter.
-
-```hlsl
-emitter ChildEmitter {
-    // Input parameters
-    in spawn_position : float3
-    in particle_color : float3
-
-    // ... other declarations ...
-
-    fn emit() {
-        // Use input values to initialize particle
-        pos = spawn_position;
-        color = particle_color;
-    }
-}
-
-emitter ParentEmitter {
-    // ... declarations ...
-
-    fn update() {
-        if t > 1.5 {
-            // Emit particles from ChildEmitter with input values
-            emit(ChildEmitter) {
-                spawn_position = current_position;
-                particle_color = {1, 0, 0}; // red
-            };
-        }
-    }
-}
-```
-
-## Entry Points and Context Restrictions
-
-Particle scripts have three main entry points, each with specific restrictions on what can be accessed:
-
-### emit()
-Called when emitting new particles. Initialize particle state here.
-- Can access `in` variables
-- Cannot access `out` variables
-- Can call `emit()` to spawn particles from other emitters
-
-### update()
-Called every frame for each particle. Update particle state, check lifetime, etc.
-- Can access `var` variables
-- Cannot access `in` or `out` variables
-- Can call `kill()` to remove particles
-- Can call `emit()` to spawn new particles
-
-### output()
-Called before rendering. Set output channels for rendering.
-- Can access `out` variables
-- Can access `var` variables
-- Cannot access `in` variables
-- Cannot call `kill()` or `emit()`
-
-## Variable Scope and Accessibility
-
-- `in` variables: Only accessible in `emit()` function
-- `out` variables: Only accessible in `output()` function  
-- `var` variables: Accessible in `emit()`, `update()`, and `output()` functions
-- `global` variables: Accessible everywhere
-- `const` variables: Accessible everywhere (compile-time constants)
-
-## User-Defined Functions
-
-Particle scripts support user-defined functions to organize and reuse code. Functions must be defined globally and can take parameters.
-
-### Function Definition
-
-```hlsl
-fn function_name(param1, param2, ...) {
-    // function body
-	result = value;
-}
-```
-
-Functions do not use the `return` keyword. Instead, assign the function output to the implicit `result` local. The name `result` is reserved and cannot be used with `let`.
-
-The type of `result` is inferred from assignments in the function body: assigning a scalar makes it `float`, and assigning a compound literal like `{1, 2, 3}` makes it `float3` (similarly 2/4 elements infer `float2`/`float4`). Once inferred, subsequent assignments to `result` must match the inferred vector width, and accessing components like `result.z` is only valid if `result` has been inferred wide enough.
-
-If `result` is assigned in `if`/`else` blocks, the compiler still infers a single type for the whole function: all assignments to `result` across all branches must agree on the same vector width. If different branches assign different widths (e.g. `float3` in the `if` branch and `float` in the `else` branch), compilation fails with a type mismatch. If only some branches assign to `result`, the function still has the inferred type, but on the paths where `result` is not assigned it will keep its default value.
-
-Valid example (infers `float3`):
-
-```hlsl
-fn make_vec3() {
-    result = {1, 2, 3};
-    result.z = 4;
-}
-```
-
-Invalid examples:
-
-```hlsl
-fn bad_component() {
-    result = {1, 2};
-    result.z = 3; // error: result inferred as float2
-}
-
-fn bad_mismatch() {
-    result = 1;
-    result = {1, 2}; // error: type mismatch (float vs float2)
-}
-```
-
-Examples:
-
-```hlsl
-fn abs(x) {
-	result = max(x, -x);
-}
-
-fn saturate(x) {
-	result = max(0, min(1, x));
-}
-
-fn sphere(r) {
-	let lat = random(0, 2 * PI);
-	let lon = random(0, 2 * PI);
-	let res : float3;
-	let tmp = sin(lon) * r;
-    res.x = cos(lat) * tmp;
-    res.y = sin(lat) * tmp;
-    res.z = cos(lon) * r;
-    result = res;
-}
-```
-
-### Generic Functions
-
-Functions in particle scripts can be used generically: a single user-defined function may accept and return different concrete vector widths depending on how it's called. The compiler infers parameter and `result` types from call sites and assignments, allowing one function body to be specialized for `float`, `float2`, `float3`, or `float4` as needed.
-
-Example (from tests):
-
-```hlsl
-fn identity(v) {
-    result = v;
-}
-
-emitter test {
-    out o3 : float3
-    out o4 : float4
-
-    var v3 : float3
-    var v4 : float4
-
-    fn emit() {
-        v3 = {1, 2, 3};
-        v4 = {4, 5, 6, 7};
-    }
-
-    fn output() {
-        o3 = identity(v3); // identity used as float3 -> returns float3
-        o4 = identity(v4); // identity used as float4 -> returns float4
-    }
-}
-```
-
-Notes:
-- The compiler creates an appropriate specialization based on argument types: `identity(float3)` and `identity(float4)` are both valid uses of the same function body.
-- Within a single specialization (a given call signature), all assignments to `result` must be compatible (same vector width). Mismatched widths across branches still produce a compile error.
-- Generic usage relies on type inference from call sites; if the compiler cannot determine types, make usages explicit so the intended types are clear.
+- `time_delta`: frame time in seconds
+- `total_time`: time since the particle system started. In `emit`, particles emitted in the same frame are spread `emit_time_step` apart.
+- `emit_index`: index of the particle among all particles the emitter has emitted (in a ribbon emitter, among the points of that ribbon). Valid in `emit`.
+- `ribbon_index`: the ribbon the point belongs to, in ribbon emitters
+- `entity_position`: world position of the particle system's entity
 
 ## Built-in Functions
 
-### Math Functions
-- `sin(float)` - Sine
-- `cos(float)` - Cosine
-- `sqrt(float)` - Square root
-- `min(float, float)` - Minimum
-- `max(float, float)` - Maximum
+These take the context as their first argument, so call them as methods: `ctx.random(0.0, 1.0)`.
 
-### Random Functions
-- `random(float min, float max)` - Random float between min and max
-- `noise(float)` - Perlin noise
+- `random(ctx, from, to) : f32`: uniform random number.
+- `sphere(ctx, r) : Vec3`: random point on a sphere of radius `r`.
+- `global(ctx, Globals) : Globals`: the particle system's globals, see [Globals](#globals).
+- `emit(ctx, target, input)`: emits into another emitter.
+- `meshVertexCount(ctx)` and `meshVertex(ctx, index)`: vertices of the first mesh of the entity's model. Skinned models give the vertices in their current pose.
+- `spline(ctx, t) : Vec3`: point of the entity's spline at `t` (0 is the start, 1 the end).
 
-### Particle Functions
-- `emit()` - Emit new particle from current emitter (update function only)
-- `emit(emitter)` - Emit new particle from specified emitter with input parameters (update function only)
-- `kill()` - Kill current particle (update function only)
+These are free functions:
 
-## System Values
+- `noise(p : f32) : f32`: smooth 1D value noise, roughly in [-2.4, 2.4].
+- `curve(keys, values, t) : f32`: piecewise linear interpolation between `(keys[i], values[i])` pairs. `keys` must ascend.
+- `gradient(keys, values, t) : Vec4`: `curve` for colors.
 
-- `time_delta` - Time since last frame
-- `total_time` - Total elapsed time
-- `emit_index` - Index of current particle being emitted
-- `ribbon_index` - Index for ribbon particles
-- `entity_position` - World space position of emitting entity - useful to make world space particles
+You can also use anything else from Evox, e.g. `import "std:math" as math` for `math.sin` and `math.pi`, or your own functions.
 
-## Operators
+## Emitting From Another Emitter
 
-- Arithmetic: `+`, `-`, `*`, `/`, `%`
-- Comparison: `<`, `>`
-- Assignment: `=`
-
-## Vector Operations
-
-Vectors support swizzling for reading and writing individual components or combinations of components:
-
-### Reading Components
-
-```hlsl
-let pos = {1, 2, 3, 4};
-let x = pos.x;        // 1
-let y = pos.y;        // 2
-let z = pos.z;        // 3
-let w = pos.w;        // 4
-
-// Read multiple components
-let xy = pos.xy;      // {1, 2}
-let xyz = pos.xyz;    // {1, 2, 3}
-let rgb = pos.rgb;    // {1, 2, 3} (same as xyz)
-
-// Read with repetition
-let xx = pos.xx;      // {1, 1}
-let yyy = pos.yyy;    // {2, 2, 2}
-let zz = pos.zz;      // {3, 3}
-
-// Read mixed components
-let xyx = pos.xyx;    // {1, 2, 1}
-let zwz = pos.zwz;    // {3, 4, 3}
-```
-
-### Writing Components
-
-```hlsl
-let mut pos = {1, 2, 3, 4};
-
-// Write single component
-pos.x = 10;           // pos = {10, 2, 3, 4}
-
-// Write multiple components
-pos.xy = {20, 30};    // pos = {20, 30, 3, 4}
-pos.xyz = {1, 2, 3};  // pos = {1, 2, 3, 4}
-
-// Write with swizzle
-pos.yz = {40, 50};    // pos = {1, 40, 50, 4}
-```
-
-### Component Names
-
-Vectors use the following component names:
-- `x`, `y`, `z`, `w` for general use
-- `r`, `g`, `b`, `a` for color operations (equivalent to x, y, z, w)
-
-All component names can be mixed and matched in swizzles.
-
-## Example
+An emitter can emit particles into another emitter, passing an input value. The target emits `spawn.init_emit_count` particles, so its `spawn` is typically `burst(n)`.
 
 ```cpp
-const horizontal_spread_from = 0.8;
-const horizontal_spread_to = 1.2;
-const start_vertical_velocity = 5;
-const G = 9.8;
+struct SparkInput { pos : Vec3; col : Vec3; }
 
-emitter Emitter0 {
-	mesh "/engine/models/sphere.fbx"
-	init_emit_count 0
-	emit_per_second 300
-	
-	// per-particle output data, read in shaders
-    out i_rot_lod : float4
-	out i_pos_scale : float4
+var explosion = emitter(Spark, SparkInput, BuiltinOut, {
+	.draw = material("/maps/particles/explosion.mat"),
+	.spawn = burst(100),
+	.emit = fn(p : *Spark, input : SparkInput, ctx : *Context) : void {
+		p.pos = input.pos;
+		p.col = input.col;
+		p.vel = ctx.sphere(10.0);
+	},
+	// ...
+});
 
-	// per-particle runtime data, only accessed by the particle system
-    var pos : float3
-	var vel : float3
-	var t : float
-	var uv_offset : float2  // Example of float2 usage
+var rockets = emitter(Rocket, NoInput, BuiltinOut, {
+	// ...
+	.update = fn(p : *Rocket, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		if p.t > 1.5 {
+			ctx.emit(explosion, SparkInput { p.pos, { 1.0, 0.0, 0.0 } });
+			return false;
+		}
+		return true;
+	},
+});
+```
 
-	// called every frame
-    fn update() {
-		t = t + time_delta;
-		pos = pos + vel * time_delta;
-		vel.y = vel.y - G * time_delta;
-		
-		// Update UV animation
-		uv_offset.x = uv_offset.x + time_delta * 0.1;
-		uv_offset.y = uv_offset.y + time_delta * 0.05;
-		
-		kill(pos.y < -0.01);
-	}
+Only ribbon emitters can emit into a ribbon emitter.
 
-	// called when emitting a particle
-    fn emit() {
-		pos = {0, 0, 0};
-		let angle = random(0, 2 * 3.14159265);
-		let h = random(horizontal_spread_from, horizontal_spread_to);
-		vel.x = cos(angle) * h;
-		vel.y = start_vertical_velocity;
-		vel.z = sin(angle) * h;
-		t = 0;
-		uv_offset = {0, 0};
-	}
+## Ribbons
 
-	// called before rendering to output data to rendering system
-    fn output() {
-		i_pos_scale.xyz = pos;
-		i_pos_scale.w = min(pos.y * 0.1, 0.1);
-		i_rot_lod = {0.707, 0, 0.707, 0};
-		
-		// Output UV offset as part of rotation/lod data
-		i_rot_lod.zw = uv_offset;
-	}
+A ribbon emitter (`.draw = ribbons(...)`) connects its particles into strips. Each ribbon holds at most `max_length` points. Once a ribbon is full, each new point replaces its oldest one.
+
+- `spawn` emits into every ribbon, and `burst` gives each new ribbon its first points.
+- `update` returning `false` expires a point only if all points older than it expire too, so a ribbon shortens from its tail.
+- `init_ribbons` ribbons are created when the particle system starts. Scripts create and remove others with `ParticleEmitter.emitRibbons(emitter_index, count)` and `ParticleEmitter.killRibbon(emitter_index, ribbon_index)`.
+
+See `demo/maps/particles/ribbons.ptx` and `lightning.ptx`.
+
+## Globals
+
+The optional `struct Globals` in a `.ptx` holds per-instance values that can be set from outside the particle system. Its fields must be `f32`, `Vec3` or `Vec4`.
+
+```cpp
+struct Globals { attractor : Vec3; }
+
+// in a particle function
+const attractor = ctx.global(Globals).attractor;
+```
+
+Set them from an Evox script with `import "core:renderer/particle_emitter"`:
+
+```cpp
+if const emitter = entity.particleEmitter() {
+	const id = emitter.getGlobalID("attractor");
+	emitter.setVec3Global(id, { 0.0, 1.0, 0.0 });
 }
 ```
+
+`setFloatGlobal` and `setVec4Global` set the other field types.
+
+## Threading
+
+Particle functions of one particle system may run on several threads at once. Keep all state in the particle, and use `ctx.random` instead of `core:random`, since `ctx.random` keeps its state in the context.
 
 ## Editor Features
 
 The particle script editor provides:
 - Syntax highlighting
 - Autocomplete
-- Real-time preview
-- Debug information showing register usage and instruction count
-- Play/pause/step controls
-- Global variable editing
+- Real-time preview, reloaded when the script is saved
+- Play/pause/step/reset controls
+- A popup that edits the preview's globals
+- Info about each emitter: particle count, particle size, output size and ribbons

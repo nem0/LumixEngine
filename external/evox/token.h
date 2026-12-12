@@ -135,6 +135,7 @@ struct Token {
 		SIZEOF,
 		ALIGNOF,
 		COMPTIME,
+		DEF, // alias of comptime in declarations
 		TYPE_KW,
 		TYPEOF,
 		UNION,

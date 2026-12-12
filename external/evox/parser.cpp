@@ -188,6 +188,7 @@ struct Parser {
 			case Token::ALIGNOF: return "alignof";
 			case Token::TYPEOF: return "typeof";
 			case Token::COMPTIME: return "comptime";
+			case Token::DEF: return "def";
 			default: EX_ASSERT(false); return "Unknown";
 		}
 	}
@@ -1216,11 +1217,11 @@ struct Parser {
 
 	VarDeclStatement* varDecl() {
 		Token type_token = consumeToken();
-		if (type_token.type != Token::CONST && type_token.type != Token::VAR && type_token.type != Token::COMPTIME) return nullptr;
+		if (type_token.type != Token::CONST && type_token.type != Token::VAR && type_token.type != Token::COMPTIME && type_token.type != Token::DEF) return nullptr;
 
 		VarDeclStatement* res = makeStmt<VarDeclStatement>(type_token);
 		res->is_immutable = type_token.type == Token::CONST;
-		res->is_comptime = type_token.type == Token::COMPTIME;
+		res->is_comptime = type_token.type == Token::COMPTIME || type_token.type == Token::DEF;
 		Token name_token = consumeToken();
 		if (name_token.type != Token::IDENTIFIER) {
 			m_output.errorAt(name_token, "Expected identifier");
@@ -1411,13 +1412,7 @@ struct Parser {
 		fn->return_type = type_expr->return_type;
 		fn->body = blockStatement();
 		if (!fn->body) return nullptr;
-		ExpArray<ex_string_view> generic_names(m_unit.arena);
-		for (FunctionParam& param : fn->params) {
-			if (param.is_comptime || isGeneric(*param.type_expr)) {
-				fn->is_template = true;
-			}
-			if (!collectGenericParams(*param.type_expr, generic_names)) return nullptr;
-		}
+		if (!templateParams(*fn)) return nullptr;
 		return fn;
 	}
 
@@ -1549,7 +1544,8 @@ struct Parser {
 			case Token::UNROLL: return unrollForStatement();
 			case Token::CONST:
 			case Token::VAR:
-			case Token::COMPTIME: return varDecl();
+			case Token::COMPTIME:
+			case Token::DEF: return varDecl();
 			case Token::RETURN: return returnStatement();
 			case Token::YIELD: return yieldStatement();
 			case Token::IF: return ifStatement();
@@ -1755,19 +1751,29 @@ struct Parser {
 		}
 	}
 
+	// Marks `fn` as a template if any parameter is comptime or generic and checks the generic parameters.
+	bool templateParams(FunctionExpression& fn) {
+		ExpArray<ex_string_view> generic_names(m_unit.arena);
+		for (FunctionParam& param : fn.params) {
+			const bool is_generic = isGeneric(*param.type_expr);
+			// a comptime value needs a concrete type; nothing infers one, e.g. for a typeless `{ ... }`
+			if (param.is_comptime && is_generic) {
+				m_output.errorAt(param.name, "Comptime parameter ", param.name.value, " needs a concrete type: use `T : comptime type` and `", param.name.value, " : comptime T`");
+				return false;
+			}
+			if (param.is_comptime || is_generic) fn.is_template = true;
+			if (!collectGenericParams(*param.type_expr, generic_names)) return false;
+		}
+		return true;
+	}
+
 	FunctionExpression* functionExpression() {
 		FunctionExpression* fn = make<FunctionExpression>(m_unit.arena);
 		bool ok = functionSignature(fn);
 		if (!ok) return nullptr;
 
 		fn->is_template = false;
-		ExpArray<ex_string_view> generic_names(m_unit.arena);
-		for (FunctionParam& param : fn->params) {
-			if (param.is_comptime || isGeneric(*param.type_expr)) {
-				fn->is_template = true;
-			}
-			if (!collectGenericParams(*param.type_expr, generic_names)) return nullptr;
-		}
+		if (!templateParams(*fn)) return nullptr;
 
 		fn->body = blockStatement();
 		if (!fn->body) return nullptr;
@@ -2010,7 +2016,8 @@ struct Parser {
 				case Token::END_OF_FILE: return EX_RESULT_OK;
 				case Token::CONST: if (!symbolDecl(EX_SYM_KIND_CONST)) return EX_RESULT_FAILURE; break;
 				case Token::VAR: if (!symbolDecl(EX_SYM_KIND_VARIABLE)) return EX_RESULT_FAILURE; break;
-				case Token::COMPTIME: if (!symbolDecl(EX_SYM_KIND_COMPTIME)) return EX_RESULT_FAILURE; break;
+				case Token::COMPTIME:
+				case Token::DEF: if (!symbolDecl(EX_SYM_KIND_COMPTIME)) return EX_RESULT_FAILURE; break;
 				case Token::FN: if (!functionDecl()) return EX_RESULT_FAILURE; break;
 				case Token::STRUCT: if (!structDecl(nullptr, false)) return EX_RESULT_FAILURE; break;
 				case Token::HASH: {

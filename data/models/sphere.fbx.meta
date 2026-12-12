@@ -1,0 +1,4 @@
+
+lod_count = 1
+create_clusters = false
+lod0_distance = 10000.000000

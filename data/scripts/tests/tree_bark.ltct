@@ -3,8 +3,8 @@ import "core:vec2"
 import "core:vec4"
 import "std:math" as math
 
-comptime SIZE = 512;
-comptime RIDGES = 19;
+def SIZE = 512;
+def RIDGES = 19;
 
 struct BarkFields {
     flow : Image;

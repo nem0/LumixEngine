@@ -5,13 +5,19 @@
 namespace Lumix {
 
 template <typename T> struct UniquePtr;
+struct FileSystem;
+struct OutputMemoryStream;
+struct Path;
+struct String;
+struct StringView;
+
+// Compiles .ptx `source` to what ParticleSystemResource loads: EvoxHeader and the bytecode.
+LUMIX_RENDERER_API bool compileParticleEvox(FileSystem& fs, const Path& path, StringView source, OutputMemoryStream& output, String& error, IAllocator& allocator);
 
 struct LUMIX_RENDERER_API ParticleEditor {
 	virtual ~ParticleEditor() {}
 
 	static UniquePtr<ParticleEditor> create(StudioApp& app);
-	static void registerDependencies(const struct Path& path, StudioApp& app);
-	virtual bool compile(struct InputMemoryStream& input, struct OutputMemoryStream& output, const char* path) = 0;
 };
 
 }

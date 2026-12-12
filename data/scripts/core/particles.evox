@@ -1,0 +1,286 @@
+// Particle emitters scripted in Evox, used by .ptx files.
+//
+// A .ptx file declares each emitter as a global:
+//
+//   struct Spark { pos : Vec3; t : f32; }
+//
+//   var sparks = emitter(Spark, NoInput, BuiltinOut, {
+//       .draw = material("/maps/particles/spark.mat"),
+//       .spawn = rate(10.0),
+//       .emit = fn(p : *Spark, input : NoInput, ctx : *Context) : void { p.t = 0.0; p.pos = ctx.entity_position; },
+//       .update = fn(p : *Spark, ctx : *Context) : bool { p.t += ctx.time_delta; return p.t < 1.0; },
+//       .output = fn(p : *const Spark, o : *BuiltinOut, ctx : *Context) : void { ... },
+//   });
+//
+// The third type is what `output` writes for each particle, the vertex data the emitter's material reads:
+// `BuiltinOut` for the standard sprite shader, or a struct of the script's own whose fields are f32, Vec3 or Vec4.
+//
+// The engine finds the emitters by their type, in declaration order. The descriptor passed to `emitter` is a
+// compile-time value, so the particle functions are called directly and can be inlined into the loops below.
+//
+// A ribbon emitter (`.draw = ribbons(...)`) connects its particles into strips: each ribbon is a ring of at most
+// `max_length` points, a new point beyond that replaces the oldest one. `spawn` emits into every ribbon, `burst` gives
+// each new ribbon its first points, and `ctx.ribbon_index` says which ribbon a point belongs to. `update` returning false
+// expires a point only if all points older than it expire too, the ribbon shortens from its tail. The engine and
+// ParticleEmitter.emitRibbons/killRibbon create and remove ribbons. Use `BuiltinRibbonOut` for the built-in ribbon shader.
+//
+// An optional `struct Globals` in the .ptx file holds per-instance values settable from outside the particle
+// system (ParticleEmitter.setFloatGlobal and others); its fields must be f32, Vec3 or Vec4. Read it with
+// `ctx.global(Globals)`.
+
+import "core:vec3"
+import "core:vec4"
+import "std:math" as math
+
+// The output the built-in particle shader reads, which draws sprites; see `Particle` in shaders/materials/particles.hlsl.
+struct BuiltinOut {
+	position : Vec3;
+	scale : f32;
+	color : Vec4;
+	rot : f32;
+	frame : f32;
+	emission : f32;
+}
+
+// The output the built-in ribbon shader reads for each point; see `PointData` in shaders/materials/ribbon.hlsl.
+struct BuiltinRibbonOut {
+	position : Vec3;
+	scale : f32;
+	color : Vec4;
+	emission : f32;
+}
+
+// The input of an emitter that is not emitted into by another emitter.
+struct NoInput {}
+
+// What a particle function knows besides its particle. Its layout is mirrored by the engine.
+struct Context {
+	globals : []const byte; // the particle system's `Globals`, see global()
+	host : cptr; // engine side of the call
+	time_delta : f32;
+	total_time : f32;
+	emit_time_step : f32; // in emit, the particles emitted together are this far apart in total_time
+	emit_index : u32; // index of the emitted particle among all particles emitted by the emitter (by the ribbon in ribbons), valid in emit
+	ribbon_index : u32; // the ribbon of the point in ribbon emitters
+	random_u : u32;
+	random_v : u32;
+	entity_position : Vec3;
+}
+
+// When an emitter emits particles on its own. Emitting into an emitter from another one (emit()) works with any.
+struct Spawn {
+	init_emit_count : u32; // emitted when the particle system starts
+	emit_per_second : f32;
+	emit_move_distance : f32; // emit one particle whenever the entity moves this far, 0 disables
+}
+
+fn burst(count : u32) : Spawn { return { count, 0.0, 0.0 }; }
+fn rate(per_second : f32) : Spawn { return { 0, per_second, 0.0 }; }
+fn onMove(distance : f32) : Spawn { return { 0, 0.0, distance }; }
+fn noSpawn() : Spawn { return { 0, 0.0, 0.0 }; }
+
+// What an emitter draws: sprites or ribbons with a material, or a mesh with the material of its model. The other path
+// is empty.
+struct Draw {
+	material : []const u8;
+	mesh : []const u8;
+	max_ribbons : u32; // 0 for sprites and meshes
+	max_ribbon_length : u32;
+	init_ribbons_count : u32; // created when the particle system starts
+	tube_segments : u32; // ribbons drawn as tubes with this many sides by the material's shader, 0 for flat ribbons
+}
+
+fn material(path : []const u8) : Draw { return { path, "", 0, 0, 0, 0 }; }
+fn mesh(path : []const u8) : Draw { return { "", path, 0, 0, 0, 0 }; }
+fn ribbons(path : []const u8, max_ribbons : u32, max_length : u32, init_ribbons : u32) : Draw {
+	return { path, "", max_ribbons, max_length, init_ribbons, 0 };
+}
+// Ribbons drawn as tubes. The material's shader builds the tube: the engine draws (length - 1) * (segments + 1) * 2
+// vertices for each ribbon as a triangle strip, the uniforms are those of the flat ribbons plus `tube_segments`.
+fn tubes(path : []const u8, segments : u32, max_ribbons : u32, max_length : u32, init_ribbons : u32) : Draw {
+	return { path, "", max_ribbons, max_length, init_ribbons, segments };
+}
+
+// Descriptor of an emitter of particles `P` with input `In` and output `O`.
+fn Emitter(P : comptime type, In : comptime type, O : comptime type) : type {
+	return struct {
+		draw : Draw;
+		spawn : Spawn;
+		emit : fn(*P, In, *Context) : void;
+		update : fn(*P, *Context) : bool; // false kills the particle, see ribbons above
+		output : fn(*const P, *O, *Context) : void;
+	};
+}
+
+// What the engine reads from an emitter global. The functions work on raw particle memory.
+struct EmitterHandle {
+	draw : Draw;
+	spawn : Spawn;
+	particle_size : u32;
+	input_size : u32; // 0 for NoInput
+	output_size : u32; // the vertex stride of the emitter
+	// emits `particles.length / particle_size` particles from `input` (empty for NoInput)
+	emit : fn(particles : []byte, input : []const byte, ctx : *Context) : void;
+	// updates the particles, moves the survivors to the front and returns their count; the points of a ribbon come
+	// oldest first and stay in place, the expired ones are the oldest
+	update : fn(particles : []byte, ctx : *Context) : u32;
+	// writes one output per particle
+	output : fn(particles : []byte, out : []byte, ctx : *Context) : void;
+}
+
+fn inputSize(In : comptime type) : u32 {
+	if In == NoInput { return 0; }
+	return sizeof(In);
+}
+
+// The GPU reads the output as packed floats.
+fn isOutput(O : comptime type) : bool {
+	unroll for field in O::fields {
+		if field.type != f32 and field.type != Vec3 and field.type != Vec4 { return false; }
+	}
+	return true;
+}
+
+fn emitter(P : comptime type, In : comptime type, O : comptime type, desc : comptime Emitter(P, In, O)) : EmitterHandle {
+	if not isOutput(O) { panic("the fields of an emitter's output must be f32, Vec3 or Vec4"); }
+	return {
+		desc.draw,
+		desc.spawn,
+		sizeof(P),
+		inputSize(In),
+		sizeof(O),
+		fn(particles : []byte, input : []const byte, ctx : *Context) : void {
+			var ps = particles as []P;
+			var value : In = zero;
+			if In != NoInput {
+				value = (input as []const In)[0];
+			}
+			const first_index = ctx.emit_index;
+			const first_time = ctx.total_time;
+			for i in 0..ps.length {
+				ctx.emit_index = first_index + (i as u32);
+				ctx.total_time = first_time + (i as f32) * ctx.emit_time_step;
+				desc.emit(&ps[i], value, ctx);
+			}
+		},
+		fn(particles : []byte, ctx : *Context) : u32 {
+			var ps = particles as []P;
+			if desc.draw.max_ribbons > 0 {
+				// moving points would break the ribbon, only its tail can expire
+				var expired : isize = 0;
+				var tail = true;
+				for i in 0..ps.length {
+					const alive = desc.update(&ps[i], ctx);
+					if tail {
+						if alive { tail = false; }
+						else { expired += 1; }
+					}
+				}
+				return (ps.length - expired) as u32;
+			}
+			var count = ps.length;
+			var i : isize = 0;
+			while i < count {
+				if desc.update(&ps[i], ctx) {
+					i += 1;
+				}
+				else {
+					count -= 1;
+					ps[i] = ps[count];
+				}
+			}
+			return count as u32;
+		},
+		fn(particles : []byte, out : []byte, ctx : *Context) : void {
+			var ps = particles as []P;
+			var os = out as []O;
+			for i in 0..ps.length {
+				desc.output(&ps[i], &os[i], ctx);
+			}
+		},
+	};
+}
+
+// Marsaglia's simple generator, as in core:random, but with its state in the context: particle functions of one
+// particle system can run on several threads at once.
+fn random(ctx : *Context, from : f32, to : f32) : f32 {
+	ctx.random_u = 36969 * (ctx.random_u & 0xFFFF) + (ctx.random_u >> 16);
+	ctx.random_v = 18000 * (ctx.random_v & 0xFFFF) + (ctx.random_v >> 16);
+	const r = (ctx.random_u << 16) + ctx.random_v;
+	return from + (to - from) * ((r as f32) * 2.328306436996595e-10);
+}
+
+fn noiseHash(n : u32) : f32 {
+	// integer hash of Hugo Elias
+	var h = (n << 13) ^ n;
+	h = h * (h * h * 15731 + 789221) + 1376312589;
+	return ((h & 0x0fffffff) as f32) / (0x0fffffff as f32);
+}
+
+// Smooth 1D value noise, roughly in [-2.4, 2.4]: random values at whole numbers, quintic interpolation between them.
+fn noise(p : f32) : f32 {
+	const floor_p = math.floor(p);
+	const i = (floor_p as i32) as u32;
+	const f = p - floor_p;
+	const u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+	const v0 = noiseHash(i);
+	const v1 = noiseHash(i + 1);
+	return (v0 + (v1 - v0) * u - 0.5) * 4.8;
+}
+
+// Piecewise linear through (keys[i], values[i]), clamped to the first and last value; keys ascend.
+fn curve(keys : []const f32, values : []const f32, t : f32) : f32 {
+	if t <= keys[0] { return values[0]; }
+	for i in 1..keys.length {
+		if t <= keys[i] {
+			const f = (t - keys[i - 1]) / (keys[i] - keys[i - 1]);
+			return values[i - 1] + (values[i] - values[i - 1]) * f;
+		}
+	}
+	return values[keys.length - 1];
+}
+
+// curve() of colors.
+fn gradient(keys : []const f32, values : []const Vec4, t : f32) : Vec4 {
+	if t <= keys[0] { return values[0]; }
+	for i in 1..keys.length {
+		if t <= keys[i] {
+			const f = (t - keys[i - 1]) / (keys[i] - keys[i - 1]);
+			return values[i - 1] + (values[i] - values[i - 1]) * f;
+		}
+	}
+	return values[keys.length - 1];
+}
+
+// A random point on a sphere of radius `r`.
+fn sphere(ctx : *Context, r : f32) : Vec3 {
+	const lat = ctx.random(0.0, 2.0 * math.pi);
+	const lon = ctx.random(0.0, 2.0 * math.pi);
+	const tmp = math.sin(lon) * r;
+	return { math.cos(lat) * tmp, math.sin(lat) * tmp, math.cos(lon) * r };
+}
+
+// The particle system's `Globals`.
+fn global(ctx : *const Context, G : comptime type) : G {
+	return (ctx.globals as []const G)[0];
+}
+
+// `target` identifies the emitter by its emit function.
+extern fn particlesEmit(host : cptr, target : fn([]byte, []const byte, *Context) : void, input : []const byte) : void;
+extern fn particlesMeshVertexCount(host : cptr) : u32;
+extern fn particlesMeshVertex(host : cptr, index : u32) : Vec3;
+extern fn particlesSpline(host : cptr, t : f32) : Vec3;
+
+// The vertices of the first mesh of the entity's model (model instance component), 0 without one. Skinned models give
+// the vertex in the current pose.
+fn meshVertexCount(ctx : *Context) : u32 { return particlesMeshVertexCount(ctx.host); }
+fn meshVertex(ctx : *Context, index : u32) : Vec3 { return particlesMeshVertex(ctx.host, index); }
+
+// A point of the entity's spline component at `t` from 0 (start) to 1 (end), zero without one.
+fn spline(ctx : *Context, t : f32) : Vec3 { return particlesSpline(ctx.host, t); }
+
+// Emits particles into `target` with `input`; how many is the target's spawn.init_emit_count.
+fn emit(ctx : *Context, target : EmitterHandle, input : $In) : void {
+	var copy : [1]In = [input];
+	particlesEmit(ctx.host, target.emit, copy[:] as []byte);
+}

@@ -19,12 +19,6 @@ u32 payloadOffset(const ResolvedType* storage, const ResolvedType* requested) {
 	return 0;
 }
 
-bool isTypeFactory(const FunctionExpression& function) {
-	if (!function.resolved_type || function.resolved_type->kind != ResolvedTypeKind::FUNCTION) return false;
-	const ResolvedType* return_type = static_cast<const FunctionResolvedType*>(function.resolved_type)->return_type;
-	return return_type && return_type->kind == ResolvedTypeKind::META && !static_cast<const MetaType*>(return_type)->runtime;
-}
-
 ex_string_view copyStringViewToArena(ex_arena& arena, ex_string_view src) {
 	if (!src.begin || src.length <= 0) return {};
 	char* dst = static_cast<char*>(arena.allocate(arena.user_data, (size_t)src.length, 1));
@@ -1128,6 +1122,17 @@ struct SsaLowerer {
 				ci.op = SsaOp::CALL_INDIRECT;
 				ci.type = lowerType(call.resolved_type);
 				ci.op0 = callee_val;
+				// A compile-time function value, e.g. a `comptime fn` parameter, holds the
+				// callee's bytecode index, so it is called directly.
+				if (call.callee->comptime_value.kind == ComptimeValue::VALUE) {
+					u32 index;
+					memcpy(&index, call.callee->comptime_value.value, sizeof(index));
+					if (index != 0) {
+						ci.op = SsaOp::CALL_DIRECT;
+						ci.aux_u32 = index;
+						ci.op0 = SSA_INVALID_VAL;
+					}
+				}
 				ci.extra_count = (u16)arg_vals.size();
 				if (arg_vals.size() > 0) {
 					u32 start = (u32)fn->extra_vals.size();
@@ -2248,22 +2253,23 @@ SsaModule* ssaLowerAstModule(ex_module* module, ex_host* host, ex_arena& ssa_are
 		}
 	}
 
-	// Assign function indices (0 = reserved null-function trap)
-	u32 fn_count = 1;
+	// Assign function indices (0 = reserved null-function trap). Functions used as
+	// compile-time values were numbered by the checker; see ex_module::function_count.
 	for (Unit& u : module->units) {
 		for (Symbol& s : u.symbols) {
 			if (!s.expression || s.expression->kind != Expression::FUNCTION) continue;
 			auto& fe = static_cast<FunctionExpression&>(*s.expression);
 			if (isTypeFactory(fe) || fe.is_template) continue;
-			fe.bytecode_index = fn_count++;
+			if (fe.bytecode_index == ~0u) fe.bytecode_index = module->function_count++;
 		}
 	}
 	for (Unit& u : module->units) {
 		for (FunctionExpression* fe : u.anonymous_functions) {
 			if (!fe || fe->is_template || isTypeFactory(*fe)) continue;
-			fe->bytecode_index = fn_count++;
+			if (fe->bytecode_index == ~0u) fe->bytecode_index = module->function_count++;
 		}
 	}
+	u32 fn_count = module->function_count;
 	bool has_ginit = ssa_mod->global_size > 0;
 	if (has_ginit) ++fn_count;
 	ssa_mod->has_global_init = has_ginit;
@@ -2303,6 +2309,9 @@ SsaModule* ssaLowerAstModule(ex_module* module, ex_host* host, ex_arena& ssa_are
 		lowerer.emit(un);
 		ssa_mod->functions.push(trap);
 	}
+	// Functions numbered by the checker come out of declaration order, so each one is
+	// stored at its index rather than appended.
+	ssa_mod->functions.resize((i32)module->function_count, nullptr);
 
 	// Lower named functions
 	for (Unit& u : module->units) {
@@ -2316,7 +2325,7 @@ SsaModule* ssaLowerAstModule(ex_module* module, ex_host* host, ex_arena& ssa_are
 			f->unit_path = copyStringViewToArena(host->arena, u.path);
 			f->is_builtin_native = fe.is_extern && (equalStrings(u.path, makeStringView("std:math")) || equalStrings(u.path, makeStringView("std:mem")) || equalStrings(u.path, makeStringView("std:random")));
 			lowerer.lowerFunction(*f, fe);
-			ssa_mod->functions.push(f);
+			ssa_mod->functions[(i32)f->func_index] = f;
 		}
 	}
 
@@ -2327,9 +2336,13 @@ SsaModule* ssaLowerAstModule(ex_module* module, ex_host* host, ex_arena& ssa_are
 			SsaFunction* f = allocSsaFunc();
 			f->func_index = fe->bytecode_index;
 			lowerer.lowerFunction(*f, *fe);
-			ssa_mod->functions.push(f);
+			ssa_mod->functions[(i32)f->func_index] = f;
 		}
 	}
+
+#ifndef NDEBUG
+	for (SsaFunction* f : ssa_mod->functions) EX_ASSERT(f);
+#endif
 
 	// Synthetic global-initializer function
 	if (has_ginit) {

@@ -232,6 +232,12 @@ void cacheStructFieldOffsets(StructResolvedType& st) {
 	st.byte_size = size ? alignTo(size, st.alignment) : 1;
 }
 
+bool isTypeFactory(const FunctionExpression& function) {
+	if (!function.resolved_type || function.resolved_type->kind != ResolvedTypeKind::FUNCTION) return false;
+	const ResolvedType* return_type = static_cast<const FunctionResolvedType*>(function.resolved_type)->return_type;
+	return return_type && return_type->kind == ResolvedTypeKind::META && !static_cast<const MetaType*>(return_type)->runtime;
+}
+
 u32 typeByteSize(const ResolvedType& t) {
 	switch (t.kind) {
 		case ResolvedTypeKind::VOID: return 0;

@@ -2,7 +2,7 @@ import "core:texture_recipe"
 import "core:vec4"
 import "std:math" as math
 
-comptime SIZE = 2048;
+def SIZE = 2048;
 
 struct Noise {
     t : Image;
@@ -184,7 +184,7 @@ fn normalFromHeight(height : Image) : Texture2D {
 // Each Set 2 span starts with twelve full-height square stamps, followed by distance
 // extension, edge detection and a smooth bevel. Work in texture space so
 // the same pattern can be evaluated by all three material outputs.
-comptime MOSS_SIZE = 4096;
+def MOSS_SIZE = 4096;
 struct RidgeFields {
     ribs : Image;
     pockets : Image;
@@ -200,7 +200,7 @@ struct MossFields {
     leaves : Image;
 }
 
-comptime RIDGES = 24;
+def RIDGES = 24;
 
 fn ridgeFields() : RidgeFields {
     return RidgeFields {makeSites(RIDGES, 1, 771), makeSites(RIDGES, 8, 318),

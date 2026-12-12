@@ -11,24 +11,21 @@
 
 namespace Lumix {
 
-namespace jobs { struct Mutex; }
+struct EvoxParticleScript;
+struct EvoxContext;
 
 struct DVec3;
 struct Material;
 struct Model;
 
+// A compiled .ptx: particle emitters scripted in Evox, see data/scripts/core/particles.evox.
 //@ object
 struct LUMIX_RENDERER_API ParticleSystemResource final : Resource {
-	enum class Version : u32 {
-		NOT_SUPPORTED_BEFORE = 19, // emitters store vertex stride instead of vertex decl since 20
-
-		LAST
-	};
-
-	struct Header {
-		static constexpr u32 MAGIC = '_LPA';
+	// Compiled .ptx (Evox particle script): this header followed by the serialized Evox bytecode.
+	struct EvoxHeader {
+		static constexpr u32 MAGIC = '_LPX';
 		const u32 magic = MAGIC;
-		Version version = Version::LAST;
+		u32 version = 0;
 	};
 
 	struct Global {
@@ -45,82 +42,26 @@ struct LUMIX_RENDERER_API ParticleSystemResource final : Resource {
 		void setModel(const Path& path);
 		
 		ParticleSystemResource& resource;
-		OutputMemoryStream instructions;
-		u32 emit_offset;
-		u32 output_offset;
-		u32 channels_count;
-		u32 emit_instructions_count;
-		u32 update_instructions_count;
-		u32 output_instructions_count;
-		u32 emit_registers_count;
-		u32 update_registers_count;
-		u32 output_registers_count;
-		u32 emit_inputs_count;
-		u32 outputs_count;
-		u32 max_ribbons;
-		u32 max_ribbon_length;
-		u32 init_ribbons_count;
-		u32 tube_segments = 0; // 0 = flat ribbon, >0 = tube with this many segments
+		u32 outputs_count = 0; // floats of the output of a particle
+		u32 max_ribbons = 0; // 0 if the emitter does not draw ribbons
+		u32 max_ribbon_length = 0;
+		u32 init_ribbons_count = 0;
+		u32 tube_segments = 0; // ribbons drawn as tubes by the material's shader, 0 for flat ribbons
 		float emit_move_distance = -1;
 		Material* material = nullptr;
 		Model* model = nullptr;
 		u32 init_emit_count = 0;
 		float emit_per_second = 100;
 		u32 vertex_stride = 0;
+
+		// indices of the functions of core:particles.EmitterHandle
+		u32 evox_emit = 0;
+		u32 evox_update = 0;
+		u32 evox_output = 0;
+		u32 particle_size = 0; // bytes
+		u32 input_size = 0; // bytes, 0 if the emitter is not emitted into by other emitters
 	};
 	
-	struct DataStream {
-		enum Type : u8 {
-			NONE,
-			CHANNEL,
-			SYSTEM_VALUE,
-			OUT,
-			REGISTER,
-			LITERAL,
-			GLOBAL,
-
-			ERROR
-		};
-
-		bool isError() const { return type == ERROR; }
-
-		Type type = NONE;
-		u8 index;
-		float value;
-	};
-
-	enum class InstructionType : u8{
-		END,
-		ADD,
-		COS,
-		SIN,
-		NOISE,
-		SUB,
-		EMIT,
-		MUL,
-		MULTIPLY_ADD,
-		LT,
-		MOV,
-		RAND,
-		KILL,
-		SQRT,
-		GT,
-		MIX,
-		GRADIENT,
-		DIV,
-		SPLINE,
-		MESH,
-		MOD,
-		OR,
-		AND,
-		NOT,
-		BLEND,
-		MAX,
-		MIN,
-		CMP,
-		CMP_ELSE
-	};
-
 	static const ResourceType TYPE;
 
 	ParticleSystemResource(const Path& path, ResourceManager& manager, IAllocator& allocator);
@@ -128,50 +69,24 @@ struct LUMIX_RENDERER_API ParticleSystemResource final : Resource {
 	ResourceType getType() const override { return TYPE; }
 	void unload() override;
 	bool load(Span<const u8> mem) override;
-	void overrideData(u32 emitter_idx
-		, OutputMemoryStream&& instructions
-		, u32 emit_offset
-		, u32 output_offset
-		, u32 channels_count
-		, u32 registers_count
-		, u32 outputs_count
-		, u32 init_emit_count
-		, u32 emit_inputs_count
-		, float emit_rate
-		, const Path& material
-	);
 
 	Array<Emitter>& getEmitters() { return m_emitters; }
 	Span<const Global> getGlobals() const { return m_globals; }
+	EvoxParticleScript* getEvoxScript() const { return m_evox; }
 
 private:
+	bool loadEvox(InputMemoryStream& blob);
+
 	Array<Emitter> m_emitters;
 	Array<Global> m_globals;
 	IAllocator& m_allocator;
+	EvoxParticleScript* m_evox = nullptr;
 };
 
 
 struct ResourceManagerHub;
 
-enum class ParticleSystemValues : u8 {
-	TIME_DELTA = 0,
-	TOTAL_TIME = 1,
-	EMIT_INDEX = 2,
-	RIBBON_INDEX = 3,
-	ENTITY_POSITION_X = 4,
-	ENTITY_POSITION_Y = 5,
-	ENTITY_POSITION_Z = 6,
-	COUNT,
-
-	NONE = 0xff
-};
-
 struct LUMIX_RENDERER_API ParticleSystem {
-	struct Channel {
-		float* data = nullptr;
-		u32 name = 0;
-	};
-
 	struct Stats {
 		AtomicI32 emitted = 0;
 		AtomicI32 killed = 0;
@@ -196,7 +111,6 @@ struct LUMIX_RENDERER_API ParticleSystem {
 		
 		ParticleSystem* system;
 		ParticleSystemResource::Emitter& resource_emitter;
-		Channel channels[16];
 		u32 particles_count = 0;
 		Array<Ribbon> ribbons;
 		u32 capacity = 0;
@@ -204,11 +118,7 @@ struct LUMIX_RENDERER_API ParticleSystem {
 		u32 emit_index = 0;
 		DVec3 last_emit_point;
 		TransientSlice slice;
-	};
-
-	enum class RunResult {
-		SURVIVED,
-		KILLED
+		u8* particles = nullptr; // `capacity` of them; ribbons have a block of max_ribbon_length particles for each ribbon
 	};
 
 	ParticleSystem(EntityPtr entity, struct World& world, IAllocator& allocator);
@@ -227,50 +137,33 @@ struct LUMIX_RENDERER_API ParticleSystem {
 	void killRibbon(u32 emitter_index, u32 ribbon_index);
 	void reset();
 
-	struct RunningContext {
-		bool is_ribbon = false;
-		const Channel* channels = nullptr;
-		const float* system_values = nullptr;
-		const float* globals = nullptr;
-		float* registers[16] = {};
-		float* output_memory = nullptr;
-		InputMemoryStream instructions = InputMemoryStream(nullptr, 0);
-		u32 ribbon_index = 0;
-		u32 particle_idx = 0;
-		u32 register_access_idx = 0;
-		World* world = nullptr;
-		EntityPtr entity;
-		Span<ParticleSystemResource::Emitter> emitters;
-		struct OutputPagedStream* emit_stream = nullptr;
-		jobs::Mutex* emit_mutex = nullptr;
-	};
-	static RunResult run(RunningContext& ctx, IAllocator& tmp_allocator);
-
 	World& m_world;
 	EntityPtr m_entity;
 	bool m_autodestroy = false;
-	float m_system_values[16];
 	float m_total_time = 0;
+	float m_time_delta = 0;
 	Stats m_last_update_stats;
 	Array<float> m_globals;
 
 private:
-	struct ChunkProcessorContext;
-
 	void operator =(ParticleSystem&& rhs) = delete;
 	void onResourceChanged(Resource::State old_state, Resource::State new_state, Resource&);
-	void update(float dt, u32 emitter_idx, PageAllocator& page_allocator);
-	void updateRibbons(float dt, u32 emitter_idx, PageAllocator& page_allocator);
-	void emitRibbonPoints(u32 emitter_idx, u32 ribbon_idx, Span<const float> emit_data, u32 count, float time_step);
-	void emit(u32 emitter_idx, Span<const float> emit_data, u32 count, float time_step);
 	void ensureCapacity(Emitter& emitter, u32 num_new_particles);
-	void skipBlock(ParticleSystem::RunningContext& ctx, const InputMemoryStream& ip, InputMemoryStream& head, InputMemoryStream& tail);
-	void processChunk(ChunkProcessorContext& ctx);
+	// time_step: total_time of the emitted particles grows by it from one to the next
+	void emit(u32 emitter_idx, Span<const u8> input, u32 count, u32 depth = 0, float time_step = 0);
+	void emitRibbonPoints(u32 emitter_idx, u32 ribbon_idx, Span<const u8> input, u32 count, u32 depth = 0, float time_step = 0);
+	void processEmits(const OutputMemoryStream& emits, u32 depth);
+	EvoxContext makeContext(const Emitter& emitter, void* host) const;
+	void updateParticles(float dt, u32 emitter_idx);
+	void updateRibbons(float dt, u32 emitter_idx);
+	void freeParticles(Emitter& emitter);
 
 	IAllocator& m_allocator;
 	Array<Emitter> m_emitters;
 	ParticleSystemResource* m_resource = nullptr;
 	Transform m_prev_frame_transform;
+	u32 m_random_u; // state of the random generator of the emitters
+	u32 m_random_v;
 };
 
 

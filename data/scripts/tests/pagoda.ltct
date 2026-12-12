@@ -9,8 +9,8 @@ import "std:math" as math
 //   top right    tan timber planks                     (columns, beams, trim)
 //   bottom left  green glazed roof tiles               (roofs)
 //   bottom right grey stone slabs                      (base slab)
-comptime SIZE = 1024;
-comptime HALF = SIZE / 2;
+def SIZE = 1024;
+def HALF = SIZE / 2;
 
 struct Fields {
     flow : Image;

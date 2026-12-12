@@ -1723,6 +1723,8 @@ struct PipelineImpl final : Pipeline {
 			if (!mat) {
 				const Model* model = emitter.resource_emitter.model;
 				if (!model || model->getMeshCount() < 1) return nullptr;
+				// mesh particles pull the vertices of the mesh, a mesh of clusters has no vertex buffer
+				if (!model->getMesh(0).vertex_buffer_handle) return nullptr;
 				mat = model->getMeshMaterial(0).material;
 				if (!mat) return nullptr;
 			}
@@ -1784,8 +1786,6 @@ struct PipelineImpl final : Pipeline {
 					stream.drawIndexedInstanced(mesh.indices_count, emitter.particles_count, mesh.index_type);
 				}
 				else if (emitter.resource_emitter.max_ribbons) {
-					const bool is_tube = emitter.resource_emitter.tube_segments > 0;
-					const u32 tube_segments = emitter.resource_emitter.tube_segments;
 					gpu::ProgramHandle program = material->getShader()->getProgram(state, gpu::PrimitiveType::TRIANGLE_STRIP, define_mask | material->getDefineMask(), "");
 					const TransientSlice point_slice = emitter.slice;
 					const Matrix mtx(lpos, tr.rot);
@@ -1793,52 +1793,53 @@ struct PipelineImpl final : Pipeline {
 					stream.useProgram(program);
 					stream.bindIndexBuffer(gpu::INVALID_BUFFER);
 
+					// the points of each ribbon, oldest first, after the points of the previous ribbon (fillInstanceData)
 					u32 points_offset = 0;
 					const u32 vertex_stride = emitter.resource_emitter.vertex_stride;
+					const u32 tube_segments = emitter.resource_emitter.tube_segments;
 					for (const auto& ribbon : emitter.ribbons) {
-						if (ribbon.length > 1) {
-							if (is_tube) {
-								struct {
-									Matrix mtx;
-									MaterialIndex material_index;
-									u32 tube_segments;
-									u32 points_buffer;
-									u32 points_offset;
-									u32 ribbon_offset;
-									u32 ribbon_max_length;
-								} ub_data = {
-									mtx,
-									material->getIndex(),
-									tube_segments,
-									gpu::getBindlessHandle(point_slice.buffer).value,
-									point_slice.offset + points_offset,
-									ribbon.offset,
-									emitter.resource_emitter.max_ribbon_length
-								};
-								const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
-								stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-								stream.drawArraysInstanced((ribbon.length - 1) * (tube_segments + 1) * 2, 1);
-							}
-							else {
-								struct {
-									Matrix mtx;
-									MaterialIndex material_index;
-									u32 points_buffer;
-									u32 points_offset;
-									u32 ribbon_offset;
-									u32 ribbon_max_length;
-								} ub_data = {
-									mtx,
-									material->getIndex(),
-									gpu::getBindlessHandle(point_slice.buffer).value,
-									point_slice.offset + points_offset,
-									ribbon.offset,
-									ribbon.length
-								};
-								const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
-								stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
-								stream.drawArraysInstanced(2 * ribbon.length, 1);
-							}
+						if (ribbon.length > 1 && tube_segments > 0) {
+							// the material's shader builds the tube
+							struct {
+								Matrix mtx;
+								MaterialIndex material_index;
+								u32 tube_segments;
+								u32 points_buffer;
+								u32 points_offset;
+								u32 ribbon_offset; // of the first point, the points are in order
+								u32 ribbon_max_length;
+							} ub_data = {
+								mtx,
+								material->getIndex(),
+								tube_segments,
+								gpu::getBindlessHandle(point_slice.buffer).value,
+								point_slice.offset + points_offset,
+								0,
+								emitter.resource_emitter.max_ribbon_length
+							};
+							const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
+							stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
+							stream.drawArraysInstanced((ribbon.length - 1) * (tube_segments + 1) * 2, 1);
+						}
+						else if (ribbon.length > 1) {
+							struct {
+								Matrix mtx;
+								MaterialIndex material_index;
+								u32 points_buffer;
+								u32 points_offset;
+								u32 ribbon_offset; // of the first point, the points are in order
+								u32 ribbon_max_length;
+							} ub_data = {
+								mtx,
+								material->getIndex(),
+								gpu::getBindlessHandle(point_slice.buffer).value,
+								point_slice.offset + points_offset,
+								0,
+								ribbon.length
+							};
+							const TransientSlice ub = alloc(uniform_pool, &ub_data, sizeof(ub_data));
+							stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
+							stream.drawArraysInstanced(2 * ribbon.length, 1);
 						}
 						points_offset += ribbon.length * vertex_stride;
 					}

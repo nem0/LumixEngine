@@ -1,8 +1,8 @@
 import "std:math" as math
 
-comptime VARIANTS = 4;
-comptime TILE = 256;
-comptime HEIGHT = 512;
+def VARIANTS = 4;
+def TILE = 256;
+def HEIGHT = 512;
 
 // Half-widths along a lance-shaped blade, measured from stalk to tip.
 fn widthAt(j : i32) : f32 {

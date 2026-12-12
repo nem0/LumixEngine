@@ -1,0 +1,61 @@
+// Particles left behind in world space by the moving entity, and a ribbon tracing its path.
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+import "std:math" as math
+
+struct Particle {
+	vel : Vec3;
+	pos : Vec3;
+	t : f32;
+}
+
+var particles = emitter(Particle, NoInput, BuiltinOut, {
+	.draw = material("/maps/particles/world_space_particle.mat"),
+	.spawn = rate(100.0),
+	.emit = fn(p : *Particle, input : NoInput, ctx : *Context) : void {
+		p.pos = ctx.entity_position;
+		const x = ctx.random(-1.0, 1.0);
+		const z = ctx.random(-1.0, 1.0);
+		p.vel = { x, 2.0, z };
+		p.t = 0.0;
+	},
+	.update = fn(p : *Particle, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		p.pos = p.pos + p.vel * ctx.time_delta;
+		return p.t <= 1.0;
+	},
+	.output = fn(p : *const Particle, o : *BuiltinOut, ctx : *Context) : void {
+		o.position = p.pos;
+		o.scale = 0.1;
+		o.color = { 1.0, 0.0, 0.0, 1.0 };
+		o.rot = 0.0;
+		o.frame = 0.0;
+		o.emission = 10.0;
+	},
+});
+
+struct TrailPoint {
+	pos : Vec3;
+	t : f32;
+}
+
+// a point whenever the entity moves, fading out
+var trail = emitter(TrailPoint, NoInput, BuiltinRibbonOut, {
+	.draw = ribbons("/maps/particles/world_space_ribbon.mat", 1, 30, 1),
+	.spawn = onMove(0.03),
+	.emit = fn(p : *TrailPoint, input : NoInput, ctx : *Context) : void {
+		p.t = 1.0;
+		p.pos = ctx.entity_position;
+	},
+	.update = fn(p : *TrailPoint, ctx : *Context) : bool {
+		p.t = math.max(p.t - ctx.time_delta * 0.7, 0.0);
+		return true;
+	},
+	.output = fn(p : *const TrailPoint, o : *BuiltinRibbonOut, ctx : *Context) : void {
+		o.position = p.pos;
+		o.scale = 0.1;
+		o.color = { 1.0, 0.0, 0.0, p.t };
+		o.emission = 10.0;
+	},
+});

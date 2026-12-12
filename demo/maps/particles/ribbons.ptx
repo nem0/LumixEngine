@@ -1,0 +1,45 @@
+// 100 vertical ribbons on a 10x10 grid, waving with noise and bending away from `attractor`.
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+import "std:math" as math
+
+def SPACING = 1.0;
+
+struct Globals { attractor : Vec3; }
+
+struct Point {
+	pos : Vec3;
+	t : f32;
+}
+
+var ribbon = emitter(Point, NoInput, BuiltinRibbonOut, {
+	.draw = ribbons("/maps/particles/ribbon.mat", 100, 40, 100),
+	.spawn = burst(40),
+	.emit = fn(p : *Point, input : NoInput, ctx : *Context) : void {
+		p.t = 0.0;
+		const r = ctx.ribbon_index as f32;
+		p.pos = {
+			(r / 10.0) * SPACING,
+			(ctx.emit_index as f32) * 0.08 * SPACING,
+			((ctx.ribbon_index % 10) as f32) * SPACING
+		};
+	},
+	.update = fn(p : *Point, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		return true;
+	},
+	.output = fn(p : *const Point, o : *BuiltinRibbonOut, ctx : *Context) : void {
+		const attractor = ctx.global(Globals).attractor;
+		const pos = p.pos;
+		const bend = pos.y * pos.y * 0.4;
+		o.position = {
+			pos.x + noise(pos.y * 1.1 + pos.z + pos.x + p.t) * 0.3 - math.min((pos.x - attractor.x) * 0.1, 1.0) * bend,
+			pos.y,
+			pos.z + noise(pos.y * 1.3 + pos.z * pos.x + p.t) * 0.3 - math.min((pos.z - attractor.z) * 0.1, 1.0) * bend
+		};
+		o.scale = 0.04;
+		o.color = { 1.0, 0.0, 0.0, 1.0 };
+		o.emission = 10.0;
+	},
+});

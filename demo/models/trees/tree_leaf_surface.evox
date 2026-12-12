@@ -3,7 +3,7 @@ import "core:texture_recipe"
 import "core:vec4"
 import "std:math" as math
 
-comptime WIDTH = blade.VARIANTS * blade.TILE;
+def WIDTH = blade.VARIANTS * blade.TILE;
 
 fn smooth(lo : f32, hi : f32, x : f32) : f32 {
     const t = recipeClamp((x - lo) / (hi - lo));

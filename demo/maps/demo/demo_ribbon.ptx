@@ -1,0 +1,28 @@
+// A vertical ribbon waving with noise. Ported from demo.pat; demo.ptx is the port of demo.par.
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+
+struct Point {
+	pos : Vec3;
+	t : f32;
+}
+
+var ribbon = emitter(Point, NoInput, BuiltinRibbonOut, {
+	.draw = ribbons("/maps/particles/ribbon.mat", 1, 40, 1),
+	.spawn = burst(40),
+	.emit = fn(p : *Point, input : NoInput, ctx : *Context) : void {
+		p.t = 0.0;
+		p.pos = { 0.0, (ctx.emit_index as f32) * 0.5, 0.0 };
+	},
+	.update = fn(p : *Point, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		return true;
+	},
+	.output = fn(p : *const Point, o : *BuiltinRibbonOut, ctx : *Context) : void {
+		o.position = { p.pos.x + noise(p.pos.y * 2.2) * 0.5, p.pos.y, p.pos.z };
+		o.scale = 0.1;
+		o.color = { 1.0, 0.0, 0.0, 1.0 };
+		o.emission = 1.0;
+	},
+});

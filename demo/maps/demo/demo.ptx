@@ -1,0 +1,45 @@
+// Converted from demo.par: sparks rising from the entity, fading from yellow to red to transparent.
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+
+struct Particle {
+	velocity : Vec3;
+	life : f32;
+	rot : f32;
+	frame : f32;
+}
+
+// the graph's gradient node, see gradient() of core:particles
+def color_keys : [4]f32 = [0.0, 0.21666667, 0.50833333, 1.0];
+def color_values : [4]Vec4 = [
+	{ 1.0, 0.97647160, 0.0, 0.0 },
+	{ 1.0, 0.92307669, 0.0, 1.0 },
+	{ 1.0, 0.39999998, 0.0, 0.58823532 },
+	{ 0.0, 0.0, 0.0, 0.0 }
+];
+
+var sparks = emitter(Particle, NoInput, BuiltinOut, {
+	.draw = material("/maps/demo/demo.mat"),
+	.spawn = rate(1000.0),
+	.emit = fn(p : *Particle, input : NoInput, ctx : *Context) : void {
+		p.velocity = { ctx.random(-0.2, 0.2), 2.5, ctx.random(-0.2, 0.2) };
+		p.life = 0.0;
+		p.rot = ctx.random(0.0, 6.0);
+		p.frame = ctx.random(0.0, 3.99);
+	},
+	.update = fn(p : *Particle, ctx : *Context) : bool {
+		// the graph checks the age before it advances it
+		if p.life > 1.0 { return false; }
+		p.life += ctx.time_delta;
+		return true;
+	},
+	.output = fn(p : *const Particle, o : *BuiltinOut, ctx : *Context) : void {
+		o.position = p.velocity * p.life;
+		o.scale = 0.2 + 0.8 * p.life;
+		o.color = gradient(color_keys[:], color_values[:], p.life);
+		o.rot = p.rot;
+		o.frame = p.frame;
+		o.emission = 10.0;
+	},
+});

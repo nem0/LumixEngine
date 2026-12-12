@@ -10,6 +10,167 @@ TEST(ComptimeBasic) {
 }
 
 
+TEST(DefGlobalIsComptime) {
+	const char* source = R"(
+		def N = 32;
+		def Pair = struct { a : i32; b : i32; };
+		def twice = fn(v : i32) : i32 { return v * 2; };
+		comptime check = N == 32;
+		var arr : [N]i32 = zero;
+
+		fn main() : i32 {
+			var p = Pair { 1, twice(N) };
+			return p.b + (arr.length as i32);
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(96, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(DefGlobalRuntimeInitializerFails) {
+	EXPECT_COMPILE_FAIL(R"(
+		var runtime_value : i32 = 16;
+		def invalid = runtime_value;
+	)");
+	return true;
+}
+
+TEST(DefLocalIsComptime) {
+	const char* source = R"(
+		fn main() : i32 {
+			def local_limit = 8;
+			return local_limit * 2;
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(16, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(ComptimeLocalArraySize) {
+	const char* source = R"(
+		fn main() : i32 {
+			comptime local_limit = 8;
+			var arr : [local_limit]i32 = zero;
+			arr[local_limit - 1] = 5;
+			return (arr.length as i32) + arr[7];
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(13, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(ComptimeLocalStructType) {
+	const char* source = R"(
+		fn main() : i32 {
+			comptime Pair = struct { a : i32; b : i32; };
+			var p = Pair { 1, 41 };
+			var q : Pair = { 2, 3 };
+			return p.a + p.b + q.a - q.b + 1;
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(ComptimeLocalTypeInCast) {
+	const char* source = R"(
+		fn main() : i32 {
+			comptime Small = i8;
+			const v = 300 as i32;
+			return (v as Small) as i32;
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(44, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(ComptimeLocalReferencesLocalComptime) {
+	const char* source = R"(
+		fn main() : i32 {
+			comptime local_limit = 8;
+			comptime doubled = local_limit * 2;
+			return doubled;
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(16, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(ComptimeLocalInitializerRejectsLocalRuntimeValue) {
+	EXPECT_COMPILE_FAIL(R"(
+		fn main() : i32 {
+			var n = 3;
+			comptime bad = n * 2;
+			return bad;
+		}
+	)");
+	return true;
+}
+
+TEST(ComptimeLocalArraySizeRejectsRuntimeLocal) {
+	EXPECT_COMPILE_FAIL(R"(
+		fn main() : i32 {
+			var n = 3;
+			var arr : [n]i32 = zero;
+			return arr[0];
+		}
+	)");
+	return true;
+}
+
+TEST(DefLocalRuntimeInitializerFails) {
+	EXPECT_COMPILE_FAIL(R"(
+		fn main() : i32 {
+			var runtime_value : i32 = 16;
+			def invalid = runtime_value;
+			return invalid;
+		}
+	)");
+	return true;
+}
+
+TEST(DefIsNotAnIdentifierButDeferStillWorks) {
+	EXPECT_COMPILE_FAIL("var def = 1;");
+	EXPECT_COMPILE(R"(
+		fn main() : i32 {
+			var x = 1;
+			defer x = 2;
+			return x;
+		}
+	)");
+	return true;
+}
+
 TEST(ComptimeLocalBoolRuntimeReturn) {
 	EXPECT_COMPILE(R"(
 		fn main() : bool {

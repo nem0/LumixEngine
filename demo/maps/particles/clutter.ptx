@@ -1,0 +1,31 @@
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+import "std:math" as math
+
+// set from clutter_sphere.evox through ParticleEmitter.setVec3Global
+struct Globals { effector_pos : Vec3; }
+
+struct Clutter { pos : Vec3; }
+
+var clutter = emitter(Clutter, NoInput, BuiltinOut, {
+	.draw = material("/maps/particles/world_space_particle.mat"),
+	.spawn = burst(900),
+	.emit = fn(p : *Clutter, input : NoInput, ctx : *Context) : void {
+		p.pos = {
+			ctx.entity_position.x + ((ctx.emit_index % 30) as f32) * 0.6,
+			ctx.entity_position.y + 0.1,
+			ctx.entity_position.z + ((ctx.emit_index / 30) as f32) * 0.6
+		};
+	},
+	.update = fn(p : *Clutter, ctx : *Context) : bool { return true; },
+	.output = fn(p : *const Clutter, o : *BuiltinOut, ctx : *Context) : void {
+		const lift = math.max(0.0 as f32, math.min(1.0 as f32, 1.0 - length(p.pos - ctx.global(Globals).effector_pos) * 0.3));
+		o.position = { p.pos.x, p.pos.y + lift, p.pos.z };
+		o.scale = 0.1;
+		o.color = { 1.0, 0.0, 0.0, 1.0 };
+		o.rot = 0.0;
+		o.frame = 0.0;
+		o.emission = 10.0;
+	},
+});

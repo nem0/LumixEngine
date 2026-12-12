@@ -16,7 +16,7 @@ import "std:math" as math
 import "core:array" as array
 
 // constants
-comptime INTERACTION_DIST = 1.5;
+def INTERACTION_DIST = 1.5;
 
 enum ButtonAction {
 	SPAWN_NAV_AGENT,

@@ -121,7 +121,7 @@ fn main() : void {
 }
 ```
 
-- A unit contains top-level `import`, `comptime`, `struct`, `extern struct`, `enum`, `fn`, `extern fn`, and variable declarations.
+- A unit contains top-level `import`, `comptime` (or its alias `def`), `struct`, `extern struct`, `enum`, `fn`, `extern fn`, and variable declarations.
 - Whitespace is not significant.
 - Line comments start with `//`.
 
@@ -550,6 +550,9 @@ fn main() : i32 {
 }
 ```
 
+`def` is an alias of `comptime` in declarations, at module scope and inside a
+function body: `def global_limit = 32;` is the same declaration.
+
 The initializer must produce a value the compiler can know without reading
 runtime storage. A runtime-only value in a `comptime` initializer is an error:
 
@@ -728,6 +731,10 @@ Returning `type` does not itself make a function a template or implicitly
 make any parameter `comptime`. Generic or explicit `comptime` parameters make
 a function a template.
 
+The type of a `comptime` parameter is not inferred: `value : comptime $T` (or
+any `$` pattern such as `comptime []$T`) is a compile-time error. Pass the type
+explicitly instead: `fn f(T : comptime type, value : comptime T)`.
+
 Ordinary functions returning `type` can be evaluated at compile time with
 compile-time-known arguments, without `comptime` parameter annotations:
 
@@ -747,6 +754,7 @@ of an ordinary call does not implicitly specialize its function body.
 - all template arguments are resolved and checked during compilation
 - inferred type parameters come from value arguments; an expected return type
   does not provide inference
+- a `comptime` parameter's type cannot contain an inferred `$` parameter
 - template arguments must satisfy the requirements of the instantiated body
 - a factory-produced type is concrete only after all its arguments are known
 - recursive factory-produced structs are invalid when recursion requires an
@@ -1397,7 +1405,7 @@ Literal rules:
 
 Type rules:
 
-- size must be a compile-time positive integer literal
+- size must be a positive compile-time integer: a literal, a `comptime` binding (module-level or local), `.length` of a static array, `sizeof`/`alignof`, or an expression of these
 - element type is fixed for all entries
 - assignment requires exact same element type and size
 - index expression must have an integer type

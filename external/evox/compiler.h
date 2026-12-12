@@ -14,6 +14,7 @@ inline u32 alignTo(u32 offset, u32 alignment) {
 }
 
 u32 typeByteSize(const ResolvedType& type);
+bool isTypeFactory(const FunctionExpression& function);
 u32 typeAlignment(const ResolvedType& type);
 u32 structFieldOffset(const StructResolvedType& type, i32 field_index);
 void cacheStructFieldOffsets(StructResolvedType& st);
@@ -188,6 +189,9 @@ struct ex_module {
 	SourceLocTable src_locs;
 	ExpArray<Unit> units;
 	ExpArray<UnionResolvedType*> union_types;
+	// Bytecode function indices handed out so far; 0 is the null-function trap. The checker
+	// numbers a function when it becomes a compile-time value, lowering numbers the rest.
+	u32 function_count = 1;
 	// One canonical instance per primitive kind, indexed by ResolvedTypeKind::Kind.
 	// Pointer equality suffices for primitives; use typesEqual() for compound types.
 	ResolvedType primitives[(i32)ResolvedTypeKind::META];

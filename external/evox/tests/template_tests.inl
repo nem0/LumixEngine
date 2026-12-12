@@ -2391,3 +2391,234 @@ TEST(TemplateFunctionBodyMatchSingleValuePattern) {
 
 
 
+
+// A function bound to a `comptime fn` parameter used to reach runtime code as
+// function index 0 (the null function), so calling it panicked.
+TEST(ComptimeFunctionParameterCall) {
+	const char* source = R"(
+		fn twice(x : i32) : i32 { return x * 2; }
+		fn apply(x : i32, f : comptime fn(i32) : i32) : i32 { return f(x); }
+		fn main() : i32 { return apply(21, twice); }
+	)";
+	for (bool optimize : {false, true}) {
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+		RuntimeGuard runtime(module, &module_host, optimize);
+		EXPECT_TRUE(runtime);
+		EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+		EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
+		CAPI_END(module);
+	}
+	return true;
+}
+
+// Different functions bound to the same `comptime fn` parameter must produce
+// different instances, not share the first one from the instantiation cache.
+TEST(ComptimeFunctionParameterDistinctInstances) {
+	const char* source = R"(
+		fn twice(x : i32) : i32 { return x * 2; }
+		fn thrice(x : i32) : i32 { return x * 3; }
+		fn apply(x : i32, f : comptime fn(i32) : i32) : i32 { return f(x); }
+		fn main() : i32 { return apply(5, twice) + apply(5, thrice) * 100; }
+	)";
+	for (bool optimize : {false, true}) {
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+		RuntimeGuard runtime(module, &module_host, optimize);
+		EXPECT_TRUE(runtime);
+		EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+		EXPECT_EQ(1510, ex_task_to_i32(runtime, -1));
+		CAPI_END(module);
+	}
+	return true;
+}
+
+// A `comptime fn` parameter used as a value, not called, must still be the bound function.
+TEST(ComptimeFunctionParameterAsValue) {
+	const char* source = R"(
+		fn twice(x : i32) : i32 { return x * 2; }
+		fn get(f : comptime fn(i32) : i32) : fn(i32) : i32 { return f; }
+		fn main() : i32 {
+			const g = get(twice);
+			return g(21);
+		}
+	)";
+	for (bool optimize : {false, true}) {
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+		RuntimeGuard runtime(module, &module_host, optimize);
+		EXPECT_TRUE(runtime);
+		EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+		EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
+		CAPI_END(module);
+	}
+	return true;
+}
+
+// Function values inside compile-time constant data must be the bound functions.
+TEST(ComptimeFunctionValuesInConstantData) {
+	const char* source = R"(
+		fn twice(x : i32) : i32 { return x * 2; }
+		fn thrice(x : i32) : i32 { return x * 3; }
+		comptime table : [2]fn(i32) : i32 = [twice, thrice];
+		fn main() : i32 {
+			var i : i32 = 1;
+			return table[i](5) * 100 + table[0](5);
+		}
+	)";
+	for (bool optimize : {false, true}) {
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+		RuntimeGuard runtime(module, &module_host, optimize);
+		EXPECT_TRUE(runtime);
+		EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+		EXPECT_EQ(1510, ex_task_to_i32(runtime, -1));
+		CAPI_END(module);
+	}
+	return true;
+}
+
+// Runs main() with and without optimization and expects `expected`; also lowers the
+// module to unoptimized SSA and counts the CALL_INDIRECT instructions in it.
+static bool runComptimeFunctionSource(const char* source, const char* test_name, i32 expected, i32& indirect_calls) {
+	for (bool optimize : {false, true}) {
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(test_name), nullptr, nullptr));
+		RuntimeGuard runtime(module, &module_host, optimize);
+		EXPECT_TRUE(runtime);
+		EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+		EXPECT_EQ(expected, ex_task_to_i32(runtime, -1));
+		CAPI_END(module);
+	}
+
+	TestContext context;
+	ex_module* module = ex_module_create(&context.host);
+	EXPECT_EQ(EX_RESULT_OK, ex_module_compile(module, toLs(source), makeStringView(test_name), nullptr, nullptr));
+	ex_arena ssa_arena = {};
+	ex_default_arena_create(&ssa_arena);
+	SsaModule* ssa_mod = ssaLowerAstModule(module, &context.host, ssa_arena);
+	EXPECT_TRUE(ssa_mod != nullptr);
+	indirect_calls = 0;
+	for (i32 i = 0; i < ssa_mod->functions.size(); ++i) {
+		const SsaFunction* f = ssa_mod->functions[i];
+		if (!f) continue;
+		for (i32 j = 0; j < f->insts.size(); ++j) {
+			if (f->insts[j].op == SsaOp::CALL_INDIRECT) ++indirect_calls;
+		}
+	}
+	ex_default_arena_destroy(&ssa_arena);
+	ex_module_destroy(module);
+	return true;
+}
+
+TEST(ComptimeFunctionParameterCallIsDirect) {
+	const char* source = R"(
+		fn twice(x : i32) : i32 { return x * 2; }
+		fn apply(x : i32, f : comptime fn(i32) : i32) : i32 { return f(x); }
+		fn main() : i32 { return apply(21, twice); }
+	)";
+	i32 indirect_calls = -1;
+	EXPECT_TRUE(runComptimeFunctionSource(source, __func__, 42, indirect_calls));
+	EXPECT_EQ(0, indirect_calls);
+	return true;
+}
+
+// A function literal is a compile-time value, so it can be a field of a comptime struct.
+TEST(ComptimeFunctionLiteralInStructValue) {
+	const char* source = R"(
+		struct Desc { f : fn(i32) : i32; }
+		comptime d = Desc { .f = fn(x : i32) : i32 { return x * 2; } };
+		fn main() : i32 { return d.f(21); }
+	)";
+	i32 indirect_calls = -1;
+	EXPECT_TRUE(runComptimeFunctionSource(source, __func__, 42, indirect_calls));
+	EXPECT_EQ(0, indirect_calls);
+	return true;
+}
+
+// A function literal can be passed to a `comptime fn` parameter.
+TEST(ComptimeFunctionLiteralArgument) {
+	const char* source = R"(
+		fn apply(x : i32, f : comptime fn(i32) : i32) : i32 { return f(x); }
+		fn main() : i32 { return apply(21, fn(x : i32) : i32 { return x * 2; }); }
+	)";
+	i32 indirect_calls = -1;
+	EXPECT_TRUE(runComptimeFunctionSource(source, __func__, 42, indirect_calls));
+	EXPECT_EQ(0, indirect_calls);
+	return true;
+}
+
+// A function field of a comptime struct parameter is a compile-time function value,
+// so calling it is a direct call, and each descriptor gets its own instance.
+TEST(ComptimeStructParameterFunctionField) {
+	const char* source = R"(
+		struct Desc { f : fn(i32) : i32; }
+		fn twice(x : i32) : i32 { return x * 2; }
+		fn thrice(x : i32) : i32 { return x * 3; }
+		fn apply(x : i32, d : comptime Desc) : i32 { return d.f(x); }
+		fn main() : i32 { return apply(5, Desc { .f = twice }) + apply(5, Desc { .f = thrice }) * 100; }
+	)";
+	i32 indirect_calls = -1;
+	EXPECT_TRUE(runComptimeFunctionSource(source, __func__, 1510, indirect_calls));
+	EXPECT_EQ(0, indirect_calls);
+	return true;
+}
+
+// The emitter shape: a comptime descriptor whose fields are function literals.
+TEST(ComptimeStructParameterFunctionLiteralField) {
+	const char* source = R"(
+		struct P { t : i32; }
+		struct Desc { update : fn(*P) : bool; }
+		fn updateAll(ps : []P, d : comptime Desc) : i32 {
+			var alive : i32 = 0;
+			for i in 0..ps.length { if d.update(&ps[i]) { alive += 1; } }
+			return alive;
+		}
+		fn main() : i32 {
+			var ps : [3]P = [P{1}, P{9}, P{5}];
+			const alive = updateAll(ps[:], Desc { .update = fn(p : *P) : bool { p.t += 1; return p.t <= 6; } });
+			return alive * 100 + ps[0].t + ps[1].t + ps[2].t;
+		}
+	)";
+	i32 indirect_calls = -1;
+	EXPECT_TRUE(runComptimeFunctionSource(source, __func__, 218, indirect_calls));
+	EXPECT_EQ(0, indirect_calls);
+	return true;
+}
+
+// Comparing a comptime type parameter with == inside a ternary.
+TEST(TemplateComptimeTypeEqualityTernary) {
+	const char* source = R"(
+		fn size(T : comptime type) : u32 { return T == i32 ? 1 : 2; }
+		fn main() : u32 { return size(i32) * 10 + size(f32); }
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(12, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+// `comptime $T` is rejected where it is declared: nothing infers the type of a comptime value, see reference.md.
+TEST(TemplateComptimeGenericParamRejected) {
+	EXPECT_COMPILE_FAIL(R"(
+		fn f(d : comptime $D) : i32 { return 1; }
+	)");
+	EXPECT_COMPILE_FAIL(R"(
+		fn f(d : comptime []$D) : i32 { return 1; }
+	)");
+	return true;
+}
+
+// A comptime argument whose parameter type is not known yet (T comes from a later argument) is checked
+// before it is evaluated: a typeless struct literal is an error, not an assertion in evalComptime.
+TEST(TemplateComptimeParamUnresolvedTypeTypelessLiteral) {
+	EXPECT_COMPILE_FAIL(R"(
+		fn Box(T : comptime type) : type { return struct { x : T; }; }
+		fn f(d : comptime Box(T), a : $T) : i32 { return 1; }
+		fn main() : i32 { return f({ .x = 3 }, 2); }
+	)");
+	return true;
+}

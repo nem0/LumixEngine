@@ -181,7 +181,6 @@ LUMIX_EDITOR_API UniquePtr<CodeEditor> createCppCodeEditor(StudioApp& app);
 LUMIX_EDITOR_API UniquePtr<CodeEditor> createLuaCodeEditor(StudioApp& app);
 LUMIX_EDITOR_API UniquePtr<CodeEditor> createHLSLCodeEditor(StudioApp& app);
 LUMIX_EDITOR_API UniquePtr<CodeEditor> createEvoxCodeEditor(StudioApp& app);
-LUMIX_EDITOR_API UniquePtr<CodeEditor> createParticleScriptEditor(StudioApp& app);
 
 // Asks the user what to do when a text file edited in a `CodeEditor` was changed on disk.
 // Call `onFileChanged` from `AssetEditorWindow::fileChangedExternally` and `gui` every frame

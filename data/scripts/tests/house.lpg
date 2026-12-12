@@ -28,8 +28,8 @@ fn window(x : f32, y : f32, z : f32, angle : f32) : Mesh {
 }
 
 fn main() : Mesh {
-    comptime foundation_height = 0.2;
-    comptime wall_height = 1.5;
+    def foundation_height = 0.2;
+    def wall_height = 1.5;
     const wall_top : f32 = foundation_height + wall_height;
     const window_y : f32 = 1.05;
 

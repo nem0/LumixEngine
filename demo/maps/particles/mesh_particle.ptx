@@ -1,0 +1,42 @@
+// Spheres thrown up in a ring, falling until they reach the ground.
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+import "std:math" as math
+
+def horizontal_spread_from = 0.8;
+def horizontal_spread_to = 1.2;
+def start_vertical_velocity = 5.0;
+def G = 9.8;
+
+// What the mesh particle shader reads for each instance, see `rot_lod` and `pos_scale` in
+// shaders/common/surface_base.hlsli.
+struct MeshOut {
+	rot_lod : Vec4; // rotation quaternion xyz; lod
+	pos_scale : Vec4; // position; scale
+}
+
+struct Ball {
+	pos : Vec3;
+	vel : Vec3;
+}
+
+var balls = emitter(Ball, NoInput, MeshOut, {
+	.draw = mesh("/engine/models/sphere.fbx"),
+	.spawn = rate(300.0),
+	.emit = fn(p : *Ball, input : NoInput, ctx : *Context) : void {
+		p.pos = { 0.0, 0.0, 0.0 };
+		const angle = ctx.random(0.0, 2.0 * math.pi);
+		const h = ctx.random(horizontal_spread_from, horizontal_spread_to);
+		p.vel = { math.cos(angle) * h, start_vertical_velocity, math.sin(angle) * h };
+	},
+	.update = fn(p : *Ball, ctx : *Context) : bool {
+		p.pos = p.pos + p.vel * ctx.time_delta;
+		p.vel.y -= G * ctx.time_delta;
+		return p.pos.y >= -0.01;
+	},
+	.output = fn(p : *const Ball, o : *MeshOut, ctx : *Context) : void {
+		o.rot_lod = { 0.707, 0.0, 0.707, 0.0 };
+		o.pos_scale = { p.pos.x, p.pos.y, p.pos.z, math.min(p.pos.y * 0.1, 0.1 as f32) };
+	},
+});

@@ -1,0 +1,106 @@
+// Lightning bolts from the entity to `g_target`, with sparks. lightning.evox creates and kills the bolts, ribbons of
+// the first emitter, and sets `g_target`.
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+import "std:math" as math
+
+def JITTER_SPEED = 30.0;
+def JITTER_SIZE = 0.10;
+
+struct Globals { g_target : Vec3; }
+
+struct BoltPoint {
+	offset : f32; // where in the noise the point is
+	r : f32; // 0 at the entity, 1 at the target
+	t : f32;
+	noise_w : f32; // 0 at the ends, 1 in the middle
+}
+
+fn jitter(x : f32) : f32 {
+	return noise(x) * JITTER_SIZE - JITTER_SIZE * 0.5;
+}
+
+var bolt = emitter(BoltPoint, NoInput, BuiltinRibbonOut, {
+	.draw = ribbons("/maps/particles/world_space_ribbon.mat", 10, 10, 0),
+	.spawn = burst(10),
+	.emit = fn(p : *BoltPoint, input : NoInput, ctx : *Context) : void {
+		p.r = (ctx.emit_index as f32) / 9.0;
+		p.t = 0.0;
+		p.offset = ctx.random(0.0, 9000.0);
+		const w = math.abs(0.5 - p.r) * 2.0;
+		p.noise_w = 1.0 - w * w;
+	},
+	.update = fn(p : *BoltPoint, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		p.offset += ctx.time_delta * JITTER_SPEED;
+		return true;
+	},
+	.output = fn(p : *const BoltPoint, o : *BuiltinRibbonOut, ctx : *Context) : void {
+		const from = ctx.entity_position;
+		const pos = from + (ctx.global(Globals).g_target - from) * p.r;
+		o.position = {
+			pos.x + jitter(p.offset + 456.789) * p.noise_w,
+			pos.y + jitter(p.offset) * p.noise_w + p.noise_w * p.t * 2.0,
+			pos.z + jitter(p.offset + 123.456) * p.noise_w
+		};
+		o.scale = 0.02;
+		o.color = { 0.3, 0.3, 1.0, 1.0 };
+		o.emission = 5.0;
+	},
+});
+
+struct Spark {
+	vel : Vec3;
+	pos : Vec3;
+	t : f32;
+}
+
+var spark_up = emitter(Spark, NoInput, BuiltinOut, {
+	.draw = material("/maps/particles/world_space_particle.mat"),
+	.spawn = rate(10.0),
+	.emit = fn(p : *Spark, input : NoInput, ctx : *Context) : void {
+		p.pos = ctx.entity_position;
+		p.vel = ctx.sphere(0.5);
+		p.vel.y = 0.0;
+		p.t = 0.0;
+	},
+	.update = fn(p : *Spark, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		p.vel.y += ctx.time_delta * 1.5;
+		p.pos = p.pos + p.vel * ctx.time_delta;
+		return p.t <= 1.0;
+	},
+	.output = fn(p : *const Spark, o : *BuiltinOut, ctx : *Context) : void {
+		o.position = p.pos;
+		o.scale = 0.03;
+		o.color = Vec4 { 1.0, 0.3, 0.2, 1.0 } * (1.0 - p.t);
+		o.rot = 0.0;
+		o.frame = 0.0;
+		o.emission = 10.0 * (1.0 - p.t);
+	},
+});
+
+var sparks = emitter(Spark, NoInput, BuiltinOut, {
+	.draw = material("/maps/particles/world_space_particle.mat"),
+	.spawn = rate(100.0),
+	.emit = fn(p : *Spark, input : NoInput, ctx : *Context) : void {
+		p.pos = ctx.entity_position;
+		p.vel = ctx.sphere(1.0);
+		p.t = 0.0;
+	},
+	.update = fn(p : *Spark, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		p.pos = p.pos + p.vel * ctx.time_delta;
+		p.vel.y -= ctx.time_delta * 9.8;
+		return p.t <= 1.0;
+	},
+	.output = fn(p : *const Spark, o : *BuiltinOut, ctx : *Context) : void {
+		o.position = p.pos;
+		o.scale = 0.03;
+		o.color = { 1.0, 0.3, 0.2, 1.0 };
+		o.rot = 0.0;
+		o.frame = 0.0;
+		o.emission = 20.0 * (1.0 - p.t) * (1.0 - p.t);
+	},
+});

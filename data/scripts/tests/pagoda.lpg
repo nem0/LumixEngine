@@ -8,8 +8,8 @@ import "core:vec2" as vec2
 import "core:vec3" as vec3
 import "std:math" as math
 
-comptime GRID = 18;
-comptime RIDGE_STEPS = 24;
+def GRID = 18;
+def RIDGE_STEPS = 24;
 
 // pagoda.ltct is a 2 x 2 atlas; every part maps its UVs into one of the regions.
 // Columns/rows: (0, 0) cream panels, (1, 0) wood, (0, 1) roof tiles, (1, 1) stone.
@@ -49,14 +49,14 @@ fn roofHeight(x : f32, z : f32, h : f32, top : f32) : f32 {
     const az = math.abs(z) / h;
     const s = 1.0 - math.max(ax, az);
     const corner = ax * az;
-    comptime lift = 0.95;
+    def lift = 0.95;
     return top * s * s + lift * corner * corner * corner;
 }
 
 // One side of a hip roof: rows of vertices running parallel to the eave.
 fn roofSide(m : *Mesh, side : i32, h : f32, top : f32) : void {
-    comptime n = GRID;
-    comptime eps = 0.01;
+    def n = GRID;
+    def eps = 0.01;
     const first = m.vertices.size as u32;
     for j in 0..(n + 1) {
         const t = (j as f32) / (n as f32);
@@ -90,10 +90,10 @@ fn roofSide(m : *Mesh, side : i32, h : f32, top : f32) : void {
 // Wooden fascia along the curved eaves: outer face, top and underside. The sides are
 // pushed out by the fascia offset so the four of them meet exactly at the corners.
 fn fascia(m : *Mesh, h : f32, top : f32) : void {
-    comptime n = GRID * 2;
-    comptime thickness = 0.2;
-    comptime out = 0.04;       // how far the fascia sticks out past the roof edge
-    comptime depth = 0.12;     // how far the top and underside reach under the roof
+    def n = GRID * 2;
+    def thickness = 0.2;
+    def out = 0.04;       // how far the fascia sticks out past the roof edge
+    def depth = 0.12;     // how far the top and underside reach under the roof
     for side in 0..4 {
         const outer = m.vertices.size as u32;
         for i in 0..(n + 1) {
@@ -144,7 +144,7 @@ fn fascia(m : *Mesh, h : f32, top : f32) : void {
 
 // Wooden bands along the four hip ridges.
 fn ridges(m : *Mesh, h : f32, top : f32) : void {
-    comptime w = 0.09;
+    def w = 0.09;
     for c in 0..4 {
         const sx : f32 = (c % 2 == 0) ? 1.0 : -1.0;
         const sz : f32 = (c < 2) ? 1.0 : -1.0;
@@ -188,11 +188,11 @@ fn main() : Mesh {
     p = merge(p, wood(box(7.0, 0.15, 7.0, 0.0, 0.195, 0.0)));
     p = merge(p, wood(box(6.5, 0.15, 6.5, 0.0, 0.345, 0.0)));
     p = merge(p, wood(box(6.0, 0.15, 6.0, 0.0, 0.495, 0.0)));
-    comptime floor = 0.57;
+    def floor = 0.57;
 
     // open ground floor: 12 columns around the perimeter and a beam frame
-    comptime colh = 2.2;
-    comptime ring = 2.6;
+    def colh = 2.2;
+    def ring = 2.6;
     for i in 0..4 {
         const o = (-1.0 + (i as f32) * 2.0 / 3.0) * ring;
         p = merge(p, translate(column(colh, o, ring), vec3.Vec3 { 0.0, floor, 0.0 }));
@@ -215,8 +215,8 @@ fn main() : Mesh {
 
     // upper storey: cream panels, corner posts and latticed windows
     const wall_y = roof1 + 0.4;
-    comptime wall_h = 1.5;
-    comptime half = 1.45;
+    def wall_h = 1.5;
+    def half = 1.45;
     p = merge(p, wood(box(half * 2.0 + 0.2, 0.12, half * 2.0 + 0.2, 0.0, wall_y + 0.06, 0.0)));
     p = merge(p, panel(box(half * 2.0 - 0.1, wall_h, half * 2.0 - 0.1, 0.0, wall_y + 0.12 + wall_h * 0.5, 0.0)));
     for c in 0..4 {

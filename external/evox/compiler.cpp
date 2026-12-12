@@ -45,53 +45,70 @@ static i64 comptimeNumericToI64(const u8* p, ResolvedTypeKind kind) { return com
 static u64 comptimeNumericToU64(const u8* p, ResolvedTypeKind kind) { return comptimeNumericTo<u64>(p, kind); }
 static double comptimeNumericToF64(const u8* p, ResolvedTypeKind kind) { return comptimeNumericTo<double>(p, kind); }
 
-static i32 compareComptimeNumeric(const ComptimeValue& a, const ComptimeValue& b) {
-	const bool a_float = a.type->kind == ResolvedTypeKind::F32 || a.type->kind == ResolvedTypeKind::F64 || a.type->kind == ResolvedTypeKind::UNTYPED_FLOAT;
-	const bool b_float = b.type->kind == ResolvedTypeKind::F32 || b.type->kind == ResolvedTypeKind::F64 || b.type->kind == ResolvedTypeKind::UNTYPED_FLOAT;
-	if (a_float || b_float) {
-		const double av = comptimeNumericToF64(a.value, a.type->kind);
-		const double bv = comptimeNumericToF64(b.value, b.type->kind);
-		return av < bv ? -1 : av > bv ? 1 : 0;
-	}
+static bool isUnsignedKind(ResolvedTypeKind kind) { return kind >= ResolvedTypeKind::U8 && kind <= ResolvedTypeKind::U64; }
+static bool isFloatKind(ResolvedTypeKind kind) { return kind == ResolvedTypeKind::F32 || kind == ResolvedTypeKind::F64 || kind == ResolvedTypeKind::UNTYPED_FLOAT; }
 
-	const bool a_unsigned = a.type->kind >= ResolvedTypeKind::U8 && a.type->kind <= ResolvedTypeKind::U64;
-	const bool b_unsigned = b.type->kind >= ResolvedTypeKind::U8 && b.type->kind <= ResolvedTypeKind::U64;
-	const i64 ai = comptimeNumericToI64(a.value, a.type->kind);
-	const i64 bi = comptimeNumericToI64(b.value, b.type->kind);
-	if (a_unsigned == b_unsigned) return a_unsigned
-		? (comptimeNumericToU64(a.value, a.type->kind) < comptimeNumericToU64(b.value, b.type->kind) ? -1 : comptimeNumericToU64(a.value, a.type->kind) > comptimeNumericToU64(b.value, b.type->kind) ? 1 : 0)
-		: (ai < bi ? -1 : ai > bi ? 1 : 0);
-	if (a_unsigned) {
-		if (bi < 0) return 1;
-		const u64 au = comptimeNumericToU64(a.value, a.type->kind);
-		return au < (u64)bi ? -1 : au > (u64)bi ? 1 : 0;
-	}
-	if (ai < 0) return -1;
-	const u64 bu = comptimeNumericToU64(b.value, b.type->kind);
-	return (u64)ai < bu ? -1 : (u64)ai > bu ? 1 : 0;
+template <typename T> static i32 compare3(T a, T b) { return a < b ? -1 : a > b ? 1 : 0; }
+
+// |value| as u64, also for the minimum i64.
+static u64 magnitude(i64 value) { return u64(-(value + 1)) + 1; }
+
+static i32 compareComptimeNumeric(const ComptimeValue& a, const ComptimeValue& b) {
+	const ResolvedTypeKind ak = a.type->kind, bk = b.type->kind;
+	if (isFloatKind(ak) || isFloatKind(bk)) return compare3(comptimeNumericToF64(a.value, ak), comptimeNumericToF64(b.value, bk));
+
+	const bool a_unsigned = isUnsignedKind(ak);
+	const bool b_unsigned = isUnsignedKind(bk);
+	const i64 ai = comptimeNumericToI64(a.value, ak);
+	const i64 bi = comptimeNumericToI64(b.value, bk);
+	if (a_unsigned == b_unsigned) return a_unsigned ? compare3(comptimeNumericToU64(a.value, ak), comptimeNumericToU64(b.value, bk)) : compare3(ai, bi);
+	if (a_unsigned) return bi < 0 ? 1 : compare3(comptimeNumericToU64(a.value, ak), (u64)bi);
+	return ai < 0 ? -1 : compare3((u64)ai, comptimeNumericToU64(b.value, bk));
+}
+
+template <typename T> static u32 storeNumeric(u8* dst, T value) {
+	memcpy(dst, &value, sizeof(value));
+	return sizeof(value);
 }
 
 // Converts `src_bytes` (encoded as `src_kind`) to `dst_kind`, writes it to `dst`, and returns
 // the number of bytes written. Shared by comptime CAST folding and int-literal materialization,
 // both of which need to reinterpret one numeric encoding as another.
 static u32 writeComptimeNumeric(u8* dst, const u8* src_bytes, ResolvedTypeKind src_kind, ResolvedTypeKind dst_kind) {
+	auto s = [&] { return comptimeNumericToI64(src_bytes, src_kind); };
+	auto u = [&] { return comptimeNumericToU64(src_bytes, src_kind); };
+	auto f = [&] { return comptimeNumericToF64(src_bytes, src_kind); };
 	switch (dst_kind) {
-		case ResolvedTypeKind::I8: { i8 v = (i8)comptimeNumericToI64(src_bytes, src_kind); memcpy(dst, &v, 1); return 1; }
-		case ResolvedTypeKind::U8: { u8 v = (u8)comptimeNumericToU64(src_bytes, src_kind); memcpy(dst, &v, 1); return 1; }
-		case ResolvedTypeKind::I16: { i16 v = (i16)comptimeNumericToI64(src_bytes, src_kind); memcpy(dst, &v, 2); return 2; }
-		case ResolvedTypeKind::U16: { u16 v = (u16)comptimeNumericToU64(src_bytes, src_kind); memcpy(dst, &v, 2); return 2; }
+		case ResolvedTypeKind::I8: return storeNumeric(dst, (i8)s());
+		case ResolvedTypeKind::U8: return storeNumeric(dst, (u8)u());
+		case ResolvedTypeKind::I16: return storeNumeric(dst, (i16)s());
+		case ResolvedTypeKind::U16: return storeNumeric(dst, (u16)u());
 		case ResolvedTypeKind::I32:
-		case ResolvedTypeKind::ENUM: { i32 v = (i32)comptimeNumericToI64(src_bytes, src_kind); memcpy(dst, &v, 4); return 4; }
-		case ResolvedTypeKind::U32: { u32 v = (u32)comptimeNumericToU64(src_bytes, src_kind); memcpy(dst, &v, 4); return 4; }
+		case ResolvedTypeKind::ENUM: return storeNumeric(dst, (i32)s());
+		case ResolvedTypeKind::U32: return storeNumeric(dst, (u32)u());
 		case ResolvedTypeKind::I64:
-		case ResolvedTypeKind::ISIZE: { i64 v = comptimeNumericToI64(src_bytes, src_kind); memcpy(dst, &v, 8); return 8; }
-		case ResolvedTypeKind::U64: { u64 v = comptimeNumericToU64(src_bytes, src_kind); memcpy(dst, &v, 8); return 8; }
-		case ResolvedTypeKind::F32: { float v = (float)comptimeNumericToF64(src_bytes, src_kind); memcpy(dst, &v, 4); return 4; }
-		case ResolvedTypeKind::F64: { double v = comptimeNumericToF64(src_bytes, src_kind); memcpy(dst, &v, 8); return 8; }
-		case ResolvedTypeKind::UNTYPED_FLOAT: { double v = comptimeNumericToF64(src_bytes, src_kind); memcpy(dst, &v, 8); return 8; }
-		case ResolvedTypeKind::UNTYPED_INT: { i64 v = comptimeNumericToI64(src_bytes, src_kind); memcpy(dst, &v, 8); return 8; }
+		case ResolvedTypeKind::ISIZE:
+		case ResolvedTypeKind::UNTYPED_INT: return storeNumeric(dst, s());
+		case ResolvedTypeKind::U64: return storeNumeric(dst, u());
+		case ResolvedTypeKind::F32: return storeNumeric(dst, (float)f());
+		case ResolvedTypeKind::F64:
+		case ResolvedTypeKind::UNTYPED_FLOAT: return storeNumeric(dst, f());
 		default: EX_ASSERT(false); return 0;
 	}
+}
+
+template <typename Range, typename F> static bool allOf(const Range& range, F&& f) {
+	for (const auto& item : range) if (!f(item)) return false;
+	return true;
+}
+
+template <typename Range, typename F> static bool anyOf(const Range& range, F&& f) {
+	for (const auto& item : range) if (f(item)) return true;
+	return false;
+}
+
+static bool containsType(const ExpArray<ResolvedType*>& types, const ResolvedType* type) {
+	return anyOf(types, [type](const ResolvedType* t) { return typesEqual(t, type); });
 }
 
 // Whether an all-zero value of `type` is valid. A non-null `*T` can never be null,
@@ -104,28 +121,13 @@ static bool isZeroable(const ResolvedType* type) {
 	if (!type) return true;
 	switch (type->kind) {
 		case ResolvedTypeKind::POINTER: return false;
-		case ResolvedTypeKind::STRUCT: {
-			for (const ResolvedStructField& field : static_cast<const StructResolvedType*>(type)->fields) {
-				if (!isZeroable(field.type)) return false;
-			}
-			return true;
-		}
-		case ResolvedTypeKind::TUPLE: {
-			for (const ResolvedType* element : static_cast<const TupleResolvedType*>(type)->elements) {
-				if (!isZeroable(element)) return false;
-			}
-			return true;
-		}
+		case ResolvedTypeKind::STRUCT: return allOf(static_cast<const StructResolvedType*>(type)->fields, [](const ResolvedStructField& f) { return isZeroable(f.type); });
+		case ResolvedTypeKind::TUPLE: return allOf(static_cast<const TupleResolvedType*>(type)->elements, isZeroable);
 		case ResolvedTypeKind::ARRAY: {
 			const ArrayResolvedType* array = static_cast<const ArrayResolvedType*>(type);
 			return array->size == 0 || isZeroable(array->element_type);
 		}
-		case ResolvedTypeKind::UNION: {
-			for (const ResolvedType* member : static_cast<const UnionResolvedType*>(type)->members) {
-				if (!isZeroable(member)) return false;
-			}
-			return true;
-		}
+		case ResolvedTypeKind::UNION: return allOf(static_cast<const UnionResolvedType*>(type)->members, isZeroable);
 		default: return true;
 	}
 }
@@ -141,9 +143,24 @@ struct TemplateBindings {
 	ExpArray<TemplateBinding> values; // TODO allocation
 };
 
+static void appendText(char*& out, char* end, const char* value) { while (*value && out < end) *out++ = *value++; }
+static void appendView(char*& out, char* end, ex_string_view value) { for (i64 i = 0; i < value.length && out < end; ++i) *out++ = value.begin[i]; }
+
+static void appendDecimal(char*& out, char* end, u64 value) {
+	char digits[32];
+	char* p = digits + sizeof(digits);
+	do { *--p = char('0' + value % 10); value /= 10; } while (value);
+	while (p != digits + sizeof(digits) && out < end) *out++ = *p++;
+}
+
+static void appendSigned(char*& out, char* end, i64 value) {
+	if (value < 0) appendText(out, end, "-");
+	appendDecimal(out, end, value < 0 ? magnitude(value) : (u64)value);
+}
+
 static void appendReflectedTypeName(char*& out, char* end, const ResolvedType& type) {
-	auto text = [&out, end](const char* value) { while (*value && out < end) *out++ = *value++; };
-	auto view = [&out, end](ex_string_view value) { while (value.length > 0 && out < end) { *out++ = *value.begin++; --value.length; } };
+	auto text = [&out, end](const char* value) { appendText(out, end, value); };
+	auto view = [&out, end](ex_string_view value) { appendView(out, end, value); };
 	if (type.kind >= ResolvedTypeKind::VOID && type.kind <= ResolvedTypeKind::BYTE) {
 		text(primitiveTypeName(type.kind));
 		return;
@@ -167,8 +184,7 @@ static void appendReflectedTypeName(char*& out, char* end, const ResolvedType& t
 		}
 		case ResolvedTypeKind::ARRAY: {
 			const ArrayResolvedType& a = static_cast<const ArrayResolvedType&>(type); text("[");
-			char digits[32]; char* digits_end = digits + sizeof(digits); char* d = digits_end; i64 n = a.size; if (!n) *--d = '0';
-			while (n) { *--d = char('0' + n % 10); n /= 10; } while (d != digits_end && out < end) *out++ = *d++;
+			appendDecimal(out, end, (u64)a.size);
 			text("]"); appendReflectedTypeName(out, end, *a.element_type); return;
 		}
 		case ResolvedTypeKind::TUPLE: {
@@ -201,15 +217,17 @@ static void appendReflectedTypeName(char*& out, char* end, const ResolvedType& t
 	}
 }
 
+	static ex_string_view copyToArena(Unit& unit, const char* begin, const char* end) {
+		char* copy = static_cast<char*>(unit.arena.allocate(unit.arena.user_data, (u32)(end - begin), 1));
+		copyMemory(copy, begin, (usize)(end - begin));
+		return {copy, end - begin};
+	}
+
 	static ex_string_view reflectedTypeName(Unit& unit, const ResolvedType& type) {
 		char buffer[4096];
 		char* out = buffer;
-		char* end = buffer + sizeof(buffer) - 1;
-		appendReflectedTypeName(out, end, type);
-		*out = 0;
-		char* copy = static_cast<char*>(unit.arena.allocate(unit.arena.user_data, (u32)(out - buffer), 1));
-		copyMemory(copy, buffer, (usize)(out - buffer));
-		return {copy, out - buffer};
+		appendReflectedTypeName(out, buffer + sizeof(buffer) - 1, type);
+		return copyToArena(unit, buffer, out);
 	}
 
 	// TODO what to do with you
@@ -217,36 +235,22 @@ static void appendReflectedTypeName(char*& out, char* end, const ResolvedType& t
 		char buffer[4096];
 		char* out = buffer;
 		char* end = buffer + sizeof(buffer) - 1;
-		auto text = [&out, end](const char* value) { while (*value && out < end) *out++ = *value++; };
-		auto integer = [&out, end](u64 value) {
-			char digits[32];
-			char* p = digits + sizeof(digits);
-			do { *--p = char('0' + value % 10); value /= 10; } while (value);
-			while (p != digits + sizeof(digits) && out < end) *out++ = *p++;
-		};
-		const ex_string_view function_name = fn.token.value;
-		for (i64 i = 0; i < function_name.length && out < end; ++i) *out++ = function_name.begin[i];
-		text("(");
+		appendView(out, end, fn.token.value);
+		appendText(out, end, "(");
 		for (i32 i = 0; i < args.size(); ++i) {
-			if (i) text(", ");
+			if (i) appendText(out, end, ", ");
 			const ComptimeValue& arg = args[i];
 			if (arg.kind == ComptimeValue::TYPE) appendReflectedTypeName(out, end, *arg.type);
-			else if (arg.kind == ComptimeValue::VALUE && arg.type && arg.value) {
-				if (arg.type->kind == ResolvedTypeKind::BOOL) text(*arg.value ? "true" : "false");
-				else if (arg.type->kind >= ResolvedTypeKind::U8 && arg.type->kind <= ResolvedTypeKind::U64) integer(comptimeNumericToU64(arg.value, arg.type->kind));
-				else if (arg.type->kind == ResolvedTypeKind::UNTYPED_INT || (arg.type->kind >= ResolvedTypeKind::I8 && arg.type->kind <= ResolvedTypeKind::ISIZE)) {
-					i64 value = comptimeNumericToI64(arg.value, arg.type->kind);
-					if (value < 0) { text("-"); integer(u64(-(value + 1)) + 1); }
-					else integer(u64(value));
-				}
-				else text("value");
+			else if (arg.kind == ComptimeValue::VALUE && arg.type && arg.value && arg.type->kind == ResolvedTypeKind::BOOL) appendText(out, end, *arg.value ? "true" : "false");
+			else if (arg.kind == ComptimeValue::VALUE && arg.type && arg.value && isUnsignedKind(arg.type->kind)) appendDecimal(out, end, comptimeNumericToU64(arg.value, arg.type->kind));
+			else if (arg.kind == ComptimeValue::VALUE && arg.type && arg.value
+				&& (arg.type->kind == ResolvedTypeKind::UNTYPED_INT || (arg.type->kind >= ResolvedTypeKind::I8 && arg.type->kind <= ResolvedTypeKind::ISIZE))) {
+				appendSigned(out, end, comptimeNumericToI64(arg.value, arg.type->kind));
 			}
-			else text("value");
+			else appendText(out, end, "value");
 		}
-		text(")");
-		char* copy = static_cast<char*>(unit.arena.allocate(unit.arena.user_data, (u32)(out - buffer), 1));
-		copyMemory(copy, buffer, (usize)(out - buffer));
-		return {copy, out - buffer};
+		appendText(out, end, ")");
+		return copyToArena(unit, buffer, out);
 	}
 
 struct Checker {
@@ -276,19 +280,14 @@ struct Checker {
 		error_stream.host = module.host;
 		error_stream.module = &module;
 		meta_value_type = makeType<MetaType>(module.arena);
-		const_u8_slice = makeType<SliceResolvedType>(module.arena);
-		const_u8_slice->element_type = primitiveType(ResolvedTypeKind::U8);
-		const_u8_slice->is_const = true;
-		slice_of_types = makeType<SliceResolvedType>(module.arena);
-		slice_of_types->element_type = meta_value_type;
+		const_u8_slice = makeSliceType(module.arena, primitiveType(ResolvedTypeKind::U8), true);
+		slice_of_types = makeSliceType(module.arena, meta_value_type, false);
 		const char* descriptor_names[] = {"name", "type"};
 		ResolvedType* descriptor_types[] = {const_u8_slice, meta_value_type};
 		field_descriptor_type = makeStructType(module.arena, descriptor_names, descriptor_types, 2);
 		param_descriptor_type = makeStructType(module.arena, descriptor_names, descriptor_types, 2);
-		slice_of_fields = makeType<SliceResolvedType>(module.arena);
-		slice_of_fields->element_type = field_descriptor_type;
-		slice_of_params = makeType<SliceResolvedType>(module.arena);
-		slice_of_params->element_type = param_descriptor_type;
+		slice_of_fields = makeSliceType(module.arena, field_descriptor_type, false);
+		slice_of_params = makeSliceType(module.arena, param_descriptor_type, false);
 	}
 
 	// `isNumericType` and `isIntegerType` deliberately report concrete types only, so the
@@ -333,11 +332,23 @@ struct Checker {
 		return type;
 	}
 
-	ComptimeValue makePersistentValue(Unit& unit, ResolvedType* type, const void* bytes, u32 size) {
-		u8* value = static_cast<u8*>(unit.arena.allocate(unit.arena.user_data, size, 1));
+	// A compile-time function value is the function's bytecode index, so the function
+	// gets its index now instead of at lowering. See ex_module::function_count.
+	u32 functionIndex(FunctionExpression& fn) {
+		if (fn.bytecode_index == ~0u) fn.bytecode_index = module.function_count++;
+		return fn.bytecode_index;
+	}
+
+	static ComptimeValue persistIn(ex_arena& arena, ResolvedType* type, const void* bytes, u32 size) {
+		u8* value = static_cast<u8*>(arena.allocate(arena.user_data, size, 1));
 		copyMemory(value, bytes, size);
 		return {ComptimeValue::VALUE, type, value};
 	}
+
+	ComptimeValue makePersistentValue(Unit& unit, ResolvedType* type, const void* bytes, u32 size) { return persistIn(unit.arena, type, bytes, size); }
+
+	// `value` copied out of the comptime scratch stack, which later evaluations overwrite.
+	static ComptimeValue persist(ex_arena& arena, const ComptimeValue& value) { return persistIn(arena, value.type, value.value, typeByteSize(*value.type)); }
 
 	void writeComptimeValue(u8* destination, const ResolvedType& type, const ComptimeValue& value) const {
 		if (value.kind == ComptimeValue::TYPE) {
@@ -372,21 +383,8 @@ struct Checker {
 		if (src->kind == ResolvedTypeKind::META && dst->kind == ResolvedTypeKind::META) return true;
 		if (dst->kind == ResolvedTypeKind::UNION) {
 			const UnionResolvedType* un = static_cast<const UnionResolvedType*>(dst);
-			if (src->kind == ResolvedTypeKind::UNION) {
-				const UnionResolvedType* source = static_cast<const UnionResolvedType*>(src);
-				for (ResolvedType* source_member : source->members) {
-					bool found = false;
-					for (ResolvedType* member : un->members) {
-						if (typesEqual(source_member, member)) { found = true; break; }
-					}
-					if (!found) return false;
-				}
-				return true;
-			}
-			for (ResolvedType* member : un->members) {
-				if (typesEqual(src, member)) return true;
-			}
-			return false;
+			if (src->kind != ResolvedTypeKind::UNION) return containsType(un->members, src);
+			return allOf(static_cast<const UnionResolvedType*>(src)->members, [un](const ResolvedType* m) { return containsType(un->members, m); });
 		}
 		// An untyped literal converts to any concrete numeric type (its width is chosen at the
 		// materialization point). This is only a safety net; callers materialize first.
@@ -426,6 +424,16 @@ struct Checker {
 		return findTemplateBinding(const_cast<TemplateBindings*>(bindings), name);
 	}
 
+	template <typename T> static bool floatsEqual(const ex_slice& lhs, const ex_slice& rhs) {
+		for (i64 i = 0; i < lhs.length; ++i) {
+			T l, r;
+			memcpy(&l, lhs.data + i * sizeof(T), sizeof(l));
+			memcpy(&r, rhs.data + i * sizeof(T), sizeof(r));
+			if (!(l == r)) return false;
+		}
+		return true;
+	}
+
 	bool comptimeValuesEqual(const ComptimeValue& a, const ComptimeValue& b) {
 		if (a.kind != b.kind) return false;
 		if (a.kind == ComptimeValue::VALUE && a.type && b.type && isNumericOrUntyped(*a.type) && isNumericOrUntyped(*b.type)) {
@@ -449,24 +457,8 @@ struct Checker {
 			// Floats cannot be compared as bytes: NaN is not equal to itself and +0.0
 			// equals -0.0 despite differing bit patterns. Other accepted element kinds
 			// are integral scalars and therefore have no padding.
-			if (element.kind == ResolvedTypeKind::F32) {
-				for (i64 i = 0; i < lhs.length; ++i) {
-					float l, r;
-					memcpy(&l, lhs.data + i * sizeof(float), sizeof(l));
-					memcpy(&r, rhs.data + i * sizeof(float), sizeof(r));
-					if (!(l == r)) return false;
-				}
-				return true;
-			}
-			if (element.kind == ResolvedTypeKind::F64) {
-				for (i64 i = 0; i < lhs.length; ++i) {
-					double l, r;
-					memcpy(&l, lhs.data + i * sizeof(double), sizeof(l));
-					memcpy(&r, rhs.data + i * sizeof(double), sizeof(r));
-					if (!(l == r)) return false;
-				}
-				return true;
-			}
+			if (element.kind == ResolvedTypeKind::F32) return floatsEqual<float>(lhs, rhs);
+			if (element.kind == ResolvedTypeKind::F64) return floatsEqual<double>(lhs, rhs);
 			return compareMemory(lhs.data, rhs.data, (usize)lhs.length * typeByteSize(element)) == 0;
 		}
 
@@ -478,32 +470,16 @@ struct Checker {
 	UnionResolvedType* getUnionType(ExpArray<ResolvedType*>& members) {
 		ExpArray<ResolvedType*> unique_members(module.arena);
 		// flatten nested unions and remove duplicates
-		for (i32 i = 0, count = members.size(); i < count; ++i) {
-			ResolvedType* member = members[i];
-			if (member->kind == ResolvedTypeKind::UNION) {
-				for (ResolvedType* nested_member : static_cast<UnionResolvedType*>(member)->members) {
-					bool duplicate = false;
-					for (ResolvedType* existing : unique_members) if (typesEqual(existing, nested_member)) { duplicate = true; break; }
-					if (!duplicate) unique_members.push(nested_member);
-				}
-			}
-			else {
-				bool duplicate = false;
-				for (ResolvedType* existing : unique_members) if (typesEqual(existing, member)) { duplicate = true; break; }
-				if (!duplicate) unique_members.push(member);
-			}
+		auto add = [&](ResolvedType* t) { if (!containsType(unique_members, t)) unique_members.push(t); };
+		for (ResolvedType* member : members) {
+			if (member->kind != ResolvedTypeKind::UNION) add(member);
+			else for (ResolvedType* nested_member : static_cast<UnionResolvedType*>(member)->members) add(nested_member);
 		}
 
 		// TODO optimize
 		for (UnionResolvedType* existing : module.union_types) {
 			if (existing->members.size() != unique_members.size()) continue;
-			bool equal = true;
-			for (ResolvedType* member : unique_members) {
-				bool found = false;
-				for (ResolvedType* existing_member : existing->members) if (typesEqual(member, existing_member)) { found = true; break; }
-				if (!found) { equal = false; break; }
-			}
-			if (equal) return existing;
+			if (allOf(unique_members, [existing](const ResolvedType* m) { return containsType(existing->members, m); })) return existing;
 		}
 
 		UnionResolvedType* result = makeType<UnionResolvedType>(module.arena, module.arena);
@@ -578,11 +554,53 @@ struct Checker {
 			: Expression::COMPTIME_VALUE;
 	}
 
-	MetaType* runtimeMetaType(Unit& unit, ResolvedType* inner = nullptr) {
-		MetaType* meta = makeType<MetaType>(unit.arena);
+	static MetaType* makeMeta(ex_arena& arena, ResolvedType* inner) {
+		MetaType* meta = makeType<MetaType>(arena);
 		meta->inner = inner;
+		return meta;
+	}
+
+	MetaType* runtimeMetaType(Unit& unit, ResolvedType* inner = nullptr) {
+		MetaType* meta = makeMeta(unit.arena, inner);
 		meta->runtime = true;
 		return meta;
+	}
+
+	static PointerResolvedType* makePointerType(ex_arena& arena, ResolvedType* inner, bool is_const) {
+		PointerResolvedType* pointer = makeType<PointerResolvedType>(arena);
+		pointer->inner = inner;
+		pointer->is_const = is_const;
+		return pointer;
+	}
+
+	static SliceResolvedType* makeSliceType(ex_arena& arena, ResolvedType* element_type, bool is_const) {
+		SliceResolvedType* slice = makeType<SliceResolvedType>(arena);
+		slice->element_type = element_type;
+		slice->is_const = is_const;
+		return slice;
+	}
+
+	// Gives `expr` its type and evaluation stage and returns it as checked.
+	static Expression* resolved(Expression& expr, ResolvedType* type, Expression::EvalStage stage) {
+		expr.resolved_type = type;
+		expr.eval_stage = stage;
+		return &expr;
+	}
+
+	static bool isRuntimeMeta(const ResolvedType* type) {
+		return type && type->kind == ResolvedTypeKind::META && static_cast<const MetaType*>(type)->runtime;
+	}
+
+	// A type value used where a runtime `type` is expected becomes a runtime meta value.
+	bool adoptRuntimeMeta(Unit& unit, Expression& expr, ResolvedType* hint) {
+		if (!isRuntimeMeta(hint) || !expr.resolved_type || expr.resolved_type->kind != ResolvedTypeKind::META) return false;
+		expr.resolved_type = runtimeMetaType(unit, static_cast<MetaType*>(expr.resolved_type)->inner);
+		expr.eval_stage = Expression::COMPTIME_VALUE;
+		return true;
+	}
+
+	static Expression::EvalStage valueStage(const Expression& operand) {
+		return operand.eval_stage == Expression::COMPTIME_VALUE ? Expression::COMPTIME_VALUE : Expression::RUNTIME;
 	}
 
 	bool isRuntimeMaterializable(const ResolvedType& type) const {
@@ -590,35 +608,19 @@ struct Checker {
 			case ResolvedTypeKind::META: return static_cast<const MetaType&>(type).runtime;
 			case ResolvedTypeKind::ARRAY: return isRuntimeMaterializable(*static_cast<const ArrayResolvedType&>(type).element_type);
 			case ResolvedTypeKind::SLICE: return isRuntimeMaterializable(*static_cast<const SliceResolvedType&>(type).element_type);
-			case ResolvedTypeKind::TUPLE: {
-				for (ResolvedType* element : static_cast<const TupleResolvedType&>(type).elements) if (!isRuntimeMaterializable(*element)) return false;
-				return true;
-			}
-			case ResolvedTypeKind::STRUCT: {
-				const StructResolvedType& st = static_cast<const StructResolvedType&>(type);
-				for (i32 i = 0; i < st.fields.size(); ++i) if (!isRuntimeMaterializable(*st.fields[i].type)) return false;
-				return true;
-			}
+			case ResolvedTypeKind::TUPLE: return allOf(static_cast<const TupleResolvedType&>(type).elements, [this](const ResolvedType* t) { return isRuntimeMaterializable(*t); });
+			case ResolvedTypeKind::STRUCT: return allOf(static_cast<const StructResolvedType&>(type).fields, [this](const ResolvedStructField& f) { return isRuntimeMaterializable(*f.type); });
 			case ResolvedTypeKind::NULLABLE: return isRuntimeMaterializable(*static_cast<const NullableResolvedType&>(type).inner);
-			case ResolvedTypeKind::UNION: {
-				for (ResolvedType* member : static_cast<const UnionResolvedType&>(type).members) if (!isRuntimeMaterializable(*member)) return false;
-				return true;
-			}
+			case ResolvedTypeKind::UNION: return allOf(static_cast<const UnionResolvedType&>(type).members, [this](const ResolvedType* t) { return isRuntimeMaterializable(*t); });
 			default: return true;
 		}
 	}
 
 	void error(i64 value) {
 		char buffer[32];
-		char* end = buffer + sizeof(buffer);
-		char* cursor = end;
-		u64 magnitude = value < 0 ? (u64)(-(value + 1)) + 1u : (u64)value;
-		do {
-			*--cursor = (char)('0' + magnitude % 10u);
-			magnitude /= 10u;
-		} while (magnitude);
-		if (value < 0) *--cursor = '-';
-		error(ex_string_view{cursor, end - cursor});
+		char* out = buffer;
+		appendSigned(out, buffer + sizeof(buffer), value);
+		error(ex_string_view{buffer, out - buffer});
 	}
 
 	void error(ResolvedType* type) { error(static_cast<const ResolvedType*>(type)); }
@@ -761,9 +763,9 @@ struct Checker {
 	}
 
 
-	bool evalComptimeIntValue(Unit& unit, Expression* expr, i64& out, TemplateBindings* bindings = nullptr, ComptimeFrame* frame = nullptr) {
+	bool evalComptimeIntValue(Unit& unit, Expression* expr, i64& out, TemplateBindings* bindings = nullptr, ComptimeFrame* frame = nullptr, FunctionCheckContext* ctx = nullptr) {
 		u8* saved_stack_ptr = comptime_stack_ptr;
-		ComptimeValue t = evalComptime(unit, *expr, nullptr, bindings, frame);
+		ComptimeValue t = evalComptime(unit, *expr, ctx, bindings, frame);
 		if (!t) { comptime_stack_ptr = saved_stack_ptr; return false; }
 		if (t.kind != ComptimeValue::VALUE) {
 			comptime_stack_ptr = saved_stack_ptr;
@@ -871,7 +873,7 @@ struct Checker {
 				expr->resolved_type = arg.type;
 				expr->eval_stage = comptimeStageForType(arg.type);
 				// Freeze the existing value instead of decoding it into literal syntax.
-				expr->comptime_value = makePersistentValue(unit, arg.type, arg.value, typeByteSize(*arg.type));
+				expr->comptime_value = persist(unit.arena, arg);
 				return expr;
 			}
 		}
@@ -880,349 +882,252 @@ struct Checker {
 		return nullptr;
 	}
 
+	template <typename T> struct ClonedNode { T* src; T* dst; };
+
+	// `src` as T and a fresh T built from `args`; the caller copies the fields over.
+	template <typename T, typename S, typename... Args> static ClonedNode<T> cloneNode(Unit& unit, S* src, Args&&... args) {
+		return {static_cast<T*>(src), makeType<T>(unit.arena, static_cast<Args&&>(args)...)};
+	}
+
+	// A name bound by the template becomes the bound value, anything else stays a name.
+	template <typename T> Expression* cloneName(Unit& unit, Expression* src, const TemplateBindings* bindings) {
+		T* s = static_cast<T*>(src);
+		if (const TemplateBinding* binding = findTemplateBinding(bindings, s->name)) return makeComptimeValueExpression(unit, binding->arg);
+		T* name = makeType<T>(unit.arena);
+		name->name = s->name;
+		return name;
+	}
+
+	FunctionExpression* cloneFunction(Unit& unit, const FunctionExpression& s, const TemplateBindings* bindings) {
+		FunctionExpression* fn = makeType<FunctionExpression>(unit.arena, unit.arena);
+		fn->is_extern = s.is_extern;
+		fn->is_template = s.is_template;
+		fn->is_variadic = s.is_variadic;
+		for (const FunctionParam& param : s.params) {
+			FunctionParam& clone = fn->params.emplace_back();
+			clone.name = param.name;
+			clone.is_comptime = param.is_comptime;
+			clone.type_expr = cloneExpression(unit, param.type_expr, bindings);
+		}
+		fn->return_type = cloneExpression(unit, s.return_type, bindings);
+		fn->body = cloneStatement(unit, s.body, bindings);
+		return fn;
+	}
+
 	Expression* cloneExpression(Unit& unit, Expression* src, const TemplateBindings* bindings) {
 		if (!src) return nullptr;
+		auto c = [&](Expression* e) { return cloneExpression(unit, e, bindings); };
+		auto cloneAll = [&](ExpArray<Expression*>& dst, const ExpArray<Expression*>& from) { for (Expression* e : from) dst.push(c(e)); };
+		ex_arena& arena = unit.arena;
 		Expression* out = nullptr;
 		switch (src->kind) {
-			case Expression::CONSTANT:
-				out = makeComptimeValueExpression(unit, src->comptime_value);
-				break;
-			case Expression::IDENTIFIER: {
-				IdentifierExpression* s = static_cast<IdentifierExpression*>(src);
-				if (const TemplateBinding* binding = findTemplateBinding(bindings, s->name)) {
-					out = makeComptimeValueExpression(unit, binding->arg);
-					break;
-				}
-				IdentifierExpression* id = makeType<IdentifierExpression>(unit.arena);
-				id->name = s->name;
-				out = id;
-				break;
-			}
-			case Expression::UNION_TYPE: {
-				UnionTypeExpression* s = static_cast<UnionTypeExpression*>(src);
-				UnionTypeExpression* un = makeType<UnionTypeExpression>(unit.arena, unit.arena);
-				for (Expression* member : s->members) un->members.push(cloneExpression(unit, member, bindings));
-				out = un;
-				break;
-			}
-			case Expression::INT_LITERAL: {
-				IntLiteralExpression* s = static_cast<IntLiteralExpression*>(src);
-				IntLiteralExpression* lit = makeType<IntLiteralExpression>(unit.arena);
-				lit->value = s->value;
-				out = lit;
-				break;
-			}
-			case Expression::FLOAT_LITERAL: {
-				FloatLiteralExpression* s = static_cast<FloatLiteralExpression*>(src);
-				FloatLiteralExpression* lit = makeType<FloatLiteralExpression>(unit.arena);
-				lit->value = s->value;
-				out = lit;
-				break;
-			}
-			case Expression::BOOL_LITERAL: out = makeType<BoolLiteralExpression>(unit.arena, static_cast<BoolLiteralExpression*>(src)->value); break;
-			case Expression::STRING_LITERAL: {
-				StringLiteralExpression* s = static_cast<StringLiteralExpression*>(src);
-				StringLiteralExpression* lit = makeType<StringLiteralExpression>(unit.arena);
-				lit->value = s->value;
-				out = lit;
-				break;
-			}
-			case Expression::NULL_LITERAL: out = makeType<NullLiteralExpression>(unit.arena); break;
-			case Expression::UNDEFINED: out = makeType<UndefinedExpression>(unit.arena); break;
-			case Expression::ZERO: out = makeType<ZeroExpression>(unit.arena); break;
-			case Expression::TYPEOF: {
-				TypeofExpression* s = static_cast<TypeofExpression*>(src);
-				TypeofExpression* typeof_expr = makeType<TypeofExpression>(unit.arena);
-				typeof_expr->operand = cloneExpression(unit, s->operand, bindings);
-				out = typeof_expr;
-				break;
-			}
-			case Expression::TYPE_LITERAL: out = makeType<TypeLiteralExpression>(unit.arena, static_cast<TypeLiteralExpression*>(src)->type); break;
-			case Expression::GENERIC_IDENTIFIER: {
-				GenericIdentifierExpression* s = static_cast<GenericIdentifierExpression*>(src);
-				if (const TemplateBinding* binding = findTemplateBinding(bindings, s->name)) {
-					out = makeComptimeValueExpression(unit, binding->arg);
-					break;
-				}
-				GenericIdentifierExpression* generic = makeType<GenericIdentifierExpression>(unit.arena);
-				generic->name = s->name;
-				out = generic;
-				break;
-			}
-			case Expression::RESOLVED_TYPE: {
-				ResolvedTypeExpression* type = makeType<ResolvedTypeExpression>(unit.arena);
-				type->resolved_type = static_cast<ResolvedTypeExpression*>(src)->resolved_type;
-				out = type;
-				break;
-			}
+			case Expression::CONSTANT: out = makeComptimeValueExpression(unit, src->comptime_value); break;
+			case Expression::IDENTIFIER: out = cloneName<IdentifierExpression>(unit, src, bindings); break;
+			case Expression::GENERIC_IDENTIFIER: out = cloneName<GenericIdentifierExpression>(unit, src, bindings); break;
+			case Expression::UNION_TYPE: { auto [s, d] = cloneNode<UnionTypeExpression>(unit, src, arena); cloneAll(d->members, s->members); out = d; break; }
+			case Expression::INT_LITERAL: { auto [s, d] = cloneNode<IntLiteralExpression>(unit, src); d->value = s->value; out = d; break; }
+			case Expression::FLOAT_LITERAL: { auto [s, d] = cloneNode<FloatLiteralExpression>(unit, src); d->value = s->value; out = d; break; }
+			case Expression::STRING_LITERAL: { auto [s, d] = cloneNode<StringLiteralExpression>(unit, src); d->value = s->value; out = d; break; }
+			case Expression::BOOL_LITERAL: out = makeType<BoolLiteralExpression>(arena, static_cast<BoolLiteralExpression*>(src)->value); break;
+			case Expression::NULL_LITERAL: out = makeType<NullLiteralExpression>(arena); break;
+			case Expression::UNDEFINED: out = makeType<UndefinedExpression>(arena); break;
+			case Expression::ZERO: out = makeType<ZeroExpression>(arena); break;
+			case Expression::YIELD: out = makeType<YieldExpression>(arena); break;
+			case Expression::TYPEOF: { auto [s, d] = cloneNode<TypeofExpression>(unit, src); d->operand = c(s->operand); out = d; break; }
+			case Expression::TYPE_LITERAL: out = makeType<TypeLiteralExpression>(arena, static_cast<TypeLiteralExpression*>(src)->type); break;
+			case Expression::RESOLVED_TYPE: { auto [s, d] = cloneNode<ResolvedTypeExpression>(unit, src); d->resolved_type = s->resolved_type; out = d; break; }
 			case Expression::ARRAY_TYPE: {
-				ArrayTypeExpression* s = static_cast<ArrayTypeExpression*>(src);
-				ArrayTypeExpression* arr = makeType<ArrayTypeExpression>(unit.arena);
-				arr->size = cloneExpression(unit, s->size, bindings);
-				arr->element_type = cloneExpression(unit, s->element_type, bindings);
-				out = arr;
+				auto [s, d] = cloneNode<ArrayTypeExpression>(unit, src);
+				d->size = c(s->size);
+				d->element_type = c(s->element_type);
+				out = d;
 				break;
 			}
-			case Expression::TUPLE_TYPE: {
-				TupleTypeExpression* s = static_cast<TupleTypeExpression*>(src);
-				TupleTypeExpression* tuple = makeType<TupleTypeExpression>(unit.arena, unit.arena);
-				for (Expression* element : s->elements) tuple->elements.push(cloneExpression(unit, element, bindings));
-				out = tuple;
-				break;
-			}
+			case Expression::TUPLE_TYPE: { auto [s, d] = cloneNode<TupleTypeExpression>(unit, src, arena); cloneAll(d->elements, s->elements); out = d; break; }
 			case Expression::POINTER_TYPE: {
-				PointerTypeExpression* s = static_cast<PointerTypeExpression*>(src);
-				PointerTypeExpression* ptr = makeType<PointerTypeExpression>(unit.arena);
-				ptr->inner = cloneExpression(unit, s->inner, bindings);
-				ptr->is_const = s->is_const;
-				out = ptr;
+				auto [s, d] = cloneNode<PointerTypeExpression>(unit, src);
+				d->inner = c(s->inner);
+				d->is_const = s->is_const;
+				out = d;
 				break;
 			}
-			case Expression::DEREFERENCE: {
-				DereferenceExpression* deref = makeType<DereferenceExpression>(unit.arena);
-				deref->subject = cloneExpression(unit, static_cast<DereferenceExpression*>(src)->subject, bindings);
-				out = deref;
-				break;
-			}
-			case Expression::ADDRESSOF: {
-				AddressOfExpression* address = makeType<AddressOfExpression>(unit.arena);
-				address->subject = cloneExpression(unit, static_cast<AddressOfExpression*>(src)->subject, bindings);
-				out = address;
-				break;
-			}
+			case Expression::DEREFERENCE: { auto [s, d] = cloneNode<DereferenceExpression>(unit, src); d->subject = c(s->subject); out = d; break; }
+			case Expression::ADDRESSOF: { auto [s, d] = cloneNode<AddressOfExpression>(unit, src); d->subject = c(s->subject); out = d; break; }
 			case Expression::SLICE_TYPE: {
-				SliceTypeExpression* sl = makeType<SliceTypeExpression>(unit.arena);
-				sl->element_type = cloneExpression(unit, static_cast<SliceTypeExpression*>(src)->element_type, bindings);
-				sl->is_const = static_cast<SliceTypeExpression*>(src)->is_const;
-				out = sl;
+				auto [s, d] = cloneNode<SliceTypeExpression>(unit, src);
+				d->element_type = c(s->element_type);
+				d->is_const = s->is_const;
+				out = d;
 				break;
 			}
-			case Expression::NULLABLE_TYPE: {
-				NullableTypeExpression* nullable = makeType<NullableTypeExpression>(unit.arena);
-				nullable->inner = cloneExpression(unit, static_cast<NullableTypeExpression*>(src)->inner, bindings);
-				out = nullable;
-				break;
-			}
+			case Expression::NULLABLE_TYPE: { auto [s, d] = cloneNode<NullableTypeExpression>(unit, src); d->inner = c(s->inner); out = d; break; }
 			case Expression::FUNCTION_TYPE: {
-				FunctionTypeExpression* s = static_cast<FunctionTypeExpression*>(src);
-				FunctionTypeExpression* fn = makeType<FunctionTypeExpression>(unit.arena, unit.arena);
+				auto [s, d] = cloneNode<FunctionTypeExpression>(unit, src, arena);
 				for (FunctionTypeParam& param : s->params) {
-					FunctionTypeParam& clone = fn->params.emplace_back();
+					FunctionTypeParam& clone = d->params.emplace_back();
 					clone.name = param.name;
 					clone.is_comptime = param.is_comptime;
 					clone.is_variadic = param.is_variadic;
-					clone.type_expr = cloneExpression(unit, param.type_expr, bindings);
+					clone.type_expr = c(param.type_expr);
 				}
-				fn->return_type = cloneExpression(unit, s->return_type, bindings);
-				out = fn;
+				d->return_type = c(s->return_type);
+				out = d;
 				break;
 			}
 			case Expression::SIZEOF: {
-				SizeofExpression* s = static_cast<SizeofExpression*>(src);
-				SizeofExpression* sz = makeType<SizeofExpression>(unit.arena);
-				sz->type_expr = cloneExpression(unit, s->type_expr, bindings);
-				sz->is_align = s->is_align;
-				out = sz;
+				auto [s, d] = cloneNode<SizeofExpression>(unit, src);
+				d->type_expr = c(s->type_expr);
+				d->is_align = s->is_align;
+				out = d;
 				break;
 			}
-			case Expression::PANIC: {
-				PanicExpression* s = static_cast<PanicExpression*>(src);
-				PanicExpression* panic = makeType<PanicExpression>(unit.arena);
-				panic->message = cloneExpression(unit, s->message, bindings);
-				out = panic;
-				break;
-			}
+			case Expression::PANIC: { auto [s, d] = cloneNode<PanicExpression>(unit, src); d->message = c(s->message); out = d; break; }
 			case Expression::CALL: {
-				CallExpression* s = static_cast<CallExpression*>(src);
-				CallExpression* call = makeType<CallExpression>(unit.arena, unit.arena);
-				call->callee = cloneExpression(unit, s->callee, bindings);
-				for (Expression* arg : s->args) call->args.push(cloneExpression(unit, arg, bindings));
-				call->variadic_args_packed = s->variadic_args_packed;
-				out = call;
+				auto [s, d] = cloneNode<CallExpression>(unit, src, arena);
+				d->callee = c(s->callee);
+				cloneAll(d->args, s->args);
+				d->variadic_args_packed = s->variadic_args_packed;
+				out = d;
 				break;
 			}
 			case Expression::UNARY: {
-				UnaryExpression* s = static_cast<UnaryExpression*>(src);
-				UnaryExpression* un = makeType<UnaryExpression>(unit.arena);
-				un->op = s->op;
-				un->expression = cloneExpression(unit, s->expression, bindings);
-				out = un;
+				auto [s, d] = cloneNode<UnaryExpression>(unit, src);
+				d->op = s->op;
+				d->expression = c(s->expression);
+				out = d;
 				break;
 			}
 			case Expression::BINARY: {
-				BinaryExpression* s = static_cast<BinaryExpression*>(src);
-				BinaryExpression* bin = makeType<BinaryExpression>(unit.arena);
-				bin->op = s->op;
-				bin->union_member_index = s->union_member_index;
-				bin->lhs = cloneExpression(unit, s->lhs, bindings);
-				bin->rhs = cloneExpression(unit, s->rhs, bindings);
-				out = bin;
+				auto [s, d] = cloneNode<BinaryExpression>(unit, src);
+				d->op = s->op;
+				d->union_member_index = s->union_member_index;
+				d->lhs = c(s->lhs);
+				d->rhs = c(s->rhs);
+				out = d;
 				break;
 			}
 			case Expression::TERNARY: {
-				TernaryExpression* s = static_cast<TernaryExpression*>(src);
-				TernaryExpression* tern = makeType<TernaryExpression>(unit.arena);
-				tern->condition = cloneExpression(unit, s->condition, bindings);
-				tern->true_expr = cloneExpression(unit, s->true_expr, bindings);
-				tern->false_expr = cloneExpression(unit, s->false_expr, bindings);
-				out = tern;
+				auto [s, d] = cloneNode<TernaryExpression>(unit, src);
+				d->condition = c(s->condition);
+				d->true_expr = c(s->true_expr);
+				d->false_expr = c(s->false_expr);
+				out = d;
 				break;
 			}
 			case Expression::CAST: {
-				CastExpression* s = static_cast<CastExpression*>(src);
-				CastExpression* cast = makeType<CastExpression>(unit.arena);
-				cast->expression = cloneExpression(unit, s->expression, bindings);
-				cast->type_expr = cloneExpression(unit, s->type_expr, bindings);
-				out = cast;
+				auto [s, d] = cloneNode<CastExpression>(unit, src);
+				d->expression = c(s->expression);
+				d->type_expr = c(s->type_expr);
+				out = d;
 				break;
 			}
 			case Expression::MEMBER: {
-				MemberExpression* s = static_cast<MemberExpression*>(src);
-				MemberExpression* mem = makeType<MemberExpression>(unit.arena);
+				auto [s, d] = cloneNode<MemberExpression>(unit, src);
 				// In a qualified type name (`lib.Foo`), the left-hand identifier is
 				// an import alias, not a template binding. Keep it intact so a generic
 				// parameter with the same spelling cannot rewrite the qualifier.
 				if (s->expression && s->expression->kind == Expression::IDENTIFIER
 					&& findImportedUnitByAlias(unit, static_cast<IdentifierExpression*>(s->expression)->name)) {
-					IdentifierExpression* id = makeType<IdentifierExpression>(unit.arena);
+					IdentifierExpression* id = makeType<IdentifierExpression>(arena);
 					id->name = static_cast<IdentifierExpression*>(s->expression)->name;
 					id->token = s->expression->token;
-					mem->expression = id;
+					d->expression = id;
 				} else {
-					mem->expression = cloneExpression(unit, s->expression, bindings);
+					d->expression = c(s->expression);
 				}
-				mem->name = s->name;
-				mem->enum_member_index = s->enum_member_index;
-				mem->enum_member_value = s->enum_member_value;
-				out = mem;
+				d->name = s->name;
+				d->enum_member_index = s->enum_member_index;
+				d->enum_member_value = s->enum_member_value;
+				out = d;
 				break;
 			}
 			case Expression::TYPE_MEMBER: {
-				TypeMemberExpression* s = static_cast<TypeMemberExpression*>(src);
-				TypeMemberExpression* mem = makeType<TypeMemberExpression>(unit.arena);
-				mem->expression = cloneExpression(unit, s->expression, bindings);
-				mem->kind = s->kind;
-				mem->comptime_string = s->comptime_string;
-				mem->reflected_type = s->reflected_type;
-				out = mem;
+				auto [s, d] = cloneNode<TypeMemberExpression>(unit, src);
+				d->expression = c(s->expression);
+				d->kind = s->kind;
+				d->comptime_string = s->comptime_string;
+				d->reflected_type = s->reflected_type;
+				out = d;
 				break;
 			}
-			case Expression::UNPACK_TUPLE: {
-				UnpackTupleExpression* s = static_cast<UnpackTupleExpression*>(src);
-				UnpackTupleExpression* ut = makeType<UnpackTupleExpression>(unit.arena);
-				ut->tuple = cloneExpression(unit, s->tuple, bindings);
-				out = ut;
-				break;
-			}
+			case Expression::UNPACK_TUPLE: { auto [s, d] = cloneNode<UnpackTupleExpression>(unit, src); d->tuple = c(s->tuple); out = d; break; }
 			case Expression::BRACKET: {
-				BracketExpression* s = static_cast<BracketExpression*>(src);
-				BracketExpression* br = makeType<BracketExpression>(unit.arena, unit.arena);
-				br->base = cloneExpression(unit, s->base, bindings);
-				for (Expression* arg : s->args) br->args.push(cloneExpression(unit, arg, bindings));
-				br->struct_field_name = s->struct_field_name;
-				br->tuple_index = s->tuple_index;
-				br->is_unpack_element = s->is_unpack_element;
-				out = br;
+				auto [s, d] = cloneNode<BracketExpression>(unit, src, arena);
+				d->base = c(s->base);
+				cloneAll(d->args, s->args);
+				d->struct_field_name = s->struct_field_name;
+				d->tuple_index = s->tuple_index;
+				d->is_unpack_element = s->is_unpack_element;
+				out = d;
 				break;
 			}
 			case Expression::SLICE: {
-				SliceExpression* s = static_cast<SliceExpression*>(src);
-				SliceExpression* sl = makeType<SliceExpression>(unit.arena);
-				sl->base = cloneExpression(unit, s->base, bindings);
-				sl->begin = cloneExpression(unit, s->begin, bindings);
-				sl->end = cloneExpression(unit, s->end, bindings);
-				out = sl;
+				auto [s, d] = cloneNode<SliceExpression>(unit, src);
+				d->base = c(s->base);
+				d->begin = c(s->begin);
+				d->end = c(s->end);
+				out = d;
 				break;
 			}
 			case Expression::STRUCT_LITERAL: {
-				StructLiteralExpression* s = static_cast<StructLiteralExpression*>(src);
-				StructLiteralExpression* lit = makeType<StructLiteralExpression>(unit.arena, unit.arena);
-				lit->type = cloneExpression(unit, s->type, bindings);
-				lit->is_designated = s->is_designated;
+				auto [s, d] = cloneNode<StructLiteralExpression>(unit, src, arena);
+				d->type = c(s->type);
+				d->is_designated = s->is_designated;
 				for (const StructLiteralEntry& entry : s->entries) {
 					StructLiteralEntry cloned;
 					cloned.name = entry.name;
-					cloned.value = cloneExpression(unit, entry.value, bindings);
+					cloned.value = c(entry.value);
 					cloned.resolved_field_index = entry.resolved_field_index;
-					lit->entries.push(cloned);
+					d->entries.push(cloned);
 				}
-				out = lit;
+				out = d;
 				break;
 			}
 			case Expression::ARRAY_LITERAL: {
-				ArrayLiteralExpression* s = static_cast<ArrayLiteralExpression*>(src);
-				ArrayLiteralExpression* lit = makeType<ArrayLiteralExpression>(unit.arena, unit.arena);
-				for (Expression* value : s->values) lit->values.push(cloneExpression(unit, value, bindings));
-				lit->is_variadic_pack = s->is_variadic_pack;
-				out = lit;
+				auto [s, d] = cloneNode<ArrayLiteralExpression>(unit, src, arena);
+				cloneAll(d->values, s->values);
+				d->is_variadic_pack = s->is_variadic_pack;
+				out = d;
 				break;
 			}
-			case Expression::TUPLE_LITERAL: {
-				TupleLiteralExpression* s = static_cast<TupleLiteralExpression*>(src);
-				TupleLiteralExpression* lit = makeType<TupleLiteralExpression>(unit.arena, unit.arena);
-				for (Expression* value : s->values) lit->values.push(cloneExpression(unit, value, bindings));
-				out = lit;
-				break;
-			}
-			case Expression::FUNCTION: {
-				FunctionExpression* s = static_cast<FunctionExpression*>(src);
-				FunctionExpression* fn = makeType<FunctionExpression>(unit.arena, unit.arena);
-				fn->is_extern = s->is_extern;
-				fn->is_template = s->is_template;
-				fn->is_variadic = s->is_variadic;
-				for (FunctionParam& param : s->params) {
-					FunctionParam& clone = fn->params.emplace_back();
-					clone.name = param.name;
-					clone.is_comptime = param.is_comptime;
-					clone.type_expr = cloneExpression(unit, param.type_expr, bindings);
-				}
-				fn->return_type = cloneExpression(unit, s->return_type, bindings);
-				fn->body = cloneStatement(unit, s->body, bindings);
-				out = fn;
-				break;
-			}
+			case Expression::TUPLE_LITERAL: { auto [s, d] = cloneNode<TupleLiteralExpression>(unit, src, arena); cloneAll(d->values, s->values); out = d; break; }
+			case Expression::FUNCTION: out = cloneFunction(unit, *static_cast<FunctionExpression*>(src), bindings); break;
 			case Expression::STRUCT: {
-				StructExpression* s = static_cast<StructExpression*>(src);
-				StructExpression* st = makeType<StructExpression>(unit.arena, unit.arena);
-				st->is_extern = s->is_extern;
+				auto [s, d] = cloneNode<StructExpression>(unit, src, arena);
+				d->is_extern = s->is_extern;
 				auto cloneAttrs = [&](ExpArray<Attribute>* attrs) -> ExpArray<Attribute>* {
 					if (!attrs) return nullptr;
-					ExpArray<Attribute>* cloned = makeType<ExpArray<Attribute>>(unit.arena, unit.arena);
+					ExpArray<Attribute>* cloned = makeType<ExpArray<Attribute>>(arena, arena);
 					for (const Attribute& attr : *attrs) {
 						Attribute& dst = cloned->emplace_back();
 						dst.token = attr.token;
-						dst.type = cloneExpression(unit, attr.type, bindings);
-						dst.value = static_cast<StructLiteralExpression*>(cloneExpression(unit, attr.value, bindings));
+						dst.type = c(attr.type);
+						dst.value = static_cast<StructLiteralExpression*>(c(attr.value));
 					}
 					return cloned;
 				};
-				st->attributes = cloneAttrs(s->attributes);
+				d->attributes = cloneAttrs(s->attributes);
 				for (StructFieldDecl& field : s->fields) {
-					StructFieldDecl& clone = st->fields.emplace_back();
+					StructFieldDecl& clone = d->fields.emplace_back();
 					clone.name = field.name;
-					clone.type_expr = cloneExpression(unit, field.type_expr, bindings);
+					clone.type_expr = c(field.type_expr);
 					clone.attributes = cloneAttrs(field.attributes);
 				}
-				out = st;
+				out = d;
 				break;
 			}
 			case Expression::ENUM: {
-				EnumExpression* s = static_cast<EnumExpression*>(src);
-				EnumExpression* en = makeType<EnumExpression>(unit.arena, unit.arena);
-				en->backing_type_expr = cloneExpression(unit, s->backing_type_expr, bindings);
+				auto [s, d] = cloneNode<EnumExpression>(unit, src, arena);
+				d->backing_type_expr = c(s->backing_type_expr);
 				for (const EnumMember& m : s->members) {
-					EnumMember& dst = en->members.emplace_back();
+					EnumMember& dst = d->members.emplace_back();
 					dst.name = m.name;
-					dst.value = cloneExpression(unit, m.value, bindings);
+					dst.value = c(m.value);
 				}
-				out = en;
+				out = d;
 				break;
 			}
-			case Expression::YIELD: {
-				out = makeType<YieldExpression>(unit.arena);
-				break;
-			}
-			default: out = makeType<Expression>(unit.arena, src->kind); break;
+			default: out = makeType<Expression>(arena, src->kind); break;
 		}
 		out->token = src->token;
 		out->parenthesized = src->parenthesized;
@@ -1231,152 +1136,110 @@ struct Checker {
 
 	Statement* cloneStatement(Unit& unit, Statement* src, const TemplateBindings* bindings) {
 		if (!src) return nullptr;
+		auto c = [&](Expression* e) { return cloneExpression(unit, e, bindings); };
+		auto cs = [&](Statement* s) { return cloneStatement(unit, s, bindings); };
+		auto cb = [&](BlockStatement* s) { return static_cast<BlockStatement*>(cloneStatement(unit, s, bindings)); };
+		ex_arena& arena = unit.arena;
 		Statement* out = nullptr;
 		switch (src->kind) {
 			case Statement::BLOCK: {
-				BlockStatement* s = static_cast<BlockStatement*>(src);
-				BlockStatement* block = makeType<BlockStatement>(unit.arena, unit.arena);
-				for (Statement* st : s->statements) block->statements.push(cloneStatement(unit, st, bindings));
-				out = block;
+				auto [s, d] = cloneNode<BlockStatement>(unit, src, arena);
+				for (Statement* st : s->statements) d->statements.push(cs(st));
+				out = d;
 				break;
 			}
-			case Statement::EXPRESSION: {
-				ExpressionStatement* s = static_cast<ExpressionStatement*>(src);
-				ExpressionStatement* st = makeType<ExpressionStatement>(unit.arena);
-				st->expression = cloneExpression(unit, s->expression, bindings);
-				out = st;
-				break;
-			}
-			case Statement::RETURN: {
-				ReturnStatement* s = static_cast<ReturnStatement*>(src);
-				ReturnStatement* st = makeType<ReturnStatement>(unit.arena);
-				st->expression = cloneExpression(unit, s->expression, bindings);
-				out = st;
-				break;
-			}
+			case Statement::EXPRESSION: { auto [s, d] = cloneNode<ExpressionStatement>(unit, src); d->expression = c(s->expression); out = d; break; }
+			case Statement::RETURN: { auto [s, d] = cloneNode<ReturnStatement>(unit, src); d->expression = c(s->expression); out = d; break; }
 			case Statement::VAR_DECL: {
-				VarDeclStatement* s = static_cast<VarDeclStatement*>(src);
-				VarDeclStatement* st = makeType<VarDeclStatement>(unit.arena);
-				st->name_token = s->name_token;
-				st->name = s->name;
-				st->type_expr = cloneExpression(unit, s->type_expr, bindings);
-				st->expression = cloneExpression(unit, s->expression, bindings);
-				st->else_guard = cloneStatement(unit, s->else_guard, bindings);
-				st->is_immutable = s->is_immutable;
-				st->is_comptime = s->is_comptime;
-				out = st;
+				auto [s, d] = cloneNode<VarDeclStatement>(unit, src);
+				d->name_token = s->name_token;
+				d->name = s->name;
+				d->type_expr = c(s->type_expr);
+				d->expression = c(s->expression);
+				d->else_guard = cs(s->else_guard);
+				d->is_immutable = s->is_immutable;
+				d->is_comptime = s->is_comptime;
+				out = d;
 				break;
 			}
 			case Statement::ASSIGN: {
-				AssignStatement* s = static_cast<AssignStatement*>(src);
-				AssignStatement* st = makeType<AssignStatement>(unit.arena);
-				st->lhs = cloneExpression(unit, s->lhs, bindings);
-				st->rhs = cloneExpression(unit, s->rhs, bindings);
-				st->op = s->op;
-				st->discard = s->discard;
-				out = st;
+				auto [s, d] = cloneNode<AssignStatement>(unit, src);
+				d->lhs = c(s->lhs);
+				d->rhs = c(s->rhs);
+				d->op = s->op;
+				d->discard = s->discard;
+				out = d;
 				break;
 			}
 			case Statement::IF: {
-				IfStatement* s = static_cast<IfStatement*>(src);
-				IfStatement* st = makeType<IfStatement>(unit.arena);
+				auto [s, d] = cloneNode<IfStatement>(unit, src);
 				if (s->nullable_binding) {
-					st->nullable_binding = makeType<VarDeclStatement>(unit.arena);
-					st->nullable_binding->name = s->nullable_binding->name;
-					st->nullable_binding->name_token = s->nullable_binding->name_token;
-					st->nullable_binding->is_immutable = true;
-					st->nullable_binding->expression = cloneExpression(unit, s->nullable_binding->expression, bindings);
+					d->nullable_binding = makeType<VarDeclStatement>(arena);
+					d->nullable_binding->name = s->nullable_binding->name;
+					d->nullable_binding->name_token = s->nullable_binding->name_token;
+					d->nullable_binding->is_immutable = true;
+					d->nullable_binding->expression = c(s->nullable_binding->expression);
 				}
-				st->condition = cloneExpression(unit, s->condition, bindings);
-				st->body = static_cast<BlockStatement*>(cloneStatement(unit, s->body, bindings));
-				st->else_branch = cloneStatement(unit, s->else_branch, bindings);
-				st->comptime_known = false;
-				st->comptime_value = false;
-				out = st;
+				d->condition = c(s->condition);
+				d->body = cb(s->body);
+				d->else_branch = cs(s->else_branch);
+				out = d;
 				break;
 			}
 			case Statement::MATCH: {
-				MatchStatement* s = static_cast<MatchStatement*>(src);
-				MatchStatement* st = makeType<MatchStatement>(unit.arena, unit.arena);
-				st->subject = cloneExpression(unit, s->subject, bindings);
-				st->comptime_known = false;
-				st->comptime_arm = -1;
+				auto [s, d] = cloneNode<MatchStatement>(unit, src, arena);
+				d->subject = c(s->subject);
 				for (MatchArm& src_arm : s->arms) {
-					MatchArm& dst_arm = st->arms.emplace_back(unit.arena);
+					MatchArm& dst_arm = d->arms.emplace_back(arena);
 					dst_arm.is_fallback = src_arm.is_fallback;
 					for (MatchPattern& src_pattern : src_arm.patterns) {
 						MatchPattern& dst_pattern = dst_arm.patterns.emplace_back();
-						 dst_pattern.begin = cloneExpression(unit, src_pattern.begin, bindings);
-						dst_pattern.end = cloneExpression(unit, src_pattern.end, bindings);
+						dst_pattern.begin = c(src_pattern.begin);
+						dst_pattern.end = c(src_pattern.end);
 						dst_pattern.union_member_index = src_pattern.union_member_index;
 					}
-					dst_arm.body = static_cast<BlockStatement*>(cloneStatement(unit, src_arm.body, bindings));
+					dst_arm.body = cb(src_arm.body);
 				}
-				out = st;
+				out = d;
 				break;
 			}
 			case Statement::WHILE: {
-				WhileStatement* s = static_cast<WhileStatement*>(src);
-				WhileStatement* st = makeType<WhileStatement>(unit.arena);
-				st->condition = cloneExpression(unit, s->condition, bindings);
-				st->body = static_cast<BlockStatement*>(cloneStatement(unit, s->body, bindings));
-				out = st;
+				auto [s, d] = cloneNode<WhileStatement>(unit, src);
+				d->condition = c(s->condition);
+				d->body = cb(s->body);
+				out = d;
 				break;
 			}
 			case Statement::FOR: {
-				ForStatement* s = static_cast<ForStatement*>(src);
-				ForStatement* st = makeType<ForStatement>(unit.arena);
-				st->key_var = s->key_var;
-				st->value_var = s->value_var;
-				st->key_token = s->key_token;
-				st->value_token = s->value_token;
-				st->is_key_value = s->is_key_value;
-				st->value_by_reference = s->value_by_reference;
-				st->is_custom_iterator = s->is_custom_iterator;
-				st->iterator_next_field = s->iterator_next_field;
-				st->iterator_element_type = s->iterator_element_type;
-				st->is_unroll = s->is_unroll;
-				st->unroll_begin = s->unroll_begin;
-				st->unroll_end = s->unroll_end;
-				st->unroll_elements = s->unroll_elements;
-				st->begin = cloneExpression(unit, s->begin, bindings);
-				st->end = cloneExpression(unit, s->end, bindings);
-				st->body = static_cast<BlockStatement*>(cloneStatement(unit, s->body, bindings));
-				out = st;
+				auto [s, d] = cloneNode<ForStatement>(unit, src);
+				d->key_var = s->key_var;
+				d->value_var = s->value_var;
+				d->key_token = s->key_token;
+				d->value_token = s->value_token;
+				d->is_key_value = s->is_key_value;
+				d->value_by_reference = s->value_by_reference;
+				d->is_custom_iterator = s->is_custom_iterator;
+				d->iterator_next_field = s->iterator_next_field;
+				d->iterator_element_type = s->iterator_element_type;
+				d->is_unroll = s->is_unroll;
+				d->unroll_begin = s->unroll_begin;
+				d->unroll_end = s->unroll_end;
+				d->unroll_elements = s->unroll_elements;
+				d->begin = c(s->begin);
+				d->end = c(s->end);
+				d->body = cb(s->body);
+				out = d;
 				break;
 			}
-			case Statement::BREAK: {
-				BreakStatement* s = static_cast<BreakStatement*>(src);
-				BreakStatement* st = makeType<BreakStatement>(unit.arena);
-				st->label = s->label;
-				out = st;
-				break;
-			}
-			case Statement::CONTINUE: {
-				ContinueStatement* s = static_cast<ContinueStatement*>(src);
-				ContinueStatement* st = makeType<ContinueStatement>(unit.arena);
-				st->label = s->label;
-				out = st;
-				break;
-			}
-			case Statement::DEFER: {
-				DeferStatement* s = static_cast<DeferStatement*>(src);
-				DeferStatement* st = makeType<DeferStatement>(unit.arena);
-				st->statement = cloneStatement(unit, s->statement, bindings);
-				out = st;
-				break;
-			}
-			case Statement::YIELD: {
-				YieldStatement* st = makeType<YieldStatement>(unit.arena);
-				out = st;
-				break;
-			}
+			case Statement::BREAK: { auto [s, d] = cloneNode<BreakStatement>(unit, src); d->label = s->label; out = d; break; }
+			case Statement::CONTINUE: { auto [s, d] = cloneNode<ContinueStatement>(unit, src); d->label = s->label; out = d; break; }
+			case Statement::DEFER: { auto [s, d] = cloneNode<DeferStatement>(unit, src); d->statement = cs(s->statement); out = d; break; }
+			case Statement::YIELD: out = makeType<YieldStatement>(arena); break;
 			case Statement::LABEL: {
-				LabelStatement* s = static_cast<LabelStatement*>(src);
-				LabelStatement* st = makeType<LabelStatement>(unit.arena);
-				st->name = s->name;
-				st->statement = cloneStatement(unit, s->statement, bindings);
-				out = st;
+				auto [s, d] = cloneNode<LabelStatement>(unit, src);
+				d->name = s->name;
+				d->statement = cs(s->statement);
+				out = d;
 				break;
 			}
 			default: return src;
@@ -1384,7 +1247,6 @@ struct Checker {
 		out->token = src->token;
 		return out;
 	}
-
 	// The common numeric type two operands must share, or null if they are not numerically
 	// compatible. UNTYPED_INT adopts any concrete numeric partner; two untyped ints stay
 	// untyped (resolved to a default later). Callers materialize the operands afterwards.
@@ -1444,6 +1306,16 @@ struct Checker {
 		}
 	}
 
+	// A negative value is a magnitude against a different set of bounds; passing it as
+	// u64 would make every negative value look out of range.
+	static bool signedValueFitsType(i64 value, ResolvedTypeKind kind) {
+		return value < 0 ? negatedIntLiteralFitsType(magnitude(value), kind) : intLiteralFitsType((u64)value, kind);
+	}
+
+	static bool floatFitsType(double value, ResolvedTypeKind kind) {
+		return kind != ResolvedTypeKind::F32 || (value <= (double)FLT_MAX && value >= -(double)FLT_MAX);
+	}
+
 	// The raw storage of an untyped integer cannot distinguish -1 from U64_MAX, so the sign
 	// has to come from the declaration that produced the value: only a literal that large,
 	// or an alias for one, is an unsigned value. Anything computed is signed.
@@ -1456,7 +1328,7 @@ struct Checker {
 				if (!ie.symbol || !ie.symbol->expression) return true;
 				if (ie.symbol->expression->kind == Expression::TYPE_MEMBER) {
 					const TypeMemberExpression& member = static_cast<const TypeMemberExpression&>(*ie.symbol->expression);
-					return member.kind == TypeMemberExpression::MAX && member.reflected_type && member.reflected_type->kind >= ResolvedTypeKind::U8 && member.reflected_type->kind <= ResolvedTypeKind::U64;
+					return member.kind == TypeMemberExpression::MAX && member.reflected_type && isUnsignedKind(member.reflected_type->kind);
 				}
 				return untypedIntIsUnsigned(*ie.symbol->expression);
 			}
@@ -1487,23 +1359,17 @@ struct Checker {
 						const ResolvedTypeKind source = member.reflected_type->kind;
 						if (member.kind == TypeMemberExpression::MIN && source >= ResolvedTypeKind::I8 && source <= ResolvedTypeKind::ISIZE)
 							return concrete.kind == source || concrete.kind == ResolvedTypeKind::I64 || concrete.kind == ResolvedTypeKind::ISIZE;
-						if (member.kind == TypeMemberExpression::MAX && source >= ResolvedTypeKind::U8 && source <= ResolvedTypeKind::U64)
+						if (member.kind == TypeMemberExpression::MAX && isUnsignedKind(source))
 							return concrete.kind == source || concrete.kind == ResolvedTypeKind::U64;
 					}
 				}
 				switch (ie.resolved_type->kind) {
 					case ResolvedTypeKind::UNTYPED_INT: {
-						i64 val = comptimeNumericToI64(getComptimeBytes(ie), ie.resolved_type->kind);
-						// A negative value is a magnitude against a different set of bounds;
-						// passing it as u64 would make every negative value look out of range.
-						if (val < 0 && !untypedIntIsUnsigned(ie)) return negatedIntLiteralFitsType(u64(-(val + 1)) + 1, concrete.kind);
-						return intLiteralFitsType((u64)val, concrete.kind);
+						const i64 val = comptimeNumericToI64(getComptimeBytes(ie), ie.resolved_type->kind);
+						return untypedIntIsUnsigned(ie) ? intLiteralFitsType((u64)val, concrete.kind) : signedValueFitsType(val, concrete.kind);
 					}
-					case ResolvedTypeKind::UNTYPED_FLOAT: {
-						double val = comptimeNumericToF64(getComptimeBytes(ie), ie.resolved_type->kind);
-						if (!isFloatType(concrete)) return false;
-						return concrete.kind != ResolvedTypeKind::F32 || (val <= (double)FLT_MAX && val >= -(double)FLT_MAX);
-					}
+					case ResolvedTypeKind::UNTYPED_FLOAT:
+						return isFloatType(concrete) && floatFitsType(comptimeNumericToF64(getComptimeBytes(ie), ie.resolved_type->kind), concrete.kind);
 					default: break;
 				}
 				EX_ASSERT(false);
@@ -1513,19 +1379,13 @@ struct Checker {
 				return intLiteralFitsType(static_cast<const IntLiteralExpression&>(expr).value, concrete.kind);
 			case Expression::SIZEOF:
 				return intLiteralFitsType(static_cast<const SizeofExpression&>(expr).value, concrete.kind);
-			case Expression::FLOAT_LITERAL: {
-				if (!isFloatType(concrete)) return false;
-				const double value = static_cast<const FloatLiteralExpression&>(expr).value;
-				return concrete.kind != ResolvedTypeKind::F32 || (value <= (double)FLT_MAX && value >= -(double)FLT_MAX);
-			}
+			case Expression::FLOAT_LITERAL: return isFloatType(concrete) && floatFitsType(static_cast<const FloatLiteralExpression&>(expr).value, concrete.kind);
 			case Expression::UNARY: {
 				const UnaryExpression& un = static_cast<const UnaryExpression&>(expr);
 				if (un.op == Token::TILDE && expr.comptime_value.kind == ComptimeValue::VALUE && expr.comptime_value.type
 					&& expr.comptime_value.type->kind == ResolvedTypeKind::UNTYPED_INT) {
 					// the folded constant -a - 1 decides, not the operand
-					const i64 value = comptimeNumericToI64(expr.comptime_value.value, ResolvedTypeKind::UNTYPED_INT);
-					if (value < 0) return negatedIntLiteralFitsType(u64(-(value + 1)) + 1, concrete.kind);
-					return intLiteralFitsType((u64)value, concrete.kind);
+					return signedValueFitsType(comptimeNumericToI64(expr.comptime_value.value, ResolvedTypeKind::UNTYPED_INT), concrete.kind);
 				}
 				if (un.op == Token::MINUS && un.expression->resolved_type->kind == ResolvedTypeKind::UNTYPED_INT) {
 					u64 magnitude;
@@ -1581,7 +1441,7 @@ struct Checker {
 		fn_type->decl = &fn;
 		fn_type->is_variadic = fn.is_variadic;
 		for (FunctionParam& param : fn.params) {
-			param.resolved_type = asType(evalComptime(unit, *param.type_expr), param.type_expr->token);
+			param.resolved_type = evalType(unit, *param.type_expr);
 			if (!param.resolved_type) return nullptr;
 			if (!param.is_comptime && param.resolved_type->kind == ResolvedTypeKind::META) {
 				param.resolved_type = runtimeMetaType(unit, static_cast<MetaType*>(param.resolved_type)->inner);
@@ -1591,7 +1451,7 @@ struct Checker {
 			resolved_param.type = param.resolved_type;
 			resolved_param.is_comptime = param.is_comptime;
 		}
-		fn_type->return_type = asType(evalComptime(unit, *fn.return_type), fn.return_type->token);
+		fn_type->return_type = evalType(unit, *fn.return_type);
 		if (!fn_type->return_type) return nullptr;
 
 		fn.resolved_type = fn_type;
@@ -1665,8 +1525,7 @@ struct Checker {
 			// is a runtime `type` parameter. Template substitution can leave the
 			// represented type as the expression's resolved type, so normalize it
 			// back to a runtime meta type at the call boundary.
-			const bool runtime_type = param_type->kind == ResolvedTypeKind::META
-				&& static_cast<MetaType*>(param_type)->runtime;
+			const bool runtime_type = isRuntimeMeta(param_type);
 			if (runtime_type && arg->comptime_value.kind == ComptimeValue::TYPE
 				&& (!arg_type || arg_type->kind != ResolvedTypeKind::META)) {
 				arg->resolved_type = runtimeMetaType(unit, arg->comptime_value.type);
@@ -1750,6 +1609,58 @@ struct Checker {
 		return nullptr;
 	}
 
+	static SemanticLocalBinding& addLocal(FunctionCheckContext& ctx, ex_string_view name, ResolvedType* type, bool is_immutable, StorageSlot* slot = nullptr, Token* declaration_token = nullptr) {
+		SemanticLocalBinding& binding = ctx.locals.emplace_back();
+		binding.name = name;
+		binding.type = type;
+		binding.is_immutable = is_immutable;
+		binding.slot = slot;
+		binding.declaration_token = declaration_token;
+		return binding;
+	}
+
+	static void addComptimeLocal(FunctionCheckContext& ctx, ex_string_view name, ResolvedType* type, const ComptimeValue& value, Token* declaration_token = nullptr) {
+		SemanticLocalBinding& binding = addLocal(ctx, name, type, true, nullptr, declaration_token);
+		binding.is_comptime = true;
+		binding.comptime_value = value;
+	}
+
+	static i32 findField(const StructResolvedType& st, ex_string_view name) {
+		for (i32 i = 0; i < st.decl->fields.size(); ++i) if (equalStrings(st.decl->fields[i].name.value, name)) return i;
+		return -1;
+	}
+
+	static i32 findEnumMember(const EnumResolvedType& en, ex_string_view name) {
+		for (i32 i = 0; i < en.decl->members.size(); ++i) if (equalStrings(en.decl->members[i].name.value, name)) return i;
+		return -1;
+	}
+
+	static i32 unionMemberIndex(const UnionResolvedType& un, const ResolvedType* type) {
+		for (i32 i = 0; i < un.members.size(); ++i) if (typesEqual(un.members[i], type)) return i;
+		return -1;
+	}
+
+	// The operand type of `?T`, `[]T`, `[N]T` or `*T`, null for any other type.
+	static ResolvedType* childType(const ResolvedType& type) {
+		switch (type.kind) {
+			case ResolvedTypeKind::NULLABLE: return static_cast<const NullableResolvedType&>(type).inner;
+			case ResolvedTypeKind::SLICE: return static_cast<const SliceResolvedType&>(type).element_type;
+			case ResolvedTypeKind::ARRAY: return static_cast<const ArrayResolvedType&>(type).element_type;
+			case ResolvedTypeKind::POINTER: return static_cast<const PointerResolvedType&>(type).inner;
+			default: return nullptr;
+		}
+	}
+
+	// The comptime value stored at `bytes`; a stored type is the type itself.
+	static ComptimeValue valueAt(ResolvedType* type, u8* bytes) {
+		if (type->kind != ResolvedTypeKind::META) return {ComptimeValue::VALUE, type, bytes};
+		ResolvedType* inner = nullptr;
+		copyMemory(&inner, bytes, sizeof(inner));
+		return {ComptimeValue::TYPE, inner};
+	}
+
+	ResolvedType* unionOrSingle(ExpArray<ResolvedType*>& members) { return members.size() == 1 ? members[0] : getUnionType(members); }
+
 	static void pushScope(FunctionCheckContext& ctx) { ctx.scope_marks.push((u32)ctx.locals.size()); }
 
 	static void popScope(FunctionCheckContext& ctx) {
@@ -1772,18 +1683,8 @@ struct Checker {
 		if (!isNumericOrUntyped(*value.type) || !isNumericType(*expected)) return typesEqual(value.type, expected);
 
 		switch (value.type->kind) {
-			case ResolvedTypeKind::UNTYPED_INT: {
-				i64 val = comptimeNumericToI64(value.value, value.type->kind);
-				// A negative value is a magnitude against a different set of bounds; passing
-				// it as u64 would make every negative value look out of range.
-				if (val < 0) return negatedIntLiteralFitsType(u64(-(val + 1)) + 1, expected->kind);
-				return intLiteralFitsType((u64)val, expected->kind);
-			}
-			case ResolvedTypeKind::UNTYPED_FLOAT: {
-				double val = comptimeNumericToF64(value.value, value.type->kind);
-				if (expected->kind == ResolvedTypeKind::F32) return val <= (double)FLT_MAX && val >= -(double)FLT_MAX;
-				return true;
-			}
+			case ResolvedTypeKind::UNTYPED_INT: return signedValueFitsType(comptimeNumericToI64(value.value, value.type->kind), expected->kind);
+			case ResolvedTypeKind::UNTYPED_FLOAT: return floatFitsType(comptimeNumericToF64(value.value, value.type->kind), expected->kind);
 			default: break;
 		}
 		return canImplicitlyConvert(value.type, expected);
@@ -1896,22 +1797,9 @@ struct Checker {
 	}
 
 	bool isCAbiCompatibleFieldType(const ResolvedType& type) {
+		// every scalar from BOOL to BYTE
+		if (type.kind >= ResolvedTypeKind::BOOL && type.kind <= ResolvedTypeKind::BYTE) return true;
 		switch (type.kind) {
-			case ResolvedTypeKind::BOOL:
-			case ResolvedTypeKind::I8:
-			case ResolvedTypeKind::I16:
-			case ResolvedTypeKind::I32:
-			case ResolvedTypeKind::I64:
-			case ResolvedTypeKind::U8:
-			case ResolvedTypeKind::U16:
-			case ResolvedTypeKind::U32:
-			case ResolvedTypeKind::U64:
-			case ResolvedTypeKind::ISIZE:
-			case ResolvedTypeKind::F32:
-			case ResolvedTypeKind::F64:
-			case ResolvedTypeKind::CSTR:
-			case ResolvedTypeKind::CPTR:
-			case ResolvedTypeKind::BYTE:
 			case ResolvedTypeKind::POINTER:
 			case ResolvedTypeKind::SLICE:
 			case ResolvedTypeKind::ENUM:
@@ -1930,7 +1818,7 @@ struct Checker {
 	bool resolveAttributes(Unit& unit, ExpArray<Attribute>* attributes) {
 		if (!attributes) return true;
 		for (Attribute& attribute : *attributes) {
-			attribute.resolved_type = asType(evalComptime(unit, *attribute.type), attribute.type->token);
+			attribute.resolved_type = evalType(unit, *attribute.type);
 			if (!attribute.resolved_type || attribute.resolved_type->kind != ResolvedTypeKind::STRUCT) return false;
 			if (!checkExprForTarget(unit, nullptr, *attribute.value, attribute.resolved_type)) return false;
 
@@ -1945,7 +1833,7 @@ struct Checker {
 
 	bool resolveStructFields(Unit& unit, const Symbol* sym, StructExpression& st, StructResolvedType& st_type) {
 		for (StructFieldDecl& field : st.fields) {
-			ResolvedType* field_type = asType(evalComptime(unit, *field.type_expr), field.type_expr->token);
+			ResolvedType* field_type = evalType(unit, *field.type_expr);
 			if (!field_type) return false;
 			if (st.is_extern && !isCAbiCompatibleFieldType(*field_type)) {
 				errorLine(field.type_expr->token, "Extern struct field ", field.name.value, " is not C ABI compatible");
@@ -2035,7 +1923,7 @@ struct Checker {
 
 		if (actual.kind != ComptimeValue::TYPE) return false;
 
-		ResolvedType* pattern_type = asType(evalComptime(unit, pattern, nullptr, &bindings), pattern.token);
+		ResolvedType* pattern_type = evalType(unit, pattern, nullptr, &bindings);
 		if (!pattern_type) return false;
 
 		return typesEqual(pattern_type, actual.type);
@@ -2069,28 +1957,17 @@ struct Checker {
 		for (const TemplateBinding& binding : bindings.values) {
 			ComptimeValue arg = binding.arg;
 			if (arg.kind == ComptimeValue::VALUE && arg.type && arg.value) {
-				arg = makePersistentValue(unit, arg.type, arg.value, typeByteSize(*arg.type));
+				arg = persist(unit.arena, arg);
 			}
 			instance.args.push(arg);
 		}
 
-		FunctionExpression* clone = makeType<FunctionExpression>(unit.arena, unit.arena);
+		FunctionExpression* clone = cloneFunction(unit, fn, &bindings);
 		clone->token = fn.token;
 		clone->is_template = false;
-		clone->is_extern = fn.is_extern;
-		clone->is_variadic = fn.is_variadic;
-		FunctionResolvedType* fn_type = nullptr;
-		for (FunctionParam& src_param : fn.params) {
-			FunctionParam& dst_param = clone->params.emplace_back();
-			dst_param.name = src_param.name;
-			dst_param.is_comptime = src_param.is_comptime;
-			dst_param.type_expr = cloneExpression(unit, src_param.type_expr, &bindings);
-		}
-		clone->return_type = cloneExpression(unit, fn.return_type, &bindings);
-		clone->body = cloneStatement(unit, fn.body, &bindings);
 		instance.instance = clone;
 
-		fn_type = buildFunctionType(unit, *clone);
+		FunctionResolvedType* fn_type = buildFunctionType(unit, *clone);
 		if (!fn_type) {
 			instance.check_failed = true;
 			clone->resolved_type = nullptr;
@@ -2142,14 +2019,7 @@ struct Checker {
 				return EX_RESULT_FAILURE;
 			}
 
-			bool struct_signature = false;
-			for (const FunctionResolvedParam& param : fn_type->params) {
-				if (param.type->kind == ResolvedTypeKind::STRUCT) {
-					struct_signature = true;
-					break;
-				}
-			}
-			if (!struct_signature) {
+			if (!anyOf(fn_type->params, [](const FunctionResolvedParam& param) { return param.type->kind == ResolvedTypeKind::STRUCT; })) {
 				errorLine(sym.token, "Operator overloads must have at least one struct parameter");
 				return EX_RESULT_FAILURE;
 			}
@@ -2179,21 +2049,12 @@ struct Checker {
 			return containsStructByValue(*static_cast<NullableResolvedType&>(type).inner, target, visited);
 		}
 		if (type.kind == ResolvedTypeKind::UNION) {
-			for (ResolvedType* member : static_cast<UnionResolvedType&>(type).members) {
-				if (containsStructByValue(*member, target, visited)) return true;
-			}
-			return false;
+			return anyOf(static_cast<UnionResolvedType&>(type).members, [&](ResolvedType* member) { return containsStructByValue(*member, target, visited); });
 		}
 		if (type.kind != ResolvedTypeKind::STRUCT) return false;
-		for (ResolvedType* seen : visited) {
-			if (seen == &type) return false;
-		}
+		if (anyOf(visited, [&type](const ResolvedType* seen) { return seen == &type; })) return false;
 		visited.push(&type);
-		StructResolvedType& st = static_cast<StructResolvedType&>(type);
-		for (const ResolvedStructField& field : st.fields) {
-			if (containsStructByValue(*field.type, target, visited)) return true;
-		}
-		return false;
+		return anyOf(static_cast<StructResolvedType&>(type).fields, [&](const ResolvedStructField& field) { return containsStructByValue(*field.type, target, visited); });
 	}
 
 	ex_result checkComptimeStructSymbol(Unit& unit, Symbol& sym) {
@@ -2202,16 +2063,9 @@ struct Checker {
 		st.cached_owner = &unit;
 		StructResolvedType* st_type = makeType<StructResolvedType>(unit.arena, unit.arena);
 		st_type->decl = &st;
-		MetaType* meta = makeType<MetaType>(unit.arena);
-		meta->inner = st_type;
-		sym.resolved_type = meta;
+		sym.resolved_type = makeMeta(unit.arena, st_type);
 		if (!resolveStructFields(unit, &sym, st, *st_type)) return EX_RESULT_FAILURE;
 		return EX_RESULT_OK;
-	}
-
-	static bool isUnsignedEnumBacking(ResolvedTypeKind kind) {
-		return kind == ResolvedTypeKind::U8 || kind == ResolvedTypeKind::U16
-			|| kind == ResolvedTypeKind::U32 || kind == ResolvedTypeKind::U64;
 	}
 
 	static u32 enumBackingBits(ResolvedTypeKind kind) {
@@ -2232,7 +2086,7 @@ struct Checker {
 		EnumExpression& en = *type.decl;
 		en.cached_values.clear();
 		const ResolvedTypeKind backing_kind = type.backing_type->kind;
-		const bool backing_unsigned = isUnsignedEnumBacking(backing_kind);
+		const bool backing_unsigned = isUnsignedKind(backing_kind);
 		const u32 bits = enumBackingBits(backing_kind);
 		const u64 unsigned_max = bits == 64 ? ~0ull : (1ull << bits) - 1;
 		const i64 signed_min = bits == 64 ? (-9223372036854775807ll - 1) : -(1ll << (bits - 1));
@@ -2255,7 +2109,7 @@ struct Checker {
 					errorLine(member.name, "Enum member value must be known at compile time");
 					return false;
 				}
-				const bool source_unsigned = isUnsignedEnumBacking(value.type->kind)
+				const bool source_unsigned = isUnsignedKind(value.type->kind)
 					|| (value.type->kind == ResolvedTypeKind::UNTYPED_INT && untypedIntIsUnsigned(*member.value));
 				const u64 unsigned_value = comptimeNumericToU64(value.value, value.type->kind);
 				const i64 signed_value = comptimeNumericToI64(value.value, value.type->kind);
@@ -2295,29 +2149,16 @@ struct Checker {
 		en.cached_owner = &unit;
 		EnumResolvedType* en_type = makeType<EnumResolvedType>(unit.arena);
 		en_type->decl = &en;
-		MetaType* meta = makeType<MetaType>(unit.arena);
-		meta->inner = en_type;
-		sym.resolved_type = meta;
+		sym.resolved_type = makeMeta(unit.arena, en_type);
 		en_type->backing_type = primitiveType(ResolvedTypeKind::I32);
 		if (en.backing_type_expr) {
-			ResolvedType* backing = asType(evalComptime(unit, *en.backing_type_expr), en.backing_type_expr->token);
+			ResolvedType* backing = evalType(unit, *en.backing_type_expr);
 			if (!backing) return EX_RESULT_FAILURE;
-			switch (backing->kind) {
-				case ResolvedTypeKind::I8:
-				case ResolvedTypeKind::I16:
-				case ResolvedTypeKind::I32:
-				case ResolvedTypeKind::I64:
-				case ResolvedTypeKind::U8:
-				case ResolvedTypeKind::U16:
-				case ResolvedTypeKind::U32:
-				case ResolvedTypeKind::U64:
-				case ResolvedTypeKind::ISIZE:
-					en_type->backing_type = backing;
-					break;
-				default:
-					errorLine(en.backing_type_expr->token, "Enum backing type must be an integer type, got ", backing);
-					return EX_RESULT_FAILURE;
+			if (!isIntegerType(*backing)) {
+				errorLine(en.backing_type_expr->token, "Enum backing type must be an integer type, got ", backing);
+				return EX_RESULT_FAILURE;
 			}
+			en_type->backing_type = backing;
 		}
 		if (!resolveEnumValues(unit, *en_type)) return EX_RESULT_FAILURE;
 		return EX_RESULT_OK;
@@ -2325,11 +2166,8 @@ struct Checker {
 
 	ex_result checkComptimeValueSymbol(Unit& unit, Symbol& sym) {
 		// Plain comptime value: comptime N = expr;
-		ResolvedType* annotation = nullptr;
-		if (sym.type_expr) {
-			annotation = asType(evalComptime(unit, *sym.type_expr), sym.type_expr->token);
-			if (!annotation) return EX_RESULT_FAILURE;
-		}
+		ResolvedType* annotation = sym.type_expr ? evalType(unit, *sym.type_expr) : nullptr;
+		if (sym.type_expr && !annotation) return EX_RESULT_FAILURE;
 
 		Expression* initializer = checkExpr(unit, nullptr, *sym.expression, annotation);
 		if (!initializer) return EX_RESULT_FAILURE;
@@ -2362,9 +2200,7 @@ struct Checker {
 			sym.resolved_type = t.type;
 		}
 		else if (t.kind == ComptimeValue::TYPE) {
-			auto* meta = makeType<MetaType>(unit.arena);
-			meta->inner = t.type;
-			sym.resolved_type = meta;
+			sym.resolved_type = makeMeta(unit.arena, t.type);
 		}
 		else sym.resolved_type = t.type;
 		return EX_RESULT_OK;
@@ -2390,18 +2226,15 @@ struct Checker {
 		// bytecode is generated, so it cannot be folded into a constant here.
 		if (value && value.kind == ComptimeValue::VALUE && value.type && value.type->kind == ResolvedTypeKind::FUNCTION) return {};
 		if (value && value.kind == ComptimeValue::VALUE) {
-			value = makePersistentValue(unit, value.type, value.value, typeByteSize(*value.type));
+			value = persist(unit.arena, value);
 			expr.comptime_value = value;
 		}
 		return value;
 	}
 
 	ex_result checkRuntimeSymbol(Unit& unit, Symbol& sym) {
-		ResolvedType* annotation = nullptr;
-		if (sym.type_expr) {
-			annotation = asType(evalComptime(unit, *sym.type_expr), sym.type_expr->token);
-			if (!annotation) return EX_RESULT_FAILURE;
-		}
+		ResolvedType* annotation = sym.type_expr ? evalType(unit, *sym.type_expr) : nullptr;
+		if (sym.type_expr && !annotation) return EX_RESULT_FAILURE;
 		EX_ASSERT(sym.expression);
 		Expression& expr = *sym.expression;
 
@@ -2474,20 +2307,19 @@ struct Checker {
 			Expression* arg = call.args[i];
 
 			ResolvedType* expected = nullptr;
-			if (param.is_comptime
+			const bool is_type_param = param.is_comptime
 				&& param.type_expr->kind == Expression::TYPE_LITERAL
-				&& static_cast<TypeLiteralExpression*>(param.type_expr)->type == ResolvedTypeKind::META)
-			{
-				expected = nullptr;
-			} else {
+				&& static_cast<TypeLiteralExpression*>(param.type_expr)->type == ResolvedTypeKind::META;
+			if (!is_type_param) {
 				// TODO why suppress errors?
 				++suppress_errors;
-				expected = asType(evalComptime(template_unit, *param.type_expr, nullptr, &bindings), param.type_expr->token);
+				expected = evalType(template_unit, *param.type_expr, nullptr, &bindings);
 				--suppress_errors;
 			}
 
 			if (param.is_comptime) {
-				if (expected && !checkExprForTarget(unit, ctx, *arg, expected)) return nullptr;
+				// Check even without a target (the type may use a `$T` bound by a later argument): evalComptime needs a checked expression.
+				if (!is_type_param && !checkExprForTarget(unit, ctx, *arg, expected)) return nullptr;
 				ComptimeValue template_arg = evalComptime(unit, *arg, ctx, &bindings, nullptr, expected);
 				if (!template_arg) return nullptr;
 				
@@ -2777,14 +2609,7 @@ struct Checker {
 		expr.resolved_type = concrete;
 		if (expr.comptime_value.kind == ComptimeValue::VALUE && expr.comptime_value.type && expr.comptime_value.type != concrete) {
 			if (ComptimeValue coerced = coerceComptimeValue(expr.comptime_value, concrete)) {
-				// coerced.value lives on the transient comptime stack, which later evaluations overwrite: keep a persistent copy
-				if (coerced.kind == ComptimeValue::VALUE) {
-					const u32 size = typeByteSize(*coerced.type);
-					u8* persistent = static_cast<u8*>(module.arena.allocate(module.arena.user_data, size, 1));
-					copyMemory(persistent, coerced.value, size);
-					coerced.value = persistent;
-				}
-				expr.comptime_value = coerced;
+				expr.comptime_value = coerced.kind == ComptimeValue::VALUE ? persist(module.arena, coerced) : coerced;
 			}
 		}
 		switch (expr.kind) {
@@ -2812,6 +2637,37 @@ struct Checker {
 		return concrete;
 	}
 
+	// Folds `expr` without diagnostics into expr.comptime_value, if it folds; the scratch stack is left as it was.
+	void foldInto(Unit& unit, Expression& expr, FunctionCheckContext* ctx) {
+		++suppress_errors;
+		u8* const saved_stack = comptime_stack_ptr;
+		ComptimeValue folded = evalComptime(unit, expr, ctx);
+		if (folded && folded.kind == ComptimeValue::VALUE && folded.type) expr.comptime_value = persist(module.arena, folded);
+		// the scratch stack is allocated by the first evaluation, so a null
+		// saved pointer means "back to the base"
+		comptime_stack_ptr = saved_stack ? saved_stack : comptime_stack;
+		--suppress_errors;
+	}
+
+	ComptimeValue evalQuietly(Unit& unit, Expression& expr, FunctionCheckContext* ctx = nullptr, TemplateBindings* bindings = nullptr, ComptimeFrame* frame = nullptr) {
+		++suppress_errors;
+		ComptimeValue value = evalComptime(unit, expr, ctx, bindings, frame);
+		--suppress_errors;
+		return value;
+	}
+
+	Expression* applyOperatorOverload(OverloadResult result, Expression& expr, Token::Type op, FunctionExpression*& operator_fn, FunctionExpression* fn, ResolvedType* type, Expression::EvalStage stage) {
+		switch (result) {
+			case OverloadResult::FOUND:
+				operator_fn = fn;
+				return resolved(expr, type, stage);
+			case OverloadResult::AMBIGUOUS: errorLine(expr.token, "Ambiguous operator ", operatorSymbolName(op), " overload"); return nullptr;
+			case OverloadResult::NOT_FOUND: errorLine(expr.token, "No matching operator ", operatorSymbolName(op), " overload"); return nullptr;
+			case OverloadResult::FAILED: return nullptr;
+		}
+		return nullptr;
+	}
+
 	Expression* checkUnaryExpr(Unit& unit, FunctionCheckContext* ctx, Expression& expr, ResolvedType* hint) {
 		UnaryExpression& un = static_cast<UnaryExpression&>(expr);
 		// TODO do we need this?
@@ -2826,14 +2682,10 @@ struct Checker {
 					return nullptr;
 				}
 				lit->resolved_type = int_hint;
-				expr.resolved_type = int_hint;
-				expr.eval_stage = Expression::COMPTIME_VALUE;
-				return &expr;
+				return resolved(expr, int_hint, Expression::COMPTIME_VALUE);
 			}
 			// No concrete target: stay untyped until materialization chooses a width.
-			expr.resolved_type = lit->resolved_type;
-			expr.eval_stage = Expression::COMPTIME_VALUE;
-			return &expr;
+			return resolved(expr, lit->resolved_type, Expression::COMPTIME_VALUE);
 		}
 		// `~` never takes the contextual type: an untyped operand stays untyped and the
 		// result is the untyped constant -a - 1, exactly as for a named comptime constant.
@@ -2845,16 +2697,7 @@ struct Checker {
 			FunctionExpression* overload_fn = nullptr;
 			StructExpression* host = static_cast<StructResolvedType*>(inner->resolved_type)->decl;
 			OverloadResult unary_result = resolveOperatorOverload(unit, ctx, un.op, 1, &un.expression, &inner->resolved_type, *host, overload_result, overload_fn);
-			switch (unary_result) {
-				case OverloadResult::FOUND:
-					un.operator_fn = overload_fn;
-					expr.resolved_type = overload_result;
-					expr.eval_stage = Expression::RUNTIME;
-					return &expr;
-				case OverloadResult::AMBIGUOUS: errorLine(expr.token, "Ambiguous operator ", operatorSymbolName(un.op), " overload"); return nullptr;
-				case OverloadResult::FAILED: return nullptr;
-				case OverloadResult::NOT_FOUND: errorLine(expr.token, "No matching operator ", operatorSymbolName(un.op), " overload"); return nullptr;
-			}
+			return applyOperatorOverload(unary_result, expr, un.op, un.operator_fn, overload_fn, overload_result, Expression::RUNTIME);
 		}
 
 		switch (un.op) {
@@ -2864,17 +2707,12 @@ struct Checker {
 					return nullptr;
 				}
 
-				if (inner->resolved_type->kind == ResolvedTypeKind::U8 
-					|| inner->resolved_type->kind == ResolvedTypeKind::U16
-					|| inner->resolved_type->kind == ResolvedTypeKind::U32
-					|| inner->resolved_type->kind == ResolvedTypeKind::U64) {
+				if (isUnsignedKind(inner->resolved_type->kind)) {
 					errorLine(expr.token, "Cannot apply negation operator to unsigned integer ", inner->resolved_type);
 					return nullptr;
 				}
 
-				expr.resolved_type = inner->resolved_type;
-				expr.eval_stage = un.expression->eval_stage;
-				return &expr;
+				return resolved(expr, inner->resolved_type, un.expression->eval_stage);
 			}
 			case Token::TILDE:
 				if (!isIntegerOrUntyped(*inner->resolved_type)) {
@@ -2886,19 +2724,7 @@ struct Checker {
 				if (inner->resolved_type->kind == ResolvedTypeKind::UNTYPED_INT) {
 					// Remember the folded value: it decides whether the constant fits a
 					// concrete type later, and a negative value never fits an unsigned one.
-					++suppress_errors;
-					u8* const saved_stack = comptime_stack_ptr;
-					ComptimeValue folded = evalComptime(unit, expr, ctx);
-					if (folded && folded.kind == ComptimeValue::VALUE && folded.type) {
-						const u32 size = typeByteSize(*folded.type);
-						u8* persistent = static_cast<u8*>(module.arena.allocate(module.arena.user_data, size, 1));
-						copyMemory(persistent, folded.value, size);
-						expr.comptime_value = {ComptimeValue::VALUE, folded.type, persistent};
-					}
-					// the scratch stack is allocated by the first evaluation, so a null
-					// saved pointer means "back to the base"
-					comptime_stack_ptr = saved_stack ? saved_stack : comptime_stack;
-					--suppress_errors;
+					foldInto(unit, expr, ctx);
 				}
 				return &expr;
 			case Token::NOT:
@@ -2906,14 +2732,25 @@ struct Checker {
 					errorLine(expr.token, "Cannot apply not operator to ", inner->resolved_type);
 					return nullptr;
 				}
-				expr.resolved_type = primitiveType(ResolvedTypeKind::BOOL);
-				expr.eval_stage = un.expression->eval_stage == Expression::COMPTIME_VALUE
-					? Expression::COMPTIME_VALUE
-					: Expression::RUNTIME;
-				return &expr;
+				return resolved(expr, primitiveType(ResolvedTypeKind::BOOL), valueStage(*un.expression));
 			default:
 				// TODO error msg
 				return nullptr;
+		}
+	}
+
+	// Syntax that always denotes a type.
+	static bool isTypeSyntax(const Expression& expr) {
+		switch (expr.kind) {
+			case Expression::TYPE_LITERAL:
+			case Expression::TYPEOF:
+			case Expression::RESOLVED_TYPE:
+			case Expression::ARRAY_TYPE:
+			case Expression::SLICE_TYPE:
+			case Expression::NULLABLE_TYPE:
+			case Expression::FUNCTION_TYPE:
+			case Expression::UNION_TYPE: return true;
+			default: return false;
 		}
 	}
 
@@ -2936,10 +2773,7 @@ struct Checker {
 		ResolvedType* rhs = rhs_expr ? rhs_expr->resolved_type : nullptr;
 		if (!rhs) return nullptr;
 		if (bin.op == Token::IS && rhs->kind != ResolvedTypeKind::META && bin.rhs->kind == Expression::TYPE_LITERAL) {
-			MetaType* meta = makeType<MetaType>(unit.arena);
-			meta->inner = rhs;
-			rhs = meta;
-			bin.rhs->resolved_type = meta;
+			rhs = bin.rhs->resolved_type = makeMeta(unit.arena, rhs);
 		}
 		// Retry the lhs once the rhs gives it a non-struct contextual type.
 		// try to use rhs's type as hint for lhs, e.g. 2 * v, or .Idle == e
@@ -2951,32 +2785,17 @@ struct Checker {
 				return nullptr;
 			}
 			ResolvedType* member = unwrapMeta(rhs);
-			UnionResolvedType* union_type = static_cast<UnionResolvedType*>(lhs->resolved_type);
-			for (i32 i = 0; i < union_type->members.size(); ++i) {
-				ResolvedType* candidate = union_type->members[i];
-				if (typesEqual(candidate, member)) {
-					bin.union_member_index = i;
-					expr.resolved_type = primitiveType(ResolvedTypeKind::BOOL);
-					expr.eval_stage = bin.lhs->eval_stage == Expression::COMPTIME_VALUE
-						? Expression::COMPTIME_VALUE
-						: Expression::RUNTIME;
-					return &expr;
-				}
+			const i32 member_index = unionMemberIndex(*static_cast<UnionResolvedType*>(lhs->resolved_type), member);
+			if (member_index < 0) {
+				errorLine(expr.token, "Type ", member, " is not a member of union ", lhs->resolved_type);
+				return nullptr;
 			}
-			errorLine(expr.token, "Type ", member, " is not a member of union ", lhs->resolved_type);
-			return nullptr;
+			bin.union_member_index = member_index;
+			return resolved(expr, primitiveType(ResolvedTypeKind::BOOL), valueStage(*bin.lhs));
 		}
 		if (bin.op == Token::EQUAL_EQUAL || bin.op == Token::BANG_EQUAL) {
-			const bool lhs_type_value = lhs->resolved_type->kind == ResolvedTypeKind::META
-				|| bin.lhs->kind == Expression::TYPE_LITERAL || bin.lhs->kind == Expression::TYPEOF
-				|| bin.lhs->kind == Expression::RESOLVED_TYPE || bin.lhs->kind == Expression::ARRAY_TYPE
-				|| bin.lhs->kind == Expression::SLICE_TYPE || bin.lhs->kind == Expression::NULLABLE_TYPE
-				|| bin.lhs->kind == Expression::FUNCTION_TYPE || bin.lhs->kind == Expression::UNION_TYPE;
-			const bool rhs_type_value = rhs->kind == ResolvedTypeKind::META
-				|| bin.rhs->kind == Expression::TYPE_LITERAL || bin.rhs->kind == Expression::TYPEOF
-				|| bin.rhs->kind == Expression::RESOLVED_TYPE || bin.rhs->kind == Expression::ARRAY_TYPE
-				|| bin.rhs->kind == Expression::SLICE_TYPE || bin.rhs->kind == Expression::NULLABLE_TYPE
-				|| bin.rhs->kind == Expression::FUNCTION_TYPE || bin.rhs->kind == Expression::UNION_TYPE;
+			const bool lhs_type_value = lhs->resolved_type->kind == ResolvedTypeKind::META || isTypeSyntax(*bin.lhs);
+			const bool rhs_type_value = rhs->kind == ResolvedTypeKind::META || isTypeSyntax(*bin.rhs);
 			if (lhs_type_value || rhs_type_value) {
 				if (!lhs_type_value || !rhs_type_value) {
 					errorLine(expr.token, "Type equality requires two compile-time type values");
@@ -2984,14 +2803,15 @@ struct Checker {
 				}
 				expr.resolved_type = primitiveType(ResolvedTypeKind::BOOL);
 				expr.eval_stage = Expression::COMPTIME_VALUE;
+				// Fold now: lowering can not lower type operands as runtime values, e.g.
+				// `T == i32 ? 1 : 2` where only the enclosing ternary is lowered.
+				foldInto(unit, expr, ctx);
 				return &expr;
 			}
 			if (lhs->resolved_type == &module.type_kind && rhs == &module.type_kind
 				&& bin.lhs->eval_stage != Expression::RUNTIME
 				&& bin.rhs->eval_stage != Expression::RUNTIME) {
-				expr.resolved_type = primitiveType(ResolvedTypeKind::BOOL);
-				expr.eval_stage = Expression::COMPTIME_VALUE;
-				return &expr;
+				return resolved(expr, primitiveType(ResolvedTypeKind::BOOL), Expression::COMPTIME_VALUE);
 			}
 		}
 
@@ -3016,16 +2836,7 @@ struct Checker {
 			const Expression::EvalStage overload_stage = combineEvalStages(*bin.lhs, *bin.rhs) == Expression::COMPTIME_ONLY
 				? Expression::COMPTIME_ONLY
 				: Expression::RUNTIME;
-			switch (bin_overload) {
-				case OverloadResult::FOUND:
-					bin.operator_fn = overload_fn;
-					expr.resolved_type = overload_result;
-					expr.eval_stage = overload_stage;
-					return &expr;
-				case OverloadResult::AMBIGUOUS: errorLine(expr.token, "Ambiguous operator ", operatorSymbolName(bin.op), " overload"); return nullptr;
-				case OverloadResult::FAILED: return nullptr;
-				case OverloadResult::NOT_FOUND: errorLine(expr.token, "No matching operator ", operatorSymbolName(bin.op), " overload"); return nullptr;
-			}
+			return applyOperatorOverload(bin_overload, expr, bin.op, bin.operator_fn, overload_fn, overload_result, overload_stage);
 		}
 
 		// Resolve a numeric operator: unify the operands and pin both to the result type.
@@ -3187,9 +2998,7 @@ struct Checker {
 		}
 		
 		if (!result) return nullptr;
-		expr.resolved_type = result;
-		expr.eval_stage = combineEvalStages(*bin.lhs, *bin.rhs);
-		return &expr;
+		return resolved(expr, result, combineEvalStages(*bin.lhs, *bin.rhs));
 	}
 
 	Expression* checkTernaryExpr(Unit& unit, FunctionCheckContext* ctx, Expression& expr, ResolvedType* hint) {
@@ -3253,7 +3062,7 @@ struct Checker {
 
 	Expression* checkCastExpr(Unit& unit, FunctionCheckContext* ctx, Expression& expr) {
 		CastExpression& cast = static_cast<CastExpression&>(expr);
-		ResolvedType* dst_type = asType(evalComptime(unit, *cast.type_expr), cast.type_expr->token);
+		ResolvedType* dst_type = evalType(unit, *cast.type_expr, ctx);
 		if (!dst_type) return nullptr;
 
 		// Don't pass dst_type as hint: explicit casts allow out-of-range values and
@@ -3289,11 +3098,7 @@ struct Checker {
 			errorLine(expr.token, "Cannot cast ", src_type, " to ", dst_type);
 			return nullptr;
 		}
-		expr.resolved_type = dst_type;
-		expr.eval_stage = cast.expression->eval_stage == Expression::COMPTIME_VALUE
-			? Expression::COMPTIME_VALUE
-			: Expression::RUNTIME;
-		return &expr;
+		return resolved(expr, dst_type, valueStage(*cast.expression));
 	}
 
 	Expression* checkTypeMemberExpr(Unit& unit, FunctionCheckContext* ctx, Expression& expr) {
@@ -3301,7 +3106,7 @@ struct Checker {
 		// Type-member access may follow any compile-time expression producing a
 		// type. Fall back to normal expression typing for value receivers.
 		++suppress_errors;
-		ResolvedType* t = asType(evalComptime(unit, *member.expression, ctx), member.expression->token);
+		ResolvedType* t = evalType(unit, *member.expression, ctx);
 		--suppress_errors;
 		if (!t) {
 			Expression* expr = checkExpr(unit, ctx, *member.expression, nullptr);
@@ -3319,6 +3124,11 @@ struct Checker {
 		member.reflected_type = t;
 		expr.eval_stage = Expression::COMPTIME_ONLY;
 
+		auto expectKind = [&](ResolvedTypeKind kind, const char* message) {
+			if (t->kind == kind) return true;
+			errorLine(expr.token, message);
+			return false;
+		};
 		switch (member.kind) {
 			case TypeMemberExpression::KIND: {
 				expr.resolved_type = &module.type_kind;
@@ -3326,83 +3136,46 @@ struct Checker {
 			}
 			case TypeMemberExpression::NAME: {
 				member.comptime_string = reflectedTypeName(unit, *t);
-				expr.resolved_type = const_u8_slice;
-				expr.eval_stage = Expression::COMPTIME_VALUE;
-				return &expr;
+				return resolved(expr, const_u8_slice, Expression::COMPTIME_VALUE);
 			}
-			case TypeMemberExpression::TYPES: {
-				ResolvedType* utype = t;
-				if (utype->kind != ResolvedTypeKind::UNION) {
-					errorLine(expr.token, "::types requires a union type");
-					return nullptr;
-				}
+			case TypeMemberExpression::TYPES:
+				if (!expectKind(ResolvedTypeKind::UNION, "::types requires a union type")) return nullptr;
 				expr.resolved_type = slice_of_types;
 				return &expr;
-			}
-			case TypeMemberExpression::FIELDS: {
-				if (t->kind != ResolvedTypeKind::STRUCT) {
-					errorLine(expr.token, "::fields requires a struct type");
-					return nullptr;
-				}
+			case TypeMemberExpression::FIELDS:
+				if (!expectKind(ResolvedTypeKind::STRUCT, "::fields requires a struct type")) return nullptr;
 				expr.resolved_type = slice_of_fields;
 				return &expr;
-			}
 			case TypeMemberExpression::VALUES: {
-				if (t->kind != ResolvedTypeKind::ENUM) {
-					errorLine(expr.token, "::values requires an enum type");
-					return nullptr;
-				}
-				EnumResolvedType& en = *static_cast<EnumResolvedType*>(t);
+				if (!expectKind(ResolvedTypeKind::ENUM, "::values requires an enum type")) return nullptr;
 				const char* names[] = {"name", "value"};
-				ResolvedType* types[] = {const_u8_slice, &en};
-				StructResolvedType* descriptor_type = makeStructType(unit.arena, names, types, 2);
-				SliceResolvedType* slice_type = makeType<SliceResolvedType>(unit.arena);
-				slice_type->element_type = descriptor_type;
-				expr.resolved_type = slice_type;
+				ResolvedType* types[] = {const_u8_slice, t};
+				expr.resolved_type = makeSliceType(unit.arena, makeStructType(unit.arena, names, types, 2), false);
 				return &expr;
 			}
-			case TypeMemberExpression::PARAMS: {
-				if (t->kind != ResolvedTypeKind::FUNCTION) {
-					errorLine(expr.token, "::params requires a function type");
-					return nullptr;
-				}
+			case TypeMemberExpression::PARAMS:
+				if (!expectKind(ResolvedTypeKind::FUNCTION, "::params requires a function type")) return nullptr;
 				expr.resolved_type = slice_of_params;
 				return &expr;
-			}
 			case TypeMemberExpression::CHILD: {
-				ResolvedType* child = nullptr;
-					switch (t->kind) {
-					case ResolvedTypeKind::NULLABLE: child = static_cast<NullableResolvedType*>(t)->inner; break;
-					case ResolvedTypeKind::SLICE: child = static_cast<SliceResolvedType*>(t)->element_type; break;
-					case ResolvedTypeKind::ARRAY: child = static_cast<ArrayResolvedType*>(t)->element_type; break;
-					case ResolvedTypeKind::POINTER: child = static_cast<PointerResolvedType*>(t)->inner; break;
-					default: 
-						errorLine(expr.token, "::child requires a nullable, pointer, slice, or array type");
-						return nullptr;
-				}
-				MetaType* meta = makeType<MetaType>(unit.arena);
-				meta->inner = child;
-				expr.resolved_type = meta;
-				return &expr;
-			}
-			case TypeMemberExpression::LENGTH: {
-				if (t->kind != ResolvedTypeKind::ARRAY) {
-					errorLine(expr.token, "::length requires an array type");
+				ResolvedType* child = childType(*t);
+				if (!child) {
+					errorLine(expr.token, "::child requires a nullable, pointer, slice, or array type");
 					return nullptr;
 				}
-				expr.resolved_type = primitiveType(ResolvedTypeKind::UNTYPED_INT);
-				expr.eval_stage = Expression::COMPTIME_VALUE;
+				expr.resolved_type = makeMeta(unit.arena, child);
 				return &expr;
 			}
+			case TypeMemberExpression::LENGTH:
+				if (!expectKind(ResolvedTypeKind::ARRAY, "::length requires an array type")) return nullptr;
+				return resolved(expr, primitiveType(ResolvedTypeKind::UNTYPED_INT), Expression::COMPTIME_VALUE);
 			case TypeMemberExpression::MAX:
 			case TypeMemberExpression::MIN: {
 				if (!isNumericType(*t) && t->kind != ResolvedTypeKind::BYTE) {
 					errorLine(expr.token, "::", (member.kind == TypeMemberExpression::MIN ? "min" : "max"), " requires a numeric type");
 					return nullptr;
 				}
-				expr.resolved_type = primitiveType(isFloatType(*t) ? ResolvedTypeKind::UNTYPED_FLOAT : ResolvedTypeKind::UNTYPED_INT);
-				expr.eval_stage = Expression::COMPTIME_VALUE;
-				return &expr;
+				return resolved(expr, primitiveType(isFloatType(*t) ? ResolvedTypeKind::UNTYPED_FLOAT : ResolvedTypeKind::UNTYPED_INT), Expression::COMPTIME_VALUE);
 			}
 			case TypeMemberExpression::ATTRIBUTE: {
 				// The call checker validates the single attribute type argument and
@@ -3410,13 +3183,8 @@ struct Checker {
 				return &expr;
 			}
 			case TypeMemberExpression::RET: {
-				if (t->kind != ResolvedTypeKind::FUNCTION) {
-					errorLine(expr.token, "::ret requires a function type");
-					return nullptr;
-				}
-				MetaType* meta = makeType<MetaType>(unit.arena);
-				meta->inner = static_cast<FunctionResolvedType*>(t)->return_type;
-				expr.resolved_type = meta;
+				if (!expectKind(ResolvedTypeKind::FUNCTION, "::ret requires a function type")) return nullptr;
+				expr.resolved_type = makeMeta(unit.arena, static_cast<FunctionResolvedType*>(t)->return_type);
 				return &expr;
 			}
 		}
@@ -3442,17 +3210,14 @@ struct Checker {
 			}
 
 			EnumResolvedType* en = static_cast<EnumResolvedType*>(hint);
-			for (i32 i = 0; i < en->decl->members.size(); ++i) {
-				if (!equalStrings(en->decl->members[i].name.value, member.name.value)) continue;
-				member.enum_member_index = i;
-				member.enum_member_value = enumMemberValue(*en, i);
-				expr.resolved_type = en;
-				expr.eval_stage = hint == &module.type_kind ? Expression::COMPTIME_ONLY : Expression::COMPTIME_VALUE;
-				return &expr;
+			const i32 i = findEnumMember(*en, member.name.value);
+			if (i < 0) {
+				errorLine(expr.token, ".", member.name.value, " not found in ", hint);
+				return nullptr;
 			}
-
-			errorLine(expr.token, ".", member.name.value, " not found in ", hint);
-			return nullptr;
+			member.enum_member_index = i;
+			member.enum_member_value = enumMemberValue(*en, i);
+			return resolved(expr, en, hint == &module.type_kind ? Expression::COMPTIME_ONLY : Expression::COMPTIME_VALUE);
 		}
 
 		// namespace.member
@@ -3499,9 +3264,7 @@ struct Checker {
 				? Expression::COMPTIME_VALUE
 				: Expression::RUNTIME;
 			if (expr.eval_stage != Expression::RUNTIME) {
-				++suppress_errors;
-				ComptimeValue value = evalComptime(unit, expr, ctx);
-				--suppress_errors;
+				ComptimeValue value = evalQuietly(unit, expr, ctx);
 				if (value) expr.comptime_value = value;
 			}
 			return &expr;
@@ -3516,58 +3279,44 @@ struct Checker {
 			case ResolvedTypeKind::STRUCT: {
 				// struct.field
 				StructResolvedType* st = static_cast<StructResolvedType*>(base_type);
-				for (i32 i = 0; i < st->decl->fields.size(); ++i) {
-					const StructFieldDecl& field = st->decl->fields[i];
-					if (!equalStrings(field.name.value, member.name.value)) continue;
-
-					member.struct_field_index = i;
-					ResolvedType* field_type = st->fields[i].type;
-					expr.resolved_type = field_type;
-					if (member.expression->eval_stage != Expression::RUNTIME) {
-						++suppress_errors;
-						ComptimeValue value = evalComptime(unit, expr, ctx);
-						--suppress_errors;
-						if (value) {
-							expr.comptime_value = value;
-							expr.eval_stage = comptimeStageForType(field_type);
-						}
-					}
-					return &expr;
+				const i32 i = findField(*st, member.name.value);
+				if (i < 0) {
+					if (lookup) lookup->missing = true;
+					else errorLine(expr.token, member.name.value, " not found in ", base_type);
+					return nullptr;
 				}
-				if (lookup) lookup->missing = true;
-				else errorLine(expr.token, member.name.value, " not found in ", base_type);
-				return nullptr;
+				member.struct_field_index = i;
+				ResolvedType* field_type = st->fields[i].type;
+				expr.resolved_type = field_type;
+				if (member.expression->eval_stage != Expression::RUNTIME) {
+					ComptimeValue value = evalQuietly(unit, expr, ctx);
+					if (value) {
+						expr.comptime_value = value;
+						expr.eval_stage = comptimeStageForType(field_type);
+					}
+				}
+				return &expr;
 			}
 			case ResolvedTypeKind::META: {
 				// TypeName.member - only enums support member access through a type name
 				ResolvedType* inner = static_cast<MetaType*>(base_type)->inner;
 				if (inner->kind == ResolvedTypeKind::ENUM) {
 					EnumResolvedType* en = static_cast<EnumResolvedType*>(inner);
-					for (i32 i = 0; i < en->decl->members.size(); ++i) {
-						if (!equalStrings(en->decl->members[i].name.value, member.name.value)) continue;
-						member.enum_member_index = i;
-						member.enum_member_value = enumMemberValue(*en, i);
-						expr.resolved_type = inner;
-						expr.eval_stage = Expression::COMPTIME_VALUE;
-						return &expr;
+					const i32 i = findEnumMember(*en, member.name.value);
+					if (i < 0) {
+						errorLine(expr.token, member.name.value, " not found in ", inner);
+						return nullptr;
 					}
-					errorLine(expr.token, member.name.value, " not found in ", inner);
-					return nullptr;
+					member.enum_member_index = i;
+					member.enum_member_value = enumMemberValue(*en, i);
+					return resolved(expr, inner, Expression::COMPTIME_VALUE);
 				}
 				errorLine(expr.token, "Cannot access member '", member.name.value, "' on type");
 				return nullptr;
 			}
 			case ResolvedTypeKind::ENUM: {
 				// Variants accessed through an instance are invalid, not missing.
-				EnumResolvedType* en = static_cast<EnumResolvedType*>(base_type);
-				bool is_variant = false;
-				for (const EnumMember& enum_member : en->decl->members) {
-					if (equalStrings(enum_member.name.value, member.name.value)) {
-						is_variant = true;
-						break;
-					}
-				}
-				if (is_variant) {
+				if (findEnumMember(*static_cast<EnumResolvedType*>(base_type), member.name.value) >= 0) {
 					errorLine(expr.token, "Cannot access enum member '", member.name.value, "' through an instance; use the enum type name instead");
 				}
 				else if (lookup) lookup->missing = true;
@@ -3594,7 +3343,7 @@ struct Checker {
 				case TypeMemberExpression::TYPES:
 				case TypeMemberExpression::PARAMS:
 					break;
-				default: template_type = asType(evalComptime(unit, expr), expr.token); break;
+				default: template_type = evalType(unit, expr); break;
 			}
 		}
 		--suppress_errors;
@@ -3632,15 +3381,14 @@ struct Checker {
 			}
 			const ex_string_view field_name{(const char*)field_name_value.data, field_name_value.length};
 			StructResolvedType* st = static_cast<StructResolvedType*>(base_type);
-			for (i32 i = 0; i < st->decl->fields.size(); ++i) {
-				if (equalStrings(st->decl->fields[i].name.value, field_name)) {
-					br.struct_field_name = st->decl->fields[i].name.value;
-					expr.resolved_type = st->fields[i].type;
-					return &expr;
-				}
+			const i32 i = findField(*st, field_name);
+			if (i < 0) {
+				errorLine(expr.token, field_name, " not found in ", base_type);
+				return nullptr;
 			}
-			errorLine(expr.token, field_name, " not found in ", base_type);
-			return nullptr;
+			br.struct_field_name = st->decl->fields[i].name.value;
+			expr.resolved_type = st->fields[i].type;
+			return &expr;
 		}
 
 		if (base_type->kind == ResolvedTypeKind::NULLABLE) {
@@ -3722,12 +3470,7 @@ struct Checker {
 		Expression* base = checkAssignableExpr(unit, ctx, *addr.subject, writable);
 		if (!base) return nullptr;
 
-		PointerResolvedType* ptr = makeType<PointerResolvedType>(unit.arena);
-		ptr->inner = base->resolved_type;
-		ptr->is_const = !writable;
-		expr.resolved_type = ptr;
-		expr.eval_stage = Expression::RUNTIME;
-		return &expr;
+		return resolved(expr, makePointerType(unit.arena, base->resolved_type, !writable), Expression::RUNTIME);
 	}
 
 	Expression* checkSliceExpr(Unit& unit, FunctionCheckContext* ctx, Expression& expr) {
@@ -3749,12 +3492,7 @@ struct Checker {
 				errorLine(expr.token, "Cannot create a slice from non-addressable storage");
 				return nullptr;
 			}
-			SliceResolvedType* slice = makeType<SliceResolvedType>(unit.arena);
-			slice->element_type = base_type;
-			slice->is_const = !writable;
-			expr.resolved_type = slice;
-			expr.eval_stage = Expression::RUNTIME;
-			return &expr;
+			return resolved(expr, makeSliceType(unit.arena, base_type, !writable), Expression::RUNTIME);
 		}
 
 		bool source_writable = true;
@@ -3818,9 +3556,18 @@ struct Checker {
 		// In the type position of a literal, a top-level type name wins over a
 		// same-named local value. This is also what lets `template[x](x { ... })`
 		// use `x` as a type argument and as an ordinary local index nearby.
+		// A local comptime type, e.g. `comptime Pair = struct { ... };`, is a type, so it is used here.
 		ResolvedType* type = nullptr;
 		if (lit.type) {
-			type = asType(evalComptime(unit, *lit.type), lit.type->token);
+			SemanticLocalBinding* local = ctx && lit.type->kind == Expression::IDENTIFIER
+				? findLocal(*ctx, static_cast<IdentifierExpression*>(lit.type)->name)
+				: nullptr;
+			if (local && local->is_comptime && local->comptime_value.kind == ComptimeValue::TYPE) {
+				type = local->comptime_value.type;
+			}
+			else {
+				type = evalType(unit, *lit.type);
+			}
 			if (!type) return nullptr;
 		}
 		if (!type) type = hint;
@@ -3842,13 +3589,7 @@ struct Checker {
 			StructLiteralEntry& entry = lit.entries[i];
 			i32 field_index = i;
 			if (lit.is_designated) {
-				field_index = -1;
-				for (i32 j = 0; j < st->decl->fields.size(); ++j) {
-					if (equalStrings(st->decl->fields[j].name.value, entry.name.value)) {
-						field_index = j;
-						break;
-					}
-				}
+				field_index = findField(*st, entry.name.value);
 				if (field_index < 0) {
 					errorLine(entry.name, "Unknown field ", entry.name.value, " in ", type);
 					return nullptr;
@@ -3873,14 +3614,7 @@ struct Checker {
 		}
 		if (lit.is_designated) {
 			for (i32 field_index = 0; field_index < st->decl->fields.size(); ++field_index) {
-				bool found = false;
-				for (const StructLiteralEntry& entry : lit.entries) {
-					if (entry.resolved_field_index == field_index) {
-						found = true;
-						break;
-					}
-				}
-				if (!found) {
+				if (!anyOf(lit.entries, [field_index](const StructLiteralEntry& entry) { return entry.resolved_field_index == field_index; })) {
 					errorLine(expr.token, "Missing initializer for field ", st->decl->fields[field_index].name.value);
 					return nullptr;
 				}
@@ -3933,9 +3667,7 @@ struct Checker {
 				errorLine(expr.token, "Array literal cannot be empty");
 				return nullptr;
 			}
-			expr.resolved_type = hint;
-			expr.eval_stage = Expression::COMPTIME_VALUE;
-			return &expr;
+			return resolved(expr, hint, Expression::COMPTIME_VALUE);
 		}
 
 		ResolvedType* element_type = expected_element;
@@ -3965,9 +3697,7 @@ struct Checker {
 			for (SemanticLocalBinding& local : ctx->locals) if (local.slot == id.slot) { id.declaration_token = local.declaration_token; break; }
 		}
 		if (id.slot && id.slot->type) {
-			expr.resolved_type = id.slot->type;
-			expr.eval_stage = Expression::RUNTIME;
-			return &expr;
+			return resolved(expr, id.slot->type, Expression::RUNTIME);
 		}
 
 		if (ctx) {
@@ -3984,15 +3714,7 @@ struct Checker {
 					}
 				}
 				expr.resolved_type = local->type;
-				if (hint && hint->kind == ResolvedTypeKind::META && static_cast<MetaType*>(hint)->runtime
-					&& expr.resolved_type && expr.resolved_type->kind == ResolvedTypeKind::META) {
-					MetaType* source = static_cast<MetaType*>(expr.resolved_type);
-					expr.resolved_type = runtimeMetaType(unit, source->inner);
-					expr.eval_stage = Expression::COMPTIME_VALUE;
-				}
-				else {
-					expr.eval_stage = local->is_comptime ? comptimeStageForType(local->type) : Expression::RUNTIME;
-				}
+				if (!adoptRuntimeMeta(unit, expr, hint)) expr.eval_stage = local->is_comptime ? comptimeStageForType(local->type) : Expression::RUNTIME;
 				return &expr;
 			}
 		}
@@ -4060,22 +3782,10 @@ struct Checker {
 			&& (static_cast<TypeMemberExpression*>(ref.symbol->expression)->kind == TypeMemberExpression::LENGTH
 				|| static_cast<TypeMemberExpression*>(ref.symbol->expression)->kind == TypeMemberExpression::MIN
 				|| static_cast<TypeMemberExpression*>(ref.symbol->expression)->kind == TypeMemberExpression::MAX)) {
-			expr.resolved_type = hint;
-			expr.eval_stage = Expression::COMPTIME_VALUE;
-			return &expr;
+			return resolved(expr, hint, Expression::COMPTIME_VALUE);
 		}
 		expr.resolved_type = ref.symbol->resolved_type;
-		if (hint && hint->kind == ResolvedTypeKind::META && static_cast<MetaType*>(hint)->runtime
-			&& expr.resolved_type && expr.resolved_type->kind == ResolvedTypeKind::META) {
-			MetaType* source = static_cast<MetaType*>(expr.resolved_type);
-			expr.resolved_type = runtimeMetaType(unit, source->inner);
-			expr.eval_stage = Expression::COMPTIME_VALUE;
-		}
-		else {
-			expr.eval_stage = ref.symbol->kind == EX_SYM_KIND_COMPTIME
-				? comptimeStageForType(expr.resolved_type)
-				: Expression::RUNTIME;
-		}
+		if (!adoptRuntimeMeta(unit, expr, hint)) expr.eval_stage = ref.symbol->kind == EX_SYM_KIND_COMPTIME ? comptimeStageForType(expr.resolved_type) : Expression::RUNTIME;
 		return &expr;
 	}
 
@@ -4083,14 +3793,10 @@ struct Checker {
 		switch (expr.kind) {
 			case Expression::CONSTANT: return &expr;
 			case Expression::INT_LITERAL: {
-				expr.resolved_type = primitiveType(ResolvedTypeKind::UNTYPED_INT);
-				expr.eval_stage = Expression::COMPTIME_VALUE;
-				return &expr;
+				return resolved(expr, primitiveType(ResolvedTypeKind::UNTYPED_INT), Expression::COMPTIME_VALUE);
 			}
 			case Expression::FLOAT_LITERAL: {
-				expr.resolved_type = primitiveType(ResolvedTypeKind::UNTYPED_FLOAT);
-				expr.eval_stage = Expression::COMPTIME_VALUE;
-				return &expr;
+				return resolved(expr, primitiveType(ResolvedTypeKind::UNTYPED_FLOAT), Expression::COMPTIME_VALUE);
 			}
 			case Expression::SIZEOF: {
 				SizeofExpression& sz = static_cast<SizeofExpression&>(expr);
@@ -4109,16 +3815,14 @@ struct Checker {
 				expr.eval_stage = Expression::COMPTIME_VALUE;
 				return &expr;
 			}
-			case Expression::UNDEFINED: expr.resolved_type = hint; expr.eval_stage = Expression::RUNTIME; return &expr;
+			case Expression::UNDEFINED: return resolved(expr, hint, Expression::RUNTIME);
 			case Expression::ZERO:
 				if (!isZeroable(hint)) {
 					errorLine(expr.token, "Cannot zero-initialize ", hint, ": it contains a non-null pointer; use a nullable pointer (?*T) or initialize it explicitly");
 					return nullptr;
 				}
-				expr.resolved_type = hint;
-				expr.eval_stage = Expression::RUNTIME;
-				return &expr;
-			case Expression::BOOL_LITERAL: expr.resolved_type = primitiveType(ResolvedTypeKind::BOOL); expr.eval_stage = Expression::COMPTIME_VALUE; return &expr;
+				return resolved(expr, hint, Expression::RUNTIME);
+			case Expression::BOOL_LITERAL: return resolved(expr, primitiveType(ResolvedTypeKind::BOOL), Expression::COMPTIME_VALUE);
 			case Expression::STRING_LITERAL: {
 				StringLiteralExpression& literal = static_cast<StringLiteralExpression&>(expr);
 				if (hint && hint->kind == ResolvedTypeKind::CSTR) {
@@ -4141,18 +3845,13 @@ struct Checker {
 					errorLine(expr.token, "Cannot use null literal as ", hint);
 					return nullptr;
 				}
-				expr.resolved_type = hint;
-				expr.eval_stage = Expression::COMPTIME_VALUE;
-				return &expr;
+				return resolved(expr, hint, Expression::COMPTIME_VALUE);
 			case Expression::RESOLVED_TYPE: {
-				if (hint && hint->kind == ResolvedTypeKind::META && static_cast<MetaType*>(hint)->runtime) {
-					ResolvedType* represented = expr.resolved_type;
-					expr.resolved_type = runtimeMetaType(unit, represented);
+				if (isRuntimeMeta(hint)) {
+					expr.resolved_type = runtimeMetaType(unit, expr.resolved_type);
 					expr.eval_stage = Expression::COMPTIME_VALUE;
 				}
-				else {
-					expr.eval_stage = Expression::COMPTIME_ONLY;
-				}
+				else expr.eval_stage = Expression::COMPTIME_ONLY;
 				return &expr;
 			}
 			case Expression::TYPEOF: {
@@ -4174,13 +3873,11 @@ struct Checker {
 					errorLine(expr.token, "typeof cannot be applied to an untyped numeric value; cast or annotate it first");
 					return nullptr;
 				}
-				expr.resolved_type = operand->resolved_type;
-				expr.eval_stage = Expression::COMPTIME_ONLY;
-				return &expr;
+				return resolved(expr, operand->resolved_type, Expression::COMPTIME_ONLY);
 			}
 			case Expression::TYPE_LITERAL: {
 				auto* meta = makeType<MetaType>(unit.arena);
-				const bool runtime = hint && hint->kind == ResolvedTypeKind::META && static_cast<MetaType*>(hint)->runtime;
+				const bool runtime = isRuntimeMeta(hint);
 				meta->runtime = runtime;
 				expr.resolved_type = meta;
 				expr.eval_stage = runtime ? Expression::COMPTIME_VALUE : Expression::COMPTIME_ONLY;
@@ -4199,12 +3896,9 @@ struct Checker {
 			case Expression::NULLABLE_TYPE:
 			case Expression::POINTER_TYPE:
 			case Expression::FUNCTION_TYPE: {
-				ResolvedType* type = asType(evalComptime(unit, expr, ctx), expr.token);
+				ResolvedType* type = evalType(unit, expr, ctx);
 				if (!type) return nullptr;
-				MetaType* meta = makeType<MetaType>(unit.arena); meta->inner = type;
-				expr.resolved_type = meta;
-				expr.eval_stage = Expression::COMPTIME_ONLY;
-				return &expr;
+				return resolved(expr, makeMeta(unit.arena, type), Expression::COMPTIME_ONLY);
 			}
 			case Expression::FUNCTION: {
 				// stuff like const foo = fn() : i32 { return 1; };
@@ -4239,11 +3933,7 @@ struct Checker {
 				StructResolvedType* st_type = makeType<StructResolvedType>(unit.arena, unit.arena);
 				st_type->decl = &st;
 				if (!resolveStructFields(unit, nullptr, st, *st_type)) return nullptr;
-				MetaType* meta = makeType<MetaType>(unit.arena);
-				meta->inner = st_type;
-				expr.resolved_type = meta;
-				expr.eval_stage = Expression::COMPTIME_ONLY;
-				return &expr;
+				return resolved(expr, makeMeta(unit.arena, st_type), Expression::COMPTIME_ONLY);
 			}
 			case Expression::IDENTIFIER: return checkIdentifierExpr(unit, ctx, expr, hint, first_arg_type);
 			case Expression::YIELD: {
@@ -4255,16 +3945,12 @@ struct Checker {
 					errorLine(expr.token, "Yield expression requires an explicit concrete type");
 					return nullptr;
 				}
-				expr.resolved_type = hint;
-				expr.eval_stage = Expression::RUNTIME;
-				return &expr;
+				return resolved(expr, hint, Expression::RUNTIME);
 			}
 			case Expression::PANIC: {
 				PanicExpression& panic = static_cast<PanicExpression&>(expr);
 				if (!checkExprForTarget(unit, ctx, *panic.message, const_u8_slice)) return nullptr;
-				expr.resolved_type = primitiveType(ResolvedTypeKind::VOID);
-				expr.eval_stage = Expression::RUNTIME;
-				return &expr;
+				return resolved(expr, primitiveType(ResolvedTypeKind::VOID), Expression::RUNTIME);
 			}
 			case Expression::CALL: return checkCallExpr(unit, ctx, expr);
 			case Expression::UNARY: return checkUnaryExpr(unit, ctx, expr, hint);
@@ -4470,12 +4156,7 @@ struct Checker {
 				Expression* expression = static_cast<ExpressionStatement&>(st).expression;
 				return expression && expression->kind == Expression::PANIC;
 			}
-			case Statement::BLOCK: {
-				for (Statement* child : static_cast<BlockStatement&>(st).statements) {
-					if (statementAlwaysTerminates(*child)) return true;
-				}
-				return false;
-			}
+			case Statement::BLOCK: return anyOf(static_cast<BlockStatement&>(st).statements, [](Statement* child) { return statementAlwaysTerminates(*child); });
 			case Statement::LABEL: return statementAlwaysTerminates(*static_cast<LabelStatement&>(st).statement);
 			case Statement::IF: {
 				IfStatement& ifst = static_cast<IfStatement&>(st);
@@ -4547,10 +4228,7 @@ struct Checker {
 	}
 
 	static bool blockAlwaysReturns(BlockStatement& block) {
-		for (Statement* st : block.statements) {
-			if (statementAlwaysReturns(*st)) return true;
-		}
-		return false;
+		return anyOf(block.statements, [](Statement* st) { return statementAlwaysReturns(*st); });
 	}
 
 	// True when every path exits the loop containing the statement.  This is
@@ -4561,13 +4239,7 @@ struct Checker {
 		switch (st.kind) {
 			case Statement::BREAK:
 			case Statement::CONTINUE: return true;
-			case Statement::BLOCK: {
-				BlockStatement& block = static_cast<BlockStatement&>(st);
-				for (Statement* child : block.statements) {
-					if (statementAlwaysExitsLoop(*child)) return true;
-				}
-				return false;
-			}
+			case Statement::BLOCK: return anyOf(static_cast<BlockStatement&>(st).statements, [](Statement* child) { return statementAlwaysExitsLoop(*child); });
 			case Statement::LABEL: return statementAlwaysExitsLoop(*static_cast<LabelStatement&>(st).statement);
 			case Statement::IF: {
 				IfStatement& ifst = static_cast<IfStatement&>(st);
@@ -4592,12 +4264,7 @@ struct Checker {
 				errorLine(fn.token, "Parameter ", param.name.value, " shadows a global symbol");
 				return false;
 			}
-			SemanticLocalBinding& binding = ctx.locals.emplace_back();
-			binding.name = param.name.value;
-			binding.type = param.resolved_type;
-			binding.declaration_token = &param.name;
-			binding.is_immutable = true;
-			binding.slot = &param.slot;
+			addLocal(ctx, param.name.value, param.resolved_type, true, &param.slot, &param.name);
 		}
 
 		BlockStatement* body = static_cast<BlockStatement*>(fn.body);
@@ -4626,7 +4293,7 @@ struct Checker {
 
 		ResolvedType* annotation = nullptr;
 		if (var.type_expr) {
-			annotation = asType(evalComptime(unit, *var.type_expr, &ctx), var.type_expr->token);
+			annotation = evalType(unit, *var.type_expr, &ctx);
 			if (!annotation) {
 				// TODO can we even get here?
 				return false;
@@ -4661,7 +4328,7 @@ struct Checker {
 			if (!expr) return false;
 			if (annotation && isUntypedNumeric(*expr->resolved_type) && !makeConcrete(*var.expression, annotation)) return false;
 
-			ComptimeValue value = evalComptime(unit, *var.expression);
+			ComptimeValue value = evalComptime(unit, *var.expression, &ctx);
 			if (!value) return false;
 			if (annotation && value.kind == ComptimeValue::VALUE && (annotation->kind == ResolvedTypeKind::NULLABLE || annotation->kind == ResolvedTypeKind::UNION || isUntypedNumeric(*value.type))) {
 				value = coerceComptimeValue(value, annotation);
@@ -4672,24 +4339,14 @@ struct Checker {
 			}
 
 			if (value.kind == ComptimeValue::TYPE) {
-				auto* meta = makeType<MetaType>(unit.arena);
-				meta->inner = value.type;
-				var.resolved_type = meta;
+				var.resolved_type = makeMeta(unit.arena, value.type);
 			}
 			else {
 				var.resolved_type = annotation ? annotation : value.type;
 			}
 
-			SemanticLocalBinding& binding = ctx.locals.emplace_back();
-			binding.name = var.name;
-			binding.type = var.resolved_type;
-			binding.declaration_token = &var.name_token;
-			binding.is_immutable = true;
-			binding.is_comptime = true;
-			if (value.kind == ComptimeValue::VALUE && value.type && value.value) {
-				value = makePersistentValue(unit, value.type, value.value, typeByteSize(*value.type));
-			}
-			binding.comptime_value = value;
+			if (value.kind == ComptimeValue::VALUE && value.type && value.value) value = persist(unit.arena, value);
+			addComptimeLocal(ctx, var.name, var.resolved_type, value, &var.name_token);
 			return true;
 		}
 
@@ -4721,19 +4378,14 @@ struct Checker {
 			}
 			else {
 			UnionResolvedType& source = static_cast<UnionResolvedType&>(*expr_type);
-			u32 target_count = 0;
+			const bool annotation_is_union = annotation->kind == ResolvedTypeKind::UNION;
+			ExpArray<ResolvedType*> residual(unit.arena);
 			for (ResolvedType* member : source.members) {
-				if (typesEqual(member, annotation)) {
-					++target_count;
-					continue;
-				}
-				if (annotation->kind == ResolvedTypeKind::UNION) {
-					for (ResolvedType* target_member : static_cast<UnionResolvedType&>(*annotation).members) {
-						if (typesEqual(member, target_member)) { ++target_count; break; }
-					}
-				}
+				const bool selected = typesEqual(member, annotation) || (annotation_is_union && containsType(static_cast<UnionResolvedType&>(*annotation).members, member));
+				if (!selected) residual.push(member);
 			}
-			if (target_count == 0 || (annotation->kind == ResolvedTypeKind::UNION && static_cast<UnionResolvedType&>(*annotation).members.size() != target_count)) {
+			const u32 target_count = (u32)(source.members.size() - residual.size());
+			if (target_count == 0 || (annotation_is_union && static_cast<UnionResolvedType&>(*annotation).members.size() != target_count)) {
 				errorLine(var.token, "else return target type must be a nonempty subset of initializer union");
 				return false;
 			}
@@ -4741,18 +4393,7 @@ struct Checker {
 				errorLine(var.token, "else return target type must be a proper subset of initializer union");
 				return false;
 			}
-			ExpArray<ResolvedType*> residual(unit.arena);
-			for (i32 member_index = 0; member_index < source.members.size(); ++member_index) {
-				ResolvedType* member = source.members[member_index];
-				bool selected = typesEqual(member, annotation);
-				if (!selected && annotation->kind == ResolvedTypeKind::UNION) {
-					for (ResolvedType* target_member : static_cast<UnionResolvedType&>(*annotation).members) {
-						if (typesEqual(member, target_member)) { selected = true; break; }
-					}
-				}
-				if (!selected) residual.push(member);
-			}
-			if (residual_return_guard) var.guard_residual_type = residual.size() == 1 ? residual[0] : getUnionType(residual);
+			if (residual_return_guard) var.guard_residual_type = unionOrSingle(residual);
 			const bool checks_residual_return = residual_return_guard && (return_type->kind == ResolvedTypeKind::STRUCT
 				|| return_type->kind == ResolvedTypeKind::UNION);
 			if (checks_residual_return && !canImplicitlyConvert(var.guard_residual_type, return_type)) {
@@ -4782,12 +4423,7 @@ struct Checker {
 		ResolvedType* final_type = annotation ? annotation : expr_type;
 		var.resolved_type = final_type;
 
-		SemanticLocalBinding& binding = ctx.locals.emplace_back();
-		binding.name = var.name;
-		binding.type = final_type;
-		binding.declaration_token = &var.name_token;
-		binding.is_immutable = var.is_immutable;
-		binding.slot = &var.slot;
+		addLocal(ctx, var.name, final_type, var.is_immutable, &var.slot, &var.name_token);
 		return true;
 	}
 
@@ -5023,11 +4659,7 @@ struct Checker {
 		PointerResolvedType* narrowing_pointer = nullptr;
 		StorageSlot* narrowed_slot = nullptr;
 		auto bindingType = [&](ResolvedType* type) -> ResolvedType* {
-			if (!narrowing_pointer) return type;
-			PointerResolvedType* pointer = makeType<PointerResolvedType>(unit.arena);
-			pointer->inner = type;
-			pointer->is_const = narrowing_pointer->is_const;
-			return pointer;
+			return narrowing_pointer ? makePointerType(unit.arena, type, narrowing_pointer->is_const) : type;
 		};
 		if (ifst.condition && ifst.condition->kind == Expression::BINARY) {
 			BinaryExpression* bin = static_cast<BinaryExpression*>(ifst.condition);
@@ -5065,54 +4697,26 @@ struct Checker {
 
 		ResolvedType* residual_type = nullptr;
 		if (subject_type && subject_type->kind == ResolvedTypeKind::UNION && narrowed_member) {
-			UnionResolvedType& subject_union = static_cast<UnionResolvedType&>(*subject_type);
-			u32 residual_count = 0;
-			ResolvedType* residual_member = nullptr;
-			for (ResolvedType* candidate : subject_union.members) {
-				if (typesEqual(candidate, narrowed_member)) continue;
-				residual_member = candidate;
-				++residual_count;
+			ExpArray<ResolvedType*> residual(unit.arena);
+			for (ResolvedType* candidate : static_cast<UnionResolvedType&>(*subject_type).members) {
+				if (!typesEqual(candidate, narrowed_member)) residual.push(candidate);
 			}
-			if (residual_count == 0) {
+			if (residual.empty()) {
 				errorLine(ifst.token, "Union narrowing leaves no members");
 				return false;
 			}
-			if (residual_count == 1) {
-				residual_type = residual_member;
-			} else {
-				ExpArray<ResolvedType*> residual_members(unit.arena);
-				for (ResolvedType* candidate : subject_union.members) {
-					if (!typesEqual(candidate, narrowed_member)) residual_members.push(candidate);
-				}
-				residual_type = getUnionType(residual_members);
-			}
-			residual_type = bindingType(residual_type);
+			residual_type = bindingType(unionOrSingle(residual));
 		}
 
 		auto checkBranchWithNarrowing = [&](Statement* branch, ResolvedType* branch_type) -> bool {
-			if (ifst.nullable_binding && branch == ifst.body) {
-				pushScope(ctx);
-				SemanticLocalBinding& nb = ctx.locals.emplace_back();
-				nb.name = ifst.nullable_binding->name;
-				nb.type = nullable_payload_type;
-				nb.is_immutable = true;
-				nb.slot = &ifst.nullable_binding->slot;
-				bool ok = checkStatement(unit, ctx, branch, return_type, {});
-				popScope(ctx);
-				return ok;
-			}
-			if (branch && branch_type) {
-				pushScope(ctx);
-				SemanticLocalBinding& nb = ctx.locals.emplace_back();
-				nb.name = narrowed_name;
-				nb.type = branch_type;
-				nb.is_immutable = narrowed_is_immutable;
-				nb.slot = narrowed_slot;
-				bool ok = checkStatement(unit, ctx, branch, return_type, {});
-				popScope(ctx);
-				return ok;
-			}
-			return checkStatement(unit, ctx, branch, return_type, {});
+			const bool binds_payload = ifst.nullable_binding && branch == ifst.body;
+			if (!binds_payload && !(branch && branch_type)) return checkStatement(unit, ctx, branch, return_type, {});
+			pushScope(ctx);
+			if (binds_payload) addLocal(ctx, ifst.nullable_binding->name, nullable_payload_type, true, &ifst.nullable_binding->slot);
+			else addLocal(ctx, narrowed_name, branch_type, narrowed_is_immutable, narrowed_slot);
+			const bool ok = checkStatement(unit, ctx, branch, return_type, {});
+			popScope(ctx);
+			return ok;
 		};
 
 		ResolvedType* true_branch_type = narrow_in_true ? narrowed_type : residual_type;
@@ -5134,13 +4738,7 @@ struct Checker {
 		ResolvedType* continues_type = nullptr;
 		if (true_exits || true_exits_loop) continues_type = false_branch_type;
 		else if (false_exits || false_exits_loop) continues_type = true_branch_type;
-		if (continues_type) {
-			SemanticLocalBinding& nb = ctx.locals.emplace_back();
-			nb.name = narrowed_name;
-			nb.type = continues_type;
-			nb.is_immutable = narrowed_is_immutable;
-			nb.slot = narrowed_slot;
-		}
+		if (continues_type) addLocal(ctx, narrowed_name, continues_type, narrowed_is_immutable, narrowed_slot);
 		return true;
 	}
 
@@ -5153,6 +4751,26 @@ struct Checker {
 		IdentifierExpression& id = static_cast<IdentifierExpression&>(expr);
 		if (!id.symbol || id.symbol->kind != EX_SYM_KIND_COMPTIME || !id.symbol->expression) return nullptr;
 		return resolveUnrollElements(*id.symbol->expression);
+	}
+
+	// Replaces the body of an `unroll for` by `count` checked copies of it; `bind(i)` declares the comptime locals of copy i.
+	template <typename Bind> bool expandUnroll(Unit& unit, FunctionCheckContext& ctx, ForStatement& fs, ResolvedType* return_type, ex_string_view label, i64 count, Bind&& bind) {
+		BlockStatement* expanded_body = makeType<BlockStatement>(unit.arena, unit.arena);
+		expanded_body->token = fs.body->token;
+		ctx.loop_labels.push(label);
+		for (i64 i = 0; i < count; ++i) {
+			Statement* body = cloneStatement(unit, fs.body, nullptr);
+			pushScope(ctx);
+			bind(i);
+			const bool body_ok = checkStatement(unit, ctx, body, return_type, {});
+			popScope(ctx);
+			if (!body_ok) return false;
+			expanded_body->statements.push(body);
+		}
+		ctx.loop_labels.pop_back();
+		fs.body = expanded_body;
+		fs.is_expanded = true;
+		return true;
 	}
 
 	bool checkForStatement(Unit& unit, FunctionCheckContext& ctx, ForStatement& fs, ResolvedType* return_type, ex_string_view pending_label) {
@@ -5193,12 +4811,8 @@ struct Checker {
 		else {
 			if (begin_type->kind == ResolvedTypeKind::STRUCT) {
 				StructResolvedType* iterator = static_cast<StructResolvedType*>(begin_type);
-				for (i32 i = 0; i < iterator->decl->fields.size(); ++i) {
-					if (equalStrings(iterator->decl->fields[i].name.value, "next")) {
-						fs.iterator_next_field = i;
-						break;
-					}
-				}
+				const i32 next = findField(*iterator, makeStringView("next"));
+				if (next >= 0) fs.iterator_next_field = next;
 				if (fs.iterator_next_field >= 0) {
 					ResolvedType* next_type = iterator->fields[fs.iterator_next_field].type;
 					if (next_type->kind == ResolvedTypeKind::FUNCTION) {
@@ -5246,60 +4860,20 @@ struct Checker {
 				errorLine(fs.token, "Mutable for-in references are not supported by unroll for");
 				return false;
 			}
-			++suppress_errors;
-			ComptimeValue elements = evalComptime(unit, *fs.begin, &ctx);
-			--suppress_errors;
+			ComptimeValue elements = evalQuietly(unit, *fs.begin, &ctx);
 			ex_slice slice = {};
 			if (!fs.end && elements.kind == ComptimeValue::VALUE && elements.type && elements.type->kind == ResolvedTypeKind::SLICE) copyMemory(&slice, elements.value, sizeof(slice));
 			const bool slice_unroll = !fs.end && (elements.kind == ComptimeValue::VALUE && elements.type && elements.type->kind == ResolvedTypeKind::SLICE);
 			if (slice_unroll) {
-				BlockStatement* source_body = fs.body;
-				BlockStatement* expanded_body = makeType<BlockStatement>(unit.arena, unit.arena);
-				expanded_body->token = source_body->token;
-				ctx.loop_labels.push({});
-				const i64 count = slice.length;
-				for (i64 i = 0; i < count; ++i) {
-					ComptimeValue binding_value;
-					ResolvedType* binding_type = nullptr;
-					binding_type = static_cast<SliceResolvedType*>(elements.type)->element_type;
-					u8* element_data = slice.data + typeByteSize(*binding_type) * i;
-					if (binding_type->kind == ResolvedTypeKind::META) {
-						ResolvedType* reflected_type;
-						copyMemory(&reflected_type, element_data, sizeof(reflected_type));
-						MetaType* concrete_meta = makeType<MetaType>(unit.arena);
-						concrete_meta->inner = reflected_type;
-						binding_type = concrete_meta;
-						binding_value = {ComptimeValue::TYPE, reflected_type};
-					} else {
-						binding_value = {ComptimeValue::VALUE, binding_type, element_data};
-					}
-					Statement* body = cloneStatement(unit, source_body, nullptr);
-					pushScope(ctx);
+				ResolvedType* element_type = static_cast<SliceResolvedType*>(elements.type)->element_type;
+				return expandUnroll(unit, ctx, fs, return_type, {}, slice.length, [&](i64 i) {
 					if (fs.is_key_value) {
-						SemanticLocalBinding& index_binding = ctx.locals.emplace_back();
-						index_binding.name = fs.key_var;
-						index_binding.type = primitiveType(ResolvedTypeKind::I32);
-						index_binding.is_immutable = true;
-						index_binding.is_comptime = true;
-						i32 index = (i32)i;
-						index_binding.comptime_value = copyComptimeValue(index_binding.type, &index, sizeof(index));
+						const i32 index = (i32)i;
+						addComptimeLocal(ctx, fs.key_var, primitiveType(ResolvedTypeKind::I32), copyComptimeValue(primitiveType(ResolvedTypeKind::I32), &index, sizeof(index)));
 					}
-					SemanticLocalBinding& value_binding = ctx.locals.emplace_back();
-					value_binding.name = fs.value_var;
-					value_binding.type = binding_type;
-					value_binding.declaration_token = &fs.value_token;
-					value_binding.is_immutable = true;
-					value_binding.is_comptime = true;
-					value_binding.comptime_value = binding_value;
-					bool body_ok = checkStatement(unit, ctx, body, return_type, {});
-					popScope(ctx);
-					if (!body_ok) return false;
-					expanded_body->statements.push(body);
-				}
-				ctx.loop_labels.pop_back();
-				fs.body = expanded_body;
-				fs.is_expanded = true;
-				return true;
+					const ComptimeValue value = valueAt(element_type, slice.data + typeByteSize(*element_type) * i);
+					addComptimeLocal(ctx, fs.value_var, value.kind == ComptimeValue::TYPE ? makeMeta(unit.arena, value.type) : element_type, value, &fs.value_token);
+				});
 			}
 			if (fs.end) {
 				if (!evalComptimeIntValue(unit, fs.begin, fs.unroll_begin) || !evalComptimeIntValue(unit, fs.end, fs.unroll_end)) {
@@ -5311,29 +4885,10 @@ struct Checker {
 				// Range unrolling is expanded just like slice unrolling.  In
 				// particular, the loop variable must be a comptime binding so it
 				// can be used as a heterogeneous tuple index.
-				BlockStatement* source_body = fs.body;
-				BlockStatement* expanded_body = makeType<BlockStatement>(unit.arena, unit.arena);
-				expanded_body->token = source_body->token;
-				ctx.loop_labels.push(pending_label);
-				for (i64 value = fs.unroll_begin; value < fs.unroll_end; ++value) {
-					Statement* body = cloneStatement(unit, source_body, nullptr);
-					pushScope(ctx);
-					SemanticLocalBinding& binding = ctx.locals.emplace_back();
-					binding.name = fs.value_var;
-					binding.type = begin_type;
-					binding.declaration_token = &fs.value_token;
-					binding.is_immutable = true;
-					binding.is_comptime = true;
-					binding.comptime_value = copyComptimeValue(binding.type, &value, typeByteSize(*binding.type));
-					bool body_ok = checkStatement(unit, ctx, body, return_type, {});
-					popScope(ctx);
-					if (!body_ok) return false;
-					expanded_body->statements.push(body);
-				}
-				ctx.loop_labels.pop_back();
-				fs.body = expanded_body;
-				fs.is_expanded = true;
-				return true;
+				return expandUnroll(unit, ctx, fs, return_type, pending_label, fs.unroll_end - fs.unroll_begin, [&](i64 i) {
+					const i64 value = fs.unroll_begin + i;
+					addComptimeLocal(ctx, fs.value_var, begin_type, copyComptimeValue(begin_type, &value, typeByteSize(*begin_type)), &fs.value_token);
+				});
 			}
 			else {
 				fs.unroll_elements = resolveUnrollElements(*fs.begin);
@@ -5355,20 +4910,8 @@ struct Checker {
 			: static_cast<SliceResolvedType*>(begin_type)->element_type;
 
 		pushScope(ctx);
-		if (!fs.end && fs.is_key_value) {
-			SemanticLocalBinding& key_binding = ctx.locals.emplace_back();
-			key_binding.name = fs.key_var;
-			key_binding.type = primitiveType(ResolvedTypeKind::ISIZE);
-			key_binding.declaration_token = &fs.key_token;
-			key_binding.is_immutable = true;
-			key_binding.slot = &fs.index_slot;
-		}
-		SemanticLocalBinding& binding = ctx.locals.emplace_back();
-		binding.name = fs.value_var;
-		binding.type = element_type;
-		binding.declaration_token = &fs.value_token;
-		binding.is_immutable = !fs.value_by_reference;
-		binding.slot = &fs.slot;
+		if (!fs.end && fs.is_key_value) addLocal(ctx, fs.key_var, primitiveType(ResolvedTypeKind::ISIZE), true, &fs.index_slot, &fs.key_token);
+		addLocal(ctx, fs.value_var, element_type, !fs.value_by_reference, &fs.slot, &fs.value_token);
 		ctx.loop_labels.push(pending_label);
 		bool ok = checkStatement(unit, ctx, fs.body, return_type, {});
 		ctx.loop_labels.pop_back();
@@ -5377,11 +4920,9 @@ struct Checker {
 	}
 
 	bool checkLabelStatement(Unit& unit, FunctionCheckContext& ctx, LabelStatement& label, ResolvedType* return_type) {
-		for (i32 i = (i32)ctx.label_names.size() - 1; i >= 0; --i) {
-			if (equalStrings(ctx.label_names[(u32)i], label.name)) {
-				errorLine(label.token, "Label ", label.name, " already declared in this function"); // TODO isn't this already caught below?
-				return false;
-			}
+		if (anyOf(ctx.label_names, [&](ex_string_view name) { return equalStrings(name, label.name); })) {
+			errorLine(label.token, "Label ", label.name, " already declared in this function"); // TODO isn't this already caught below?
+			return false;
 		}
 		const bool labeled_loop = label.statement && (label.statement->kind == Statement::WHILE || label.statement->kind == Statement::FOR);
 		if (labeled_loop) {
@@ -5439,15 +4980,9 @@ struct Checker {
 		if (comptime_subject && !subject_is_union) {
 			const auto matches = [&](MatchPattern& pattern) {
 				if (subject_is_enum && pattern.begin->kind == Expression::MEMBER && !static_cast<MemberExpression*>(pattern.begin)->expression) {
-					const ex_string_view name = static_cast<MemberExpression*>(pattern.begin)->name.value;
 					const EnumResolvedType* en = static_cast<const EnumResolvedType*>(subject);
-					for (i32 i = 0; i < en->decl->members.size(); ++i) {
-						const EnumMember& member = en->decl->members[i];
-						if (!equalStrings(member.name.value, name)) continue;
-						ComptimeValue value = makeComptimeEnumResult(const_cast<EnumResolvedType*>(en), enumMemberValue(*en, i));
-						return comptimeValuesEqual(comptime_subject, value);
-					}
-					return false;
+					const i32 i = findEnumMember(*en, static_cast<MemberExpression*>(pattern.begin)->name.value);
+					return i >= 0 && comptimeValuesEqual(comptime_subject, makeComptimeEnumResult(const_cast<EnumResolvedType*>(en), enumMemberValue(*en, i)));
 				}
 				ComptimeValue begin = evalComptime(unit, *pattern.begin, &ctx);
 				if (!begin) return false;
@@ -5510,11 +5045,11 @@ struct Checker {
 				if (subject_is_any) {
 					if (pattern.end) { errorLine(pattern.begin->token, "Range patterns are not valid for any matches"); return false; }
 					if (!checkExpr(unit, &ctx, *pattern.begin, nullptr)) return false;
-					ResolvedType* member = asType(evalComptime(unit, *pattern.begin, &ctx), pattern.begin->token);
+					ResolvedType* member = evalType(unit, *pattern.begin, &ctx);
 					if (!member) return false;
 					for (ResolvedType* old : covered_any_types) if (typesEqual(old, member)) { errorLine(pattern.begin->token, "Duplicate match arm for any type ", member); return false; }
 					covered_any_types.push(member);
-					MetaType* meta = makeType<MetaType>(unit.arena); meta->inner = member; pattern.begin->resolved_type = meta;
+					pattern.begin->resolved_type = makeMeta(unit.arena, member);
 					continue;
 				}
 				if (subject_union) {
@@ -5537,12 +5072,9 @@ struct Checker {
 							member = candidate;
 						}
 					}
-					if (!member) member = asType(evalComptime(unit, *pattern.begin), pattern.begin->token);
+					if (!member) member = evalType(unit, *pattern.begin);
 					if (!member) return false;
-					i32 member_index = -1;
-					for (i32 i = 0; i < subject_union->members.size(); ++i) {
-						if (typesEqual(subject_union->members[i], member)) { member_index = i; break; }
-					}
+					const i32 member_index = unionMemberIndex(*subject_union, member);
 					if (member_index < 0) {
 						errorLine(pattern.begin->token, "Type ", member, " is not a member of union ", subject);
 						return false;
@@ -5554,9 +5086,7 @@ struct Checker {
 					covered_union_members[member_index] = true;
 					++covered_union_count;
 					pattern.union_member_index = member_index;
-					MetaType* meta = makeType<MetaType>(unit.arena);
-					meta->inner = member;
-					pattern.begin->resolved_type = meta;
+					pattern.begin->resolved_type = makeMeta(unit.arena, member);
 					continue;
 				}
 				ResolvedType* begin = checkExprForTarget(unit, &ctx, *pattern.begin, subject);
@@ -5596,8 +5126,8 @@ struct Checker {
 				}
 				if (subject_enum && pattern.begin && pattern.begin->kind == Expression::MEMBER) {
 					MemberExpression* mem = static_cast<MemberExpression*>(pattern.begin);
-					for (i32 i = 0; i < subject_enum->decl->members.size(); ++i) {
-						if (!equalStrings(subject_enum->decl->members[i].name.value, mem->name.value)) continue;
+					const i32 i = findEnumMember(*subject_enum, mem->name.value);
+					if (i >= 0) {
 						if (covered_enum_members[i]) {
 							errorLine(pattern.begin->token, "Duplicate match arm for enum member ", mem->name.value);
 							return false;
@@ -5606,7 +5136,6 @@ struct Checker {
 						++covered_enum_count;
 						mem->enum_member_index = i;
 						mem->enum_member_value = enumMemberValue(*subject_enum, i);
-						break;
 					}
 				}
 			}
@@ -5628,16 +5157,9 @@ struct Checker {
 				IdentifierExpression* id = static_cast<IdentifierExpression*>(ms.subject);
 				SemanticLocalBinding* local = findLocal(ctx, id->name);
 				pushScope(ctx);
-				SemanticLocalBinding& narrowed = ctx.locals.emplace_back();
-				narrowed.name = id->name;
-				narrowed.type = narrowed_type;
-				if (local) {
-					narrowed.is_immutable = local->is_immutable;
-					narrowed.slot = local->slot;
-				} else {
-					narrowed.is_immutable = id->symbol && id->symbol->kind != EX_SYM_KIND_VARIABLE;
-					narrowed.slot = id->slot;
-				}
+				addLocal(ctx, id->name, narrowed_type,
+					local ? local->is_immutable : id->symbol && id->symbol->kind != EX_SYM_KIND_VARIABLE,
+					local ? local->slot : id->slot);
 				const bool ok = checkStatement(unit, ctx, arm.body, return_type, {});
 				popScope(ctx);
 				if (!ok) return false;
@@ -5741,15 +5263,9 @@ struct Checker {
 			case Statement::CONTINUE: {
 				BreakStatement* br = static_cast<BreakStatement*>(st);
 				ex_string_view label = st->kind == Statement::BREAK ? br->label : static_cast<ContinueStatement*>(st)->label;
-				bool matching_loop = empty(label) && !ctx.loop_labels.empty();
-				if (!empty(label)) {
-					for (i32 i = (i32)ctx.loop_labels.size() - 1; i >= 0; --i) {
-						if (equalStrings(ctx.loop_labels[(u32)i], label)) {
-							matching_loop = true;
-							break;
-						}
-					}
-				}
+				const bool matching_loop = empty(label)
+					? !ctx.loop_labels.empty()
+					: anyOf(ctx.loop_labels, [&](ex_string_view name) { return equalStrings(name, label); });
 				if (!matching_loop) {
 					errorLine(br->token, "No matching loop to label ", label);
 					return false;
@@ -5879,14 +5395,16 @@ struct Checker {
 				}
 			}
 			if (!imported) {
+				const struct { const char* path; const char* source; } builtins[] = {
+					{"std:math", builtin_math_source},
+					{"std:random", builtin_random_source},
+					{"std:mem", builtin_mem_source},
+				};
 				ex_string_view source = {};
-				if (equalStrings(import.path, makeStringView("std:math"))) {
-					source = makeStringView(builtin_math_source);
-				} else if (equalStrings(import.path, makeStringView("std:random"))) {
-					source = makeStringView(builtin_random_source);
-				} else if (equalStrings(import.path, makeStringView("std:mem"))) {
-					source = makeStringView(builtin_mem_source);
-				} else {
+				for (const auto& builtin : builtins) {
+					if (equalStrings(import.path, makeStringView(builtin.path))) source = makeStringView(builtin.source);
+				}
+				if (!source.begin) {
 					if (!import_resolver) {
 						errorLine({}, "No import resolver for: ", import.path);
 						return false;
@@ -5923,14 +5441,7 @@ struct Checker {
 				for (const FunctionResolvedParam& param : fn_type->params) {
 					if (param.type->kind != ResolvedTypeKind::STRUCT) continue;
 					StructExpression* decl = static_cast<StructResolvedType*>(param.type)->decl;
-					bool already_attached = false;
-					for (const StructOperator& existing : decl->operators) {
-						if (existing.op == op && existing.fn == &fn) {
-							already_attached = true;
-							break;
-						}
-					}
-					if (!already_attached) decl->operators.push({op, &fn});
+					if (!anyOf(decl->operators, [&](const StructOperator& existing) { return existing.op == op && existing.fn == &fn; })) decl->operators.push({op, &fn});
 					break;
 				}
 			}
@@ -5980,10 +5491,13 @@ struct Checker {
 			return EX_RESULT_OK;
 		}
 
-		if (sym.kind == EX_SYM_KIND_COMPTIME && isPrimitiveShadowName(sym.name)) {
-			errorLine(sym.token, "Can not shadow primitive type: ", sym.name);
+		auto fail = [&sym] {
 			sym.check_state = Symbol::FAILED;
 			return EX_RESULT_FAILURE;
+		};
+		if (sym.kind == EX_SYM_KIND_COMPTIME && isPrimitiveShadowName(sym.name)) {
+			errorLine(sym.token, "Can not shadow primitive type: ", sym.name);
+			return fail();
 		}
 
 		if (sym.check_state == Symbol::CHECKING) {
@@ -5995,8 +5509,7 @@ struct Checker {
 			}
 
 			errorLine(sym.token, "Cyclic definition: ", sym.name);
-			sym.check_state = Symbol::FAILED;
-			return EX_RESULT_FAILURE;
+			return fail();
 		}
 
 		sym.check_state = Symbol::CHECKING;
@@ -6010,27 +5523,15 @@ struct Checker {
 			FunctionExpression& fn = static_cast<FunctionExpression&>(*sym.expression);
 			if (!fn.is_template) {
 				// TODO what's going on on the next line?
-				ResolvedType* annotation = sym.kind == EX_SYM_KIND_COMPTIME ? nullptr : (sym.type_expr ? asType(evalComptime(unit, *sym.type_expr), sym.type_expr->token) : nullptr);
+				ResolvedType* annotation = sym.kind == EX_SYM_KIND_COMPTIME ? nullptr : (sym.type_expr ? evalType(unit, *sym.type_expr) : nullptr);
 				FunctionResolvedType* fn_type = buildFunctionType(unit, fn);
-				if (!fn_type) {
-					sym.check_state = Symbol::FAILED;
-					return EX_RESULT_FAILURE;
-				}
+				if (!fn_type) return fail();
 				sym.resolved_type = annotation ? annotation : fn_type;
 			}
 		}
 
-		if (sym.kind == EX_SYM_KIND_COMPTIME) {
-			if (checkComptimeSymbol(unit, sym) == EX_RESULT_FAILURE) {
-				sym.check_state = Symbol::FAILED;
-				return EX_RESULT_FAILURE;
-			}
-		} else {
-			if (checkRuntimeSymbol(unit, sym) == EX_RESULT_FAILURE) {
-				sym.check_state = Symbol::FAILED;
-				return EX_RESULT_FAILURE;
-			}
-		}
+		const ex_result checked = sym.kind == EX_SYM_KIND_COMPTIME ? checkComptimeSymbol(unit, sym) : checkRuntimeSymbol(unit, sym);
+		if (checked == EX_RESULT_FAILURE) return fail();
 
 		sym.check_state = Symbol::CHECKED;
 		return EX_RESULT_OK;
@@ -6041,6 +5542,10 @@ struct Checker {
 		if (result.kind == ComptimeValue::TYPE) return result.type;
 		errorLine(token, "Expected a type, got a value of type ", result.type);
 		return nullptr;
+	}
+
+	ResolvedType* evalType(Unit& unit, Expression& expr, FunctionCheckContext* ctx = nullptr, TemplateBindings* bindings = nullptr, ComptimeFrame* frame = nullptr) {
+		return asType(evalComptime(unit, expr, ctx, bindings, frame), expr.token);
 	}
 
 	template <typename T> ResolvedType* getPrimitiveType();
@@ -6082,6 +5587,38 @@ struct Checker {
 		ex_slice name_slice{(u8*)name.begin, name.length};
 		copyMemory(destination + structFieldOffset(descriptor_type, 0), &name_slice, sizeof(name_slice));
 		copyMemory(destination + structFieldOffset(descriptor_type, 1), value, value_size);
+	}
+
+	struct Descriptor { ex_string_view name; const void* value; u32 value_size; };
+
+	// The `::fields`/`::values`/`::params` slice of `count` descriptors; `describe(i, d)` fills descriptor i.
+	template <typename Describe> ComptimeValue reflectDescriptors(Unit& unit, Expression& expr, i32 count, Describe&& describe) {
+		SliceResolvedType* slice_type = static_cast<SliceResolvedType*>(expr.resolved_type);
+		StructResolvedType& descriptor_type = *static_cast<StructResolvedType*>(slice_type->element_type);
+		ex_slice slice;
+		expr.comptime_value = allocateReflectionDescriptors(unit, slice_type, count, slice);
+		if (!expr.comptime_value) return {};
+		const u32 descriptor_size = typeByteSize(descriptor_type);
+		for (i32 i = 0; i < count; ++i) {
+			Descriptor d;
+			describe(i, d);
+			writeReflectionDescriptor(slice.data + descriptor_size * i, descriptor_type, d.name, d.value, d.value_size);
+		}
+		return expr.comptime_value;
+	}
+
+	static bool isSequence(const ResolvedType& type) { return type.kind == ResolvedTypeKind::ARRAY || type.kind == ResolvedTypeKind::SLICE; }
+
+	// `.length` of an array type, or of the slice value stored at `slice_bytes`.
+	ComptimeValue comptimeLength(const ResolvedType& type, const u8* slice_bytes) {
+		i64 length;
+		if (type.kind == ResolvedTypeKind::ARRAY) length = static_cast<const ArrayResolvedType&>(type).size;
+		else {
+			ex_slice slice;
+			copyMemory(&slice, slice_bytes, sizeof(slice));
+			length = slice.length;
+		}
+		return copyComptimeValue(primitiveType(ResolvedTypeKind::UNTYPED_INT), &length);
 	}
 
 	ComptimeValue makeUntypedIntResult(u64 value) {
@@ -6135,6 +5672,29 @@ struct Checker {
 		return true;
 	}
 
+	static void addFrameLocal(ComptimeFrame& frame, ex_string_view name, const ComptimeValue& value) {
+		ComptimeFrame::Local& local = frame.locals.emplace_back();
+		local.name = name;
+		local.type = value.type;
+		local.bytes = value.value;
+		local.value = value;
+	}
+
+	// Storage of the variables of a comptime for loop, overwritten for each iteration; `key` is null without a key variable.
+	struct LoopLocals { ComptimeFrame::Local* value; ComptimeFrame::Local* key; };
+	LoopLocals addLoopLocals(Unit& unit, ComptimeFrame& frame, ForStatement& fs, ResolvedType* value_type) {
+		ComptimeFrame::Local& value = frame.locals.emplace_back();
+		value.name = fs.value_var;
+		value.type = value_type;
+		value.bytes = static_cast<u8*>(unit.arena.allocate(unit.arena.user_data, typeByteSize(*value_type), 1));
+		if (!fs.is_key_value) return {&value, nullptr};
+		ComptimeFrame::Local& key = frame.locals.emplace_back();
+		key.name = fs.key_var;
+		key.type = primitiveType(ResolvedTypeKind::ISIZE);
+		key.bytes = static_cast<u8*>(unit.arena.allocate(unit.arena.user_data, sizeof(i64), alignof(i64)));
+		return {&value, &key};
+	}
+
 	ComptimeValue evalComptime(Unit& unit, Statement& statement, ComptimeFrame& frame) {
 		switch (statement.kind) {
 			case Statement::BREAK:
@@ -6162,22 +5722,9 @@ struct Checker {
 						errorLine(fs.begin->token, "Comptime array for loop requires an array or slice");
 						return {};
 					}
-					ResolvedType* element_type = container_type->kind == ResolvedTypeKind::ARRAY
-						? static_cast<ArrayResolvedType*>(container_type)->element_type
-						: static_cast<SliceResolvedType*>(container_type)->element_type;
-					ComptimeFrame::Local& value_binding = frame.locals.emplace_back();
-					value_binding.name = fs.value_var;
-					value_binding.type = element_type;
+					ResolvedType* element_type = childType(*container_type);
 					const u32 element_size = typeByteSize(*element_type);
-					value_binding.bytes = static_cast<u8*>(unit.arena.allocate(unit.arena.user_data, element_size, 1));
-					ComptimeFrame::Local* key_binding = nullptr;
-					if (fs.is_key_value) {
-						key_binding = &frame.locals.emplace_back();
-						key_binding->name = fs.key_var;
-						key_binding->type = primitiveType(ResolvedTypeKind::ISIZE);
-						key_binding->bytes = static_cast<u8*>(unit.arena.allocate(unit.arena.user_data, sizeof(i64), alignof(i64)));
-					}
-
+					const LoopLocals locals = addLoopLocals(unit, frame, fs, element_type);
 					for (i32 i = 0; i < fs.unroll_elements->values.size(); ++i) {
 						ComptimeValue element = evalComptime(unit, *fs.unroll_elements->values[i], nullptr, nullptr, &frame);
 						if (!element) return element;
@@ -6185,14 +5732,13 @@ struct Checker {
 							errorLine(fs.body->token, "Cannot convert comptime for element to ", element_type);
 							return {};
 						}
-						memcpy(value_binding.bytes, element.value, element_size);
-						if (key_binding) {
-							i64 index = i;
-							memcpy(key_binding->bytes, &index, sizeof(index));
+						memcpy(locals.value->bytes, element.value, element_size);
+						if (locals.key) {
+							const i64 index = i;
+							memcpy(locals.key->bytes, &index, sizeof(index));
 						}
 						ComptimeValue body = evalComptime(unit, *fs.body, frame);
-						if (!body) return body;
-						if (body.kind != ComptimeValue::VOID) return body;
+						if (!body || body.kind != ComptimeValue::VOID) return body;
 					}
 					return {ComptimeValue::VOID};
 				}
@@ -6210,24 +5756,13 @@ struct Checker {
 				i64 end_value = comptimeNumericToI64(end.value, end.type->kind);
 				ResolvedType* loop_type = fs.begin->resolved_type;
 				if (!loop_type || !isIntegerType(*loop_type)) loop_type = primitiveType(ResolvedTypeKind::I64);
-				ComptimeFrame::Local& value_binding = frame.locals.emplace_back();
-				value_binding.name = fs.value_var;
-				value_binding.type = loop_type;
-				value_binding.bytes = static_cast<u8*>(unit.arena.allocate(unit.arena.user_data, typeByteSize(*loop_type), 1));
-				ComptimeFrame::Local* key_binding = nullptr;
-				if (fs.is_key_value) {
-					key_binding = &frame.locals.emplace_back();
-					key_binding->name = fs.key_var;
-					key_binding->type = primitiveType(ResolvedTypeKind::ISIZE);
-					key_binding->bytes = static_cast<u8*>(unit.arena.allocate(unit.arena.user_data, sizeof(i64), alignof(i64)));
-				}
+				const LoopLocals locals = addLoopLocals(unit, frame, fs, loop_type);
 				for (i64 value = begin_value; value < end_value; ++value) {
 					const u64 bits = static_cast<u64>(value);
-					writeComptimeNumeric(value_binding.bytes, (const u8*)&bits, ResolvedTypeKind::U64, loop_type->kind);
-					if (key_binding) memcpy(key_binding->bytes, &value, sizeof(value));
+					writeComptimeNumeric(locals.value->bytes, (const u8*)&bits, ResolvedTypeKind::U64, loop_type->kind);
+					if (locals.key) memcpy(locals.key->bytes, &value, sizeof(value));
 					ComptimeValue body = evalComptime(unit, *fs.body, frame);
-					if (!body) return body;
-					if (body.kind != ComptimeValue::VOID) return body;
+					if (!body || body.kind != ComptimeValue::VOID) return body;
 				}
 				return {ComptimeValue::VOID};
 			}
@@ -6319,11 +5854,7 @@ struct Checker {
 					const bool present = *(u8*)cond.value != 0;
 					if (present) {
 						const u32 watermark = frame.locals.size();
-						ComptimeFrame::Local& binding = frame.locals.emplace_back();
-						binding.name = ifs.nullable_binding->name;
-						binding.type = static_cast<NullableResolvedType*>(cond.type)->inner;
-						binding.bytes = cond.value + 1;
-						binding.value = {ComptimeValue::VALUE, binding.type, binding.bytes};
+						addFrameLocal(frame, ifs.nullable_binding->name, {ComptimeValue::VALUE, static_cast<NullableResolvedType*>(cond.type)->inner, cond.value + 1});
 						ComptimeValue result = evalComptime(unit, *ifs.body, frame);
 						frame.locals.resize(watermark);
 						return result;
@@ -6347,11 +5878,7 @@ struct Checker {
 				ComptimeValue result = evalComptime(unit, *decl.expression, nullptr, nullptr, &frame);
 				if (!result) return result;
 
-				ComptimeFrame::Local& binding = frame.locals.emplace_back();
-				binding.name = decl.name;
-				binding.bytes = result.value;
-				binding.value = result;
-				binding.type = result.type;
+				addFrameLocal(frame, decl.name, result);
 				return {ComptimeValue::VOID, nullptr, nullptr};
 			}
 			case Statement::RETURN: {
@@ -6395,15 +5922,11 @@ struct Checker {
 				if (base_type->kind != ResolvedTypeKind::STRUCT) return false;
 				StructResolvedType& st = static_cast<StructResolvedType&>(*base_type);
 				if (!st.decl) return false;
-				for (i32 i = 0; i < st.decl->fields.size(); ++i) {
-					if (!equalStrings(st.decl->fields[i].name.value, member.name.value)) continue;
-					ResolvedType* field_type = st.fields[i].type;
-					if (!field_type) return false;
-					out_ptr = base_ptr + st.fields[i].offset;
-					out_type = field_type;
-					return true;
-				}
-				return false;
+				const i32 i = findField(st, member.name.value);
+				if (i < 0 || !st.fields[i].type) return false;
+				out_ptr = base_ptr + st.fields[i].offset;
+				out_type = st.fields[i].type;
+				return true;
 			}
 			case Expression::BRACKET: {
 				BracketExpression& br = static_cast<BracketExpression&>(expr);
@@ -6579,49 +6102,23 @@ struct Checker {
 					}
 					case TypeMemberExpression::FIELDS: {
 						StructResolvedType& st = *static_cast<StructResolvedType*>(tme.reflected_type);
-						SliceResolvedType* slice_type = static_cast<SliceResolvedType*>(expr.resolved_type);
-						StructResolvedType& descriptor_type = *static_cast<StructResolvedType*>(slice_type->element_type);
-						ex_slice slice;
-						expr.comptime_value = allocateReflectionDescriptors(unit, slice_type, st.decl->fields.size(), slice);
-						if (!expr.comptime_value) return {};
-
-						const u32 descriptor_size = typeByteSize(descriptor_type);
-						for (i32 i = 0; i < st.decl->fields.size(); ++i) {
-							writeReflectionDescriptor(slice.data + descriptor_size * i, descriptor_type,
-								st.decl->fields[i].name.value, &st.fields[i].type, sizeof(st.fields[i].type));
-						}
-						return expr.comptime_value;
+						return reflectDescriptors(unit, expr, st.decl->fields.size(), [&](i32 i, Descriptor& d) {
+							d = {st.decl->fields[i].name.value, &st.fields[i].type, sizeof(st.fields[i].type)};
+						});
 					}
 					case TypeMemberExpression::VALUES: {
 						EnumResolvedType& en = *static_cast<EnumResolvedType*>(tme.reflected_type);
-						SliceResolvedType* slice_type = static_cast<SliceResolvedType*>(expr.resolved_type);
-						StructResolvedType& descriptor_type = *static_cast<StructResolvedType*>(slice_type->element_type);
-						ex_slice slice;
-						expr.comptime_value = allocateReflectionDescriptors(unit, slice_type, en.decl->members.size(), slice);
-						if (!expr.comptime_value) return {};
-
-						const u32 descriptor_size = typeByteSize(descriptor_type);
-						for (i32 i = 0; i < en.decl->members.size(); ++i) {
-							const u64 enum_value = enumMemberValue(en, i);
-							writeReflectionDescriptor(slice.data + descriptor_size * i, descriptor_type,
-								en.decl->members[i].name.value, &enum_value, typeByteSize(en));
-						}
-						return expr.comptime_value;
+						u64 enum_value = 0;
+						return reflectDescriptors(unit, expr, en.decl->members.size(), [&](i32 i, Descriptor& d) {
+							enum_value = enumMemberValue(en, i);
+							d = {en.decl->members[i].name.value, &enum_value, typeByteSize(en)};
+						});
 					}
 					case TypeMemberExpression::PARAMS: {
 						FunctionResolvedType& fn = *static_cast<FunctionResolvedType*>(tme.reflected_type);
-						SliceResolvedType* slice_type = static_cast<SliceResolvedType*>(expr.resolved_type);
-						StructResolvedType& descriptor_type = *static_cast<StructResolvedType*>(slice_type->element_type);
-						ex_slice slice;
-						expr.comptime_value = allocateReflectionDescriptors(unit, slice_type, fn.params.size(), slice);
-						if (!expr.comptime_value) return {};
-
-						const u32 descriptor_size = typeByteSize(descriptor_type);
-						for (i32 i = 0; i < fn.params.size(); ++i) {
-							writeReflectionDescriptor(slice.data + descriptor_size * i, descriptor_type,
-								fn.params[i].name, &fn.params[i].type, sizeof(fn.params[i].type));
-						}
-						return expr.comptime_value;
+						return reflectDescriptors(unit, expr, fn.params.size(), [&](i32 i, Descriptor& d) {
+							d = {fn.params[i].name, &fn.params[i].type, sizeof(fn.params[i].type)};
+						});
 					}
 					case TypeMemberExpression::KIND: {
 						ResolvedTypeKind kind_ = tme.reflected_type->kind;
@@ -6631,21 +6128,13 @@ struct Checker {
 						return makeComptimeEnumResult(&module.type_kind, idx);
 					}
 					case TypeMemberExpression::CHILD: {
-						ResolvedType* child = nullptr;
-						switch (tme.reflected_type->kind) {
-							case ResolvedTypeKind::NULLABLE: child = static_cast<NullableResolvedType*>(tme.reflected_type)->inner; break;
-							case ResolvedTypeKind::SLICE: child = static_cast<SliceResolvedType*>(tme.reflected_type)->element_type; break;
-							case ResolvedTypeKind::ARRAY: child = static_cast<ArrayResolvedType*>(tme.reflected_type)->element_type; break;
-							case ResolvedTypeKind::POINTER: child = static_cast<PointerResolvedType*>(tme.reflected_type)->inner; break;
-							default: return {};
-						}
+						ResolvedType* child = childType(*tme.reflected_type);
+						if (!child) return {};
 						return {ComptimeValue::TYPE, child};
 					}
-					case TypeMemberExpression::LENGTH: {
+					case TypeMemberExpression::LENGTH:
 						if (tme.reflected_type->kind != ResolvedTypeKind::ARRAY) return {};
-						i64 length = static_cast<ArrayResolvedType*>(tme.reflected_type)->size;
-						return copyComptimeValue(primitiveType(ResolvedTypeKind::UNTYPED_INT), &length);
-					}
+						return comptimeLength(*tme.reflected_type, nullptr);
 					case TypeMemberExpression::RET: {
 						if (!tme.reflected_type || tme.reflected_type->kind != ResolvedTypeKind::FUNCTION) return {};
 						return {ComptimeValue::TYPE, static_cast<FunctionResolvedType*>(tme.reflected_type)->return_type};
@@ -6732,7 +6221,7 @@ struct Checker {
 						ResolvedType* expected = param.type_expr->kind == Expression::TYPE_LITERAL
 							&& static_cast<TypeLiteralExpression*>(param.type_expr)->type == ResolvedTypeKind::META
 							? nullptr
-							: asType(evalComptime(*ref.owner, *param.type_expr, nullptr, bindings), param.type_expr->token);
+							: evalType(*ref.owner, *param.type_expr, nullptr, bindings);
 						if (!expected && param.type_expr->kind != Expression::TYPE_LITERAL) return {};
 						if (!comptimeValueMatchesExpected(arg, expected)) {
 							if (expected) errorLine(call.args[i]->token, "Argument ", i + 1, " of ", ref.symbol->name, " must be a compile-time ", expected);
@@ -6780,11 +6269,7 @@ struct Checker {
 					ComptimeValue arg = evalComptime(unit, *call.args[i], ctx, bindings, frame);
 					if (!arg) return {};
 					args.push(arg);
-					ComptimeFrame::Local& binding = callee_frame.locals.emplace_back();
-					binding.name = fn->params[i].name.value;
-					binding.bytes = arg.value;
-					binding.value = arg;
-					binding.type = arg.type;
+					addFrameLocal(callee_frame, fn->params[i].name.value, arg);
 				}
 
 				ComptimeValue result = evalComptime(unit, *fn->body, callee_frame);
@@ -6816,48 +6301,25 @@ struct Checker {
 				// TODO review this whole branch
 				auto& member = static_cast<MemberExpression&>(expr);
 
-				if (member.expression && member.expression->resolved_type
-					&& (member.expression->resolved_type->kind == ResolvedTypeKind::ARRAY || member.expression->resolved_type->kind == ResolvedTypeKind::SLICE)
-					&& equalStrings(member.name.value, makeStringView("length"))) {
-					i64 length = member.expression->resolved_type->kind == ResolvedTypeKind::ARRAY
-						? static_cast<ArrayResolvedType*>(member.expression->resolved_type)->size
-						: 0;
-					if (member.expression->resolved_type->kind == ResolvedTypeKind::SLICE) {
-						ComptimeValue base = evalComptime(unit, *member.expression, ctx, bindings, frame);
-						if (!base || base.kind != ComptimeValue::VALUE) return {};
-						ex_slice slice;
-						copyMemory(&slice, base.value, sizeof(slice));
-						length = slice.length;
-					}
-					return copyComptimeValue(primitiveType(ResolvedTypeKind::UNTYPED_INT), &length);
+				ResolvedType* base_type = member.expression ? member.expression->resolved_type : nullptr;
+				if (base_type && isSequence(*base_type) && equalStrings(member.name.value, makeStringView("length"))) {
+					if (base_type->kind == ResolvedTypeKind::ARRAY) return comptimeLength(*base_type, nullptr);
+					ComptimeValue base = evalComptime(unit, *member.expression, ctx, bindings, frame);
+					if (!base || base.kind != ComptimeValue::VALUE) return {};
+					return comptimeLength(*base_type, base.value);
 				}
 
 				// an array size is evaluated before its expression is type-checked
-				if (member.expression && !member.expression->resolved_type && equalStrings(member.name.value, makeStringView("length"))) {
-					++suppress_errors;
-					ComptimeValue base = evalComptime(unit, *member.expression, ctx, bindings, frame);
-					--suppress_errors;
-					if (base && base.kind == ComptimeValue::VALUE && base.type) {
-						if (base.type->kind == ResolvedTypeKind::ARRAY) {
-							i64 length = static_cast<ArrayResolvedType*>(base.type)->size;
-							return copyComptimeValue(primitiveType(ResolvedTypeKind::UNTYPED_INT), &length);
-						}
-						if (base.type->kind == ResolvedTypeKind::SLICE) {
-							ex_slice slice;
-							copyMemory(&slice, base.value, sizeof(slice));
-							i64 length = slice.length;
-							return copyComptimeValue(primitiveType(ResolvedTypeKind::UNTYPED_INT), &length);
-						}
-					}
+				if (member.expression && !base_type && equalStrings(member.name.value, makeStringView("length"))) {
+					ComptimeValue base = evalQuietly(unit, *member.expression, ctx, bindings, frame);
+					if (base && base.kind == ComptimeValue::VALUE && base.type && isSequence(*base.type)) return comptimeLength(*base.type, base.value);
 				}
 
 				// struct.field
 				if (member.expression && member.expression->resolved_type
 					&& (member.expression->resolved_type->kind == ResolvedTypeKind::STRUCT
 						|| member.expression->resolved_type->kind == ResolvedTypeKind::NULLABLE)) {
-					++suppress_errors;
-					ComptimeValue base_value = evalComptime(unit, *member.expression, ctx, bindings, frame);
-					--suppress_errors;
+					ComptimeValue base_value = evalQuietly(unit, *member.expression, ctx, bindings, frame);
 					if (base_value.kind == ComptimeValue::VALUE) {
 						ResolvedType* base_type = base_value.type ? base_value.type : member.expression->resolved_type;
 						u32 offset = 0;
@@ -6868,17 +6330,8 @@ struct Checker {
 						}
 						if (base_type->kind != ResolvedTypeKind::STRUCT) return {};
 						StructResolvedType& st = *static_cast<StructResolvedType*>(base_type);
-						for (i32 i = 0; i < st.decl->fields.size(); ++i) {
-							ResolvedType* field_type = st.fields[i].type;
-							if (!equalStrings(st.decl->fields[i].name.value, member.name.value)) continue;
-							u8* field_value = base_value.value + offset + st.fields[i].offset;
-							if (field_type->kind == ResolvedTypeKind::META) {
-								ResolvedType* inner = nullptr;
-								copyMemory(&inner, field_value, sizeof(inner));
-								return {ComptimeValue::TYPE, inner};
-							}
-							return {ComptimeValue::VALUE, field_type, field_value};
-						}
+						const i32 i = findField(st, member.name.value);
+						if (i >= 0) return valueAt(st.fields[i].type, base_value.value + offset + st.fields[i].offset);
 					}
 				}
 
@@ -6887,12 +6340,8 @@ struct Checker {
 				if (!member.expression) {
 					if (expr.resolved_type && expr.resolved_type->kind == ResolvedTypeKind::ENUM) {
 						EnumResolvedType* en = static_cast<EnumResolvedType*>(expr.resolved_type);
-						for (i32 i = 0; i < en->decl->members.size(); ++i) {
-							const EnumMember& enum_member = en->decl->members[i];
-							if (!equalStrings(enum_member.name.value, member.name.value)) continue;
-
-							return makeComptimeEnumResult(en, enumMemberValue(*en, i));
-						}
+						const i32 i = findEnumMember(*en, member.name.value);
+						if (i >= 0) return makeComptimeEnumResult(en, enumMemberValue(*en, i));
 					}
 					EX_ASSERT(false);
 				}
@@ -6909,12 +6358,8 @@ struct Checker {
 					ResolvedType* inner = unwrapMeta(type_ref.symbol->resolved_type);
 					if (inner->kind == ResolvedTypeKind::ENUM) {
 						EnumResolvedType* en = static_cast<EnumResolvedType*>(inner);
-						for (i32 i = 0; i < en->decl->members.size(); ++i) {
-							const EnumMember& enum_member = en->decl->members[i];
-							if (!equalStrings(enum_member.name.value, member.name.value)) continue;
-
-							return makeComptimeEnumResult(inner, enumMemberValue(*en, i));
-						}
+						const i32 i = findEnumMember(*en, member.name.value);
+						if (i >= 0) return makeComptimeEnumResult(inner, enumMemberValue(*en, i));
 					}
 				}
 
@@ -6958,19 +6403,9 @@ struct Checker {
 						// struct_value["field"]
 						if (!empty(be.struct_field_name) && base_value.type->kind == ResolvedTypeKind::STRUCT) {
 							StructResolvedType* st = static_cast<StructResolvedType*>(base_value.type);
-							for (i32 field_index = 0; field_index < st->decl->fields.size(); ++field_index) {
-								ResolvedType* field_type = st->fields[field_index].type;
-								if (!equalStrings(st->decl->fields[field_index].name.value, be.struct_field_name)) continue;
-								
-								u8* field_value = base_value.value + st->fields[field_index].offset;
-								if (field_type->kind == ResolvedTypeKind::META) {
-									ResolvedType* inner = nullptr;
-									copyMemory(&inner, field_value, sizeof(inner));
-									return {ComptimeValue::TYPE, inner};
-								}
-								return {ComptimeValue::VALUE, field_type, field_value};
-							}
-							return {};
+							const i32 i = findField(*st, be.struct_field_name);
+							if (i < 0) return {};
+							return valueAt(st->fields[i].type, base_value.value + st->fields[i].offset);
 						}
 
 						if (base_value.type->kind == ResolvedTypeKind::TUPLE) {
@@ -6985,14 +6420,7 @@ struct Checker {
 								errorLine(be.base->token, "Comptime tuple index out of bounds");
 								return {};
 							}
-							ResolvedType* element_type = tuple->elements[(i32)i];
-							u8* element = base_value.value + tuple->offsets[(i32)i];
-							if (element_type->kind == ResolvedTypeKind::META) {
-								ResolvedType* inner = nullptr;
-								copyMemory(&inner, element, sizeof(inner));
-								return {ComptimeValue::TYPE, inner};
-							}
-							return {ComptimeValue::VALUE, element_type, element};
+							return valueAt(tuple->elements[(i32)i], base_value.value + tuple->offsets[(i32)i]);
 						}
 
 						if (base_value.type->kind == ResolvedTypeKind::SLICE || base_value.type->kind == ResolvedTypeKind::ARRAY) {
@@ -7033,22 +6461,14 @@ struct Checker {
 								return {};
 							}
 
-							u8* element = data + typeByteSize(*element_type) * i;
-							if (element_type->kind == ResolvedTypeKind::META) {
-								ResolvedType* inner = nullptr;
-								copyMemory(&inner, element, sizeof(inner));
-								return {ComptimeValue::TYPE, inner};
-							}
-							return {ComptimeValue::VALUE, element_type, element};
+							return valueAt(element_type, data + typeByteSize(*element_type) * i);
 						}
 					}
 				}
 
 				// `Foo[i32]` used to apply a struct template. Diagnose it as such instead of
 				// reporting that the whole expression is not a type.
-				++suppress_errors;
-				ComptimeValue base_value = evalComptime(unit, *be.base, ctx, bindings, frame);
-				--suppress_errors;
+				ComptimeValue base_value = evalQuietly(unit, *be.base, ctx, bindings, frame);
 				bool base_is_type = base_value.kind == ComptimeValue::TYPE;
 				if (!base_is_type) {
 					SymbolRef ref = resolveSymbol(unit, *be.base);
@@ -7068,14 +6488,14 @@ struct Checker {
 				FunctionResolvedType* fn_type = makeType<FunctionResolvedType>(unit.arena, unit.arena);
 				fn_type->is_variadic = !ft.params.empty() && ft.params.back().is_variadic;
 				for (FunctionTypeParam& param : ft.params) {
-					ResolvedType* param_type = asType(evalComptime(unit, *param.type_expr, ctx, bindings), param.type_expr->token);
+					ResolvedType* param_type = evalType(unit, *param.type_expr, ctx, bindings);
 					if (!param_type) return {};
 					FunctionResolvedParam& resolved_param = fn_type->params.emplace_back();
 					resolved_param.name = param.name.value;
 					resolved_param.type = param_type;
 					resolved_param.is_comptime = param.is_comptime;
 				}
-				fn_type->return_type = asType(evalComptime(unit, *ft.return_type, ctx, bindings), ft.return_type->token);
+				fn_type->return_type = evalType(unit, *ft.return_type, ctx, bindings);
 				if (!fn_type->return_type) return {};
 				return {ComptimeValue::TYPE, fn_type};
 			}
@@ -7234,7 +6654,7 @@ struct Checker {
 					return {};
 				}
 
-				ResolvedType* rhs = asType(evalComptime(unit, *ce.type_expr, ctx, bindings, frame), ce.type_expr->token);
+				ResolvedType* rhs = evalType(unit, *ce.type_expr, ctx, bindings, frame);
 				if (!rhs) return {};
 
 				const u32 src_size = typeByteSize(*lhs.type);
@@ -7269,7 +6689,7 @@ struct Checker {
 				auto& ut = static_cast<UnionTypeExpression&>(expr);
 				ExpArray<ResolvedType*> members(module.arena);
 				for (Expression* member_expr : ut.members) {
-					ResolvedType* member_type = asType(evalComptime(unit, *member_expr, ctx, bindings, frame), member_expr->token);
+					ResolvedType* member_type = evalType(unit, *member_expr, ctx, bindings, frame);
 					if (!member_type) return {};
 					if (member_type->kind == ResolvedTypeKind::VOID) {
 						errorLine(member_expr->token, "Union cannot contain void");
@@ -7303,7 +6723,7 @@ struct Checker {
 				auto& st = static_cast<SliceTypeExpression&>(expr);
 				SliceResolvedType* slice_type = makeType<SliceResolvedType>(module.arena);
 				slice_type->is_const = st.is_const;
-				slice_type->element_type = asType(evalComptime(unit, *st.element_type, ctx, bindings, frame), st.element_type->token);
+				slice_type->element_type = evalType(unit, *st.element_type, ctx, bindings, frame);
 				if (!slice_type->element_type) return {};
 
 				return {ComptimeValue::TYPE, slice_type};
@@ -7311,7 +6731,7 @@ struct Checker {
 			case Expression::NULLABLE_TYPE: {
 				auto& nt = static_cast<NullableTypeExpression&>(expr);
 				NullableResolvedType* nullable_type = makeType<NullableResolvedType>(module.arena);
-				nullable_type->inner = asType(evalComptime(unit, *nt.inner, ctx, bindings, frame), nt.inner->token);
+				nullable_type->inner = evalType(unit, *nt.inner, ctx, bindings, frame);
 				if (!nullable_type->inner) return {};
 
 				return {ComptimeValue::TYPE, nullable_type};
@@ -7320,7 +6740,7 @@ struct Checker {
 				auto& pt = static_cast<PointerTypeExpression&>(expr);
 				PointerResolvedType* pointer_type = makeType<PointerResolvedType>(module.arena);
 				pointer_type->is_const = pt.is_const;
-				pointer_type->inner = asType(evalComptime(unit, *pt.inner, ctx, bindings, frame), pt.inner->token);
+				pointer_type->inner = evalType(unit, *pt.inner, ctx, bindings, frame);
 				if (!pointer_type->inner) return {};
 				return {ComptimeValue::TYPE, pointer_type};
 			}
@@ -7328,7 +6748,7 @@ struct Checker {
 				auto& tt = static_cast<TupleTypeExpression&>(expr);
 				TupleResolvedType* tuple = makeType<TupleResolvedType>(module.arena, module.arena);
 				for (Expression* e : tt.elements) {
-					ResolvedType* t = asType(evalComptime(unit, *e, ctx, bindings, frame), e->token);
+					ResolvedType* t = evalType(unit, *e, ctx, bindings, frame);
 					if (!t) return {};
 					tuple->elements.push(t);
 				}
@@ -7347,10 +6767,10 @@ struct Checker {
 			case Expression::ARRAY_TYPE: {
 				auto& at = static_cast<ArrayTypeExpression&>(expr);
 				ArrayResolvedType* array_type = makeType<ArrayResolvedType>(module.arena);
-				array_type->element_type = asType(evalComptime(unit, *at.element_type, ctx, bindings, frame), at.element_type->token);
+				array_type->element_type = evalType(unit, *at.element_type, ctx, bindings, frame);
 				if (!array_type->element_type) return {};
 
-				if (!evalComptimeIntValue(unit, at.size, array_type->size, bindings)) return {};
+				if (!evalComptimeIntValue(unit, at.size, array_type->size, bindings, nullptr, ctx)) return {};
 				if (array_type->size <= 0) {
 					errorLine(at.size->token, "Static array size must be greater than zero");
 					return {};
@@ -7410,6 +6830,13 @@ struct Checker {
 				if (ref.symbol->resolved_type->kind == ResolvedTypeKind::META) {
 					EX_ASSERT(ref.symbol->comptime_byte_size == 0);
 					return {ComptimeValue::TYPE, static_cast<MetaType*>(ref.symbol->resolved_type)->inner};
+				}
+				if (ref.symbol->resolved_type->kind == ResolvedTypeKind::FUNCTION
+					&& ref.symbol->expression && ref.symbol->expression->kind == Expression::FUNCTION
+					&& !isTypeFactory(*static_cast<FunctionExpression*>(ref.symbol->expression)))
+				{
+					const u32 index = functionIndex(*static_cast<FunctionExpression*>(ref.symbol->expression));
+					return copyComptimeValue(ref.symbol->resolved_type, &index, sizeof(index));
 				}
 				return copyComptimeValue(ref.symbol->resolved_type, ref.symbol->comptime_bytes, ref.symbol->comptime_byte_size);
 			}
@@ -7518,6 +6945,22 @@ struct Checker {
 			case Expression::BOOL_LITERAL: {
 				auto& bl = static_cast<BoolLiteralExpression&>(expr);
 				return copyComptimeValue(primitiveType(ResolvedTypeKind::BOOL), &bl.value);
+			}
+			case Expression::FUNCTION: {
+				// A function literal's value is its bytecode index. Checking it also queues it
+				// for lowering, as for a literal in runtime code.
+				FunctionExpression& fn = static_cast<FunctionExpression&>(expr);
+				if (fn.is_template) {
+					errorLine(expr.token, "A template function literal has no value until it is called");
+					return {};
+				}
+				if (!checkExpr(unit, ctx, expr, hint)) return {};
+				if (isTypeFactory(fn)) {
+					errorLine(expr.token, "A type factory literal is not a compile-time function value");
+					return {};
+				}
+				const u32 index = functionIndex(fn);
+				return copyComptimeValue(fn.resolved_type, &index, sizeof(index));
 			}
 			case Expression::UNDEFINED:
 				errorLine(expr.token, "`undefined` is not a compile-time constant");

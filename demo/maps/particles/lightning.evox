@@ -52,7 +52,7 @@ fn start(world : World, source : Entity) : void {
 	for &bolt in g_bolts {
 		bolt.entity = world.createEntity();
 		if const emitter = bolt.entity.createParticleEmitter() {
-			emitter.setPath("maps/particles/lightning.pat");
+			emitter.setPath("maps/particles/lightning.ptx");
 			emitter.emitRibbons(0, 1);
 		}
 		if const light = bolt.entity.createPointLight() {

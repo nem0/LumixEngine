@@ -1,0 +1,47 @@
+// A head circling the entity with a ribbon tracing it.
+//
+// ribbon_explosion.pat drew only the head: its head, a sprite emitter, emitted the points of the trail into the
+// ribbon emitter, which had no ribbon to put them in. Here the trail emits its points at the head's position itself.
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+import "std:math" as math
+
+fn headPosition(t : f32) : Vec3 {
+	return { math.cos(t) * 5.0, 1.0, math.sin(t) * 5.0 };
+}
+
+struct TrailPoint { pos : Vec3; }
+
+var trail = emitter(TrailPoint, NoInput, BuiltinRibbonOut, {
+	.draw = ribbons("/maps/particles/ribbon.mat", 1, 400, 1),
+	.spawn = rate(60.0),
+	.emit = fn(p : *TrailPoint, input : NoInput, ctx : *Context) : void { p.pos = headPosition(ctx.total_time); },
+	.update = fn(p : *TrailPoint, ctx : *Context) : bool { return true; },
+	.output = fn(p : *const TrailPoint, o : *BuiltinRibbonOut, ctx : *Context) : void {
+		o.position = p.pos;
+		o.scale = 0.07;
+		o.color = { 1.0, 0.0, 0.0, 1.0 };
+		o.emission = 10.0;
+	},
+});
+
+struct Head { t : f32; }
+
+var head = emitter(Head, NoInput, BuiltinOut, {
+	.draw = material("/maps/particles/explosion.mat"),
+	.spawn = burst(1),
+	.emit = fn(p : *Head, input : NoInput, ctx : *Context) : void { p.t = 0.0; },
+	.update = fn(p : *Head, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		return true;
+	},
+	.output = fn(p : *const Head, o : *BuiltinOut, ctx : *Context) : void {
+		o.position = headPosition(p.t);
+		o.scale = 0.5;
+		o.color = { 1.0, 0.0, 1.0, 1.0 };
+		o.rot = 0.0;
+		o.frame = 0.0;
+		o.emission = 10.0;
+	},
+});

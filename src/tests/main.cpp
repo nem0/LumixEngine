@@ -5,9 +5,6 @@
 #include "core/string.h"
 #include <stdio.h>
 
-void runParticleScriptTokenizerTests();
-void runParticleScriptCompilerTests();
-void runParticleScriptCollectorTests();
 void runUITokenizerTests();
 void runUITests();
 void runUIEvoxExpandTests();
@@ -20,6 +17,7 @@ void runTokenizerTests();
 void runEvoxModuleTests();
 void runTextureRecipeTests();
 void runProceduralMeshTests();
+void runParticleEvoxTests();
 
 namespace Lumix {
 	int test_count = 0;
@@ -45,9 +43,6 @@ int main(int argc, char* argv[]) {
 	Lumix::installUnhandledExceptionHandler();
 	Lumix::profiler::init(Lumix::getGlobalAllocator());
 	
-	runParticleScriptTokenizerTests();
-	runParticleScriptCompilerTests();
-	runParticleScriptCollectorTests();
 	runUITokenizerTests();
 	runUITests();
 	runUIEvoxExpandTests();
@@ -60,6 +55,7 @@ int main(int argc, char* argv[]) {
 	runEvoxModuleTests();
 	runTextureRecipeTests();
 	runProceduralMeshTests();
+	runParticleEvoxTests();
 	Lumix::logInfo("=== Test Results: ", Lumix::passed_count, "/", Lumix::test_count, " passed ===");
 
 	Lumix::profiler::shutdown();
