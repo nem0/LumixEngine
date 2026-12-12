@@ -304,6 +304,30 @@ ParticleSystemResource::Emitter::Emitter(ParticleSystemResource& resource)
 {
 }
 
+// the moved-from emitter is destroyed when m_emitters grows, it must not release the material and model
+ParticleSystemResource::Emitter::Emitter(Emitter&& rhs)
+	: resource(rhs.resource)
+	, outputs_count(rhs.outputs_count)
+	, max_ribbons(rhs.max_ribbons)
+	, max_ribbon_length(rhs.max_ribbon_length)
+	, init_ribbons_count(rhs.init_ribbons_count)
+	, tube_segments(rhs.tube_segments)
+	, emit_move_distance(rhs.emit_move_distance)
+	, material(rhs.material)
+	, model(rhs.model)
+	, init_emit_count(rhs.init_emit_count)
+	, emit_per_second(rhs.emit_per_second)
+	, vertex_stride(rhs.vertex_stride)
+	, evox_emit(rhs.evox_emit)
+	, evox_update(rhs.evox_update)
+	, evox_output(rhs.evox_output)
+	, particle_size(rhs.particle_size)
+	, input_size(rhs.input_size)
+{
+	rhs.material = nullptr;
+	rhs.model = nullptr;
+}
+
 ParticleSystemResource::ParticleSystemResource(const Path& path
 	, ResourceManager& manager
 	, IAllocator& allocator

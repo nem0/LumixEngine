@@ -37,6 +37,7 @@ struct LUMIX_RENDERER_API ParticleSystemResource final : Resource {
 
 	struct Emitter {
 		Emitter(ParticleSystemResource& resource);
+		Emitter(Emitter&& rhs);
 		~Emitter();
 		void setMaterial(const Path& path);
 		void setModel(const Path& path);

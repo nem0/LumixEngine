@@ -1,0 +1,523 @@
+// A big fiery explosion: a blinding flash and a shockwave ring, a fireball rolling up into a small mushroom and breaking
+// up into lingering smoke, a smaller second blast right after the first, streaks of sparks, glowing embers, debris
+// chunks bouncing on the ground and a dust ring. Goes off every PERIOD seconds.
+//
+// The fireball is a few large sprites, each playing a flipbook of the whole life of an explosion (explosion_atlas.ltct):
+// each one looks like an explosion on its own, together they make one, not a pile of blobs. All the sprites use
+// particles_fire.hlsl (output `FireOut`), which maps the temperature baked in the flipbook, times the particle's heat, to
+// fire colors.
+//
+// A hidden detonator emits into the other sprite emitters. Ribbons can only be emitted into by ribbons, so the streaks
+// and the shockwave are computed from the time in the loop instead, on the same clock.
+//
+// The emitters are drawn in declaration order: smoke and dust first, behind the fire.
+import "core:particles"
+import "core:vec3"
+import "core:vec4"
+import "std:math" as math
+
+def PERIOD = 3.0;
+def HEIGHT = 1.5; // the blast's center above the entity, the entity is the ground
+def G = 9.8;
+def MATERIAL = "/maps/particles/explosion_fire.mat";
+def VARIANTS = 2.0; // explosion flipbooks in the atlas
+def ANIM_FRAMES = 30.0; // frames of each
+def CHUNK_FRAME = 60.0; // frames 60-63 are debris
+def SECOND_BLAST_DELAY = 0.12;
+
+def CENTER : Vec3 = { 0.0, HEIGHT, 0.0 };
+
+fn saturate(x : f32) : f32 { return math.min(math.max(x, 0.0), 1.0); }
+
+fn smoothstep(e0 : f32, e1 : f32, x : f32) : f32 {
+	const t = saturate((x - e0) / (e1 - e0));
+	return t * t * (3.0 - 2.0 * t);
+}
+
+// Opacity of a sprite at `k` (0 to 1) of its life: fades out over the last part, instead of popping out of existence.
+fn fadeOut(k : f32) : f32 { return 1.0 - smoothstep(0.6, 1.0, k); }
+
+// The atlas frame of explosion `variant` at `phase` (0 to 1) of its life, the fraction blends to the next frame.
+fn explosionFrame(variant : f32, phase : f32) : f32 {
+	return variant * ANIM_FRAMES + saturate(phase) * (ANIM_FRAMES - 1.0);
+}
+
+// What particles_fire.hlsl reads, see `Particle` there.
+struct FireOut {
+	position : Vec3;
+	scale : f32;
+	color : Vec4; // tint of the cold soot or smoke, alpha is the opacity
+	rot : f32;
+	frame : f32;
+	emission : f32;
+	heat : f32; // multiplies the temperature in the texture, 0 for cold smoke
+	erosion : f32; // alpha below which the sprite is eaten away, 0 keeps all of it
+}
+
+fn hidden(o : *FireOut) : void {
+	o.position = { 0.0, 0.0, 0.0 };
+	o.scale = 0.0;
+	o.color = { 0.0, 0.0, 0.0, 0.0 };
+	o.rot = 0.0;
+	o.frame = 0.0;
+	o.emission = 0.0;
+	o.heat = 0.0;
+	o.erosion = 0.0;
+}
+
+struct Blast {
+	center : Vec3;
+	power : f32; // 1 for the main blast
+}
+
+// A large sprite playing an explosion flipbook: fireball, smoke and dust.
+struct Puff {
+	pos : Vec3;
+	vel : Vec3;
+	t : f32; // negative until it appears
+	life : f32;
+	size : f32;
+	rot : f32;
+	spin : f32;
+	variant : f32;
+	lift : f32; // buoyancy, larger for the puffs thrown upwards
+	stem : f32; // how much the puff is drawn in to the stem
+	seed : f32;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Smoke: rises out of the fireball as it dies, curls, spreads and lingers past the next blast. Plays the billowing
+// and breaking up part of the flipbook, cold.
+
+var smoke = emitter(Puff, Blast, FireOut, {
+	.draw = material(MATERIAL),
+	.spawn = burst(14),
+	.emit = fn(p : *Puff, input : Blast, ctx : *Context) : void {
+		const dir = ctx.sphere(1.0);
+		p.pos = input.center + dir * ctx.random(0.3, 1.0) + Vec3 { 0.0, 0.8, 0.0 };
+		p.vel = dir * ctx.random(0.3, 1.0) + Vec3 { 0.0, ctx.random(0.8, 1.6), 0.0 };
+		p.t = -ctx.random(0.4, 0.8);
+		p.life = ctx.random(3.0, 4.0);
+		p.size = ctx.random(2.5, 3.5);
+		p.rot = ctx.random(0.0, 6.28);
+		p.spin = ctx.random(-0.2, 0.2);
+		p.variant = math.floor(ctx.random(0.0, VARIANTS - 0.01));
+		p.lift = 0.0;
+		p.stem = 0.0;
+		p.seed = ctx.random(0.0, 100.0);
+	},
+	.update = fn(p : *Puff, ctx : *Context) : bool {
+		const dt = ctx.time_delta;
+		p.t += dt;
+		if p.t < 0.0 { return true; }
+		p.vel = p.vel * math.max(1.0 - 0.7 * dt, 0.0);
+		// slow curls
+		p.vel.x += noise(p.seed + p.t * 0.6) * 0.6 * dt;
+		p.vel.y += 0.15 * dt;
+		p.vel.z += noise(p.seed + 57.0 + p.t * 0.6) * 0.6 * dt;
+		p.pos = p.pos + p.vel * dt;
+		return p.t < p.life;
+	},
+	.output = fn(p : *const Puff, o : *FireOut, ctx : *Context) : void {
+		if p.t < 0.0 {
+			hidden(o);
+			return;
+		}
+		const k = p.t / p.life;
+		o.position = p.pos;
+		o.scale = p.size * (1.0 + 0.6 * math.sqrt(k));
+		o.color = { 0.42, 0.4, 0.38, 0.5 * saturate(p.t * 2.0) * fadeOut(k) };
+		o.rot = p.rot + p.spin * p.t;
+		o.frame = explosionFrame(p.variant, 0.35 + 0.65 * k);
+		// lit from inside by the dying fire at first
+		o.emission = 4.0;
+		o.heat = 0.5 * saturate(1.0 - p.t * 1.5);
+		o.erosion = 0.0;
+	},
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Dust ring: the blast kicks up dust that rolls out along the ground and breaks up.
+
+var dust = emitter(Puff, Blast, FireOut, {
+	.draw = material(MATERIAL),
+	.spawn = burst(24),
+	.emit = fn(p : *Puff, input : Blast, ctx : *Context) : void {
+		const a = ctx.random(0.0, 2.0 * math.pi);
+		const dir = Vec3 { math.cos(a), 0.0, math.sin(a) };
+		p.pos = dir * ctx.random(0.5, 1.0) + Vec3 { 0.0, 0.4, 0.0 };
+		p.vel = dir * ctx.random(6.0, 10.0) + Vec3 { 0.0, ctx.random(0.2, 0.6), 0.0 };
+		p.t = 0.0;
+		p.life = ctx.random(1.5, 2.2);
+		p.size = ctx.random(1.2, 1.8);
+		p.rot = ctx.random(0.0, 6.28);
+		p.spin = ctx.random(-0.5, 0.5);
+		p.variant = math.floor(ctx.random(0.0, VARIANTS - 0.01));
+		p.lift = 0.0;
+		p.stem = 0.0;
+		p.seed = 0.0;
+	},
+	.update = fn(p : *Puff, ctx : *Context) : bool {
+		const dt = ctx.time_delta;
+		p.t += dt;
+		p.vel = p.vel * math.max(1.0 - 3.0 * dt, 0.0);
+		p.pos = p.pos + p.vel * dt;
+		return p.t < p.life;
+	},
+	.output = fn(p : *const Puff, o : *FireOut, ctx : *Context) : void {
+		const k = p.t / p.life;
+		o.position = p.pos;
+		o.scale = p.size * (1.0 + 0.8 * math.sqrt(k));
+		o.color = { 0.55, 0.48, 0.4, 0.5 * saturate(p.t * 6.0) * fadeOut(k) };
+		o.rot = p.rot + p.spin * p.t;
+		o.frame = explosionFrame(p.variant, 0.3 + 0.7 * k);
+		o.emission = 0.0;
+		o.heat = 0.0;
+		o.erosion = 0.0;
+	},
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fireball: a few large sprites, each playing the whole explosion flipbook, appearing in quick succession, thrown out a
+// little and stopped by drag. The upper ones rise as the cap of a small mushroom, the lower ones are drawn in to its
+// stem.
+
+var fireball = emitter(Puff, Blast, FireOut, {
+	.draw = material(MATERIAL),
+	.spawn = burst(14),
+	.emit = fn(p : *Puff, input : Blast, ctx : *Context) : void {
+		const dir = ctx.sphere(1.0);
+		p.pos = input.center + dir * ctx.random(0.0, 0.8) * input.power;
+		p.vel = (dir * ctx.random(1.0, 4.0) + Vec3 { 0.0, ctx.random(0.5, 2.0), 0.0 }) * input.power;
+		p.t = -ctx.random(0.0, 0.15);
+		p.life = ctx.random(1.3, 2.3) * (0.7 + 0.3 * input.power);
+		p.size = ctx.random(1.6, 2.4) * input.power;
+		p.rot = ctx.random(0.0, 6.28);
+		p.spin = ctx.random(-0.5, 0.5);
+		p.variant = math.floor(ctx.random(0.0, VARIANTS - 0.01));
+		p.lift = 1.0 + 3.0 * saturate(dir.y);
+		p.stem = saturate(-dir.y + 0.3);
+		p.seed = ctx.random(0.0, 100.0);
+	},
+	.update = fn(p : *Puff, ctx : *Context) : bool {
+		const dt = ctx.time_delta;
+		p.t += dt;
+		if p.t < 0.0 { return true; }
+		p.vel = p.vel * math.max(1.0 - 3.0 * dt, 0.0);
+		// hot gas rises, the cap more than the rest
+		p.vel.y += p.lift * dt;
+		// once the blast has spent itself, the low puffs are sucked in under the rising cap
+		const pull = p.stem * smoothstep(0.2, 0.6, p.t) * 3.0 * dt;
+		p.vel.x -= p.pos.x * pull;
+		p.vel.z -= p.pos.z * pull;
+		p.pos = p.pos + p.vel * dt;
+		// a puff reaching the ground rolls out along it instead of sinking into it
+		const floor = p.size * 0.25;
+		if p.pos.y < floor {
+			p.pos.y = floor;
+			if p.vel.y < 0.0 {
+				const spread = 1.0 - p.vel.y * 0.3;
+				p.vel = { p.vel.x * spread, 0.0, p.vel.z * spread };
+			}
+		}
+		return p.t < p.life;
+	},
+	.output = fn(p : *const Puff, o : *FireOut, ctx : *Context) : void {
+		if p.t < 0.0 {
+			hidden(o);
+			return;
+		}
+		const k = p.t / p.life;
+		o.position = p.pos;
+		// the flipbook grows the fireball, the sprite only a little more
+		o.scale = p.size * (1.0 + 0.3 * k);
+		o.color = { 0.3, 0.26, 0.23, fadeOut(k) };
+		o.rot = p.rot + p.spin * p.t;
+		o.frame = explosionFrame(p.variant, k);
+		o.emission = 6.0;
+		o.heat = 1.0;
+		o.erosion = 0.0;
+	},
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Flash: one huge white hot sprite, there for a split second. The first frame of the flipbook is a small hot ball.
+
+struct Flash { t : f32; power : f32; pos : Vec3; }
+
+var flash = emitter(Flash, Blast, FireOut, {
+	.draw = material(MATERIAL),
+	.spawn = burst(1),
+	.emit = fn(p : *Flash, input : Blast, ctx : *Context) : void {
+		p.t = 0.0;
+		p.power = input.power;
+		p.pos = input.center;
+	},
+	.update = fn(p : *Flash, ctx : *Context) : bool {
+		p.t += ctx.time_delta;
+		return p.t < 0.25;
+	},
+	.output = fn(p : *const Flash, o : *FireOut, ctx : *Context) : void {
+		const k = p.t / 0.25;
+		o.position = p.pos;
+		o.scale = (6.0 + 4.0 * k) * p.power;
+		o.color = { 1.0, 1.0, 1.0, 1.0 - k };
+		o.rot = 0.0;
+		o.frame = 0.0;
+		o.emission = 40.0 * (1.0 - k) * (1.0 - k);
+		o.heat = 1.0;
+		o.erosion = 0.0;
+	},
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Embers: hot specks thrown out, falling and flickering. The first frame of the flipbook is a small hot ball.
+
+struct Ember {
+	pos : Vec3;
+	vel : Vec3;
+	t : f32;
+	life : f32;
+	seed : f32;
+}
+
+var embers = emitter(Ember, Blast, FireOut, {
+	.draw = material(MATERIAL),
+	.spawn = burst(100),
+	.emit = fn(p : *Ember, input : Blast, ctx : *Context) : void {
+		const dir = ctx.sphere(1.0);
+		p.pos = input.center + dir * 0.5;
+		p.vel = (dir * ctx.random(3.0, 11.0) + Vec3 { 0.0, 3.0, 0.0 }) * input.power;
+		p.t = 0.0;
+		p.life = ctx.random(0.8, 2.2);
+		p.seed = ctx.random(0.0, 100.0);
+	},
+	.update = fn(p : *Ember, ctx : *Context) : bool {
+		const dt = ctx.time_delta;
+		p.t += dt;
+		p.vel = p.vel * math.max(1.0 - 1.5 * dt, 0.0);
+		p.vel.y -= G * 0.4 * dt;
+		p.pos = p.pos + p.vel * dt;
+		return p.t < p.life and p.pos.y > 0.0;
+	},
+	.output = fn(p : *const Ember, o : *FireOut, ctx : *Context) : void {
+		const k = p.t / p.life;
+		const flicker = 0.5 + 0.5 * math.sin(p.seed + p.t * 35.0);
+		o.position = p.pos;
+		// the ball is a quarter of the frame
+		o.scale = 0.14 * (1.0 - k);
+		o.color = { 1.0, 1.0, 1.0, 1.0 };
+		o.rot = 0.0;
+		o.frame = 0.0;
+		o.emission = 40.0 * (0.4 + 0.6 * flicker) * (1.0 - k);
+		o.heat = 0.8 + 0.2 * flicker;
+		o.erosion = 0.0;
+	},
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Debris: tumbling chunks of rock, glowing hot at first, bouncing on the ground.
+
+struct Chunk {
+	pos : Vec3;
+	vel : Vec3;
+	t : f32;
+	life : f32;
+	size : f32;
+	rot : f32;
+	spin : f32;
+	frame : f32;
+}
+
+var debris = emitter(Chunk, Blast, FireOut, {
+	.draw = material(MATERIAL),
+	.spawn = burst(30),
+	.emit = fn(p : *Chunk, input : Blast, ctx : *Context) : void {
+		const dir = ctx.sphere(1.0);
+		p.pos = input.center + dir * 0.3;
+		p.vel = dir * ctx.random(5.0, 12.0) + Vec3 { 0.0, ctx.random(2.0, 6.0), 0.0 };
+		p.t = 0.0;
+		p.life = ctx.random(1.5, 2.6);
+		p.size = ctx.random(0.04, 0.12);
+		p.rot = ctx.random(0.0, 6.28);
+		p.spin = ctx.random(-15.0, 15.0);
+		p.frame = CHUNK_FRAME + math.floor(ctx.random(0.0, 3.99)); // whole, the shader blends to the next frame
+	},
+	.update = fn(p : *Chunk, ctx : *Context) : bool {
+		const dt = ctx.time_delta;
+		p.t += dt;
+		p.vel.y -= G * dt;
+		p.pos = p.pos + p.vel * dt;
+		if p.pos.y < p.size {
+			p.pos.y = p.size;
+			p.vel = { p.vel.x * 0.5, -p.vel.y * 0.35, p.vel.z * 0.5 };
+			p.spin *= 0.5;
+		}
+		return p.t < p.life;
+	},
+	.output = fn(p : *const Chunk, o : *FireOut, ctx : *Context) : void {
+		const k = p.t / p.life;
+		o.position = p.pos;
+		o.scale = p.size;
+		o.color = { 0.75, 0.68, 0.62, saturate((1.0 - k) * 4.0) };
+		o.rot = p.rot + p.spin * p.t;
+		o.frame = p.frame;
+		// glows hot at first, cooling within a second
+		o.emission = 10.0;
+		o.heat = 0.9 * saturate(1.0 - p.t * 1.2);
+		o.erosion = 0.0;
+	},
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Streaks: sparks shot out fast, drawn as short ribbons from where the spark is back along its path. Each ribbon is one
+// spark; its direction, speed and life change with every blast.
+
+def STREAK_COUNT = 70;
+def STREAK_POINTS = 4;
+def STREAK_DRAG = 3.0;
+def STREAK_TRAIL = 0.07; // seconds of the path the streak shows
+
+struct Streak {
+	dir : Vec3;
+	speed : f32;
+	life : f32;
+}
+
+fn streakOf(index : u32, cycle : u32) : Streak {
+	const h = index * 977 + cycle * 7919 + 13;
+	const a = 2.0 * math.pi * noiseHash(h);
+	const y = -0.35 + 1.35 * noiseHash(h + 1); // mostly upwards
+	const xz = math.sqrt(1.0 - y * y);
+	return {
+		{ math.cos(a) * xz, y, math.sin(a) * xz },
+		14.0 + 22.0 * noiseHash(h + 2),
+		0.35 + 0.55 * noiseHash(h + 3)
+	};
+}
+
+// Where the spark is `s` seconds after the blast: exponential drag, then gravity.
+fn streakPosition(st : Streak, s : f32) : Vec3 {
+	const travel = (1.0 - math.exp(-STREAK_DRAG * s)) / STREAK_DRAG;
+	return CENTER + st.dir * (st.speed * travel) - Vec3 { 0.0, 0.5 * G * s * s, 0.0 };
+}
+
+struct StreakPoint {
+	age : f32;
+	u : f32; // 0 is the spark, 1 the end of its tail
+}
+
+var streaks = emitter(StreakPoint, NoInput, BuiltinRibbonOut, {
+	.draw = ribbons("/maps/particles/ribbon.mat", STREAK_COUNT, STREAK_POINTS, STREAK_COUNT),
+	.spawn = burst(STREAK_POINTS),
+	.emit = fn(p : *StreakPoint, input : NoInput, ctx : *Context) : void {
+		p.age = 0.0;
+		p.u = (ctx.emit_index as f32) / ((STREAK_POINTS - 1) as f32);
+	},
+	.update = fn(p : *StreakPoint, ctx : *Context) : bool {
+		p.age += ctx.time_delta;
+		return true;
+	},
+	.output = fn(p : *const StreakPoint, o : *BuiltinRibbonOut, ctx : *Context) : void {
+		const cycle = math.floor(p.age / PERIOD);
+		const s = p.age - cycle * PERIOD;
+		const st = streakOf(ctx.ribbon_index, cycle as u32);
+		const k = s / st.life;
+		o.position = streakPosition(st, math.max(s - p.u * STREAK_TRAIL, 0.0));
+		if k > 1.0 {
+			o.scale = 0.0;
+			o.color = { 0.0, 0.0, 0.0, 0.0 };
+			o.emission = 0.0;
+			return;
+		}
+		const fade = 1.0 - k * k;
+		o.scale = 0.025 * (1.0 - p.u) * fade;
+		o.color = { 1.0, 0.85 - 0.35 * k, 0.5 - 0.4 * k, fade };
+		o.emission = 120.0 * fade;
+	},
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Shockwave: a bright ring racing out horizontally from the blast, gone in a third of a second.
+
+def SHOCK_POINTS = 65; // the last point closes the ring
+def SHOCK_LIFE = 0.35;
+
+struct ShockPoint {
+	age : f32;
+	angle : f32;
+}
+
+var shockwave = emitter(ShockPoint, NoInput, BuiltinRibbonOut, {
+	.draw = ribbons("/maps/particles/ribbon.mat", 1, SHOCK_POINTS, 1),
+	.spawn = burst(SHOCK_POINTS),
+	.emit = fn(p : *ShockPoint, input : NoInput, ctx : *Context) : void {
+		p.age = 0.0;
+		p.angle = (ctx.emit_index as f32) / ((SHOCK_POINTS - 1) as f32) * 2.0 * math.pi;
+	},
+	.update = fn(p : *ShockPoint, ctx : *Context) : bool {
+		p.age += ctx.time_delta;
+		return true;
+	},
+	.output = fn(p : *const ShockPoint, o : *BuiltinRibbonOut, ctx : *Context) : void {
+		const s = math.fmod(p.age, PERIOD);
+		const k = s / SHOCK_LIFE;
+		const radius = 9.0 * (1.0 - math.exp(-6.0 * s));
+		o.position = { math.cos(p.angle) * radius, HEIGHT * 0.5, math.sin(p.angle) * radius };
+		if k > 1.0 {
+			o.scale = 0.0;
+			o.color = { 0.0, 0.0, 0.0, 0.0 };
+			o.emission = 0.0;
+			return;
+		}
+		const fade = (1.0 - k) * (1.0 - k);
+		o.scale = 0.08 + 0.25 * k;
+		o.color = { 1.0, 0.85, 0.65, 0.6 * fade };
+		o.emission = 30.0 * fade;
+	},
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Detonator: invisible, sets the blast off right away and then every PERIOD seconds, each time followed by a smaller
+// blast nearby.
+
+struct Detonator {
+	t : f32;
+	next : f32; // the main blast
+	second : f32; // the second blast, negative when none is pending
+}
+
+var detonator = emitter(Detonator, NoInput, FireOut, {
+	.draw = material(MATERIAL),
+	.spawn = burst(1),
+	.emit = fn(p : *Detonator, input : NoInput, ctx : *Context) : void {
+		p.t = 0.0;
+		p.next = 0.0;
+		p.second = -1.0;
+	},
+	.update = fn(p : *Detonator, ctx : *Context) : bool {
+		if p.t >= p.next {
+			const blast = Blast { CENTER, 1.0 };
+			ctx.emit(flash, blast);
+			ctx.emit(fireball, blast);
+			ctx.emit(smoke, blast);
+			ctx.emit(embers, blast);
+			ctx.emit(debris, blast);
+			ctx.emit(dust, blast);
+			p.second = p.next + SECOND_BLAST_DELAY;
+			p.next += PERIOD;
+		}
+		if p.second >= 0.0 and p.t >= p.second {
+			// off to the side and a bit up, inside the expanding fireball
+			const offset = ctx.sphere(0.9) + Vec3 { 0.0, 0.6, 0.0 };
+			const blast = Blast { CENTER + offset, 0.55 };
+			ctx.emit(flash, blast);
+			ctx.emit(fireball, blast);
+			ctx.emit(embers, blast);
+			p.second = -1.0;
+		}
+		p.t += ctx.time_delta;
+		return true;
+	},
+	.output = fn(p : *const Detonator, o : *FireOut, ctx : *Context) : void { hidden(o); },
+});

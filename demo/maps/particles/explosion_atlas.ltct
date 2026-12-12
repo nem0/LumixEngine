@@ -1,0 +1,190 @@
+// 8x8 flipbook atlas for explosion.ptx, frames of 256x256 numbered row by row.
+// - frames 0-59: 2 variants of the whole life of an explosion, 30 frames each: a small white hot ball swells into a
+//   billowing fireball, cools down and breaks up into ragged wisps. particles_fire.hlsl blends between neighboring
+//   frames.
+// - frames 60-63: debris chunks
+// Channels, read by particles_fire.hlsl:
+// - R, B: grayscale relief, the bumps of the billows bright, the creases between them dark
+// - G: temperature, 1 white hot, 0 cold; the shader maps it (times the particle's heat) to a fire color
+// - A: shape, the break up at the end of the explosion is in it
+import "core:texture_recipe"
+import "core:vec4"
+import "std:math" as math
+
+def SIZE = 2048;
+def FRAME = 256;
+def COLS = 8; // SIZE / FRAME
+def ANIM_FRAMES = 30;
+def CHUNK_FIRST = 60; // 2 variants * ANIM_FRAMES
+def NOISE_SIZE = 1024; // tiling noise, a frame reads a FRAME x FRAME window of it
+def RELIEF_OFFSET = 7; // pixels to the neighbors the relief compares the density with
+
+struct Noises {
+	large : Image; // the overall lumpy shape
+	medium : Image;
+	fine : Image; // grain
+	billows : Image; // cell noise: round bumps
+	small_billows : Image; // smaller bumps on the big ones
+}
+
+fn smoothstep(e0 : f32, e1 : f32, x : f32) : f32 {
+	const t = recipeClamp((x - e0) / (e1 - e0));
+	return t * t * (3.0 - 2.0 * t);
+}
+
+// -1..1 coordinates of pixel (x, y) inside its frame
+fn frameU(x : u32) : f32 { return (((x % FRAME) as f32) + 0.5) / (FRAME as f32) * 2.0 - 1.0; }
+
+fn frameIndex(x : u32, y : u32) : u32 { return (y / FRAME) * COLS + x / FRAME; }
+
+// 0 at the first frame of an explosion, 1 at its last
+fn phaseOf(frame : u32) : f32 { return ((frame % ANIM_FRAMES) as f32) / ((ANIM_FRAMES - 1) as f32); }
+
+// radius of the fireball in frame coordinates: swells fast, then slows down
+fn radiusOf(phase : f32) : f32 { return 0.25 + 0.42 * (1.0 - math.pow(1.0 - phase, 2.5)); }
+
+// round bumps from cell noise, 1 at the center of a cell, 0 at its border
+fn bump(cell : f32) : f32 { return 1.0 - recipeClamp(cell * 1.4); }
+
+// Reads `image` at frame coordinates (u, v) in -1..1, in the noise window of `variant`.
+fn noiseAt(image : Image, variant : u32, u : f32, v : f32) : f32 {
+	const wx = ((variant % 4) * FRAME) as f32;
+	const wy = (((variant * 2 + 1) % 4) * FRAME) as f32;
+	return sample(image, wx + (u * 0.5 + 0.5) * (FRAME as f32), wy + (v * 0.5 + 0.5) * (FRAME as f32), true).x;
+}
+
+// Pass 1: density, big bumps, small bumps and grain at each pixel of an explosion frame.
+fn puffFields(n : Noises, x : u32, y : u32) : Vec4 {
+	const frame = frameIndex(x, y);
+	if frame >= CHUNK_FIRST { return { 0, 0, 0, 0 }; }
+	const variant = frame / ANIM_FRAMES;
+	const phase = phaseOf(frame);
+	const u = frameU(x);
+	const v = frameU(y);
+	// distance from the center relative to the fireball's radius
+	const q = math.sqrt(u * u + v * v) / radiusOf(phase);
+	// the billows swell with the fireball, slower than it, so more of them appear on it
+	const grow = 1.2 - 0.5 * phase;
+	const su = u * grow;
+	const sv = v * grow;
+	// they roll around it
+	const angle = 0.6 * phase;
+	const ca = math.cos(angle);
+	const sa = math.sin(angle);
+	const ru = su * ca - sv * sa;
+	const rv = su * sa + sv * ca;
+	// the detail churns
+	const cu = su + 0.2 * phase;
+	const cv = sv - 0.15 * phase;
+	const large = noiseAt(n.large, variant, su, sv) - 0.5;
+	const medium = noiseAt(n.medium, variant, cu, cv) - 0.5;
+	const fine = noiseAt(n.fine, variant, cu * 1.3, cv * 1.3) - 0.5;
+	const billow = bump(noiseAt(n.billows, variant, ru, rv));
+	const small_billow = bump(noiseAt(n.small_billows, variant, cu, cv));
+	// a round ball at first, lumpier as it grows
+	const rough = 0.35 + 0.65 * smoothstep(0.0, 0.4, phase);
+	const den = 1.25 - q + rough * (large * 0.9 + medium * 0.3 + billow * 0.3) + small_billow * 0.12 + fine * 0.06;
+	return { den, billow, small_billow, fine };
+}
+
+// Pass 2, explosion frames: shape, temperature and relief.
+fn puff(fields : Image, x : u32, y : u32) : Vec4 {
+	const frame = frameIndex(x, y);
+	const phase = phaseOf(frame);
+	const u = frameU(x);
+	const v = frameU(y);
+	const d = math.sqrt(u * u + v * v);
+	const q = d / radiusOf(phase);
+	const f = getPixel(fields, x, y);
+	const den = f.x;
+
+	// breaks up from its thin parts inwards at the end and fades out, gone in the last frame; never reaching the border
+	// of the frame
+	const erosion = 1.0 * smoothstep(0.6, 1.0, phase);
+	const fade = 1.0 - smoothstep(0.7, 1.0, phase);
+	const alpha = math.pow(recipeClamp((den * 1.1 - erosion) / 0.35), 0.8) * recipeClamp((1.0 - d) * 4.0) * fade;
+
+	// hottest in the dense middle, cooling over the life of the explosion; the billows are a bit hotter than the
+	// creases between them
+	const cooling = 1.3 - 1.0 * phase;
+	const temperature = recipeClamp(cooling * (0.55 + 0.6 * recipeClamp(den)) * (1.1 - 0.5 * q) + (f.y - 0.5) * 0.15);
+
+	// relief without a light direction, the sprites are rotated: the tops of the bumps, denser than around them, are
+	// bright, the hollows dark
+	const fx = (x / FRAME) * FRAME;
+	const fy = (y / FRAME) * FRAME;
+	const px = x % FRAME;
+	const py = y % FRAME;
+	const left = math.max(px as i32 - RELIEF_OFFSET, 0) as u32 + fx;
+	const right = math.min(px + RELIEF_OFFSET, FRAME - 1) + fx;
+	const up = math.max(py as i32 - RELIEF_OFFSET, 0) as u32 + fy;
+	const down = math.min(py + RELIEF_OFFSET, FRAME - 1) + fy;
+	const around = (getPixel(fields, left, y).x + getPixel(fields, right, y).x + getPixel(fields, x, up).x + getPixel(fields, x, down).x) * 0.25;
+	const relief = recipeClamp(0.55 + (den - around) * 4.0);
+	const crease = smoothstep(0.0, 0.35, f.y) * 0.35 + 0.65;
+	const small_crease = smoothstep(0.0, 0.3, f.z) * 0.2 + 0.8;
+	const core = recipeClamp(den * 1.2);
+	const grain = 1.0 + 0.2 * f.w;
+	const c = recipeClamp((0.2 + 0.5 * relief + 0.3 * core) * crease * small_crease * grain);
+	return { c, temperature, c, alpha };
+}
+
+// Pass 2, debris: an irregular polygon with 7 corners, its radii from `seed`. Even temperature, the particle's heat
+// decides how hot it glows.
+fn chunk(n : Noises, x : u32, y : u32, seed : u32) : Vec4 {
+	const u = frameU(x);
+	const v = frameU(y);
+	const d = math.sqrt(u * u + v * v);
+	const a = (math.atan2(v, u) / (2.0 * math.pi) + 0.5) * 7.0;
+	const i = math.floor(a);
+	const f = a - i;
+	var state = RecipeRandom { seed * 7919 + 1, 362436069 };
+	// the first numbers of nearby seeds are alike
+	for k in 0..8 { _ = recipeRandom(&state); }
+	var radii : [8]f32 = zero;
+	for k in 0..7 { radii[k] = 0.25 + 0.6 * recipeRandom(&state); }
+	radii[7] = radii[0];
+	const r = radii[i as u32] + (radii[i as u32 + 1] - radii[i as u32]) * f;
+	const alpha = recipeClamp((r - d) * 30.0);
+	// lit edge on the top left, cracks and grain inside
+	const rim = recipeClamp(1.0 - (r - d) * 8.0) * recipeClamp(-u - v);
+	const cracks = smoothstep(0.0, 0.25, bump(noiseAt(n.small_billows, seed, u, v))) * 0.4 + 0.6;
+	const c = recipeClamp((0.25 + 0.3 * noiseAt(n.medium, seed, u, v) + 0.5 * rim) * cracks);
+	return { c, 1.0, c, alpha };
+}
+
+struct Shading {
+	fields : Image;
+	noises : Noises;
+}
+
+fn main() : Texture2D {
+	// a frame reads a quarter of the noise: scales are 4x the features across a frame
+	const large = gradientNoise(NOISE_SIZE, NOISE_SIZE, 12.0);
+	var billows = cellNoise(NOISE_SIZE, NOISE_SIZE, 28.0, 0.0);
+	var small_billows = cellNoise(NOISE_SIZE, NOISE_SIZE, 90.0, 1.3);
+	// turbulent, not evenly round billows
+	warp(billows, large, 60.0);
+	warp(small_billows, large, 40.0);
+	const noises = Noises {
+		large,
+		gradientNoise(NOISE_SIZE, NOISE_SIZE, 40.0),
+		gradientNoise(NOISE_SIZE, NOISE_SIZE, 160.0),
+		billows,
+		small_billows
+	};
+
+	var fields = create(SIZE, SIZE, 4);
+	mapWith(fields, noises, fn(x : u32, y : u32, value : Vec4, n : Noises) : Vec4 { return puffFields(n, x, y); });
+
+	var atlas = create(SIZE, SIZE, 4);
+	mapWith(atlas, Shading { fields, noises },
+		fn(x : u32, y : u32, value : Vec4, s : Shading) : Vec4 {
+			const frame = frameIndex(x, y);
+			if frame >= CHUNK_FIRST {
+				return chunk(s.noises, x, y, frame);
+			}
+			return puff(s.fields, x, y);
+		});
+	return texture2D(atlas);
+}

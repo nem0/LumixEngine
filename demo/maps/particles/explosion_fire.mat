@@ -1,0 +1,6 @@
+shader "/engine/shaders/materials/particles_fire.hlsl"
+backface_culling true
+layer "transparent"
+texture "explosion_atlas.ltct"
+int_uniform "Frames cols", 8
+int_uniform "Frames rows", 8
