@@ -468,6 +468,7 @@ int main(int args, char* argv[])
 #include "core/job_system.h"
 #include "core/log_callback.h"
 #include "core/os.h"
+#include "core/page_allocator.h"
 #include "core/profiler.h"
 #include "renderer/gpu/gpu.h"
 
@@ -495,23 +496,22 @@ int main(int args, char* argv[]) {
 	// init GPU
 	gpu::preinit(allocator, true);
 	gpu::init(win, gpu::InitFlags::NONE);
+	PageAllocator page_allocator(allocator);
+	gpu::CommandStream stream(page_allocator);
 	gpu::ProgramHandle shader = gpu::allocProgramHandle();
 
 	// texture
 	gpu::TextureHandle texture = gpu::allocTextureHandle();
-	gpu::createTexture(texture, 2, 2, 1, gpu::TextureFormat::RGBA8, gpu::TextureFlags::NO_MIPS, "checkerboard");
+	stream.createTexture(texture, 2, 2, 1, gpu::TextureFormat::RGBA8, gpu::TextureFlags::NO_MIPS, "checkerboard");
 	u32 texels[] = {
 		0xffFFffFF, 0,
 		0, 0xffFFffFF
 	};
-	gpu::update(texture, 0, 0, 0, 0, 2, 2, gpu::TextureFormat::RGBA8, texels, sizeof(texels));
+	stream.update(texture, 0, 0, 0, 0, 2, 2, gpu::TextureFormat::RGBA8, texels, sizeof(texels));
 
 	// create shader
 	const char* src = 
 		R"#(
-			SamplerState NearestSampler : register(s3);
-			Texture2D<float4> bindless_textures[] : register(t0, space1);
-
 			struct VSOutput {
 				float2 uv : TEXCOORD1;
 				float4 position : SV_POSITION;
@@ -528,7 +528,9 @@ int main(int args, char* argv[]) {
 				return bindless_textures[2052].Sample(NearestSampler, input.uv);
 			}
 		)#";
-	gpu::createProgram(shader, gpu::StateFlags::NONE, gpu::PrimitiveType::TRIANGLES, src, gpu::ShaderType::SURFACE, "shader");
+	stream.createProgram(shader, gpu::StateFlags::NONE, gpu::PrimitiveType::TRIANGLES, src, gpu::ShaderType::SURFACE, nullptr, 0, "shader");
+	gpu::execute(stream);
+	stream.reset();
 
 	// main loop
 	bool finished = false;
@@ -545,18 +547,21 @@ int main(int args, char* argv[]) {
 
 		// draw
 		os::Point size = os::getWindowClientSize(win);
-		gpu::viewport(0, 0, size.x, size.y);
-		gpu::setFramebuffer(nullptr, 0, gpu::INVALID_TEXTURE, gpu::FramebufferFlags::NONE);
+		stream.viewport(0, 0, size.x, size.y);
+		stream.setFramebuffer(nullptr, 0, gpu::INVALID_TEXTURE, gpu::FramebufferFlags::NONE);
 		const float clear_col[] = {0.1f, 0.1f, 0.1f, 1};
-		gpu::clear(gpu::ClearFlags::COLOR | gpu::ClearFlags::DEPTH, clear_col, 0);
-		gpu::useProgram(shader);
-		gpu::drawArrays(0, 3);
+		stream.clear(gpu::ClearFlags::COLOR | gpu::ClearFlags::DEPTH, clear_col, 0);
+		stream.useProgram(shader);
+		stream.drawArrays(0, 3);
+		gpu::execute(stream);
+		stream.reset();
 
 		u32 frame = gpu::present();
 		gpu::waitFrame(frame);
 	}
 
 	// shutdown
+	stream.reset();
 	gpu::shutdown();
 
 	os::destroyWindow(win);

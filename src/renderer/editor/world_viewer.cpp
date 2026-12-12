@@ -152,12 +152,7 @@ void WorldViewer::gui() {
 	m_pipeline->render(false);
 	gpu::TextureHandle preview = m_pipeline->getOutput();
 	const ImVec2 view_pos = ImGui::GetCursorScreenPos();
-	if (gpu::isOriginBottomLeft()) {
-		ImGui::Image(preview, image_size, ImVec2(0, 1), ImVec2(1, 0));
-	}
-	else {
-		ImGui::Image(preview, image_size);
-	}
+	ImGui::Image(preview, image_size);
 	
 	if (m_is_mouse_captured) {
 		os::Rect rect;

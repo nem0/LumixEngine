@@ -126,7 +126,7 @@ struct TDAO : public RenderPlugin {
 				.debug_name = "tdao"
 			});
 		}
-		DrawStream& stream = renderer.getDrawStream();
+		gpu::CommandStream& stream = renderer.getDrawStream();
 
 		const Viewport& vp = pipeline.getViewport();
 		const bool camera_moved = fabs(vp.pos.x - inst_data->last_camera_pos.x) > 3 || fabs(vp.pos.y - inst_data->last_camera_pos.y) > 3 || fabs(vp.pos.z - inst_data->last_camera_pos.z) > 3;

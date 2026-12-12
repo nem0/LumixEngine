@@ -33,7 +33,7 @@
 
 			pipeline.beginBlock("film_grain");
 
-			DrawStream& stream = pipeline.getRenderer().getDrawStream();
+			gpu::CommandStream& stream = pipeline.getRenderer().getDrawStream();
 			const Viewport& vp = pipeline.getViewport();
 			struct {
 				float intensity;

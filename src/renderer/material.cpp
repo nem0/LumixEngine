@@ -8,7 +8,6 @@
 #include "engine/file_system.h"
 #include "engine/resource_manager.h"
 #include "gpu/gpu.h"
-#include "renderer/draw_stream.h"
 #include "renderer/material.h"
 #include "renderer/pipeline.h"
 #include "renderer/renderer.h"

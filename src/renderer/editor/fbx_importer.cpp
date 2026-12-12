@@ -26,7 +26,6 @@
 #include "physics/physics_resources.h"
 #include "physics/physics_module.h"
 #include "physics/physics_system.h"
-#include "renderer/draw_stream.h"
 #include "renderer/editor/model_importer.h"
 #include "renderer/editor/model_meta.h"
 #include "renderer/material.h"

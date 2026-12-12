@@ -109,7 +109,7 @@ struct FSR3Plugin : RenderPlugin {
 		Context* ctx_ptr = ctx.get();
 		m_contexts.push(ctx.move());
 		
-		DrawStream& stream = pipeline.getRenderer().getDrawStream();
+		gpu::CommandStream& stream = pipeline.getRenderer().getDrawStream();
 		// init gpu resources
 		stream.pushLambda([ctx_ptr, size, this](){
 			ffxCreateBackendDX12Desc createBackend = {
@@ -143,7 +143,7 @@ struct FSR3Plugin : RenderPlugin {
 
 	RenderBufferHandle renderAA(const GBuffer& gbuffer, RenderBufferHandle input, Pipeline& pipeline) override {
 		Renderer& renderer = pipeline.getRenderer();
-		DrawStream& stream = renderer.getDrawStream();
+		gpu::CommandStream& stream = renderer.getDrawStream();
 		
 		Context& ctx = getOrCreateContext(pipeline);
 

@@ -341,15 +341,6 @@ void beforeSubmit(void*) {
 	g->in_pass = g->profiler.IsInPass();
 }
 
-static void waitForGPU(ID3D12CommandQueue* queue) {
-	++g->fence_value;
-	queue->Signal(g->fence.Get(), g->fence_value);
-	if (g->fence->GetCompletedValue() < g->fence_value) {
-		g->fence->SetEventOnCompletion(g->fence_value, g->fence_event);
-		WaitForSingleObject(g->fence_event, WAIT_GPU_MS);
-	}
-}
-
 static void evaluate(const ByteVector& image) {
 	if (!nv::perf::MetricsEvaluatorSetDeviceAttributes(g->evaluator, image.data(), image.size())) {
 		fail("Nsight Perf SDK: failed to set device attributes");
@@ -385,7 +376,12 @@ void afterSubmit(void* queue_ptr) {
 	}
 
 	// the SDK limits how many passes can be in flight, and the counters can only be decoded when the GPU is done with them
-	waitForGPU(queue);
+	++g->fence_value;
+	queue->Signal(g->fence.Get(), g->fence_value);
+	if (g->fence->GetCompletedValue() < g->fence_value) {
+		g->fence->SetEventOnCompletion(g->fence_value, g->fence_event);
+		WaitForSingleObject(g->fence_event, WAIT_GPU_MS);
+	}
 
 	nv::perf::profiler::DecodeResult decoded = {};
 	if (!g->profiler.DecodeCounters(decoded)) {

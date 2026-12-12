@@ -7,7 +7,6 @@
 #include "core/color.h"
 #include "core/math.h"
 #include "core/profiler.h"
-#include "draw_stream.h"
 #include "engine/plugin.h"
 #include "gpu/gpu.h"
 #include "vertex_decl.h"
@@ -61,7 +60,7 @@ struct LUMIX_RENDERER_API RenderPlugin {
 	virtual void shutdown(struct Renderer& renderer) {}
 };
 
-struct DrawStream;
+namespace gpu { struct CommandStream; }
 struct UniformPool;
 struct TransientPool;
 
@@ -179,11 +178,8 @@ struct LUMIX_RENDERER_API Renderer : ISystem {
 	virtual gpu::TextureHandle toTexture(RenderBufferHandle handle) = 0;
 
 	virtual gpu::ProgramHandle queueShaderCompile(struct Shader& shader, const struct ShaderKey& key) = 0;
-	virtual DrawStream& getDrawStream() = 0;
-	virtual DrawStream& getEndFrameDrawStream() = 0;
-
-	virtual void beginProfileBlock(const char* name, i64 link, bool stats = false) = 0;
-	virtual void endProfileBlock() = 0;
+	virtual gpu::CommandStream& getDrawStream() = 0;
+	virtual gpu::CommandStream& getEndFrameDrawStream() = 0;
 }; 
 
 struct UniformPool;

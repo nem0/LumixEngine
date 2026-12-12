@@ -19,6 +19,7 @@
 #include "core/tag_allocator.h"
 #include "nvml.h"
 #include "renderer/gpu/gpu.h"
+#include "renderer/gpu/command_stream.h"
 #include "renderer/gpu/gpu_nvperf.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -58,12 +59,6 @@ static constexpr u32 SRV_ROOT_PARAMETER_INDEX = 8;
 static constexpr u32 UNIFORM_BLOCK_COUNT = 6;
 static constexpr u32 ALL_UNIFORM_BLOCKS_DIRTY = (1 << UNIFORM_BLOCK_COUNT) - 1;
 
-static u32 sizeDXTC(u32 w, u32 h, DXGI_FORMAT format) {
-	const bool is_dxt1 = format == DXGI_FORMAT_BC1_UNORM || format == DXGI_FORMAT_BC1_UNORM_SRGB;
-	const bool is_ati = format == DXGI_FORMAT_BC4_UNORM;
-	return ((w + 3) / 4) * ((h + 3) / 4) * (is_dxt1 || is_ati ? 8 : 16);
-}
-
 struct FormatDesc {
 	bool compressed;
 	u32 block_bytes;
@@ -71,14 +66,6 @@ struct FormatDesc {
 	DXGI_FORMAT internal;
 	DXGI_FORMAT internal_srgb;
 
-	u32 getRowPitch(u32 w) const {
-		if (compressed) {
-			return (w + 3) / 4 * block_bytes;
-		}
-
-		return w * block_bytes;
-	}
-	
 	static FormatDesc get(DXGI_FORMAT format) {
 		switch(format) {
 			case DXGI_FORMAT_BC1_UNORM : return get(TextureFormat::BC1);
@@ -166,11 +153,6 @@ static u32 getSize(DXGI_FORMAT format) {
 	}
 }
 
-static DXGI_FORMAT getDXGIFormat(TextureFormat format, bool is_srgb) {
-	const FormatDesc& fd = FormatDesc::get(format);
-	return is_srgb && fd.internal_srgb != DXGI_FORMAT_UNKNOWN ? fd.internal_srgb : fd.internal;
-}
-
 static void fromWChar(Span<char> out, const WCHAR* in)
 {
 	const WCHAR* c = in;
@@ -197,32 +179,10 @@ template <int N> static void toWChar(WCHAR (&out)[N], const char* in) {
 	*cout = 0;
 }
 
-static bool isDepthFormat(DXGI_FORMAT format) {
-	switch (format) {
-		case DXGI_FORMAT_R24G8_TYPELESS: return true;
-		case DXGI_FORMAT_R32_TYPELESS: return true;
-		default: return false;
-	}
-}
-
 static DXGI_FORMAT toSRVFormat(DXGI_FORMAT format) {
 	switch (format) {
 		case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
 		case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
-		default: return format;
-	}
-}
-
-// UAV can not be srgb, so we use linear format (the conversion must be in the shader if necessary)
-static DXGI_FORMAT toUAVFormat(DXGI_FORMAT format) {
-	switch (format) {
-		case DXGI_FORMAT_BC1_UNORM_SRGB: return DXGI_FORMAT_BC1_UNORM;
-		case DXGI_FORMAT_BC2_UNORM_SRGB: return DXGI_FORMAT_BC2_UNORM;
-		case DXGI_FORMAT_BC3_UNORM_SRGB: return DXGI_FORMAT_BC3_UNORM;
-		case DXGI_FORMAT_BC7_UNORM_SRGB: return DXGI_FORMAT_BC7_UNORM;
-		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
-		case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM;
-		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
 		default: return format;
 	}
 }
@@ -506,78 +466,6 @@ struct ShaderCompiler {
 		return text;
 	}
 
-	void saveCache(const char* filename) {
-		const StringView dir = Path::getDir(filename);
-		if (dir.size() > 0) {
-			char dir_path[MAX_PATH];
-			copyString(Span(dir_path), dir);
-			if (!os::makePath(dir_path)) logError("Could not create directory ", dir_path);
-		}
-
-		os::OutputFile file;
-		if (!file.open(filename)) {
-			logError("Could not open ", filename, " for writing, shader cache not saved");
-			return;
-		}
-
-		u32 version = 1; // 1 = DXIL (DXC)
-		bool success = file.write(&version, sizeof(version));
-		for (auto iter = m_cache.begin(), end = m_cache.end(); iter != end; ++iter) {
-			const StableHash hash = iter.key();
-			IDxcBlob* blob = iter.value();
-			const u32 size = (u32)blob->GetBufferSize();
-			success = file.write(&hash, sizeof(hash)) && success;
-			success = file.write(&size, sizeof(size)) && success;
-			success = file.write(blob->GetBufferPointer(), size) && success;
-		}
-		if (!success) {
-			logError("Could not write ", filename);
-		}
-		file.close();
-	}
-
-	void loadCache(const char* filename) {
-		PROFILE_FUNCTION();
-		MutexGuard guard(m_dxc_mutex);
-		if (!ensureDXC()) return;
-		os::InputFile file;
-		if (file.open(filename)) {
-			u32 version;
-			if (!file.read(&version, sizeof(version))) {
-				logError("Could not read ", filename);
-				file.close();
-				return;
-			}
-			if (version != 1) {
-				file.close();
-				return;
-			}
-			Array<u8> tmp(m_allocator);
-			StableHash hash;
-			while (file.read(&hash, sizeof(hash))) {
-				u32 size;
-				if (file.read(&size, sizeof(size))) {
-					tmp.resize(size);
-					if (!file.read(tmp.begin(), size)) break;
-					IDxcBlobEncoding* blob = nullptr;
-					HRESULT res = m_dxc_utils->CreateBlob(tmp.begin(), size, DXC_CP_ACP, &blob);
-					if (FAILED(res) || !blob) {
-						logError("Failed to create DXC blob");
-						break;
-					}
-					m_cache.insert(hash, blob);
-				} else {
-					break;
-				}
-			}
-			file.close();
-		}
-	}
-
-	static const char* getTypeDefine(gpu::ShaderType type) {
-		return "";
-	}
-
 	TagAllocator m_allocator;
 	Mutex m_dxc_mutex;
 	HMODULE m_dxc_lib = nullptr;
@@ -596,195 +484,6 @@ struct PSOCache {
 		: allocator(in_allocator, "pso cache")
 		, cache(allocator)
 	{}
-
-	ID3D12PipelineState* getPipelineStateCompute(ID3D12Device* device, ID3D12RootSignature* root_signature, ProgramHandle program) {
-		auto iter = cache.find(program->pso_hash);
-		if (iter.isValid()) return iter.value();
-
-		if (!program->cs) return nullptr;
-
-		Program& p = *program;
-		D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
-		desc.CS = {p.cs->GetBufferPointer(), p.cs->GetBufferSize()};
-		desc.NodeMask = 1;
-		desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
-		desc.pRootSignature = root_signature;
-
-		ID3D12PipelineState* pso;
-		HRESULT hr = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso));
-		if (FAILED(hr)) {
-			logError("Failed to create compute PSO, hr = ", (u32)hr);
-			pso = nullptr; // cache the failure, otherwise we'd retry and log every frame
-		}
-		cache.insert(program->pso_hash, pso);
-		return pso;
-	}
-
-	ID3D12PipelineState* getPipelineState(ID3D12Device* device
-		, ProgramHandle program
-		, const FrameBuffer& fb
-		, ID3D12RootSignature* root_signature)
-	{
-		CHECK(program);
-
-		Program& p = *program;
-		RollingStableHasher hasher;
-		hasher.begin();
-		hasher.update(&p.pso_hash, sizeof(p.pso_hash));
-		hasher.update(&fb.ds_format, sizeof(fb.ds_format));
-		hasher.update(&fb.formats[0], sizeof(fb.formats[0]) * fb.count);
-		const StableHash hash = hasher.end64();
-
-		auto iter = cache.find(hash);
-		if (iter.isValid()) {
-			return iter.value();
-		}
-
-		if (!p.vs || !p.ps) return nullptr;
-
-		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-		if (p.vs) desc.VS = {p.vs->GetBufferPointer(), p.vs->GetBufferSize()};
-		if (p.ps) desc.PS = {p.ps->GetBufferPointer(), p.ps->GetBufferSize()};
-
-		desc.PrimitiveTopologyType = program->primitive_topology_type;
-
-		const StateFlags state = program->state;
-		if (u64(state & StateFlags::CULL_BACK)) {
-			desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
-		} else if (u64(state & StateFlags::CULL_FRONT)) {
-			desc.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT;
-		} else {
-			desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-		}
-
-		desc.pRootSignature = root_signature;
-		desc.RasterizerState.FrontCounterClockwise = TRUE;
-		desc.RasterizerState.FillMode = u64(state & StateFlags::WIREFRAME) ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
-		desc.RasterizerState.DepthClipEnable = FALSE;
-
-		desc.DepthStencilState.DepthEnable = u64(state & StateFlags::DEPTH_FUNCTION) != 0;
-		desc.DepthStencilState.DepthWriteMask = u64(state & StateFlags::DEPTH_WRITE) && desc.DepthStencilState.DepthEnable ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
-		if (u64(state & StateFlags::DEPTH_FN_GREATER)) {
-			desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
-		}
-		else if (u64(state & StateFlags::DEPTH_FN_EQUAL)) {
-			desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
-		}
-		else {
-			desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-		}
-
-		const StencilFuncs func = (StencilFuncs)((u64(state) >> 31) & 0xf);
-		desc.DepthStencilState.StencilEnable = func != StencilFuncs::DISABLE;
-		if (desc.DepthStencilState.StencilEnable) {
-			desc.DepthStencilState.StencilReadMask = u8(u64(state) >> 43);
-			desc.DepthStencilState.StencilWriteMask = u8(u64(state) >> 23);
-			D3D12_COMPARISON_FUNC dx_func;
-			switch (func) {
-				case StencilFuncs::ALWAYS: dx_func = D3D12_COMPARISON_FUNC_ALWAYS; break;
-				case StencilFuncs::EQUAL: dx_func = D3D12_COMPARISON_FUNC_EQUAL; break;
-				case StencilFuncs::NOT_EQUAL: dx_func = D3D12_COMPARISON_FUNC_NOT_EQUAL; break;
-				default: ASSERT(false); break;
-			}
-			auto toDXOp = [](StencilOps op) {
-				constexpr D3D12_STENCIL_OP table[] = {D3D12_STENCIL_OP_KEEP,
-					D3D12_STENCIL_OP_ZERO,
-					D3D12_STENCIL_OP_REPLACE,
-					D3D12_STENCIL_OP_INCR_SAT,
-					D3D12_STENCIL_OP_DECR_SAT,
-					D3D12_STENCIL_OP_INVERT,
-					D3D12_STENCIL_OP_INCR,
-					D3D12_STENCIL_OP_DECR};
-				return table[(int)op];
-			};
-			const D3D12_STENCIL_OP sfail = toDXOp(StencilOps((u64(state) >> 51) & 0xf));
-			const D3D12_STENCIL_OP zfail = toDXOp(StencilOps((u64(state) >> 55) & 0xf));
-			const D3D12_STENCIL_OP zpass = toDXOp(StencilOps((u64(state) >> 59) & 0xf));
-
-			desc.DepthStencilState.FrontFace.StencilFailOp = sfail;
-			desc.DepthStencilState.FrontFace.StencilDepthFailOp = zfail;
-			desc.DepthStencilState.FrontFace.StencilPassOp = zpass;
-			desc.DepthStencilState.FrontFace.StencilFunc = dx_func;
-
-			desc.DepthStencilState.BackFace.StencilFailOp = sfail;
-			desc.DepthStencilState.BackFace.StencilDepthFailOp = zfail;
-			desc.DepthStencilState.BackFace.StencilPassOp = zpass;
-			desc.DepthStencilState.BackFace.StencilFunc = dx_func;
-		}
-
-		const u16 blend_bits = u16(u64(state) >> 7);
-
-		auto to_dx = [&](BlendFactors factor) -> D3D12_BLEND {
-			static const D3D12_BLEND table[] = {
-				D3D12_BLEND_ZERO,
-				D3D12_BLEND_ONE,
-				D3D12_BLEND_SRC_COLOR,
-				D3D12_BLEND_INV_SRC_COLOR,
-				D3D12_BLEND_SRC_ALPHA,
-				D3D12_BLEND_INV_SRC_ALPHA,
-				D3D12_BLEND_DEST_COLOR,
-				D3D12_BLEND_INV_DEST_COLOR,
-				D3D12_BLEND_DEST_ALPHA,
-				D3D12_BLEND_INV_DEST_ALPHA,
-				D3D12_BLEND_SRC1_COLOR,
-				D3D12_BLEND_INV_SRC1_COLOR,
-				D3D12_BLEND_SRC1_ALPHA,
-				D3D12_BLEND_INV_SRC1_ALPHA,
-			};
-			CHECK((u32)factor < lengthOf(table));
-			return table[(int)factor];
-		};
-
-		for (u32 rt_idx = 0; rt_idx < (u32)lengthOf(desc.BlendState.RenderTarget); ++rt_idx) {
-			if (blend_bits) {
-				const BlendFactors src_rgb = (BlendFactors)(blend_bits & 0xf);
-				const BlendFactors dst_rgb = (BlendFactors)((blend_bits >> 4) & 0xf);
-				const BlendFactors src_a = (BlendFactors)((blend_bits >> 8) & 0xf);
-				const BlendFactors dst_a = (BlendFactors)((blend_bits >> 12) & 0xf);
-
-				desc.BlendState.RenderTarget[rt_idx].BlendEnable = true;
-				desc.BlendState.AlphaToCoverageEnable = false;
-				desc.BlendState.RenderTarget[rt_idx].SrcBlend = to_dx(src_rgb);
-				desc.BlendState.RenderTarget[rt_idx].DestBlend = to_dx(dst_rgb);
-				desc.BlendState.RenderTarget[rt_idx].BlendOp = D3D12_BLEND_OP_ADD;
-				desc.BlendState.RenderTarget[rt_idx].SrcBlendAlpha = to_dx(src_a);
-				desc.BlendState.RenderTarget[rt_idx].DestBlendAlpha = to_dx(dst_a);
-				desc.BlendState.RenderTarget[rt_idx].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-				desc.BlendState.RenderTarget[rt_idx].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-			} else {
-				desc.BlendState.RenderTarget[rt_idx].BlendEnable = false;
-				desc.BlendState.RenderTarget[rt_idx].SrcBlend = D3D12_BLEND_SRC_ALPHA;
-				desc.BlendState.RenderTarget[rt_idx].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
-				desc.BlendState.RenderTarget[rt_idx].BlendOp = D3D12_BLEND_OP_ADD;
-				desc.BlendState.RenderTarget[rt_idx].SrcBlendAlpha = D3D12_BLEND_SRC_ALPHA;
-				desc.BlendState.RenderTarget[rt_idx].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
-				desc.BlendState.RenderTarget[rt_idx].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-				desc.BlendState.RenderTarget[rt_idx].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-			}
-		}
-
-		desc.SampleDesc.Count = 1;
-		desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
-		desc.NodeMask = 1;
-		desc.SampleMask = 0xffFFffFF;
-
-		desc.DSVFormat = fb.ds_format;
-		desc.NumRenderTargets = fb.count;
-		for (u32 i = 0; i < fb.count; ++i) {
-			desc.RTVFormats[i] = fb.formats[i];
-		}
-
-		ID3D12PipelineState* pso;
-		HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
-		if (FAILED(hr)) {
-			logError("Failed to create graphics PSO of ", p.name, ", hr = ", (u32)hr
-				, ", topology type = ", (u32)desc.PrimitiveTopologyType, ", render targets = ", fb.count, ", ds format = ", (u32)fb.ds_format
-				, ", rt0 format = ", fb.count ? (u32)fb.formats[0] : 0u, ", state = ", (u64)state);
-			pso = nullptr; // cache the failure, otherwise we'd retry and log every frame
-		}
-		cache.insert(hash, pso);
-		return pso;
-	}
 
 	// TODO separate compute and graphics cache
 	// TODO graphics cache should be [framebuffer][pso_hash] -> PSO, and [framebuffer] can be computed once in setFramebuffer
@@ -857,22 +556,6 @@ struct SRVUAVHeap {
 		free_list.push(id);
 	}
 
-	D3D12_GPU_DESCRIPTOR_HANDLE allocTransient(ID3D12Device* device, Span<ID3D12Resource*> resources, Span<const D3D12_SHADER_RESOURCE_VIEW_DESC> srv_descs) {
-		CHECK(resources.length() == srv_descs.length());
-		CHECK(transient_count + resources.length() <= max_transient_count);
-		D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
-		CHECK(gpu.ptr);
-		D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
-		gpu.ptr += (max_resource_count * 2 + frame * max_transient_count + transient_count) * handle_increment_size;
-		cpu.ptr += (max_resource_count * 2 + frame * max_transient_count + transient_count) * handle_increment_size;
-		for (u32 i = 0; i < resources.length(); ++i) {
-			if (resources[i]) device->CreateShaderResourceView(resources[i], &srv_descs[i], cpu);
-			cpu.ptr += handle_increment_size;
-		}
-		transient_count += resources.length();
-		return gpu;
-	}
-
 	void alloc(ID3D12Device* device, u32 heap_id, ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC& srv_desc, const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav_desc) {
 		D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
 		cpu.ptr += heap_id * handle_increment_size;
@@ -889,14 +572,6 @@ struct SRVUAVHeap {
 		CHECK(popped);
 		return id;
 	}
-
-	void preinit(u32 num_resources, u32 num_transient) {
-		max_transient_count = num_transient;
-		max_resource_count = num_resources;
-		for (u32 i = 2; i < max_resource_count; ++i) {
-			free_list.push(i * 2);
-		}
-}
 
 	bool init(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type) {
 		D3D12_DESCRIPTOR_HEAP_DESC desc;
@@ -950,43 +625,6 @@ struct SRVUAVHeap {
 };
 
 struct RTVDSVHeap {
-	D3D12_CPU_DESCRIPTOR_HANDLE allocDSV(ID3D12Device* device, const Texture& texture, gpu::FramebufferFlags flags) {
-		CHECK(num_resources + 1 <= max_resource_count);
-
-		D3D12_CPU_DESCRIPTOR_HANDLE cpu = cpu_begin;
-		cpu.ptr += (max_resource_count * frame + num_resources) * handle_increment_size;
-		++num_resources;
-
-		D3D12_DEPTH_STENCIL_VIEW_DESC desc = {};
-		desc.Format = toDSViewFormat(texture.dxgi_format);
-		desc.Flags = D3D12_DSV_FLAG_NONE;
-		if (isFlagSet(flags, gpu::FramebufferFlags::READONLY_DEPTH)) desc.Flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
-		if (isFlagSet(flags, gpu::FramebufferFlags::READONLY_STENCIL)) desc.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
-		desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-		desc.Texture2D.MipSlice = 0;
-		device->CreateDepthStencilView(texture.resource, &desc, cpu);
-		return cpu;
-		
-		/*ASSERT(count + 1 <= max_count);
-		D3D12_GPU_DESCRIPTOR_HANDLE gpu = gpu;
-		D3D12_CPU_DESCRIPTOR_HANDLE cpu = cpu;
-		gpu.ptr += count * increment;
-		cpu.ptr += count * increment;
-		D3D12_CPU_DESCRIPTOR_HANDLE res = cpu;
-		++count;
-
-		CHECK(texture.resource);
-		CHECK(texture.resource);
-		if (texture.resource) {
-			D3D12_DEPTH_STENCIL_VIEW_DESC desc = {};
-			desc.Format = toDSViewFormat(texture.dxgi_format);
-			desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-			desc.Texture2D.MipSlice = 0;
-			d3d->device->CreateDepthStencilView(texture.resource, &desc, cpu);
-		}
-		return res;*/
-	}
-
 	void nextFrame() {
 		num_resources = 0;
 		frame = (frame + 1) % NUM_BACKBUFFERS;
@@ -1119,10 +757,6 @@ struct Frame {
 		return true;
 	}
 
-	bool isFinished() {
-		return fence->GetCompletedValue() == fence_value;
-	}
-
 	void wait() {
 		if (fence_value != 0) {
 			PROFILE_BLOCK("wait for gpu");
@@ -1253,20 +887,16 @@ struct D3D {
 
 static Local<D3D> d3d;
 
-// root arguments (CBVs, descriptor tables) and PSO are lost whenever the command list is reset
-// or used by external code, so everything cached in d3d must be applied again
-static void invalidateBoundState() {
-	d3d->last_program = INVALID_PROGRAM;
-	d3d->dirty_compute_uniform_blocks = ALL_UNIFORM_BLOCKS_DIRTY;
-	d3d->dirty_gfx_uniform_blocks = ALL_UNIFORM_BLOCKS_DIRTY;
-}
-
 void resetCommandList() {
 	d3d->cmd_list->SetGraphicsRootSignature(d3d->root_signature);
 	d3d->cmd_list->SetComputeRootSignature(d3d->root_signature);
 	ID3D12DescriptorHeap* heaps[] = {d3d->srv_heap.heap, d3d->sampler_heap.heap};
 	d3d->cmd_list->SetDescriptorHeaps(lengthOf(heaps), heaps);
-	invalidateBoundState();
+	// root arguments (CBVs, descriptor tables) and PSO are lost whenever the command list is reset
+	// or used by external code, so everything cached in d3d must be applied again
+	d3d->last_program = INVALID_PROGRAM;
+	d3d->dirty_compute_uniform_blocks = ALL_UNIFORM_BLOCKS_DIRTY;
+	d3d->dirty_gfx_uniform_blocks = ALL_UNIFORM_BLOCKS_DIRTY;
 }
 
 void* getDX12CommandList() {
@@ -1301,7 +931,7 @@ void barrier(TextureHandle texture, BarrierType type) {
 		case BarrierType::WRITE: texture->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); break;
 		case BarrierType::READ: 
 			// DEPTH_READ is only valid for resources created with ALLOW_DEPTH_STENCIL (RENDER_TARGET flag), e.g. not for the shadow atlas, which is a UAV/copy target
-			if (isDepthFormat(texture->dxgi_format) && isFlagSet(texture->flags, TextureFlags::RENDER_TARGET)) {
+			if ((texture->dxgi_format == DXGI_FORMAT_R24G8_TYPELESS || texture->dxgi_format == DXGI_FORMAT_R32_TYPELESS) && isFlagSet(texture->flags, TextureFlags::RENDER_TARGET)) {
 				texture->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_DEPTH_READ |  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 			}
 			else {
@@ -1342,76 +972,11 @@ static void pushBarrier(ID3D12GraphicsCommandList* cmd_list, const D3D12_RESOURC
 	d3d->pending_barriers[d3d->pending_barriers_count++] = barrier;
 }
 
-void uavBarrier() {
-	D3D12_RESOURCE_BARRIER barrier;
-	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-	barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-	barrier.UAV.pResource = nullptr;
-	pushBarrier(d3d->cmd_list, barrier);
-}
-
 static const char* getDredName(const char* name, const wchar_t* wide_name, Span<char> buffer) {
 	if (name) return name;
 	if (!wide_name) return "<unnamed>";
 	fromWChar(buffer, wide_name);
 	return buffer.begin();
-}
-
-static const char* getBreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) {
-	switch (op) {
-		case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SetMarker";
-		case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BeginEvent";
-		case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "EndEvent";
-		case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DrawInstanced";
-		case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
-		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
-		case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "Dispatch";
-		case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
-		case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "CopyTextureRegion";
-		case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "CopyResource";
-		case D3D12_AUTO_BREADCRUMB_OP_COPYTILES: return "CopyTiles";
-		case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "ResolveSubresource";
-		case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
-		case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "ClearUnorderedAccessView";
-		case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "ClearDepthStencilView";
-		case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "ResourceBarrier";
-		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE: return "ExecuteBundle";
-		case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "Present";
-		case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "ResolveQueryData";
-		case D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION: return "BeginSubmission";
-		case D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION: return "EndSubmission";
-		case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME: return "DecodeFrame";
-		case D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES: return "ProcessFrames";
-		case D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT: return "AtomicCopyBufferUINT";
-		case D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT64: return "AtomicCopyBufferUINT64";
-		case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION: return "ResolveSubresourceRegion";
-		case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE: return "WriteBufferImmediate";
-		case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME1: return "DecodeFrame1";
-		case D3D12_AUTO_BREADCRUMB_OP_SETPROTECTEDRESOURCESESSION: return "SetProtectedResourceSession";
-		case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME2: return "DecodeFrame2";
-		case D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES1: return "ProcessFrames1";
-		case D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE: return "BuildRaytracingAccelerationStructure";
-		case D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO: return "EmitRaytracingAccelerationStructurePostbuildInfo";
-		case D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE: return "CopyRaytracingAccelerationStructure";
-		case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "DispatchRays";
-		case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEMETACOMMAND: return "InitializeMetaCommand";
-		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEMETACOMMAND: return "ExecuteMetaCommand";
-		case D3D12_AUTO_BREADCRUMB_OP_ESTIMATEMOTION: return "EstimateMotion";
-		case D3D12_AUTO_BREADCRUMB_OP_RESOLVEMOTIONVECTORHEAP: return "ResolveMotionVectorHeap";
-		case D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1: return "SetPipelineState1";
-		case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEEXTENSIONCOMMAND: return "InitializeExtensionCommand";
-		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEEXTENSIONCOMMAND: return "ExecuteExtensionCommand";
-		case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "DispatchMesh";
-		// Numeric values keep these newer operations compatible with older Windows SDK headers.
-		case D3D12_AUTO_BREADCRUMB_OP(43): return "EncodeFrame";
-		case D3D12_AUTO_BREADCRUMB_OP(44): return "ResolveEncoderOutputMetadata";
-		case D3D12_AUTO_BREADCRUMB_OP(45): return "Barrier";
-		case D3D12_AUTO_BREADCRUMB_OP(46): return "BeginCommandList";
-		case D3D12_AUTO_BREADCRUMB_OP(47): return "DispatchGraph";
-		case D3D12_AUTO_BREADCRUMB_OP(48): return "SetProgram";
-		case D3D12_AUTO_BREADCRUMB_OP(52): return "ProcessFrames2";
-		default: return "Other";
-	}
 }
 
 static void logDredAllocations(const char* label, const D3D12_DRED_ALLOCATION_NODE* node) {
@@ -1420,56 +985,6 @@ static void logDredAllocations(const char* label, const D3D12_DRED_ALLOCATION_NO
 		char name[256];
 		logError("DRED: ", label, ": ", getDredName(node->ObjectNameA, node->ObjectNameW, Span(name)), ", allocation type ", (u32)node->AllocationType);
 	}
-}
-
-static void logDred(ID3D12Device* device) {
-	ID3D12DeviceRemovedExtendedData* dred = nullptr;
-	const HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&dred));
-	if (FAILED(hr)) {
-		logError("DRED: interface unavailable, HRESULT ", (u32)hr);
-		return;
-	}
-
-	D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
-	const HRESULT breadcrumbs_hr = dred->GetAutoBreadcrumbsOutput(&breadcrumbs);
-	if (FAILED(breadcrumbs_hr)) {
-		logError("DRED: breadcrumbs unavailable, HRESULT ", (u32)breadcrumbs_hr);
-	}
-	else {
-		if (!breadcrumbs.pHeadAutoBreadcrumbNode) logError("DRED: no breadcrumbs recorded");
-		for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node; node = node->pNext) {
-			char list_name[256];
-			char queue_name[256];
-			const u32 completed = node->pLastBreadcrumbValue ? minimum(*node->pLastBreadcrumbValue, node->BreadcrumbCount) : 0;
-			logError("DRED: command list ", getDredName(node->pCommandListDebugNameA, node->pCommandListDebugNameW, Span(list_name)),
-				", queue ", getDredName(node->pCommandQueueDebugNameA, node->pCommandQueueDebugNameW, Span(queue_name)),
-				", completed ", completed, "/", node->BreadcrumbCount);
-			if (!node->pCommandHistory || completed == node->BreadcrumbCount) continue;
-
-			const u32 begin = completed > 8 ? completed - 8 : 0;
-			const u32 end = completed + minimum(8u, node->BreadcrumbCount - completed);
-			for (u32 i = begin; i < end; ++i) {
-				const D3D12_AUTO_BREADCRUMB_OP op = node->pCommandHistory[i];
-				logError("DRED: op ", i, " ", getBreadcrumbOpName(op), " (", (u32)op, ")",
-					i < completed ? " completed" : " pending");
-			}
-		}
-	}
-
-	D3D12_DRED_PAGE_FAULT_OUTPUT page_fault = {};
-	const HRESULT page_fault_hr = dred->GetPageFaultAllocationOutput(&page_fault);
-	if (FAILED(page_fault_hr)) {
-		logError("DRED: page fault data unavailable, HRESULT ", (u32)page_fault_hr);
-	}
-	else if (page_fault.PageFaultVA == 0) {
-		logError("DRED: no GPU page fault recorded");
-	}
-	else {
-		logError("DRED: GPU page fault address ", (u64)page_fault.PageFaultVA);
-		logDredAllocations("existing", page_fault.pHeadExistingAllocationNode);
-		logDredAllocations("recently freed", page_fault.pHeadRecentFreedAllocationNode);
-	}
-	dred->Release();
 }
 
 // call when a D3D12/DXGI call fails: asks the device why it was removed (hang, reset or removal) and logs it. S_OK means the device is still there
@@ -1485,7 +1000,110 @@ static void logDeviceRemoved(ID3D12Device* device, HRESULT call_hr, const char* 
 		case DXGI_ERROR_INVALID_CALL: name = "INVALID_CALL"; break;
 	}
 	logError(call, " failed, HRESULT ", (u32)call_hr, ". GetDeviceRemovedReason: ", name, " (", (u32)reason, ")");
-	if (FAILED(reason) && d3d->dred_reported.compareExchange(1, 0)) logDred(device);
+	if (FAILED(reason) && d3d->dred_reported.compareExchange(1, 0)) {
+		ID3D12DeviceRemovedExtendedData* dred = nullptr;
+		const HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&dred));
+		if (FAILED(hr)) {
+			logError("DRED: interface unavailable, HRESULT ", (u32)hr);
+			return;
+		}
+
+		D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
+		const HRESULT breadcrumbs_hr = dred->GetAutoBreadcrumbsOutput(&breadcrumbs);
+		if (FAILED(breadcrumbs_hr)) {
+			logError("DRED: breadcrumbs unavailable, HRESULT ", (u32)breadcrumbs_hr);
+		}
+		else {
+			if (!breadcrumbs.pHeadAutoBreadcrumbNode) logError("DRED: no breadcrumbs recorded");
+			for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node; node = node->pNext) {
+				char list_name[256];
+				char queue_name[256];
+				const u32 completed = node->pLastBreadcrumbValue ? minimum(*node->pLastBreadcrumbValue, node->BreadcrumbCount) : 0;
+				logError("DRED: command list ", getDredName(node->pCommandListDebugNameA, node->pCommandListDebugNameW, Span(list_name)),
+					", queue ", getDredName(node->pCommandQueueDebugNameA, node->pCommandQueueDebugNameW, Span(queue_name)),
+					", completed ", completed, "/", node->BreadcrumbCount);
+				if (!node->pCommandHistory || completed == node->BreadcrumbCount) continue;
+
+				const u32 begin = completed > 8 ? completed - 8 : 0;
+				const u32 end = completed + minimum(8u, node->BreadcrumbCount - completed);
+				for (u32 i = begin; i < end; ++i) {
+					const D3D12_AUTO_BREADCRUMB_OP op = node->pCommandHistory[i];
+					const char* op_name = "Other";
+					switch (op) {
+						case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: op_name = "SetMarker"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: op_name = "BeginEvent"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: op_name = "EndEvent"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: op_name = "DrawInstanced"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: op_name = "DrawIndexedInstanced"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: op_name = "ExecuteIndirect"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: op_name = "Dispatch"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: op_name = "CopyBufferRegion"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: op_name = "CopyTextureRegion"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: op_name = "CopyResource"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_COPYTILES: op_name = "CopyTiles"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: op_name = "ResolveSubresource"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: op_name = "ClearRenderTargetView"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: op_name = "ClearUnorderedAccessView"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: op_name = "ClearDepthStencilView"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: op_name = "ResourceBarrier"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE: op_name = "ExecuteBundle"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_PRESENT: op_name = "Present"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: op_name = "ResolveQueryData"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION: op_name = "BeginSubmission"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION: op_name = "EndSubmission"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME: op_name = "DecodeFrame"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES: op_name = "ProcessFrames"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT: op_name = "AtomicCopyBufferUINT"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT64: op_name = "AtomicCopyBufferUINT64"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION: op_name = "ResolveSubresourceRegion"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE: op_name = "WriteBufferImmediate"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME1: op_name = "DecodeFrame1"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_SETPROTECTEDRESOURCESESSION: op_name = "SetProtectedResourceSession"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME2: op_name = "DecodeFrame2"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES1: op_name = "ProcessFrames1"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE: op_name = "BuildRaytracingAccelerationStructure"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO: op_name = "EmitRaytracingAccelerationStructurePostbuildInfo"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE: op_name = "CopyRaytracingAccelerationStructure"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: op_name = "DispatchRays"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEMETACOMMAND: op_name = "InitializeMetaCommand"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_EXECUTEMETACOMMAND: op_name = "ExecuteMetaCommand"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_ESTIMATEMOTION: op_name = "EstimateMotion"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_RESOLVEMOTIONVECTORHEAP: op_name = "ResolveMotionVectorHeap"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1: op_name = "SetPipelineState1"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEEXTENSIONCOMMAND: op_name = "InitializeExtensionCommand"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_EXECUTEEXTENSIONCOMMAND: op_name = "ExecuteExtensionCommand"; break;
+						case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: op_name = "DispatchMesh"; break;
+							// Numeric values keep these newer operations compatible with older Windows SDK headers.
+						case D3D12_AUTO_BREADCRUMB_OP(43): op_name = "EncodeFrame"; break;
+						case D3D12_AUTO_BREADCRUMB_OP(44): op_name = "ResolveEncoderOutputMetadata"; break;
+						case D3D12_AUTO_BREADCRUMB_OP(45): op_name = "Barrier"; break;
+						case D3D12_AUTO_BREADCRUMB_OP(46): op_name = "BeginCommandList"; break;
+						case D3D12_AUTO_BREADCRUMB_OP(47): op_name = "DispatchGraph"; break;
+						case D3D12_AUTO_BREADCRUMB_OP(48): op_name = "SetProgram"; break;
+						case D3D12_AUTO_BREADCRUMB_OP(52): op_name = "ProcessFrames2"; break;
+						default: op_name = "Other"; break;
+					}
+					logError("DRED: op ", i, " ", op_name, " (", (u32)op, ")",
+						i < completed ? " completed" : " pending");
+				}
+			}
+		}
+
+		D3D12_DRED_PAGE_FAULT_OUTPUT page_fault = {};
+		const HRESULT page_fault_hr = dred->GetPageFaultAllocationOutput(&page_fault);
+		if (FAILED(page_fault_hr)) {
+			logError("DRED: page fault data unavailable, HRESULT ", (u32)page_fault_hr);
+		}
+		else if (page_fault.PageFaultVA == 0) {
+			logError("DRED: no GPU page fault recorded");
+		}
+		else {
+			logError("DRED: GPU page fault address ", (u64)page_fault.PageFaultVA);
+			logDredAllocations("existing", page_fault.pHeadExistingAllocationNode);
+			logDredAllocations("recently freed", page_fault.pHeadRecentFreedAllocationNode);
+		}
+		dred->Release();
+	}
 }
 
 void Frame::end(ID3D12CommandQueue* cmd_queue, ID3D12GraphicsCommandList* cmd_list, ID3D12QueryHeap* timestamp_query_heap, ID3D12QueryHeap* stats_query_heap) {
@@ -1659,22 +1277,6 @@ void Frame::clear() {
 	stats_query_buffer->Release();
 }
 
-void captureFrame() {
-	d3d->frame->capture_requested = true;
-}
-
-static void tryLoadRenderDoc() {
-	HMODULE lib = LoadLibrary("renderdoc.dll");
-	if (!lib) lib = LoadLibrary("C:\\Program Files\\RenderDoc\\renderdoc.dll");
-	if (!lib) return;
-	pRENDERDOC_GetAPI RENDERDOC_GetAPI = (pRENDERDOC_GetAPI)GetProcAddress(lib, "RENDERDOC_GetAPI");
-	if (RENDERDOC_GetAPI) {
-		if (!RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_0_2, (void**)&d3d->rdoc_api)) d3d->rdoc_api = nullptr;
-		if (d3d->rdoc_api) d3d->rdoc_api->MaskOverlayBits(~RENDERDOC_OverlayBits::eRENDERDOC_Overlay_Enabled, 0);
-	}
-	// FreeLibrary(lib);
-}
-
 QueryHandle createQuery(QueryType type) {
 	checkThread();
 	switch(type) {
@@ -1730,7 +1332,7 @@ void destroy(QueryHandle query) {
 	LUMIX_DELETE(d3d->allocator, query);
 }
 
-void update(TextureHandle texture, u32 mip, u32 x, u32 y, u32 z, u32 w, u32 h, TextureFormat format, const void* buf, u32 buf_size) {
+static void update(TextureHandle texture, u32 mip, u32 x, u32 y, u32 z, u32 w, u32 h, TextureFormat format, const void* buf, u32 buf_size) {
 	PROFILE_FUNCTION();
 	// the texture was never created (device removed), so there is nothing to upload to
 	if (!texture->resource) return;
@@ -1781,7 +1383,7 @@ void update(TextureHandle texture, u32 mip, u32 x, u32 y, u32 z, u32 w, u32 h, T
 		}
 	}
 
-	const u32 src_pitch = fd.getRowPitch(w);
+	const u32 src_pitch = fd.compressed ? (w + 3) / 4 * fd.block_bytes : w * fd.block_bytes;
 	for (u32 i = 0, height = num_rows; i < height; ++i) {
 		memcpy(&tmp[i * tmp_row_pitch], &((u8*)buf)[i * src_pitch], src_pitch);
 	}
@@ -1810,7 +1412,7 @@ void update(TextureHandle texture, u32 mip, u32 x, u32 y, u32 z, u32 w, u32 h, T
 	if (!use_scratch) d3d->frame->to_release.push(staging);
 }
 
-void copy(BufferHandle dst_handle, TextureHandle src_handle) {
+static void copy(BufferHandle dst_handle, TextureHandle src_handle) {
 	D3D12_RESOURCE_DESC desc = src_handle->resource->GetDesc();
 
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
@@ -1859,7 +1461,7 @@ void copy(BufferHandle dst_handle, TextureHandle src_handle) {
 	}
 }
 
-void copy(TextureHandle dst, TextureHandle src, u32 dst_x, u32 dst_y) {
+static void copy(TextureHandle dst, TextureHandle src, u32 dst_x, u32 dst_y) {
 	CHECK(dst);
 	CHECK(src);
 
@@ -1907,7 +1509,7 @@ void copy(TextureHandle dst, TextureHandle src, u32 dst_x, u32 dst_y) {
 	dst->setState(d3d->cmd_list, dst_prev_state);
 }
 
-void readTexture(TextureHandle texture, TextureReadCallback callback) {
+static void readTexture(TextureHandle texture, TextureReadCallback callback) {
 	if (!texture || !texture->resource) {
 		logError("Texture read requested on an invalid or destroyed texture");
 		callback.invoke(Span<const u8>());	// empty span signals failure, callers must not wait forever
@@ -1986,7 +1588,7 @@ void readTexture(TextureHandle texture, TextureReadCallback callback) {
 	memcpy(wait.layouts, layouts, sizeof(layouts[0]) * wait.num_layouts);
 }
 
-void readBuffer(BufferHandle buffer, u32 offset, u32 size, BufferReadCallback callback) {
+static void readBuffer(BufferHandle buffer, u32 offset, u32 size, BufferReadCallback callback) {
 	if (!buffer || !buffer->resource || size == 0 || u64(offset) + size > buffer->size) {
 		logError("Buffer read requested on an invalid or destroyed buffer, or out of its range");
 		callback.invoke(Span<const u8>());
@@ -2066,8 +1668,21 @@ bool isQueryReady(QueryHandle query) {
 
 void preinit(IAllocator& allocator, bool load_renderdoc) {
 	d3d.create(allocator);
-	d3d->srv_heap.preinit(MAX_SRV_DESCRIPTORS, 1024);
-	if (load_renderdoc) tryLoadRenderDoc();
+	d3d->srv_heap.max_transient_count = 1024;
+	d3d->srv_heap.max_resource_count = MAX_SRV_DESCRIPTORS;
+	for (u32 i = 2; i < d3d->srv_heap.max_resource_count; ++i) {
+		d3d->srv_heap.free_list.push(i * 2);
+	}
+	if (load_renderdoc) {
+		HMODULE lib = LoadLibrary("renderdoc.dll");
+		if (!lib) lib = LoadLibrary("C:\\Program Files\\RenderDoc\\renderdoc.dll");
+		pRENDERDOC_GetAPI RENDERDOC_GetAPI = lib ? (pRENDERDOC_GetAPI)GetProcAddress(lib, "RENDERDOC_GetAPI") : nullptr;
+		if (RENDERDOC_GetAPI) {
+			if (!RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_0_2, (void**)&d3d->rdoc_api)) d3d->rdoc_api = nullptr;
+			if (d3d->rdoc_api) d3d->rdoc_api->MaskOverlayBits(~RENDERDOC_OverlayBits::eRENDERDOC_Overlay_Enabled, 0);
+		}
+		// FreeLibrary(lib);
+	}
 
 	for (u32 i = 0; i < NUM_BACKBUFFERS; ++i) {
 		d3d->frames.push(allocator);
@@ -2145,8 +1760,38 @@ void preinit(IAllocator& allocator, bool load_renderdoc) {
 }
 
 void shutdown() {
+	shutdownProfiler();
 	nvperf::shutdown();
-	if (!d3d->shader_compiler.m_cache_path.isEmpty()) d3d->shader_compiler.saveCache(d3d->shader_compiler.m_cache_path.c_str());
+	if (!d3d->shader_compiler.m_cache_path.isEmpty()) {
+		const char* filename = d3d->shader_compiler.m_cache_path.c_str();
+		const StringView dir = Path::getDir(filename);
+		if (dir.size() > 0) {
+			char dir_path[MAX_PATH];
+			copyString(Span(dir_path), dir);
+			if (!os::makePath(dir_path)) logError("Could not create directory ", dir_path);
+		}
+
+		os::OutputFile file;
+		if (!file.open(filename)) {
+			logError("Could not open ", filename, " for writing, shader cache not saved");
+		}
+		else {
+			u32 version = 1; // 1 = DXIL (DXC)
+			bool success = file.write(&version, sizeof(version));
+			for (auto iter = d3d->shader_compiler.m_cache.begin(), end = d3d->shader_compiler.m_cache.end(); iter != end; ++iter) {
+				const StableHash hash = iter.key();
+				IDxcBlob* blob = iter.value();
+				const u32 size = (u32)blob->GetBufferSize();
+				success = file.write(&hash, sizeof(hash)) && success;
+				success = file.write(&size, sizeof(size)) && success;
+				success = file.write(blob->GetBufferPointer(), size) && success;
+			}
+			if (!success) {
+				logError("Could not write ", filename);
+			}
+			file.close();
+		}
+	}
 
 	if (d3d->nvml_lib) {
 		nvmlShutdown();
@@ -2508,7 +2153,37 @@ bool init(void* hwnd, InitFlags flags) {
 		os::getExecutablePath(Span(exe_path));
 		d3d->shader_compiler.m_cache_path = Path(Path::getDir(exe_path), "shader_cache_dx");
 	}
-	if (!d3d->shader_compiler.m_cache_path.isEmpty()) d3d->shader_compiler.loadCache(d3d->shader_compiler.m_cache_path.c_str());
+	if (!d3d->shader_compiler.m_cache_path.isEmpty()) {
+		PROFILE_BLOCK("load shader cache");
+		ShaderCompiler& sc = d3d->shader_compiler;
+		const char* filename = sc.m_cache_path.c_str();
+		MutexGuard guard(sc.m_dxc_mutex);
+		os::InputFile file;
+		if (sc.ensureDXC() && file.open(filename)) {
+			u32 version;
+			if (!file.read(&version, sizeof(version))) {
+				logError("Could not read ", filename);
+			}
+			else if (version == 1) {
+				Array<u8> blob_data(sc.m_allocator);
+				StableHash hash;
+				while (file.read(&hash, sizeof(hash))) {
+					u32 size;
+					if (!file.read(&size, sizeof(size))) break;
+					blob_data.resize(size);
+					if (!file.read(blob_data.begin(), size)) break;
+					IDxcBlobEncoding* blob = nullptr;
+					HRESULT res = sc.m_dxc_utils->CreateBlob(blob_data.begin(), size, DXC_CP_ACP, &blob);
+					if (FAILED(res) || !blob) {
+						logError("Failed to create DXC blob");
+						break;
+					}
+					sc.m_cache.insert(hash, blob);
+				}
+			}
+			file.close();
+		}
+	}
 
 	{
 		D3D12_QUERY_HEAP_DESC queryHeapDesc = {};
@@ -2545,6 +2220,7 @@ bool init(void* hwnd, InitFlags flags) {
 		}
 	}
 
+	initProfiler();
 	return true;
 }
 
@@ -2570,7 +2246,7 @@ void popDebugGroup() {
 	#endif
 }
 
-void setFramebufferCube(TextureHandle cube, u32 face, u32 mip) {
+static void setFramebufferCube(TextureHandle cube, u32 face, u32 mip) {
 	d3d->last_program = INVALID_PROGRAM;
 	for (TextureHandle& texture : d3d->current_framebuffer.attachments) {
 		if (texture) texture->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -2596,7 +2272,7 @@ void setFramebufferCube(TextureHandle cube, u32 face, u32 mip) {
 	d3d->cmd_list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
 }
 
-void setFramebuffer(const TextureHandle* attachments, u32 num, TextureHandle depth_stencil, FramebufferFlags flags) {
+static void setFramebuffer(const TextureHandle* attachments, u32 num, TextureHandle depth_stencil, FramebufferFlags flags) {
 	checkThread();
 	d3d->last_program = INVALID_PROGRAM;
 
@@ -2641,7 +2317,21 @@ void setFramebuffer(const TextureHandle* attachments, u32 num, TextureHandle dep
 			depth_stencil->setState(d3d->cmd_list, readonly_depth 
 				? D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
 				 : D3D12_RESOURCE_STATE_DEPTH_WRITE);
-			d3d->current_framebuffer.depth_stencil = d3d->ds_heap.allocDSV(d3d->device, *depth_stencil, flags);
+			RTVDSVHeap& ds_heap = d3d->ds_heap;
+			CHECK(ds_heap.num_resources + 1 <= ds_heap.max_resource_count);
+			D3D12_CPU_DESCRIPTOR_HANDLE cpu = ds_heap.cpu_begin;
+			cpu.ptr += (ds_heap.max_resource_count * ds_heap.frame + ds_heap.num_resources) * ds_heap.handle_increment_size;
+			++ds_heap.num_resources;
+
+			D3D12_DEPTH_STENCIL_VIEW_DESC dsv_desc = {};
+			dsv_desc.Format = toDSViewFormat(depth_stencil->dxgi_format);
+			dsv_desc.Flags = D3D12_DSV_FLAG_NONE;
+			if (isFlagSet(flags, gpu::FramebufferFlags::READONLY_DEPTH)) dsv_desc.Flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+			if (isFlagSet(flags, gpu::FramebufferFlags::READONLY_STENCIL)) dsv_desc.Flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+			dsv_desc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+			dsv_desc.Texture2D.MipSlice = 0;
+			d3d->device->CreateDepthStencilView(depth_stencil->resource, &dsv_desc, cpu);
+			d3d->current_framebuffer.depth_stencil = cpu;
 			d3d->current_framebuffer.ds_format = toDSViewFormat(depth_stencil->dxgi_format);
 		}
 		else {
@@ -2653,7 +2343,7 @@ void setFramebuffer(const TextureHandle* attachments, u32 num, TextureHandle dep
 	d3d->cmd_list->OMSetRenderTargets(d3d->current_framebuffer.count, d3d->current_framebuffer.render_targets, FALSE, ds);
 }
 
-void clear(ClearFlags flags, const float* color, float depth) {
+static void clear(ClearFlags flags, const float* color, float depth) {
 	flushBarriers(d3d->cmd_list);
 	if (u32(flags & ClearFlags::COLOR)) {
 		for (u32 i = 0; i < d3d->current_framebuffer.count; ++i) {
@@ -2697,7 +2387,7 @@ bool getMemoryStats(MemoryStats& stats) {
 	return false;
 }
 
-void setCurrentWindow(void* window_handle) {
+static void setCurrentWindow(void* window_handle) {
 	checkThread();
 
 	bool vsync = []() {
@@ -2748,7 +2438,7 @@ void setCurrentWindow(void* window_handle) {
 
 bool frameFinished(u32 frame_idx) {
 	Frame& f = d3d->frames.begin()[frame_idx];
-	return f.isFinished();
+	return f.fence->GetCompletedValue() == f.fence_value;
 }
 
 void waitFrame(u32 frame_idx) {
@@ -2800,6 +2490,7 @@ static void waitQueueIdle() {
 
 u32 present() {
 	PROFILE_FUNCTION();
+	profilerBeforePresent();
 	d3d->vsync_mutex.enter();
 	const bool vsync = d3d->vsync;
 	const bool vsync_dirty = d3d->vsync_dirty;
@@ -2926,6 +2617,7 @@ u32 present() {
 		switchState(d3d->cmd_list, window.backbuffers[current_idx], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 	}
 
+	profilerAfterPresent();
 	return frame_idx;
 }
 
@@ -3032,7 +2724,7 @@ TextureHandle allocTextureHandle() {
 	return t;
 }
 
-void createTextureView(TextureHandle view_handle, TextureHandle texture_handle, u32 layer, u32 mip) {
+static void createTextureView(TextureHandle view_handle, TextureHandle texture_handle, u32 layer, u32 mip) {
 	Texture& texture = *texture_handle;
 	Texture& view = *view_handle;
 	view.dxgi_format = texture.dxgi_format;
@@ -3117,7 +2809,7 @@ void createTextureView(TextureHandle view_handle, TextureHandle texture_handle, 
 	d3d->srv_heap.alloc(d3d->device, view.heap_id, texture.resource, srv_desc, compute_write ? &uav_desc : nullptr);
 }
 
-void createTexture(TextureHandle handle, u32 w, u32 h, u32 depth, TextureFormat format, TextureFlags flags, const char* debug_name) {
+static void createTexture(TextureHandle handle, u32 w, u32 h, u32 depth, TextureFormat format, TextureFlags flags, const char* debug_name) {
 	CHECK(handle);
 
 	const bool is_srgb = u32(flags & TextureFlags::SRGB);
@@ -3183,7 +2875,8 @@ void createTexture(TextureHandle handle, u32 w, u32 h, u32 depth, TextureFormat 
 	texture.flags = flags;
 	texture.w = w;
 	texture.h = h;
-	texture.dxgi_format = getDXGIFormat(format, is_srgb);
+	const FormatDesc fd = FormatDesc::get(format);
+	texture.dxgi_format = is_srgb && fd.internal_srgb != DXGI_FORMAT_UNKNOWN ? fd.internal_srgb : fd.internal;
 
 	D3D12_CLEAR_VALUE clear_val = {};
 	D3D12_CLEAR_VALUE* clear_val_ptr = nullptr;
@@ -3215,7 +2908,17 @@ void createTexture(TextureHandle handle, u32 w, u32 h, u32 depth, TextureFormat 
 	D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
 	D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
 	srv_desc.Format = toSRVFormat(texture.dxgi_format);
-	uav_desc.Format = toUAVFormat(srv_desc.Format);
+	// UAV can not be srgb, so we use linear format (the conversion must be in the shader if necessary)
+	switch (srv_desc.Format) {
+		case DXGI_FORMAT_BC1_UNORM_SRGB: uav_desc.Format = DXGI_FORMAT_BC1_UNORM; break;
+		case DXGI_FORMAT_BC2_UNORM_SRGB: uav_desc.Format = DXGI_FORMAT_BC2_UNORM; break;
+		case DXGI_FORMAT_BC3_UNORM_SRGB: uav_desc.Format = DXGI_FORMAT_BC3_UNORM; break;
+		case DXGI_FORMAT_BC7_UNORM_SRGB: uav_desc.Format = DXGI_FORMAT_BC7_UNORM; break;
+		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: uav_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+		case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: uav_desc.Format = DXGI_FORMAT_B8G8R8X8_UNORM; break;
+		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: uav_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+		default: uav_desc.Format = srv_desc.Format; break;
+	}
 	srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	if (is_3d) {
 		srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
@@ -3308,32 +3011,9 @@ void createTexture(TextureHandle handle, u32 w, u32 h, u32 depth, TextureFormat 
 	debug::registerAlloc(texture.allocation_info);
 }
 
-void setDebugName(TextureHandle texture, const char* debug_name) {
-	WCHAR tmp[MAX_PATH];
-	toWChar(tmp, debug_name);
-	texture->resource->SetName(tmp);
-}
-
 IAllocator& getAllocator() { return d3d->allocator; }
 
-void viewport(u32 x, u32 y, u32 w, u32 h) {
-	D3D12_VIEWPORT vp = {};
-	vp.Width = (float)w;
-	vp.Height = (float)h;
-	vp.MinDepth = 0.0f;
-	vp.MaxDepth = 1.0f;
-	vp.TopLeftX = (float)x;
-	vp.TopLeftY = (float)y;
-	d3d->cmd_list->RSSetViewports(1, &vp);
-	D3D12_RECT scissor;
-	scissor.left = x;
-	scissor.top = y;
-	scissor.right = x + w;
-	scissor.bottom = y + h;
-	d3d->cmd_list->RSSetScissorRects(1, &scissor);
-}
-
-void requestDisassembly(ProgramHandle program) {
+static void requestDisassembly(ProgramHandle program) {
 	if (program->cs) {
 		IDxcBlobUtf8* cs_blob = d3d->shader_compiler.disassemble(program->cs);
 		if (!cs_blob) return;
@@ -3368,39 +3048,35 @@ bool getDisassembly(ProgramHandle program, String& output) {
 }
 
 
-void useProgram(ProgramHandle handle) {
-	d3d->current_program = handle;
-}
-
-void scissor(u32 x, u32 y, u32 w, u32 h) {
-	D3D12_RECT rect;
-	rect.left = x;
-	rect.top = y;
-	rect.right = x + w;
-	rect.bottom = y + h;
-	d3d->cmd_list->RSSetScissorRects(1, &rect);
-}
-
 enum class PipelineType {
 	NONE,
 	COMPUTE,
 	GRAPHICS
 };
 
-static void applyComputeUniformBlocks() {
-	if (d3d->dirty_compute_uniform_blocks == 0) return;
-	for (u32 i = 0; i < UNIFORM_BLOCK_COUNT; ++i) {
-		if (d3d->dirty_compute_uniform_blocks & (1 << i)) {
-			d3d->cmd_list->SetComputeRootConstantBufferView(i, d3d->uniform_blocks[i]);
-		}
-	}
-	d3d->dirty_compute_uniform_blocks = 0;
-}
-
 [[nodiscard]] static bool setPipelineStateCompute() {
 	flushBarriers(d3d->cmd_list);
 	if (d3d->last_program != d3d->current_program) {
-		ID3D12PipelineState* pso = d3d->pso_cache.getPipelineStateCompute(d3d->device, d3d->root_signature, d3d->current_program);
+		Program& p = *d3d->current_program;
+		ID3D12PipelineState* pso = nullptr;
+		auto iter = d3d->pso_cache.cache.find(p.pso_hash);
+		if (iter.isValid()) {
+			pso = iter.value();
+		}
+		else if (p.cs) {
+			D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
+			desc.CS = {p.cs->GetBufferPointer(), p.cs->GetBufferSize()};
+			desc.NodeMask = 1;
+			desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+			desc.pRootSignature = d3d->root_signature;
+
+			HRESULT hr = d3d->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso));
+			if (FAILED(hr)) {
+				logError("Failed to create compute PSO, hr = ", (u32)hr);
+				pso = nullptr; // cache the failure, otherwise we'd retry and log every frame
+			}
+			d3d->pso_cache.cache.insert(p.pso_hash, pso);
+		}
 		if (!pso) return false;
 		d3d->last_program = d3d->current_program;
 		d3d->cmd_list->SetPipelineState(pso);
@@ -3408,7 +3084,13 @@ static void applyComputeUniformBlocks() {
 		d3d->cmd_list->SetComputeRootDescriptorTable(BINDLESS_SAMPLERS_ROOT_PARAMETER_INDEX, d3d->sampler_heap.gpu_begin);
 		if (d3d->bound_shader_buffers.ptr) d3d->cmd_list->SetComputeRootDescriptorTable(SRV_ROOT_PARAMETER_INDEX, d3d->bound_shader_buffers);
 	}
-	applyComputeUniformBlocks();
+	if (d3d->dirty_compute_uniform_blocks == 0) return true;
+	for (u32 i = 0; i < UNIFORM_BLOCK_COUNT; ++i) {
+		if (d3d->dirty_compute_uniform_blocks & (1 << i)) {
+			d3d->cmd_list->SetComputeRootConstantBufferView(i, d3d->uniform_blocks[i]);
+		}
+	}
+	d3d->dirty_compute_uniform_blocks = 0;
 	return true;
 }
 
@@ -3418,7 +3100,162 @@ static void applyComputeUniformBlocks() {
 		const u8 stencil_ref = u8(u64(d3d->current_program->state) >> 35);
 		d3d->cmd_list->OMSetStencilRef(stencil_ref);
 
-		ID3D12PipelineState* pso = d3d->pso_cache.getPipelineState(d3d->device, d3d->current_program, d3d->current_framebuffer, d3d->root_signature);
+		Program& p = *d3d->current_program;
+		const FrameBuffer& fb = d3d->current_framebuffer;
+		RollingStableHasher hasher;
+		hasher.begin();
+		hasher.update(&p.pso_hash, sizeof(p.pso_hash));
+		hasher.update(&fb.ds_format, sizeof(fb.ds_format));
+		hasher.update(&fb.formats[0], sizeof(fb.formats[0]) * fb.count);
+		const StableHash hash = hasher.end64();
+
+		ID3D12PipelineState* pso = nullptr;
+		auto iter = d3d->pso_cache.cache.find(hash);
+		if (iter.isValid()) {
+			pso = iter.value();
+		}
+		else if (p.vs && p.ps) {
+			D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
+			if (p.vs) desc.VS = {p.vs->GetBufferPointer(), p.vs->GetBufferSize()};
+			if (p.ps) desc.PS = {p.ps->GetBufferPointer(), p.ps->GetBufferSize()};
+
+			desc.PrimitiveTopologyType = p.primitive_topology_type;
+
+			const StateFlags state = p.state;
+			if (u64(state & StateFlags::CULL_BACK)) {
+				desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+			} else if (u64(state & StateFlags::CULL_FRONT)) {
+				desc.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT;
+			} else {
+				desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+			}
+
+			desc.pRootSignature = d3d->root_signature;
+			desc.RasterizerState.FrontCounterClockwise = TRUE;
+			desc.RasterizerState.FillMode = u64(state & StateFlags::WIREFRAME) ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
+			desc.RasterizerState.DepthClipEnable = FALSE;
+
+			desc.DepthStencilState.DepthEnable = u64(state & StateFlags::DEPTH_FUNCTION) != 0;
+			desc.DepthStencilState.DepthWriteMask = u64(state & StateFlags::DEPTH_WRITE) && desc.DepthStencilState.DepthEnable ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+			if (u64(state & StateFlags::DEPTH_FN_GREATER)) {
+				desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+			}
+			else if (u64(state & StateFlags::DEPTH_FN_EQUAL)) {
+				desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+			}
+			else {
+				desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+			}
+
+			const StencilFuncs func = (StencilFuncs)((u64(state) >> 31) & 0xf);
+			desc.DepthStencilState.StencilEnable = func != StencilFuncs::DISABLE;
+			if (desc.DepthStencilState.StencilEnable) {
+				desc.DepthStencilState.StencilReadMask = u8(u64(state) >> 43);
+				desc.DepthStencilState.StencilWriteMask = u8(u64(state) >> 23);
+				D3D12_COMPARISON_FUNC dx_func;
+				switch (func) {
+					case StencilFuncs::ALWAYS: dx_func = D3D12_COMPARISON_FUNC_ALWAYS; break;
+					case StencilFuncs::EQUAL: dx_func = D3D12_COMPARISON_FUNC_EQUAL; break;
+					case StencilFuncs::NOT_EQUAL: dx_func = D3D12_COMPARISON_FUNC_NOT_EQUAL; break;
+					default: ASSERT(false); break;
+				}
+				auto toDXOp = [](StencilOps op) {
+					constexpr D3D12_STENCIL_OP table[] = {D3D12_STENCIL_OP_KEEP,
+						D3D12_STENCIL_OP_ZERO,
+						D3D12_STENCIL_OP_REPLACE,
+						D3D12_STENCIL_OP_INCR_SAT,
+						D3D12_STENCIL_OP_DECR_SAT,
+						D3D12_STENCIL_OP_INVERT,
+						D3D12_STENCIL_OP_INCR,
+						D3D12_STENCIL_OP_DECR};
+					return table[(int)op];
+				};
+				const D3D12_STENCIL_OP sfail = toDXOp(StencilOps((u64(state) >> 51) & 0xf));
+				const D3D12_STENCIL_OP zfail = toDXOp(StencilOps((u64(state) >> 55) & 0xf));
+				const D3D12_STENCIL_OP zpass = toDXOp(StencilOps((u64(state) >> 59) & 0xf));
+
+				desc.DepthStencilState.FrontFace.StencilFailOp = sfail;
+				desc.DepthStencilState.FrontFace.StencilDepthFailOp = zfail;
+				desc.DepthStencilState.FrontFace.StencilPassOp = zpass;
+				desc.DepthStencilState.FrontFace.StencilFunc = dx_func;
+
+				desc.DepthStencilState.BackFace.StencilFailOp = sfail;
+				desc.DepthStencilState.BackFace.StencilDepthFailOp = zfail;
+				desc.DepthStencilState.BackFace.StencilPassOp = zpass;
+				desc.DepthStencilState.BackFace.StencilFunc = dx_func;
+			}
+
+			const u16 blend_bits = u16(u64(state) >> 7);
+
+			auto to_dx = [&](BlendFactors factor) -> D3D12_BLEND {
+				static const D3D12_BLEND table[] = {
+					D3D12_BLEND_ZERO,
+					D3D12_BLEND_ONE,
+					D3D12_BLEND_SRC_COLOR,
+					D3D12_BLEND_INV_SRC_COLOR,
+					D3D12_BLEND_SRC_ALPHA,
+					D3D12_BLEND_INV_SRC_ALPHA,
+					D3D12_BLEND_DEST_COLOR,
+					D3D12_BLEND_INV_DEST_COLOR,
+					D3D12_BLEND_DEST_ALPHA,
+					D3D12_BLEND_INV_DEST_ALPHA,
+					D3D12_BLEND_SRC1_COLOR,
+					D3D12_BLEND_INV_SRC1_COLOR,
+					D3D12_BLEND_SRC1_ALPHA,
+					D3D12_BLEND_INV_SRC1_ALPHA,
+				};
+				CHECK((u32)factor < lengthOf(table));
+				return table[(int)factor];
+			};
+
+			for (u32 rt_idx = 0; rt_idx < (u32)lengthOf(desc.BlendState.RenderTarget); ++rt_idx) {
+				if (blend_bits) {
+					const BlendFactors src_rgb = (BlendFactors)(blend_bits & 0xf);
+					const BlendFactors dst_rgb = (BlendFactors)((blend_bits >> 4) & 0xf);
+					const BlendFactors src_a = (BlendFactors)((blend_bits >> 8) & 0xf);
+					const BlendFactors dst_a = (BlendFactors)((blend_bits >> 12) & 0xf);
+
+					desc.BlendState.RenderTarget[rt_idx].BlendEnable = true;
+					desc.BlendState.AlphaToCoverageEnable = false;
+					desc.BlendState.RenderTarget[rt_idx].SrcBlend = to_dx(src_rgb);
+					desc.BlendState.RenderTarget[rt_idx].DestBlend = to_dx(dst_rgb);
+					desc.BlendState.RenderTarget[rt_idx].BlendOp = D3D12_BLEND_OP_ADD;
+					desc.BlendState.RenderTarget[rt_idx].SrcBlendAlpha = to_dx(src_a);
+					desc.BlendState.RenderTarget[rt_idx].DestBlendAlpha = to_dx(dst_a);
+					desc.BlendState.RenderTarget[rt_idx].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+					desc.BlendState.RenderTarget[rt_idx].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+				} else {
+					desc.BlendState.RenderTarget[rt_idx].BlendEnable = false;
+					desc.BlendState.RenderTarget[rt_idx].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+					desc.BlendState.RenderTarget[rt_idx].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+					desc.BlendState.RenderTarget[rt_idx].BlendOp = D3D12_BLEND_OP_ADD;
+					desc.BlendState.RenderTarget[rt_idx].SrcBlendAlpha = D3D12_BLEND_SRC_ALPHA;
+					desc.BlendState.RenderTarget[rt_idx].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+					desc.BlendState.RenderTarget[rt_idx].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+					desc.BlendState.RenderTarget[rt_idx].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+				}
+			}
+
+			desc.SampleDesc.Count = 1;
+			desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+			desc.NodeMask = 1;
+			desc.SampleMask = 0xffFFffFF;
+
+			desc.DSVFormat = fb.ds_format;
+			desc.NumRenderTargets = fb.count;
+			for (u32 i = 0; i < fb.count; ++i) {
+				desc.RTVFormats[i] = fb.formats[i];
+			}
+
+			HRESULT hr = d3d->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+			if (FAILED(hr)) {
+				logError("Failed to create graphics PSO of ", p.name, ", hr = ", (u32)hr
+					, ", topology type = ", (u32)desc.PrimitiveTopologyType, ", render targets = ", fb.count, ", ds format = ", (u32)fb.ds_format
+					, ", rt0 format = ", fb.count ? (u32)fb.formats[0] : 0u, ", state = ", (u64)state);
+				pso = nullptr; // cache the failure, otherwise we'd retry and log every frame
+			}
+			d3d->pso_cache.cache.insert(hash, pso);
+		}
 		if (!pso) return false;
 		d3d->cmd_list->SetPipelineState(pso);
 		d3d->cmd_list->SetGraphicsRootDescriptorTable(BINDLESS_SRV_ROOT_PARAMETER_INDEX, d3d->srv_heap.gpu_begin);
@@ -3438,26 +3275,6 @@ static void applyComputeUniformBlocks() {
 	return true;
 }
 
-void drawArraysInstanced(u32 indices_count, u32 instances_count) {
-	CHECK(d3d->current_program);
-	if (setPipelineStateGraphics()) {
-		d3d->cmd_list->IASetPrimitiveTopology(d3d->current_program->primitive_topology);
-		d3d->cmd_list->DrawInstanced(indices_count, instances_count, 0, 0);
-	}
-}
-
-void drawArrays(u32 offset, u32 count) {
-	CHECK(d3d->current_program);
-	if (setPipelineStateGraphics()) {
-		d3d->cmd_list->IASetPrimitiveTopology(d3d->current_program->primitive_topology);
-		d3d->cmd_list->DrawInstanced(count, 1, offset, 0);
-	}
-}
-
-bool isOriginBottomLeft() {
-	return false;
-}
-
 void destroy(BufferHandle buffer) {
 	checkThread();
 	CHECK(buffer);
@@ -3471,7 +3288,7 @@ void destroy(BufferHandle buffer) {
 }
 
 
-void bindShaderBuffers(Span<BufferHandle> buffers, Span<const u32> strides) {
+static void bindShaderBuffers(Span<BufferHandle> buffers, Span<const u32> strides) {
 	ID3D12Resource* resources[16];
 	D3D12_SHADER_RESOURCE_VIEW_DESC descs[16] = {};
 
@@ -3492,40 +3309,24 @@ void bindShaderBuffers(Span<BufferHandle> buffers, Span<const u32> strides) {
 			buffers[i]->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_GENERIC_READ);
 		}
 	}
-	d3d->bound_shader_buffers = d3d->srv_heap.allocTransient(d3d->device, Span(resources, buffers.length()), Span(descs, buffers.length()));
+	SRVUAVHeap& heap = d3d->srv_heap;
+	CHECK(heap.transient_count + buffers.length() <= heap.max_transient_count);
+	D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = heap.heap->GetGPUDescriptorHandleForHeapStart();
+	CHECK(gpu_handle.ptr);
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap.heap->GetCPUDescriptorHandleForHeapStart();
+	gpu_handle.ptr += (heap.max_resource_count * 2 + heap.frame * heap.max_transient_count + heap.transient_count) * heap.handle_increment_size;
+	cpu.ptr += (heap.max_resource_count * 2 + heap.frame * heap.max_transient_count + heap.transient_count) * heap.handle_increment_size;
+	for (u32 i = 0; i < buffers.length(); ++i) {
+		if (resources[i]) d3d->device->CreateShaderResourceView(resources[i], &descs[i], cpu);
+		cpu.ptr += heap.handle_increment_size;
+	}
+	heap.transient_count += buffers.length();
+	d3d->bound_shader_buffers = gpu_handle;
 	d3d->last_program = INVALID_PROGRAM;
 }
 
-void bindUniformBuffer(u32 index, BufferHandle buffer, size_t offset, size_t size) {
-	CHECK(index < lengthOf(d3d->uniform_blocks));
-	if (buffer) {
-		d3d->uniform_blocks[index] = buffer->gpu_address + offset;
-	} else {
-		D3D12_GPU_VIRTUAL_ADDRESS dummy = {};
-		d3d->uniform_blocks[index] = dummy;
-	}
-	d3d->dirty_compute_uniform_blocks |= 1 << index;
-	d3d->dirty_gfx_uniform_blocks |= 1 << index;
-}
 
-
-void bindIndirectBuffer(BufferHandle handle) {
-	d3d->current_indirect_buffer = handle;
-	if (handle) handle->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-}
-
-void bindIndexBuffer(BufferHandle handle) {
-	d3d->current_index_buffer = handle;
-}
-
-void dispatch(u32 num_groups_x, u32 num_groups_y, u32 num_groups_z) {
-	CHECK(d3d->current_program);
-	if (setPipelineStateCompute()) {
-		d3d->cmd_list->Dispatch(num_groups_x, num_groups_y, num_groups_z);
-	}
-}
-
-void dispatchIndirect(u32 indirect_buffer_offset) {
+static void dispatchIndirect(u32 indirect_buffer_offset) {
 	CHECK(d3d->current_program);
 	if (!d3d->current_indirect_buffer || !d3d->current_indirect_buffer->resource) {
 		logError("Indirect dispatch without an indirect buffer");
@@ -3570,7 +3371,7 @@ RWBindlessHandle getRWBindlessHandle(BufferHandle buffer) {
 	return RWBindlessHandle(buffer->heap_id + 1);
 }
 
-void drawIndirect(DataType index_type, u32 indirect_buffer_offset, u32 count) {
+static void drawIndirect(DataType index_type, u32 indirect_buffer_offset, u32 count) {
 	CHECK(d3d->current_program);
 	if (!d3d->current_indirect_buffer || !d3d->current_indirect_buffer->resource) {
 		logError("Indirect draw without an indirect buffer");
@@ -3618,7 +3419,7 @@ void drawIndirect(DataType index_type, u32 indirect_buffer_offset, u32 count) {
 	d3d->cmd_list->ExecuteIndirect(signature, count, d3d->current_indirect_buffer->resource, indirect_buffer_offset, nullptr, 0);
 }
 
-void drawIndirectCount(DataType index_type, u32 indirect_buffer_offset, BufferHandle count_buffer, u32 count_buffer_offset, u32 max_count) {
+static void drawIndirectCount(DataType index_type, u32 indirect_buffer_offset, BufferHandle count_buffer, u32 count_buffer_offset, u32 max_count) {
 	CHECK(d3d->current_program);
 	if (!d3d->current_indirect_buffer || !d3d->current_indirect_buffer->resource || !count_buffer || !count_buffer->resource) {
 		logError("Indirect draw count without indirect/count buffer");
@@ -3669,7 +3470,7 @@ void drawIndirectCount(DataType index_type, u32 indirect_buffer_offset, BufferHa
 	d3d->cmd_list->ExecuteIndirect(signature, max_count, d3d->current_indirect_buffer->resource, indirect_buffer_offset, count_buffer->resource, count_buffer_offset);
 }
 
-void draw(const Drawcall& draw) {
+static void draw(const Drawcall& draw) {
 	D3D* d = d3d.get();
 	flushBarriers(d->cmd_list);
 	d->current_program = draw.program;
@@ -3699,7 +3500,7 @@ void draw(const Drawcall& draw) {
 	d->cmd_list->DrawIndexedInstanced(draw.indices_count, draw.instances_count, 0, 0, 0);
 }
 
-void drawIndexedInstanced(u32 indices_count, u32 instances_count, DataType index_type) {
+static void drawIndexedInstanced(u32 indices_count, u32 instances_count, DataType index_type) {
 	CHECK(d3d->current_program);
 	if (!setPipelineStateGraphics()) return;
 
@@ -3726,7 +3527,7 @@ void drawIndexedInstanced(u32 indices_count, u32 instances_count, DataType index
 	d3d->cmd_list->DrawIndexedInstanced(indices_count, instances_count, 0, 0, 0);
 }
 
-void drawIndexed(u32 offset_bytes, u32 count, DataType index_type) {
+static void drawIndexed(u32 offset_bytes, u32 count, DataType index_type) {
 	if (!setPipelineStateGraphics()) return;
 
 	DXGI_FORMAT dxgi_index_type;
@@ -3753,7 +3554,7 @@ void drawIndexed(u32 offset_bytes, u32 count, DataType index_type) {
 	d3d->cmd_list->DrawIndexedInstanced(count, 1, 0, 0, 0);
 }
 
-void copy(BufferHandle dst, BufferHandle src, u32 dst_offset, u32 src_offset, u32 size) {
+static void copy(BufferHandle dst, BufferHandle src, u32 dst_offset, u32 src_offset, u32 size) {
 	CHECK(src);
 	CHECK(dst);
 	D3D12_RESOURCE_STATES prev_dst = dst->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3764,7 +3565,7 @@ void copy(BufferHandle dst, BufferHandle src, u32 dst_offset, u32 src_offset, u3
 	src->setState(d3d->cmd_list, prev_src);
 }
 
-void update(BufferHandle buffer, const void* data, size_t size) {
+static void update(BufferHandle buffer, const void* data, size_t size) {
 	PROFILE_FUNCTION();
 	checkThread();
 	CHECK(buffer);
@@ -3781,7 +3582,7 @@ void update(BufferHandle buffer, const void* data, size_t size) {
 	d3d->frame->scratch_buffer_ptr += size;
 }
 
-void createProgram(ProgramHandle program
+static void createProgram(ProgramHandle program
 	, StateFlags state
 	, PrimitiveType primitive_type
 	, const char* src
@@ -3814,6 +3615,341 @@ void createProgram(ProgramHandle program
 	}
 
 	d3d->shader_compiler.compile(src, type, name, *program);
+}
+
+void execute(CommandStream& stream) {
+	stream.num_drawcalls = 0;
+	stream.upload_duration = 0;
+	stream.upload_size = 0;
+	u32 num_drawcalls = 0;
+	u64 upload_duration = 0;
+	u64 upload_size = 0;
+
+	const CommandStream::Page* page = stream.finalize();
+	#define READ(T, N) T N; memcpy(&N, ptr, sizeof(T)); ptr += sizeof(T)
+	while (page) {
+		const u8* ptr = page->data;
+		for (;;) {
+			READ(Instruction, instr);
+			switch(instr) {
+				case Instruction::END: goto next_page;
+				case Instruction::DRAW: {
+					READ(Drawcall, drawcall);
+					draw(drawcall);
+					++num_drawcalls;
+					break;
+				}
+				case Instruction::DIRTY_CACHE: {
+					READ(u32, dirty);
+					if (dirty & cmd::Dirty::PROGRAM) {
+						READ(ProgramHandle, program);
+						d3d->current_program = program;
+					}
+					if (dirty & cmd::Dirty::INDEX_BUFFER) {
+						READ(BufferHandle, buf);
+						d3d->current_index_buffer = buf;
+					}
+					if (dirty & cmd::Dirty::INDIRECT_BUFFER) {
+						READ(BufferHandle, buf);
+						d3d->current_indirect_buffer = buf;
+						if (buf) buf->setState(d3d->cmd_list, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+					}
+					break;
+				}
+				case Instruction::DRAW_INDIRECT: {
+					READ(cmd::DrawIndirect, data);
+					drawIndirect(data.index_type, data.indirect_buffer_offset, data.count);
+					break;
+				}
+				case Instruction::DRAW_INDIRECT_COUNT: {
+					READ(cmd::DrawIndirectCount, data);
+					drawIndirectCount(data.index_type, data.indirect_buffer_offset, data.count_buffer, data.count_buffer_offset, data.max_count);
+					break;
+				}
+				case Instruction::UAV_BARRIER: {
+					D3D12_RESOURCE_BARRIER barrier;
+					barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+					barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+					barrier.UAV.pResource = nullptr;
+					pushBarrier(d3d->cmd_list, barrier);
+					break;
+				}
+				case Instruction::TEXTURE_BARRIER: {
+					READ(cmd::TextureBarrier, data);
+					barrier(data.texture, data.type);
+					break;
+				}
+				case Instruction::BUFFER_BARRIER: {
+					READ(cmd::BufferBarrier, data);
+					barrier(data.buffer, data.type);
+					break;
+				}
+				case Instruction::POP_DEBUG_GROUP:
+					popDebugGroup();
+					break;
+				case Instruction::PUSH_DEBUG_GROUP: {
+					READ(const char*, msg);
+					pushDebugGroup(msg);
+					break;
+				}
+				case Instruction::UPDATE_BUFFER: {
+					READ(cmd::UpdateBuffer, data);
+					const u64 begin = os::Timer::getRawTimestamp();
+					update(data.buffer, data.data, data.size);
+					upload_size += data.size;
+					upload_duration += os::Timer::getRawTimestamp() - begin;
+					break;
+				}
+				case Instruction::UPDATE_TEXTURE: {
+					READ(cmd::UpdateTexture, data);
+					const u64 begin = os::Timer::getRawTimestamp();
+					update(data.texture, data.mip, data.x, data.y, data.z, data.w, data.h, data.format, data.buf, data.size);
+					upload_size += data.size;
+					upload_duration += os::Timer::getRawTimestamp() - begin;
+					break;
+				}
+				case Instruction::BIND_SHADER_BUFFER: {
+					READ(cmd::BindShaderBuffers, data);
+					bindShaderBuffers(data.buffers, data.strides);
+					break;
+				}
+				case Instruction::CREATE_PROGRAM: {
+					READ(cmd::CreateProgram*, data);
+					createProgram(data->program
+						, data->state
+						, data->primitive_type
+						, data->source.c_str()
+						, data->type
+						, data->name.c_str()
+					);
+					LUMIX_DELETE(getAllocator(), data);
+					break;
+				}
+				case Instruction::SET_FRAMEBUFFER_CUBE: {
+					READ(cmd::SetFramebufferCube, data);
+					setFramebufferCube(data.cube, data.face, data.mip);
+					break;
+				}
+				case Instruction::SET_FRAMEBUFFER: {
+					READ(u32, num);
+					READ(TextureHandle, ds);
+					READ(FramebufferFlags, flags);
+					setFramebuffer((const TextureHandle*)ptr, num, ds, flags);
+					ptr += sizeof(TextureHandle) * num;
+					break;
+				}
+				case Instruction::CLEAR: {
+					READ(cmd::Clear, data);
+					clear(data.flags, &data.color.x, data.depth);
+					break;
+				}
+				case Instruction::BIND_UNIFORM_BUFFER: {
+					READ(cmd::BindUniformBuffer, data);
+					CHECK(data.ub_index < lengthOf(d3d->uniform_blocks));
+					d3d->uniform_blocks[data.ub_index] = data.buffer ? data.buffer->gpu_address + data.offset : D3D12_GPU_VIRTUAL_ADDRESS{};
+					d3d->dirty_compute_uniform_blocks |= 1 << data.ub_index;
+					d3d->dirty_gfx_uniform_blocks |= 1 << data.ub_index;
+					break;
+				}
+				case Instruction::DRAW_ARRAYS: {
+					READ(cmd::DrawArrays, data);
+					CHECK(d3d->current_program);
+					if (setPipelineStateGraphics()) {
+						d3d->cmd_list->IASetPrimitiveTopology(d3d->current_program->primitive_topology);
+						d3d->cmd_list->DrawInstanced(data.count, 1, data.offset, 0);
+					}
+					break;
+				}
+				case Instruction::REQUEST_DISASSEMBLY: {
+					READ(ProgramHandle, program);
+					requestDisassembly(program);
+					break;
+				}
+				case Instruction::DRAW_INDEXED_INSTANCED: {
+					READ(cmd::DrawIndexedInstanced, data);
+					drawIndexedInstanced(data.indices_count, data.instances_count, data.index_type);
+					++num_drawcalls;
+					break;
+				}
+				case Instruction::DRAW_ARRAYS_INSTANCED: {
+					READ(cmd::DrawArraysInstanced, data);
+					CHECK(d3d->current_program);
+					if (setPipelineStateGraphics()) {
+						d3d->cmd_list->IASetPrimitiveTopology(d3d->current_program->primitive_topology);
+						d3d->cmd_list->DrawInstanced(data.indices_count, data.instances_count, 0, 0);
+					}
+					break;
+				}
+				case Instruction::DRAW_INDEXED: {
+					READ(cmd::DrawIndexed, data);
+					drawIndexed(data.offset, data.count, data.type);
+					break;
+				}
+				case Instruction::SET_CURRENT_WINDOW: {
+					READ(void*, window_handle);
+					setCurrentWindow(window_handle);
+					break;
+				}
+				case Instruction::SCISSOR: {
+					READ(IVec4, vec);
+					D3D12_RECT rect;
+					rect.left = vec.x;
+					rect.top = vec.y;
+					rect.right = vec.x + vec.z;
+					rect.bottom = vec.y + vec.w;
+					d3d->cmd_list->RSSetScissorRects(1, &rect);
+					break;
+				}
+				case Instruction::SET_TEXTURE_DEBUG_NAME: {
+					READ(TextureHandle, texture);
+					READ(u32, len);
+					const char* debug_name = (const char*)ptr;
+					ptr += len;
+					WCHAR tmp[MAX_PATH];
+					toWChar(tmp, debug_name);
+					texture->resource->SetName(tmp);
+					break;
+				}
+				case Instruction::CREATE_TEXTURE: {
+					READ(cmd::CreateTexture, data);
+					READ(u32, len);
+					const char* debug_name = (const char*)ptr;
+					ptr += len;
+					createTexture(data.handle, data.w, data.h, data.depth, data.format, data.flags, debug_name);
+					break;
+				}
+				case Instruction::CREATE_BUFFER: {
+					READ(cmd::CreateBuffer, data);
+					READ(u32, len);
+					const char* debug_name = (const char*)ptr;
+					ptr += len;
+					const u64 begin = os::Timer::getRawTimestamp();
+					createBuffer(data.buffer, data.flags, data.size, data.data, debug_name);
+					if (data.size > 0) {
+						upload_size += data.size;
+						upload_duration += os::Timer::getRawTimestamp() - begin;
+					}
+					break;
+				}
+				case Instruction::COPY_TEXTURE_TO_BUFFER: {
+					READ(cmd::CopyTextureToBuffer, data);
+					copy(data.dst, data.src);
+					break;
+				}
+				case Instruction::COPY_TEXTURE: {
+					READ(cmd::CopyTexture, data);
+					copy(data.dst, data.src, data.dst_x, data.dst_y);
+					break;
+				}
+				case Instruction::COPY_BUFFER: {
+					READ(cmd::CopyBuffer, data);
+					copy(data.dst, data.src, data.dst_offset, data.src_offset, data.size);
+					break;
+				}
+				case Instruction::READ_TEXTURE: {
+					READ(cmd::ReadTexture, data);
+					readTexture(data.texture, data.callback);
+					break;
+				}
+				case Instruction::READ_BUFFER: {
+					READ(cmd::ReadBuffer, data);
+					readBuffer(data.buffer, data.offset, data.size, data.callback);
+					break;
+				}
+				case Instruction::DESTROY_TEXTURE: {
+					READ(TextureHandle, texture);
+					destroy(texture);
+					break;
+				}
+				case Instruction::DESTROY_PROGRAM: {
+					READ(ProgramHandle, program);
+					destroy(program);
+					break;
+				}
+				case Instruction::DESTROY_BUFFER: {
+					READ(BufferHandle, buffer);
+					destroy(buffer);
+					break;
+				}
+				case Instruction::FREE_MEMORY: {
+					READ(cmd::FreeMemory, data);
+					data.allocator->deallocate(data.ptr);
+					break;
+				}
+				case Instruction::FREE_ALIGNED_MEMORY: {
+					READ(cmd::FreeMemory, data);
+					data.allocator->deallocate(data.ptr);
+					break;
+				}
+				case Instruction::DISPATCH: {
+					READ(IVec3, size);
+					CHECK(d3d->current_program);
+					if (setPipelineStateCompute()) d3d->cmd_list->Dispatch(size.x, size.y, size.z);
+					break;
+				}
+				case Instruction::DISPATCH_INDIRECT: {
+					READ(u32, offset);
+					dispatchIndirect(offset);
+					break;
+				}
+				case Instruction::FUNCTION: {
+					READ(u32, payload_size);
+					using F = void (*)(void*);
+					READ(F, func);
+					void* payload = (void*)ptr;
+					ptr += payload_size;
+					func(payload);
+					break;
+				}
+				case Instruction::BEGIN_PROFILE_BLOCK: {
+					READ(i64, link);
+					READ(bool, stats);
+					READ(u32, len);
+					beginProfileBlock((const char*)ptr, link, stats);
+					ptr += len;
+					break;
+				}
+				case Instruction::END_PROFILE_BLOCK:
+					endProfileBlock();
+					break;
+				case Instruction::CAPTURE_FRAME: {
+					d3d->frame->capture_requested = true;
+					break;
+				}
+				case Instruction::CREATE_TEXTURE_VIEW: {
+					READ(cmd::CreateTextureView, data);
+					createTextureView(data.view, data.texture, data.layer, data.mip);
+					break;
+				}
+				case Instruction::VIEWPORT: {
+					READ(IVec4, vec);
+					D3D12_VIEWPORT vp = {};
+					vp.Width = (float)vec.z;
+					vp.Height = (float)vec.w;
+					vp.MinDepth = 0.0f;
+					vp.MaxDepth = 1.0f;
+					vp.TopLeftX = (float)vec.x;
+					vp.TopLeftY = (float)vec.y;
+					d3d->cmd_list->RSSetViewports(1, &vp);
+					D3D12_RECT scissor_rect;
+					scissor_rect.left = vec.x;
+					scissor_rect.top = vec.y;
+					scissor_rect.right = vec.x + vec.z;
+					scissor_rect.bottom = vec.y + vec.w;
+					d3d->cmd_list->RSSetScissorRects(1, &scissor_rect);
+					break;
+				}
+			}
+		}
+		next_page:
+
+		page = page->header.next;
+	}
+	#undef READ
+
+	stream.num_drawcalls = num_drawcalls;
+	stream.upload_duration = upload_duration;
+	stream.upload_size = upload_size;
 }
 
 } // namespace

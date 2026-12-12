@@ -20,7 +20,7 @@
 #include "engine/resource_manager.h"
 #include "engine/world.h"
 #include "imgui/IconsFontAwesome5.h"
-#include "renderer/draw_stream.h"
+#include "renderer/gpu/gpu.h"
 #include "renderer/font.h"
 #include "renderer/gpu_scene.h"
 #include "core/sort.h"
@@ -1372,7 +1372,7 @@ struct RenderModuleImpl final : RenderModule {
 		if (!sorted.empty()) {
 			if (im.gpu_data) {
 				Renderer::MemRef mem = m_renderer.copy(sorted.begin(), sorted.byte_size());
-				DrawStream& stream = m_renderer.getDrawStream();
+				gpu::CommandStream& stream = m_renderer.getDrawStream();
 				stream.update(im.gpu_data, mem.data, mem.size);
 				stream.freeMemory(mem.data, m_renderer.getAllocator());
 			}
@@ -1610,7 +1610,7 @@ struct RenderModuleImpl final : RenderModule {
 		dst.count = count;
 		if (count == 0) return;
 		const u32 bytes = count * elem_size;
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		if (dst.capacity < bytes) {
 			if (dst.buffer) m_renderer.getEndFrameDrawStream().destroy(dst.buffer);
 			const u32 cap = maximum((bytes + 15u) & ~15u, dst.capacity * 2);
@@ -3494,7 +3494,7 @@ void ReflectionProbe::LoadJob::callback(Span<const u8> data, bool success) {
 	ASSERT(desc.is_cubemap);
 
 	u32 layer = probe.texture_id;
-	DrawStream& stream = m_module.m_renderer.getDrawStream();
+	gpu::CommandStream& stream = m_module.m_renderer.getDrawStream();
 	const u32 offset = u32(image_data - data.begin());
 	const Renderer::MemRef mem = m_module.m_renderer.copy(image_data, data.length() - offset);
 	InputMemoryStream blob(mem.data, data.length() - offset);

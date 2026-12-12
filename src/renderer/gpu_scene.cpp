@@ -9,7 +9,7 @@
 #include "engine/engine.h"
 #include "engine/resource_manager.h"
 #include "renderer/cluster_streaming.h"
-#include "renderer/draw_stream.h"
+#include "renderer/gpu/gpu.h"
 #include "renderer/material.h"
 #include "renderer/mesh_clusters.h"
 #include "renderer/model.h"
@@ -301,7 +301,7 @@ static bool allocPools(GPUSceneRegistry& res, GPULodModelEntry& entry, const Mod
 	entry.first_mesh = rangeAlloc(res.lod_mesh_ranges, count);
 	if (res.lod_mesh_ranges.size > (u32)res.lod_meshes.data.size()) res.lod_meshes.resize(res.lod_mesh_ranges.size);
 
-	DrawStream& stream = res.renderer.getDrawStream();
+	gpu::CommandStream& stream = res.renderer.getDrawStream();
 	const gpu::BufferHandle pool = streamer.getDataBuffer();
 	u32 cursor = entry.pool_offset;
 	for (u32 i = 0; i < count; ++i) {
@@ -735,7 +735,7 @@ void destroyGPUScene(GPUScene* ptr) {
 	}
 	scene.chunk_bounds.destroy(scene.renderer);
 	scene.chunk_table.destroy(scene.renderer);
-	DrawStream& stream = scene.renderer.getEndFrameDrawStream();
+	gpu::CommandStream& stream = scene.renderer.getEndFrameDrawStream();
 	if (scene.bounds) stream.destroy(scene.bounds);
 	if (scene.instances) stream.destroy(scene.instances);
 	scene.shader->decRefCount();
@@ -892,7 +892,7 @@ void uploadGPUScene(GPUScene& scene) {
 	const gpu::BufferHandle instances = scene.instances;
 	const gpu::ProgramHandle program = scene.shader->getProgram(0);
 	const u32 frame = renderer.frameNumber();
-	DrawStream& stream = renderer.getDrawStream();
+	gpu::CommandStream& stream = renderer.getDrawStream();
 	stream.beginProfileBlock("gpu scene", 0, false);
 	if (old_bounds) {
 		stream.copy(bounds, old_bounds, 0, 0, old_capacity * sizeof(GPUSceneBounds));

@@ -12,7 +12,7 @@ namespace Lumix
 {
 
 
-struct DrawStream;
+namespace gpu { struct CommandStream; }
 struct Renderer;
 struct Texture;
 
@@ -81,7 +81,7 @@ struct LUMIX_RENDERER_API Shader final : Resource {
 	
 	gpu::ProgramHandle getProgram(u64 defines);
 	gpu::ProgramHandle getProgram(gpu::StateFlags state, gpu::PrimitiveType primitive_type, u64 defines, const char* attr_defines);
-	void compile(gpu::ProgramHandle program, const ShaderKey& key, DrawStream& stream);
+	void compile(gpu::ProgramHandle program, const ShaderKey& key, gpu::CommandStream& stream);
 	static void toUniformVarName(Span<char> out, const char* in);
 	static void toTextureVarName(Span<char> out, const char* in);
 

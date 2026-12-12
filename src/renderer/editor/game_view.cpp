@@ -18,7 +18,6 @@
 #include "engine/resource_manager.h"
 #include "engine/world.h"
 #include "game_view.h"
-#include "renderer/draw_stream.h"
 #include "renderer/gpu/gpu.h"
 #include "renderer/pipeline.h"
 #include "renderer/render_module.h"
@@ -221,14 +220,7 @@ void GameView::onFullscreenGUI(WorldEditor& editor)
 		m_pipeline->render(false);
 		const gpu::TextureHandle texture_handle = m_pipeline->getOutput();
 		m_was_rendered = true;
-		if (gpu::isOriginBottomLeft())
-		{
-			ImGui::Image(texture_handle, size, ImVec2(0, 1), ImVec2(1, 0));
-		}
-		else
-		{
-			ImGui::Image(texture_handle, size);
-		}
+		ImGui::Image(texture_handle, size);
 	}
 	else {
 		ImGuiEx::Rect(size.x, size.y, 0xff0000FF);
@@ -455,12 +447,7 @@ void GameView::windowUI(const char* window_name) {
 
 			const ImVec2 view_pos = ImGui::GetCursorScreenPos();
 			if (texture_handle) {
-				if (gpu::isOriginBottomLeft()) {
-					ImGui::Image(texture_handle, display_size, ImVec2(0, 1), ImVec2(1, 0));
-				}
-				else {
-					ImGui::Image(texture_handle, display_size);
-				}
+				ImGui::Image(texture_handle, display_size);
 			}
 			else {
 				ImGuiEx::Rect(display_size.x, display_size.y, 0xffFF00FF);

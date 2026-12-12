@@ -4,7 +4,7 @@
 #include "core/log.h"
 #include "core/profiler.h"
 #include "core/sort.h"
-#include "renderer/draw_stream.h"
+#include "renderer/gpu/gpu.h"
 #include "renderer/model.h"
 #include "renderer/renderer.h"
 
@@ -296,7 +296,7 @@ ClusterStreamer::ClusterStreamer(Renderer& renderer, IAllocator& allocator)
 	, m_feedback_local(allocator)
 {}
 
-void ClusterStreamer::destroy(DrawStream& stream) {
+void ClusterStreamer::destroy(gpu::CommandStream& stream) {
 	if (m_data_buffer) stream.destroy(m_data_buffer);
 	m_data_buffer = gpu::INVALID_BUFFER;
 	if (m_scratch_buffer) stream.destroy(m_scratch_buffer);

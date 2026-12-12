@@ -431,7 +431,7 @@ static void scriptBindless(ex_runtime*, ex_call_frame frame) {
 	EvoxRenderContext* ctx = readContext(frame);
 	if (!ctx) return;
 	EX_ARG(frame, u32, rb);
-	DrawStream& stream = ctx->pipeline->getRenderer().getDrawStream();
+	gpu::CommandStream& stream = ctx->pipeline->getRenderer().getDrawStream();
 	EX_RESULT(frame, ctx->pipeline->toBindless(fromScript(rb), stream).value);
 }
 
@@ -439,7 +439,7 @@ static void scriptRWBindless(ex_runtime*, ex_call_frame frame) {
 	EvoxRenderContext* ctx = readContext(frame);
 	if (!ctx) return;
 	EX_ARG(frame, u32, rb);
-	DrawStream& stream = ctx->pipeline->getRenderer().getDrawStream();
+	gpu::CommandStream& stream = ctx->pipeline->getRenderer().getDrawStream();
 	const RenderBufferHandle handle = fromScript(rb);
 	bool known = false;
 	for (u32 i = 0; i < ctx->written_count; ++i) known = known || ctx->written[i] == handle;
@@ -510,7 +510,7 @@ static void scriptBlit(ex_runtime*, ex_call_frame frame) {
 		panic(frame, "Invalid render buffer");
 		return;
 	}
-	DrawStream& stream = ctx->pipeline->getRenderer().getDrawStream();
+	gpu::CommandStream& stream = ctx->pipeline->getRenderer().getDrawStream();
 	flushWrites(*ctx);
 	ctx->pipeline->blit(ctx->pipeline->toBindless(fromScript(src), stream), ctx->pipeline->toRWBindless(fromScript(dst), stream), IVec2((i32)width, (i32)height));
 	ctx->pipeline->getRenderer().getDrawStream().uavBarrier();

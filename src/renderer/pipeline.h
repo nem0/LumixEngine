@@ -56,7 +56,7 @@ namespace UniformBuffer {
 
 // Binds buffers that vertex shaders pull their data from, see vertex_pulling.hlsli.
 // `vertices` are vertices of a mesh, `instances` are optional instance data from the offset in bytes.
-LUMIX_RENDERER_API void bindPulledBuffers(struct DrawStream& stream, struct UniformPool& pool, gpu::BufferHandle vertices, gpu::BufferHandle instances = gpu::INVALID_BUFFER, u32 instances_offset = 0, gpu::BufferHandle bones = gpu::INVALID_BUFFER);
+LUMIX_RENDERER_API void bindPulledBuffers(gpu::CommandStream& stream, struct UniformPool& pool, gpu::BufferHandle vertices, gpu::BufferHandle instances = gpu::INVALID_BUFFER, u32 instances_offset = 0, gpu::BufferHandle bones = gpu::INVALID_BUFFER);
 
 enum class OcclusionMode : u32 {
 	NONE,
@@ -131,8 +131,8 @@ struct LUMIX_RENDERER_API Pipeline {
 	virtual void drawArray(u32 indices_offset, u32 indices_count, Shader& shader, u64 define_mask = 0, gpu::StateFlags state = gpu::StateFlags::DEPTH_WRITE | gpu::StateFlags::DEPTH_FN_GREATER) = 0;
 	virtual void clear(gpu::ClearFlags flags, float r, float g, float b, float a, float depth) = 0;
 	// also emits barriers
-	virtual gpu::BindlessHandle toBindless(RenderBufferHandle rb_idx, struct DrawStream& stream) = 0;
-	virtual gpu::RWBindlessHandle toRWBindless(RenderBufferHandle rb_idx, DrawStream& stream) = 0;
+	virtual gpu::BindlessHandle toBindless(RenderBufferHandle rb_idx, gpu::CommandStream& stream) = 0;
+	virtual gpu::RWBindlessHandle toRWBindless(RenderBufferHandle rb_idx, gpu::CommandStream& stream) = 0;
 
 	virtual void setUniformRaw(Span<const u8> mem, UniformBuffer::Enum bind_point = UniformBuffer::DRAWCALL) = 0;
 	virtual void blit(gpu::BindlessHandle src, gpu::RWBindlessHandle dst, IVec2 size, bool flip_x = false, bool flip_y = false) = 0;

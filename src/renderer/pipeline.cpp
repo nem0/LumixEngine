@@ -11,7 +11,6 @@
 #include "core/simd_math.h"
 #include "core/stack_array.h"
 #include "cluster_streaming.h"
-#include "draw_stream.h"
 #include "draw2d.h"
 #include "engine/component_types.h"
 #include "engine/engine.h"
@@ -171,7 +170,7 @@ static const float SHADOW_CAM_FAR = 500.0f;
 
 } // anonymous namespace
 
-void bindPulledBuffers(DrawStream& stream, UniformPool& pool, gpu::BufferHandle vertices, gpu::BufferHandle instances, u32 instances_offset, gpu::BufferHandle bones) {
+void bindPulledBuffers(gpu::CommandStream& stream, UniformPool& pool, gpu::BufferHandle vertices, gpu::BufferHandle instances, u32 instances_offset, gpu::BufferHandle bones) {
 	const Mesh::VertexBufferBinding binding = {
 		gpu::getBindlessHandle(vertices).value,
 		instances ? gpu::getBindlessHandle(instances).value : 0,
@@ -445,7 +444,7 @@ struct PipelineImpl final : Pipeline {
 			plugin->pipelineDestroyed(*this);
 		}
 
-		DrawStream& stream = m_renderer.getEndFrameDrawStream();
+		gpu::CommandStream& stream = m_renderer.getEndFrameDrawStream();
 
 		m_blit_shader->decRefCount();
 		m_draw2d_shader->decRefCount();
@@ -572,10 +571,9 @@ struct PipelineImpl final : Pipeline {
 			Matrix view_matrix;
 			view_matrix.lookAt(shadow_cam_pos, shadow_cam_pos + light_forward, yvec);
 
-			const float ymul = gpu::isOriginBottomLeft() ? 0.5f : -0.5f;
 			const Matrix bias_matrix(
 				Vec4(0.5, 0.0, 0.0, 0.0),
-				Vec4(0.0, ymul, 0.0, 0.0),
+				Vec4(0.0, -0.5, 0.0, 0.0),
 				Vec4(0.0, 0.0, 1.0, 0.0),
 				Vec4(0.5, 0.5, 0.0, 1.0));
 
@@ -632,7 +630,7 @@ struct PipelineImpl final : Pipeline {
 
 		// we treat every light with fov > PI as omnidirectional
 		if (light.fov > PI) {
-			DrawStream& stream = m_renderer.getDrawStream();
+			gpu::CommandStream& stream = m_renderer.getDrawStream();
 
 			const Quat faces_rot[] = {
 				Quat(Vec3(0, 1, 0), -PI * 0.5f),
@@ -741,7 +739,7 @@ struct PipelineImpl final : Pipeline {
 
 	void clear(gpu::ClearFlags flags, float r, float g, float b, float a, float depth) override {
 		const Vec4 color = Vec4(r, g, b, a);
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		stream.clear(flags, &color.x, depth);
 	}
 
@@ -794,7 +792,7 @@ struct PipelineImpl final : Pipeline {
 			m_post_cull.hzb = hzb;
 		}
 
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		beginBlock("render scene");
 		// remember the camera of the main view when cluster camera freezing is turned on, forget it when it's turned off
 		if (!cp.is_shadow) {
@@ -836,7 +834,7 @@ struct PipelineImpl final : Pipeline {
 		const IVec2 size(maximum(m_viewport.w, 1), maximum(m_viewport.h, 1));
 		if (maximum(size.x, size.y) < 2) return false;
 		if (m_hzb[0] && m_hzb[1] && m_hzb_size == size) return true;
-		DrawStream& end_frame_stream = m_renderer.getEndFrameDrawStream();
+		gpu::CommandStream& end_frame_stream = m_renderer.getEndFrameDrawStream();
 		for (gpu::TextureHandle& t : m_hzb) {
 			if (t) end_frame_stream.destroy(t);
 			t = m_renderer.createTexture(maximum(size.x >> 1, 1), maximum(size.y >> 1, 1), 1, gpu::TextureFormat::R32F, gpu::TextureFlags::COMPUTE_WRITE, Renderer::MemRef(), "occlusion pyramid");
@@ -852,8 +850,8 @@ struct PipelineImpl final : Pipeline {
 		if (!m_hzb_frame_cp_valid || !m_hzb[0] || !m_hzb[1] || !m_hzb_shader->isReady() || depth == INVALID_RENDERBUFFER) return;
 		if (m_hzb_size != IVec2(m_viewport.w, m_viewport.h)) return;	// the size changed since the view was culled
 
-		DrawStream& stream = m_renderer.getDrawStream();
-		DrawStream& end_frame_stream = m_renderer.getEndFrameDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& end_frame_stream = m_renderer.getEndFrameDrawStream();
 		const u32 target = 1 - m_hzb_prev;
 		const gpu::TextureHandle tex = m_hzb[target];
 
@@ -950,7 +948,7 @@ struct PipelineImpl final : Pipeline {
 		}
 
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		const TransientSlice ub = alloc(uniform_pool, &pass_state, sizeof(PassState));
 		stream.bindUniformBuffer(UniformBuffer::PASS, ub.buffer, ub.offset, ub.size);
 	}
@@ -959,7 +957,7 @@ struct PipelineImpl final : Pipeline {
 		PROFILE_FUNCTION();
 		if (!shader.isReady()) return;
 
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		const gpu::ProgramHandle program = shader.getProgram(state, gpu::PrimitiveType::TRIANGLE_STRIP, define_mask, "");
 		stream.useProgram(program);
 		stream.bindIndexBuffer(gpu::INVALID_BUFFER);
@@ -993,7 +991,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void setUniformRaw(Span<const u8> mem, UniformBuffer::Enum bind_point = UniformBuffer::DRAWCALL) override {
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		UniformPool& pool = m_renderer.getUniformPool();
 		TransientSlice ub = alloc(pool, mem.begin(), mem.length());
 		stream.bindUniformBuffer(bind_point, ub.buffer, ub.offset, ub.size);
@@ -1015,7 +1013,7 @@ struct PipelineImpl final : Pipeline {
 		gpu::ProgramHandle program = shader.getProgram(define ? 1ull << m_renderer.getShaderDefineIdx(define) : 0);
 		if (!program) return;
 
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		stream.useProgram(program);
 		stream.dispatch(x, y, z);
 	}
@@ -1066,21 +1064,21 @@ struct PipelineImpl final : Pipeline {
 			IVec2(0, 0),
 			IVec2(1, 1)
 		};
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		copy_ub.src = toBindless(src, stream);
 		copy_ub.dst = toRWBindless(dst, stream);
 		setUniform(copy_ub);
 		dispatch(*m_blit_shader, (size.x + 15) / 16, (size.y + 15) / 16, 1);
 	}
 
-	gpu::BindlessHandle toBindless(RenderBufferHandle rb_idx, DrawStream& stream) override { 
+	gpu::BindlessHandle toBindless(RenderBufferHandle rb_idx, gpu::CommandStream& stream) override { 
 		if (rb_idx == INVALID_RENDERBUFFER) return gpu::INVALID_BINDLESS_HANDLE;
 		gpu::TextureHandle tex = m_renderer.toTexture(rb_idx);
 		stream.barrier(tex, gpu::BarrierType::READ);
 		return gpu::getBindlessHandle(tex);
 	}
 
-	gpu::RWBindlessHandle toRWBindless(RenderBufferHandle rb_idx, DrawStream& stream) override { 
+	gpu::RWBindlessHandle toRWBindless(RenderBufferHandle rb_idx, gpu::CommandStream& stream) override { 
 		if (rb_idx == INVALID_RENDERBUFFER) return gpu::INVALID_RW_BINDLESS_HANDLE;
 		gpu::TextureHandle tex = m_renderer.toTexture(rb_idx);
 		stream.barrier(tex, gpu::BarrierType::WRITE);
@@ -1101,7 +1099,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void beginFrame3D() override {
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		gpu::BufferHandle sbs[] = {
 			gpu::INVALID_BUFFER,
 			gpu::INVALID_BUFFER,
@@ -1122,7 +1120,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void bindGlobalState(RenderBufferHandle shadowmap) override {
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		m_global_state.shadowmap_bindless = toBindless(shadowmap, stream);
 		m_global_state.shadow_atlas_bindless = m_shadow_atlas.texture ? gpu::getBindlessHandle(m_shadow_atlas.texture) : gpu::INVALID_BINDLESS_HANDLE;
 		TransientSlice gsb = alloc(m_renderer.getUniformPool(), &m_global_state, sizeof(GlobalState));
@@ -1141,7 +1139,7 @@ struct PipelineImpl final : Pipeline {
 
 	void blitOutputToScreen() override {
 		PROFILE_FUNCTION();
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		stream.beginProfileBlock("blit_to_screen", 0, true);
 
 		if (m_blit_screen_program == gpu::INVALID_PROGRAM) {
@@ -1296,7 +1294,7 @@ struct PipelineImpl final : Pipeline {
 			case PipelineType::GUI_EDITOR: beginBlock("GUI editor"); break;
 		}
 
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
 		const TransientSlice global_state_buffer = alloc(uniform_pool, &global_state, sizeof(GlobalState));
 
@@ -1331,7 +1329,7 @@ struct PipelineImpl final : Pipeline {
 		if (!has_tris && !has_lines) return;
 
 		m_renderer.setRenderTargets(Span(&output, 1), depth);
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		beginBlock("debug shapes");
 		struct DebugVertex {
 			Vec3 pos;
@@ -1398,7 +1396,7 @@ struct PipelineImpl final : Pipeline {
 
 		const Texture* atlas_texture = m_renderer.getFontManager().getAtlasTexture();
 
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
 		TransientPool& transient_pool = m_renderer.getTransientPool();
 		
@@ -1433,19 +1431,10 @@ struct PipelineImpl final : Pipeline {
 				stream.scissor(0, 0, size.x, size.y);
 			}
 			else {
-				const u32 h = u32(clamp(cmd.clip_size.y, 0.f, 65535.f));
-				if (gpu::isOriginBottomLeft()) {
-					stream.scissor(u32(maximum(cmd.clip_pos.x, 0.0f)),
-						size.y - u32(maximum(cmd.clip_pos.y, 0.0f)) - h,
-						u32(minimum(cmd.clip_size.x, 65535.0f)),
-						u32(minimum(cmd.clip_size.y, 65535.0f)));
-				}
-				else {
-					stream.scissor(u32(maximum(cmd.clip_pos.x, 0.0f)),
-						u32(maximum(cmd.clip_pos.y, 0.0f)),
-						u32(minimum(cmd.clip_size.x, 65535.0f)),
-						u32(minimum(cmd.clip_size.y, 65535.0f)));
-				}
+				stream.scissor(u32(maximum(cmd.clip_pos.x, 0.0f)),
+					u32(maximum(cmd.clip_pos.y, 0.0f)),
+					u32(minimum(cmd.clip_size.x, 65535.0f)),
+					u32(minimum(cmd.clip_size.y, 65535.0f)));
 			}
 			
 			gpu::TextureHandle texture_id = atlas_texture->handle;
@@ -1479,7 +1468,7 @@ struct PipelineImpl final : Pipeline {
 		if (terrains.empty()) return;
 
 		const u64 define_mask = define ? 1ull << m_renderer.getShaderDefineIdx(define) : 0;
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
 		beginBlock("terrain");
 		{
@@ -1622,7 +1611,7 @@ struct PipelineImpl final : Pipeline {
 
 		define_mask |= 1ull << m_renderer.getShaderDefineIdx("GRASS");
 
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		beginBlock("grass");
 		{
 			// instances are pulled by vertex shaders
@@ -1712,7 +1701,7 @@ struct PipelineImpl final : Pipeline {
 		endBlock();
 	}
 
-	void drawParticles(DrawStream& stream, const CameraParams& cp, u8 layer, u64 define_mask, gpu::StateFlags render_state) {
+	void drawParticles(gpu::CommandStream& stream, const CameraParams& cp, u8 layer, u64 define_mask, gpu::StateFlags render_state) {
 		PROFILE_FUNCTION();
 
 		const auto& particle_systems = m_module->getParticleEmitters();
@@ -1919,10 +1908,9 @@ struct PipelineImpl final : Pipeline {
 		prj.setPerspective(light.fov, 1, 0.1f);
 		const Quat rot = -m_module->getWorld().getRotation(light.entity);
 		
-		const float ymul = gpu::isOriginBottomLeft() ? 0.5f : -0.5f;
 		const Matrix bias_matrix(
 				Vec4(0.5, 0.0, 0.0, 0.0),
-				Vec4(0.0, ymul, 0.0, 0.0),
+				Vec4(0.0, -0.5, 0.0, 0.0),
 				Vec4(0.0, 0.0, 1.0, 0.0),
 				Vec4(0.5, 0.5, 0.0, 1.0));
 
@@ -1966,7 +1954,7 @@ struct PipelineImpl final : Pipeline {
 		Light lights[64];
 	};
 
-	void drawProceduralGeometry(DrawStream& stream, const CameraParams& cp, u8 layer, u64 define_mask, gpu::StateFlags render_state) {
+	void drawProceduralGeometry(gpu::CommandStream& stream, const CameraParams& cp, u8 layer, u64 define_mask, gpu::StateFlags render_state) {
 		const World& world = m_module->getWorld();
 		const HashMap<EntityRef, ProceduralGeometry>& geometries = m_module->getProceduralGeometries();
 		const DVec3 camera_pos = cp.pos;
@@ -2112,7 +2100,7 @@ struct PipelineImpl final : Pipeline {
 	// At the start of a frame all the instances of the draws of the GPU scene are free, the views of the frame take them one after another.
 	void pushSceneDrawClear() {
 		if (!m_scene_counters || !m_scene_variants_shader || !m_scene_variants_shader->isReady()) return;
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		beginBlock("clear scene draws");
 		SceneVariantsUniforms ub;
 		memset(&ub, 0, sizeof(ub));
@@ -2184,7 +2172,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	struct SceneCullContext {
-		DrawStream& stream;
+		gpu::CommandStream& stream;
 		const ScenePassDesc& pass;
 		GPUScene& scene;
 		const GPUSceneRegistry& res;
@@ -2225,7 +2213,7 @@ struct PipelineImpl final : Pipeline {
 	void fillHZBUniforms(const SceneCullContext& ctx, HZBUniforms& hzb) {
 		const HZBState& state = ctx.pass.hzb;
 		if (!state.valid || state.mode == OcclusionMode::NONE) return;
-		DrawStream& stream = ctx.stream;
+		gpu::CommandStream& stream = ctx.stream;
 		const bool use_cur = ctx.post || ctx.current_hzb;
 		hzb.mode = use_cur ? 2 : 1;
 		const Matrix cur_vp = ctx.cull_cp.projection * ctx.cull_cp.view;
@@ -2240,7 +2228,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void cullSceneInstances(const SceneCullContext& ctx) {
-		DrawStream& stream = ctx.stream;
+		gpu::CommandStream& stream = ctx.stream;
 		if (ctx.post) {
 			stream.beginProfileBlock(makeSceneScopeName(ctx, "cluster cull"), 0, false);
 			for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) stream.barrier(b.buffer, gpu::BarrierType::READ);
@@ -2377,7 +2365,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void cullClusters(const SceneCullContext& ctx, ClusterViewUniforms& cu) {
-		DrawStream& stream = ctx.stream;
+		gpu::CommandStream& stream = ctx.stream;
 		memset(&cu, 0, sizeof(cu));
 		toPlanes(ctx.cull_cp, Span(cu.planes));
 		cu.cull_offset = clusterCullOffset(ctx);
@@ -2479,7 +2467,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void binAndEmitSceneDraws(const SceneCullContext& ctx) {
-		DrawStream& stream = ctx.stream;
+		gpu::CommandStream& stream = ctx.stream;
 		const gpu::BufferHandle cluster_data = ctx.streamer.getDataBuffer();
 
 		SceneVariantsUniforms draw_ub;
@@ -2604,7 +2592,7 @@ struct PipelineImpl final : Pipeline {
 		const u64 voxel_pass_defines = sceneDefine("DEPTH") | sceneDefine("DEFERRED");
 		if (ctx.pass.layer != m_renderer.getLayerIdx("default") || (ctx.pass.define_mask & voxel_pass_defines) == 0) return;
 
-		DrawStream& stream = ctx.stream;
+		gpu::CommandStream& stream = ctx.stream;
 		const gpu::BufferHandle cluster_data = ctx.streamer.getDataBuffer();
 		UniformPool& uniform_pool = m_renderer.getUniformPool();
 
@@ -2734,7 +2722,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	// Culls the instances of the GPU scene for a pass, selects their clusters and sorts them into variants on the GPU, and records the draws of the matching groups.
-	void runGPUSceneCulling(DrawStream& stream, const ScenePassDesc& pass) {
+	void runGPUSceneCulling(gpu::CommandStream& stream, const ScenePassDesc& pass) {
 		PROFILE_FUNCTION();
 		GPUScene& scene = m_module->getGPUScene();
 		const GPUSceneRegistry& res = getSceneRegistry(scene);
@@ -2838,7 +2826,7 @@ struct PipelineImpl final : Pipeline {
 
 	// the only per draw data of vertex pulling are buffers
 	// `instances` is pulled instance data of the draw (from the offset in bytes), if there is any
-	void bindPulledBuffers(DrawStream& stream, gpu::BufferHandle vertices, gpu::BufferHandle instances, u32 instances_offset, gpu::BufferHandle bones = gpu::INVALID_BUFFER) {
+	void bindPulledBuffers(gpu::CommandStream& stream, gpu::BufferHandle vertices, gpu::BufferHandle instances, u32 instances_offset, gpu::BufferHandle bones = gpu::INVALID_BUFFER) {
 		Lumix::bindPulledBuffers(stream, m_renderer.getUniformPool(), vertices, instances, instances_offset, bones);
 	}
 
@@ -2938,7 +2926,7 @@ struct PipelineImpl final : Pipeline {
 			offsets[g * 2 + 1] = decals.groups[g].out_offset1;
 		}
 
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		beginBlock("decals");
 		{
 			const CameraParams& cull_cp = !cp.is_shadow && m_cluster_frozen ? m_cluster_frozen_cp : cp;
@@ -3060,7 +3048,7 @@ struct PipelineImpl final : Pipeline {
 			m_shadow_atlas.texture = m_renderer.createTexture(ShadowAtlas::SIZE, ShadowAtlas::SIZE, 1, gpu::TextureFormat::D32, gpu::TextureFlags::NO_MIPS | gpu::TextureFlags::COMPUTE_WRITE, Renderer::MemRef(), "shadow_atlas");
 		}
 
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		m_global_state.light_atlas_indices_bindless = gpu::INVALID_BINDLESS_HANDLE;
 		m_global_state.light_atlas_indices_offset = 0;
 
@@ -3116,7 +3104,7 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void viewport(int x, int y, int w, int h) override {
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		stream.viewport(x, y, w, h);
 	}
 
@@ -3125,12 +3113,12 @@ struct PipelineImpl final : Pipeline {
 	}
 
 	void beginBlock(const char* name, bool stats = false) override {
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		stream.beginProfileBlock(name, 0, stats);
 	}
 
 	void endBlock() override {
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		stream.endProfileBlock();
 	}
 

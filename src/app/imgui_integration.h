@@ -27,7 +27,7 @@ struct ImGuiIntegration {
 		ImGui::Render();
 		Renderer* renderer = static_cast<Renderer*>(m_engine->getSystemManager().getSystem("renderer"));
 
-		DrawStream& stream = renderer->getDrawStream();
+		gpu::CommandStream& stream = renderer->getDrawStream();
 		stream.beginProfileBlock("imgui", 0, true);
 
 		u32 drawcalls = 0;
@@ -168,13 +168,13 @@ struct ImGuiIntegration {
 			case ImTextureStatus_OK: break;
 			case ImTextureStatus_WantUpdates: {
 					gpu::TextureHandle texture = (gpu::TextureHandle)(intptr_t)tex.GetTexID();
-					DrawStream& draw_stream = renderer->getDrawStream();
+					gpu::CommandStream& draw_stream = renderer->getDrawStream();
 					draw_stream.update(texture, 0, 0, 0, 0, tex.Width, tex.Height, gpu::TextureFormat::RGBA8, tex.GetPixels(), tex.Width * tex.Height * 4);
 					tex.SetStatus(ImTextureStatus_OK);
 				break;
 			}
 			case ImTextureStatus_WantDestroy: {
-				DrawStream& draw_stream = renderer->getEndFrameDrawStream();
+				gpu::CommandStream& draw_stream = renderer->getEndFrameDrawStream();
 				gpu::TextureHandle texture = (gpu::TextureHandle)tex.GetTexID();
 				draw_stream.destroy(texture);
 				tex.SetStatus(ImTextureStatus_Destroyed);
@@ -206,7 +206,7 @@ struct ImGuiIntegration {
 		u32 vertices_offset;
 	};
 
-	void encode(const ImDrawList* cmd_list, const ImGuiViewport* vp, Renderer* renderer, DrawStream& stream, gpu::ProgramHandle program, Vec2 scale, Vec2 offset) {
+	void encode(const ImDrawList* cmd_list, const ImGuiViewport* vp, Renderer* renderer, gpu::CommandStream& stream, gpu::ProgramHandle program, Vec2 scale, Vec2 offset) {
 		const TransientSlice ib = stream.allocTransient(cmd_list->IdxBuffer.size_in_bytes());
 		memcpy(ib.ptr, &cmd_list->IdxBuffer[0], cmd_list->IdxBuffer.size_in_bytes());
 
@@ -243,21 +243,11 @@ struct ImGuiIntegration {
 				uniform_data->vertices_offset = vb.offset;
 				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
 
-				const u32 h = u32(clamp((pcmd->ClipRect.w - pcmd->ClipRect.y), 0.f, 65535.f));
-
 				const ImVec2 pos = vp->DrawData->DisplayPos;
-				const u32 vp_height = u32(vp->Size.y);
-				if (gpu::isOriginBottomLeft()) {
-					stream.scissor(u32(maximum((pcmd->ClipRect.x - pos.x), 0.0f)),
-						vp_height - u32(maximum((pcmd->ClipRect.y - pos.y), 0.0f)) - h,
-						u32(clamp((pcmd->ClipRect.z - pcmd->ClipRect.x), 0.f, 65535.f)),
-						u32(clamp((pcmd->ClipRect.w - pcmd->ClipRect.y), 0.f, 65535.f)));
-				} else {
-					stream.scissor(u32(maximum((pcmd->ClipRect.x - pos.x), 0.0f)),
-						u32(maximum((pcmd->ClipRect.y - pos.y), 0.0f)),
-						u32(clamp((pcmd->ClipRect.z - pcmd->ClipRect.x), 0.f, 65535.f)),
-						u32(clamp((pcmd->ClipRect.w - pcmd->ClipRect.y), 0.f, 65535.f)));
-				}
+				stream.scissor(u32(maximum((pcmd->ClipRect.x - pos.x), 0.0f)),
+					u32(maximum((pcmd->ClipRect.y - pos.y), 0.0f)),
+					u32(clamp((pcmd->ClipRect.z - pcmd->ClipRect.x), 0.f, 65535.f)),
+					u32(clamp((pcmd->ClipRect.w - pcmd->ClipRect.y), 0.f, 65535.f)));
 
 				stream.drawIndexed(pcmd->IdxOffset * sizeof(u32) + ib.offset, pcmd->ElemCount, gpu::DataType::U32);
 			}

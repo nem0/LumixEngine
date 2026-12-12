@@ -45,7 +45,6 @@
 #include "renderer/editor/model_importer.h"
 #include "renderer/editor/particle_editor.h"
 #include "renderer/editor/procedural_mesh.h"
-#include "renderer/draw_stream.h"
 #include "renderer/font.h"
 #include "renderer/gpu/gpu.h"
 #include "renderer/material.h"
@@ -1155,7 +1154,7 @@ struct TextureAssetEditorWindow : AssetEditorWindow, SimpleUndoRedo {
 
 			SystemManager& system_manager = m_app.getEngine().getSystemManager();
 			auto* renderer = (Renderer*)system_manager.getSystem("renderer");
-			DrawStream& stream = renderer->getDrawStream();
+			gpu::CommandStream& stream = renderer->getDrawStream();
 
 			stream.createTextureView(m_texture_view
 				, m_texture->handle
@@ -2688,16 +2687,14 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 				FileSystem& fs = engine.getFileSystem();
 				const Path path(".lumix/asset_tiles/", m_tile.out_path_hash, ".lbc");
 
-				if (!gpu::isOriginBottomLeft()) {
-					u32* p = (u32*)m_tile.data.getMutableData();
-					for (u32 y = 0; y < AssetBrowser::TILE_SIZE >> 1; ++y) {
-						for (u32 x = 0; x < AssetBrowser::TILE_SIZE; ++x) {
-							swap(p[x + y * AssetBrowser::TILE_SIZE], p[x + (AssetBrowser::TILE_SIZE - y - 1) * AssetBrowser::TILE_SIZE]);
-						}
+				u32* p = (u32*)m_tile.data.getMutableData();
+				for (u32 y = 0; y < AssetBrowser::TILE_SIZE >> 1; ++y) {
+					for (u32 x = 0; x < AssetBrowser::TILE_SIZE; ++x) {
+						swap(p[x + y * AssetBrowser::TILE_SIZE], p[x + (AssetBrowser::TILE_SIZE - y - 1) * AssetBrowser::TILE_SIZE]);
 					}
 				}
 
-				saveAsLBC(fs, path.c_str(), m_tile.data.data(), AssetBrowser::TILE_SIZE, AssetBrowser::TILE_SIZE, false, gpu::isOriginBottomLeft(), true, m_app.getAllocator());
+				saveAsLBC(fs, path.c_str(), m_tile.data.data(), AssetBrowser::TILE_SIZE, AssetBrowser::TILE_SIZE, false, false, true, m_app.getAllocator());
 				memset(m_tile.data.getMutableData(), 0, m_tile.data.size());
 				m_renderer->getEndFrameDrawStream().destroy(m_tile.texture);
 				m_tile.entity = INVALID_ENTITY;
@@ -2778,7 +2775,7 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 
 		m_tile.data.resize(AssetBrowser::TILE_SIZE * AssetBrowser::TILE_SIZE * 4);
 
-		DrawStream& stream = m_renderer->getDrawStream();
+		gpu::CommandStream& stream = m_renderer->getDrawStream();
 		
 		m_tile.texture = gpu::allocTextureHandle();
 		stream.createTexture(m_tile.texture, AssetBrowser::TILE_SIZE, AssetBrowser::TILE_SIZE, 1, gpu::TextureFormat::RGBA8, gpu::TextureFlags::COMPUTE_WRITE | gpu::TextureFlags::NO_MIPS, "tile_final");
@@ -2792,7 +2789,7 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 		m_tile.wait_for_readback = true;
 	}
 
-	void downscale(DrawStream& stream, gpu::TextureHandle src, u32 src_w, u32 src_h, gpu::TextureHandle dst, u32 dst_w, u32 dst_h) {
+	void downscale(gpu::CommandStream& stream, gpu::TextureHandle src, u32 src_w, u32 src_h, gpu::TextureHandle dst, u32 dst_w, u32 dst_h) {
 		if (!m_downscale_program) {
 			static const char* downscale_src = R"#(
 				struct Data {
@@ -2913,7 +2910,7 @@ struct ModelPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 			return;
 		}
 
-		DrawStream& stream = m_renderer->getDrawStream();
+		gpu::CommandStream& stream = m_renderer->getDrawStream();
 		m_tile.texture = gpu::allocTextureHandle();
 		stream.createTexture(m_tile.texture, AssetBrowser::TILE_SIZE, AssetBrowser::TILE_SIZE, 1, gpu::TextureFormat::RGBA8, gpu::TextureFlags::COMPUTE_WRITE | gpu::TextureFlags::NO_MIPS, "tile_final");
 		gpu::TextureHandle tile_tmp = gpu::allocTextureHandle();
@@ -3640,11 +3637,8 @@ struct EnvironmentProbePlugin final : PropertyGrid::IPlugin {
 
 		Vec3 dirs[] = { {-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1} };
 		Vec3 ups[] = { {0, 1, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, 1, 0} };
-		Vec3 ups_opengl[] = { { 0, -1, 0 },{ 0, -1, 0 },{ 0, 0, 1 },{ 0, 0, -1 },{ 0, -1, 0 },{ 0, -1, 0 } };
 
-		DrawStream& stream = renderer.getDrawStream();
-		const bool ndc_bottom_left = gpu::isOriginBottomLeft();
-
+		gpu::CommandStream& stream = renderer.getDrawStream();
 		// capture cubemap
 		gpu::TextureHandle cubemap = gpu::allocTextureHandle();
 		stream.beginProfileBlock("probe job", 0, false);
@@ -3652,10 +3646,10 @@ struct EnvironmentProbePlugin final : PropertyGrid::IPlugin {
 		if (!job.is_reflection) flags |= gpu::TextureFlags::NO_MIPS;
 		stream.createTexture(cubemap, texture_size, texture_size, 1, gpu::TextureFormat::RGBA32F, flags, "probe");
 		for (int i = 0; i < 6; ++i) {
-			Vec3 side = cross(ndc_bottom_left ? ups_opengl[i] : ups[i], dirs[i]);
+			Vec3 side = cross(ups[i], dirs[i]);
 			Matrix mtx = Matrix::IDENTITY;
 			mtx.setZVector(dirs[i]);
-			mtx.setYVector(ndc_bottom_left ? ups_opengl[i] : ups[i]);
+			mtx.setYVector(ups[i]);
 			mtx.setXVector(side);
 			viewport.pos = job.position;
 			viewport.rot = mtx.getRotation();
@@ -4903,7 +4897,7 @@ struct EditorUIRenderPlugin final : StudioApp::GUIPlugin
 		shutdownImGui();
 		SystemManager& system_manager = m_engine.getSystemManager();
 		Renderer* renderer = (Renderer*)system_manager.getSystem("renderer");
-		DrawStream& ds = renderer->getEndFrameDrawStream();
+		gpu::CommandStream& ds = renderer->getEndFrameDrawStream();
 		for (gpu::TextureHandle t : m_imgui_textures) {
 			ds.destroy(t);
 		}
@@ -4932,7 +4926,7 @@ struct EditorUIRenderPlugin final : StudioApp::GUIPlugin
 		return iter.value();
 	}
 
-	void encode(const ImDrawList* cmd_list, const ImGuiViewport* vp, Renderer* renderer, DrawStream& stream, gpu::ProgramHandle program, Vec2 scale, Vec2 offset) {
+	void encode(const ImDrawList* cmd_list, const ImGuiViewport* vp, Renderer* renderer, gpu::CommandStream& stream, gpu::ProgramHandle program, Vec2 scale, Vec2 offset) {
 		UniformPool& uniform_pool = renderer->getUniformPool();
 		TransientPool& transient_pool = renderer->getTransientPool();
 
@@ -4972,21 +4966,11 @@ struct EditorUIRenderPlugin final : StudioApp::GUIPlugin
 				uniform_data->vertices_offset = vb.offset;
 				stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub.buffer, ub.offset, ub.size);
 
-				const u32 h = u32(clamp((pcmd->ClipRect.w - pcmd->ClipRect.y), 0.f, 65535.f));
-
 				const ImVec2 pos = vp->DrawData->DisplayPos;
-				const u32 vp_height = u32(vp->Size.y);
-				if (gpu::isOriginBottomLeft()) {
-					stream.scissor(u32(maximum((pcmd->ClipRect.x - pos.x), 0.0f)),
-						vp_height - u32(maximum((pcmd->ClipRect.y - pos.y), 0.0f)) - h,
-						u32(clamp((pcmd->ClipRect.z - pcmd->ClipRect.x), 0.f, 65535.f)),
-						u32(clamp((pcmd->ClipRect.w - pcmd->ClipRect.y), 0.f, 65535.f)));
-				} else {
-					stream.scissor(u32(maximum((pcmd->ClipRect.x - pos.x), 0.0f)),
-						u32(maximum((pcmd->ClipRect.y - pos.y), 0.0f)),
-						u32(clamp((pcmd->ClipRect.z - pcmd->ClipRect.x), 0.f, 65535.f)),
-						u32(clamp((pcmd->ClipRect.w - pcmd->ClipRect.y), 0.f, 65535.f)));
-				}
+				stream.scissor(u32(maximum((pcmd->ClipRect.x - pos.x), 0.0f)),
+					u32(maximum((pcmd->ClipRect.y - pos.y), 0.0f)),
+					u32(clamp((pcmd->ClipRect.z - pcmd->ClipRect.x), 0.f, 65535.f)),
+					u32(clamp((pcmd->ClipRect.w - pcmd->ClipRect.y), 0.f, 65535.f)));
 
 				stream.drawIndexed(pcmd->IdxOffset * sizeof(u32) + ib.offset, pcmd->ElemCount, gpu::DataType::U32);
 			}
@@ -5010,13 +4994,13 @@ struct EditorUIRenderPlugin final : StudioApp::GUIPlugin
 			case ImTextureStatus_OK: break;
 			case ImTextureStatus_WantUpdates: {
 					gpu::TextureHandle texture = (gpu::TextureHandle)(intptr_t)tex.GetTexID();
-					DrawStream& draw_stream = renderer->getDrawStream();
+					gpu::CommandStream& draw_stream = renderer->getDrawStream();
 					draw_stream.update(texture, 0, 0, 0, 0, tex.Width, tex.Height, gpu::TextureFormat::RGBA8, tex.GetPixels(), tex.Width * tex.Height * 4);
 					tex.SetStatus(ImTextureStatus_OK);
 				break;
 			}
 			case ImTextureStatus_WantDestroy: {
-				DrawStream& draw_stream = renderer->getEndFrameDrawStream();
+				gpu::CommandStream& draw_stream = renderer->getEndFrameDrawStream();
 				gpu::TextureHandle texture = (gpu::TextureHandle)tex.GetTexID();
 				draw_stream.destroy(texture);
 				tex.SetStatus(ImTextureStatus_Destroyed);
@@ -5043,7 +5027,7 @@ struct EditorUIRenderPlugin final : StudioApp::GUIPlugin
 		PROFILE_FUNCTION();
 		Renderer* renderer = static_cast<Renderer*>(m_engine.getSystemManager().getSystem("renderer"));
 
-		DrawStream& stream = renderer->getDrawStream();
+		gpu::CommandStream& stream = renderer->getDrawStream();
 		stream.beginProfileBlock("imgui", 0, true);
 
 		u32 drawcalls = 0;

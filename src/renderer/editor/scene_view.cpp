@@ -24,7 +24,6 @@
 #include "engine/reflection.h"
 #include "engine/resource_manager.h"
 #include "engine/world.h"
-#include "renderer/draw_stream.h"
 #include "renderer/draw2d.h"
 #include "renderer/editor/editor_icon.h"
 #include "renderer/editor/game_view.h"
@@ -667,7 +666,7 @@ struct SceneView::RenderPlugin : Lumix::RenderPlugin {
 			pipeline.clear(gpu::ClearFlags::ALL, 0, 0, 0, 0, 0);
 			pipeline.renderEntities(entities, gpu::StateFlags::DEPTH_WRITE | gpu::StateFlags::DEPTH_FUNCTION, "DEPTH");
 
-			DrawStream& stream = pipeline.getRenderer().getDrawStream();
+			gpu::CommandStream& stream = pipeline.getRenderer().getDrawStream();
 			struct {
 				gpu::BindlessHandle mask;
 				gpu::RWBindlessHandle output;
@@ -701,7 +700,7 @@ struct SceneView::RenderPlugin : Lumix::RenderPlugin {
 		// icons
 		if (m_show_icons) {
 			renderer.setRenderTargets(Span(&input, 1), icons_ds);
-			DrawStream& stream = pipeline.getRenderer().getDrawStream();
+			gpu::CommandStream& stream = pipeline.getRenderer().getDrawStream();
 			pipeline.setUniform(pipeline.toBindless(gbuffer.DS, stream), UniformBuffer::DRAWCALL2);
 			
 			const u64 mesh_instance_define = 1ull << renderer.getShaderDefineIdx("MESH_INSTANCE");
@@ -770,7 +769,7 @@ struct SceneView::RenderPlugin : Lumix::RenderPlugin {
 			renderer.setRenderTargets(Span(&input, 1), icons_ds);
 			pipeline.clear(gpu::ClearFlags::DEPTH, 0, 0, 0, 0, 0);
 
-			DrawStream& stream = renderer.getDrawStream();
+			gpu::CommandStream& stream = renderer.getDrawStream();
 			stream.beginProfileBlock("gizmos", 0, false);
 			{
 				TransientSlice vb = alloc(transient_pool, vertices.byte_size());
@@ -1522,12 +1521,7 @@ void SceneView::cameraPreviewGUI(Vec2 size) {
 	if (!texture_handle) return;
 
 	void* t = texture_handle;
-	if (gpu::isOriginBottomLeft()) {
-		ImGui::Image(t, size, ImVec2(0, 1), ImVec2(1, 0));
-	} 
-	else {
-		ImGui::Image(t, size);
-	}
+	ImGui::Image(t, size);
 }
 
 void SceneView::snapDown() {
@@ -1732,12 +1726,7 @@ void SceneView::onGUI() {
 			
 			if (texture_handle) {
 				void* t = texture_handle;
-				if (gpu::isOriginBottomLeft()) {
-					ImGui::Image(t, view_size, ImVec2(0, 1), ImVec2(1, 0));
-				} 
-				else {
-					ImGui::Image(t, view_size);
-				}
+				ImGui::Image(t, view_size);
 				const os::Point cursor = os::getMouseScreenPos();
 				m_cursor_pixel = IVec2(cursor.x - m_screen_x, cursor.y - m_screen_y);
 				m_cursor_visible = ImGui::IsItemHovered() && !m_is_mouse_captured;

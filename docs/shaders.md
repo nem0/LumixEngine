@@ -116,7 +116,7 @@ float4 mainPS() : SV_Target {
 ## Related functions
 
 * `Material::updateRenderData` - Updates material constant buffer.
-* `DrawStream::createProgram` - Adds some preamble to shaders.
+* `gpu::CommandStream::createProgram` - Adds the preamble with bindless resource and sampler declarations to shaders.
 * `ShaderPlugin::compile` - Handles includes and directives. Outputs HLSL source code.
 * `ShaderCompiler::compileStage` - Invokes **FXC** to compile HLSL to bytecode.
 

@@ -208,11 +208,7 @@ struct UIEditorWindow : AssetEditorWindow {
 					if (m_pipeline->render(true)) {
 						gpu::TextureHandle texture_handle = m_pipeline->getOutput();
 						if (texture_handle) {
-							if (gpu::isOriginBottomLeft()) {
-								ImGui::Image(texture_handle, canvas_size, ImVec2(0, 1), ImVec2(1, 0));
-							} else {
-								ImGui::Image(texture_handle, canvas_size);
-							}
+							ImGui::Image(texture_handle, canvas_size);
 							if (ImGui::IsItemHovered()) {
 								ImVec2 rect_min = ImGui::GetItemRectMin();
 								ImVec2 rect_max = ImGui::GetItemRectMax();
@@ -220,12 +216,7 @@ struct UIEditorWindow : AssetEditorWindow {
 								float relative_x = mouse_pos.x - rect_min.x;
 								float relative_y = mouse_pos.y - rect_min.y;
 								float canvas_x = relative_x / (rect_max.x - rect_min.x) * canvas_size.x;
-								float canvas_y;
-								if (gpu::isOriginBottomLeft()) {
-									canvas_y = (1.0f - relative_y / (rect_max.y - rect_min.y)) * canvas_size.y;
-								} else {
-									canvas_y = relative_y / (rect_max.y - rect_min.y) * canvas_size.y;
-								}
+								float canvas_y = relative_y / (rect_max.y - rect_min.y) * canvas_size.y;
 								Vec2 canvas_pos(canvas_x, canvas_y);
 								ui::Element* elem = m_document->getElementAt(canvas_pos);
 								if (elem) {

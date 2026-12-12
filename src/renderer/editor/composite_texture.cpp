@@ -16,7 +16,6 @@
 #include "editor/settings.h"
 #include "editor/studio_app.h"
 #include "editor/text_filter.h"
-#include "renderer/draw_stream.h"
 #include "renderer/texture.h"
 #include "renderer/renderer.h"
 #include "stb/stb_image.h"

@@ -332,7 +332,7 @@ struct DLSSPlugin : RenderPlugin {
 		if (!m_enabled || !g_ngx.initialized || !g_ngx.caps || g_ngx.broken) return INVALID_RENDERBUFFER;
 
 		Renderer& renderer = pipeline.getRenderer();
-		DrawStream& stream = renderer.getDrawStream();
+		gpu::CommandStream& stream = renderer.getDrawStream();
 		const Viewport vp = pipeline.getViewport();
 		const IVec2 display_size = pipeline.getDisplaySize();
 		const float frame_time_delta = renderer.getEngine().getLastTimeDelta();

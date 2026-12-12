@@ -6,7 +6,7 @@
 #include "core/path.h"
 #include "core/profiler.h"
 #include "engine/resource_manager.h"
-#include "renderer/draw_stream.h"
+#include "renderer/gpu/gpu.h"
 #include "renderer/renderer.h"
 #include "renderer/texture.h"
 
@@ -48,7 +48,7 @@ bool ShaderKey::operator==(const ShaderKey& rhs) const {
 	return memcmp(this, &rhs, sizeof(rhs)) == 0;
 }
 
-void Shader::compile(gpu::ProgramHandle program, const ShaderKey& key, DrawStream& stream) {
+void Shader::compile(gpu::ProgramHandle program, const ShaderKey& key, gpu::CommandStream& stream) {
 	PROFILE_BLOCK("compile_shader");
 	const char* prefixes[68];
 	StaticString<128> defines_code[64];

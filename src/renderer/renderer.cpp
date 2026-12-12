@@ -20,7 +20,7 @@
 #include "core/string.h"
 #include "engine/world.h"
 #include "renderer/cluster_streaming.h"
-#include "renderer/draw_stream.h"
+#include "renderer/gpu/gpu.h"
 #include "renderer/font.h"
 #include "renderer/gpu/gpu_nvperf.h"
 #include "renderer/gpu_scene.h"
@@ -198,9 +198,9 @@ struct FrameData {
 	RendererImpl& renderer;
 	jobs::Signal can_setup;
 	u32 frame_number = 0;
-	DrawStream begin_frame_draw_stream;
-	DrawStream draw_stream;
-	DrawStream end_frame_draw_stream;
+	gpu::CommandStream begin_frame_draw_stream;
+	gpu::CommandStream draw_stream;
+	gpu::CommandStream end_frame_draw_stream;
 };
 
 
@@ -252,234 +252,6 @@ struct SpriteResourceManager final : ResourceManager {
 };
 
 
-struct GPUProfiler
-{
-	struct Query
-	{
-		StaticString<32> name;
-		gpu::QueryHandle handle;
-		gpu::QueryHandle stats = gpu::INVALID_QUERY;
-		u64 result;
-		i64 profiler_link;
-		bool is_end;
-		bool is_frame;
-	};
-
-
-	GPUProfiler(IAllocator& allocator) 
-		: m_queries(allocator)
-		, m_pool(allocator)
-		, m_stats_pool(allocator)
-		, m_gpu_to_cpu_offset(0)
-	{
-	}
-
-
-	~GPUProfiler()
-	{
-		ASSERT(m_pool.empty());
-		ASSERT(m_queries.empty());
-	}
-
-
-	u64 toCPUTimestamp(u64 gpu_timestamp) const
-	{
-		return u64(gpu_timestamp * (os::Timer::getFrequency() / double(gpu::getQueryFrequency()))) + m_gpu_to_cpu_offset;
-	}
-
-
-	void init()
-	{
-		PROFILE_FUNCTION();
-		gpu::QueryHandle q = gpu::createQuery(gpu::QueryType::TIMESTAMP);
-		gpu::queryTimestamp(q);
-		const u64 cpu_timestamp = os::Timer::getRawTimestamp();
-
-		u32 try_num = 0;
-		while (!gpu::isQueryReady(q) && try_num < 10) {
-			gpu::present();
-			++try_num;
-		}
-		if (try_num == 10) {
-			logError("Failed to get GPU timestamp, timings are unreliable.");
-			m_gpu_to_cpu_offset = 0;
-		}
-		else {
-			const u64 gpu_timestamp = gpu::getQueryResult(q);
-			m_gpu_to_cpu_offset = cpu_timestamp - u64(gpu_timestamp * (os::Timer::getFrequency() / double(gpu::getQueryFrequency())));
-			gpu::destroy(q);
-		}
-	}
-
-
-	void clear()
-	{
-		for(const Query& q : m_queries) {
-			if (!q.is_frame) gpu::destroy(q.handle);
-		}
-		m_queries.clear();
-
-		for(const gpu::QueryHandle h : m_pool) {
-			gpu::destroy(h);
-		}
-		m_pool.clear();
-
-		if (m_stats_query) gpu::destroy(m_stats_query);
-		m_stats_query = gpu::INVALID_QUERY;
-
-		for(const gpu::QueryHandle h : m_stats_pool) {
-			gpu::destroy(h);
-		}
-		m_stats_pool.clear();
-	}
-
-
-	gpu::QueryHandle allocQuery()
-	{
-		if(!m_pool.empty()) {
-			const gpu::QueryHandle res = m_pool.back();
-			m_pool.pop();
-			return res;
-		}
-		return gpu::createQuery(gpu::QueryType::TIMESTAMP);
-	}
-
-	gpu::QueryHandle allocStatsQuery()
-	{
-		if(!m_stats_pool.empty()) {
-			const gpu::QueryHandle res = m_stats_pool.back();
-			m_stats_pool.pop();
-			return res;
-		}
-		return gpu::createQuery(gpu::QueryType::STATS);
-	}
-
-
-	void beginQuery(const char* name, i64 profiler_link, bool stats)
-	{
-		jobs::MutexGuard lock(m_mutex);
-		Query& q = m_queries.emplace();
-		q.profiler_link = profiler_link;
-		q.name = name;
-		q.is_end = false;
-		q.is_frame = false;
-		q.handle = allocQuery();
-		gpu::queryTimestamp(q.handle);
-		if (stats) {
-			ASSERT(m_stats_counter == 0); // nested counters are not supported
-			m_stats_query = allocStatsQuery();
-			gpu::beginQuery(m_stats_query);
-			m_stats_counter = 1;
-			m_stats_name = name;
-		}
-		else if (m_stats_counter > 0) {
-			++m_stats_counter;
-		}
-	}
-
-
-	void endQuery()
-	{
-		jobs::MutexGuard lock(m_mutex);
-		Query& q = m_queries.emplace();
-		q.is_end = true;
-		q.is_frame = false;
-		q.handle = allocQuery();
-		gpu::queryTimestamp(q.handle);
-		if (m_stats_counter > 0) {
-			--m_stats_counter;
-			if (m_stats_counter == 0) {
-				gpu::endQuery(m_stats_query);
-				q.stats = m_stats_query;
-				q.name = m_stats_name;
-				m_stats_query = gpu::INVALID_QUERY;
-			}
-		}
-	}
-
-
-	// a counter for each block with stats, e.g. the geometry pass and every shadow pass have their own, "GPU triangles" is the sum
-	void pushBlockTriangles(const StaticString<32>& block, u64 primitives) {
-		for (u32 i = 0; i < m_block_counters_count; ++i) {
-			if (m_block_counters[i].name == block.data) {
-				profiler::pushCounter(m_block_counters[i].counter, (float)primitives);
-				return;
-			}
-		}
-		if (m_block_counters_count == lengthOf(m_block_counters)) return;
-		BlockCounter& c = m_block_counters[m_block_counters_count++];
-		c.name = block;
-		c.counter = profiler::createCounter(StaticString<64>("GPU triangles: ", block.data), 0);
-		profiler::pushCounter(c.counter, (float)primitives);
-	}
-
-	void frame()
-	{
-		PROFILE_FUNCTION();
-		jobs::MutexGuard lock(m_mutex);
-		i32 processed = 0;
-		while (processed < m_queries.size()) {
-			Query q = m_queries[processed];
-			
-			if (!gpu::isQueryReady(q.handle)) break;
-
-			if (q.is_end) {
-				if (q.stats && !gpu::isQueryReady(q.stats)) break;
-
-				const u64 timestamp = toCPUTimestamp(gpu::getQueryResult(q.handle));
-				if (q.stats) {
-					const u64 primitives = gpu::getQueryResult(q.stats);
-					profiler::gpuStats(primitives);
-					m_frame_triangles += primitives;
-					pushBlockTriangles(q.name, primitives);
-					m_stats_pool.push(q.stats);
-				}
-				profiler::endGPUBlock(timestamp);
-				// the block "frame" is the end of the frame. Blocks with stats that are not in it, e.g. passes of the game that run before it,
-				// are counted in the frame that follows them
-				const bool is_frame = m_open_blocks_count > 0 && m_open_blocks_count <= lengthOf(m_open_blocks) && m_open_blocks[m_open_blocks_count - 1] == "frame";
-				if (m_open_blocks_count > 0) --m_open_blocks_count;
-				if (is_frame) {
-					static u32 triangles_counter = profiler::createCounter("GPU triangles", 0);
-					profiler::pushCounter(triangles_counter, (float)m_frame_triangles);
-					m_frame_triangles = 0;
-				}
-			}
-			else {
-				const u64 timestamp = toCPUTimestamp(gpu::getQueryResult(q.handle));
-				profiler::beginGPUBlock(q.name, timestamp, q.profiler_link);
-				if (m_open_blocks_count < lengthOf(m_open_blocks)) m_open_blocks[m_open_blocks_count] = q.name;
-				++m_open_blocks_count;
-			}
-			m_pool.push(q.handle);
-			++processed;
-		}
-		if (processed > 0) {
-			m_queries.eraseRange(0, processed);
-		}
-	}
-
-
-	Array<Query> m_queries;
-	Array<gpu::QueryHandle> m_pool;
-	Array<gpu::QueryHandle> m_stats_pool;
-	jobs::Mutex m_mutex;
-	i64 m_gpu_to_cpu_offset;
-	u32 m_stats_counter = 0;
-	gpu::QueryHandle m_stats_query = gpu::INVALID_QUERY;
-	StaticString<32> m_stats_name;	// of the block with stats that is being recorded
-	struct BlockCounter {
-		StaticString<32> name;
-		u32 counter;
-	};
-	BlockCounter m_block_counters[16];
-	u32 m_block_counters_count = 0;
-	StaticString<32> m_open_blocks[32];	// names of the GPU blocks the profiler has begun and not ended, see frame()
-	u32 m_open_blocks_count = 0;
-	u64 m_frame_triangles = 0;		// primitives of the blocks with stats of the frame processed so far
-};
-
-
 struct RendererImpl final : Renderer {
 	explicit RendererImpl(Engine& engine)
 		: m_engine(engine)
@@ -492,7 +264,6 @@ struct RendererImpl final : Renderer {
 		, m_sprite_manager(m_allocator)
 		, m_font_manager(nullptr)
 		, m_shader_defines(m_allocator)
-		, m_profiler(m_allocator)
 		, m_layers(m_allocator)
 		, m_cluster_streamer(*this, m_allocator)
 		, m_material_buffer(m_allocator)
@@ -656,7 +427,7 @@ struct RendererImpl final : Renderer {
 	bool deserialize(i32 version, InputMemoryStream& stream) override { return version == 0; }
 
 	~RendererImpl() {
-		DrawStream& stream = getEndFrameDrawStream();
+		gpu::CommandStream& stream = getEndFrameDrawStream();
 		if (m_gpu_scene_registry) {
 			// the worlds are gone, so are the users of the resources
 			destroyGPUSceneRegistry(m_gpu_scene_registry);
@@ -697,7 +468,6 @@ struct RendererImpl final : Renderer {
 				gpu::destroy(frame->uniform_pool.m_buffer);
 			}
 			gpu::destroy(m_material_buffer.buffer);
-			m_profiler.clear();
 			gpu::present();
 			gpu::present();
 			gpu::present();
@@ -868,7 +638,6 @@ struct RendererImpl final : Renderer {
 				frame->uniform_pool.init();
 				jobs::turnGreen(&frame->can_setup);
 			}
-			m_profiler.init();
 		}, &m_init_signal, 1);
 
 		m_cpu_frame = m_frames[0].get();
@@ -890,7 +659,7 @@ struct RendererImpl final : Renderer {
 		}
 		mb.data.back().next_free = -1;
 			
-		DrawStream& stream = m_cpu_frame->draw_stream;
+		gpu::CommandStream& stream = m_cpu_frame->draw_stream;
 		stream.createBuffer(mb.buffer
 			, gpu::BufferFlags::NONE
 			, Material::MAX_UNIFORMS_BYTES * MAX_MATERIAL_CONSTS_COUNT
@@ -950,18 +719,6 @@ struct RendererImpl final : Renderer {
 		return ret;
 	}
 
-	void beginProfileBlock(const char* name, i64 link, bool stats) override
-	{
-		gpu::pushDebugGroup(name);
-		m_profiler.beginQuery(name, link, stats);
-	}
-
-
-	void endProfileBlock() override
-	{
-		m_profiler.endQuery();
-		gpu::popDebugGroup();
-	}
 
 	TransientPool& getTransientPool() override {
 		jobs::wait(&m_cpu_frame->can_setup);	
@@ -1032,7 +789,7 @@ struct RendererImpl final : Renderer {
 	}
 
 	void setRenderTargets(Span<const RenderBufferHandle> renderbuffers, RenderBufferHandle ds = INVALID_RENDERBUFFER, gpu::FramebufferFlags flags = gpu::FramebufferFlags::NONE) override {
-		DrawStream& stream = getDrawStream();
+		gpu::CommandStream& stream = getDrawStream();
 		if (ds == INVALID_RENDERBUFFER && renderbuffers.length() == 0) {
 			stream.setFramebuffer(nullptr, 0, gpu::INVALID_TEXTURE, gpu::FramebufferFlags::NONE);
 			return;
@@ -1149,7 +906,7 @@ struct RendererImpl final : Renderer {
 		gpu::BufferHandle handle = gpu::allocBufferHandle();
 		if(!handle) return handle;
 
-		DrawStream& stream = getDrawStream();
+		gpu::CommandStream& stream = getDrawStream();
 		stream.createBuffer(handle, flags, memory.size, memory.data, debug_name);
 		if (memory.own) stream.freeMemory(memory.data, m_allocator);
 		return handle;
@@ -1209,7 +966,7 @@ struct RendererImpl final : Renderer {
 		gpu::TextureHandle handle = gpu::allocTextureHandle();
 		if(!handle) return handle;
 
-		DrawStream& stream = getDrawStream();
+		gpu::CommandStream& stream = getDrawStream();
 		stream.createTexture(handle, w, h, depth, format, flags, debug_name);
 		if (memory.data && memory.size) {
 			ASSERT(depth == 1);
@@ -1242,12 +999,12 @@ struct RendererImpl final : Renderer {
 		world.addModule(module.move());
 	}
 
-	DrawStream& getDrawStream() override {
+	gpu::CommandStream& getDrawStream() override {
 		wait(&m_cpu_frame->can_setup);
 		return m_cpu_frame->draw_stream;
 	}
 
-	DrawStream& getEndFrameDrawStream() override {
+	gpu::CommandStream& getEndFrameDrawStream() override {
 		wait(&m_cpu_frame->can_setup);
 		return m_cpu_frame->end_frame_draw_stream;
 	}
@@ -1325,13 +1082,12 @@ struct RendererImpl final : Renderer {
 			profiler::pushCounter(rt_counter, to_MB(mem_stats.render_target_mem));
 		}
 
-		m_profiler.beginQuery("frame", 0, false);
-		frame.begin_frame_draw_stream.run();
+		gpu::execute(frame.begin_frame_draw_stream);
 		frame.begin_frame_draw_stream.reset();
 
 		{
 			PROFILE_BLOCK("draw stream");
-			frame.draw_stream.run();
+			gpu::execute(frame.draw_stream);
 			profiler::pushInt("Drawcalls", frame.draw_stream.num_drawcalls);
 			
 			static u32 counter_time = profiler::createCounter("GPU upload (ms/frame)", 0);
@@ -1342,14 +1098,11 @@ struct RendererImpl final : Renderer {
 			frame.draw_stream.reset();
 		}
 
-		frame.end_frame_draw_stream.run();
+		gpu::execute(frame.end_frame_draw_stream);
 		frame.end_frame_draw_stream.reset();
 
 		frame.arena_allocator.reset();
-		m_profiler.endQuery();
-
 		frame.gpu_frame = gpu::present();
-		m_profiler.frame();
 
 		if (gpu::frameFinished(frame.gpu_frame)) {
 			frame.gpu_frame = 0xFFffFFff;
@@ -1636,7 +1389,6 @@ struct RendererImpl final : Renderer {
 	jobs::Signal m_has_free_frames;
 	jobs::Counter m_last_render;
 
-	GPUProfiler m_profiler;
 	FrameThread m_frame_thread;
 
 	struct MaterialBuffer {
@@ -1676,9 +1428,9 @@ FrameData::FrameData(struct RendererImpl& renderer, IAllocator& allocator, PageA
 	: renderer(renderer)
 	, to_compile_shaders(allocator)
 	, arena_allocator(1024 * 1024 * 64, allocator, "frame data")
-	, draw_stream(renderer)
-	, begin_frame_draw_stream(renderer)
-	, end_frame_draw_stream(renderer)
+	, draw_stream(page_allocator)
+	, begin_frame_draw_stream(page_allocator)
+	, end_frame_draw_stream(page_allocator)
 {
 	jobs::turnRed(&can_setup);
 }

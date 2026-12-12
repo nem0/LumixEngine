@@ -524,7 +524,7 @@ bool FontManager::build() {
 			local.u1 = float(r.w - PADDING) / r.w;
 			local.v1 = float(r.h - PADDING) / r.h;
 			blit(face->glyph->bitmap, local, IVec2(r.w, r.h), (u32*)memory.data);
-			DrawStream& stream = m_renderer.getDrawStream();
+			gpu::CommandStream& stream = m_renderer.getDrawStream();
 			stream.update(m_atlas_texture->handle, 0, r.x, r.y, 0, r.w, r.h, gpu::TextureFormat::RGBA8, memory.data, memory.size);
 			stream.freeMemory(memory.data, m_renderer.getAllocator());
 		}

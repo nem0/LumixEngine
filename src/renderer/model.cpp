@@ -15,7 +15,7 @@
 #include "engine/file_system.h"
 #include "engine/resource_manager.h"
 #include "renderer/cluster_streaming.h"
-#include "renderer/draw_stream.h"
+#include "renderer/gpu/gpu.h"
 #include "renderer/material.h"
 #include "renderer/mesh_clusters.h"
 #include "renderer/model.h"
@@ -883,7 +883,7 @@ void Model::unload()
 
 	destroyClusters();
 	for (Mesh& mesh : m_meshes) {
-		DrawStream& stream = m_renderer.getDrawStream();
+		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		if (mesh.index_buffer_handle) stream.destroy(mesh.index_buffer_handle);
 		if (mesh.vertex_buffer_handle) stream.destroy(mesh.vertex_buffer_handle);
 		mesh.index_buffer_handle = gpu::INVALID_BUFFER;

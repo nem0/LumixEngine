@@ -8,7 +8,6 @@
 #include "engine/component_types.h"
 #include "engine/resource_manager.h"
 #include "core/stream.h"
-#include "renderer/draw_stream.h"
 #include "renderer/material.h"
 #include "renderer/model.h"
 #include "renderer/render_module.h"

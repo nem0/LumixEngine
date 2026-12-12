@@ -12,7 +12,7 @@
 
 namespace Lumix {
 
-struct DrawStream;
+namespace gpu { struct CommandStream; }
 struct Renderer;
 
 // Owns the shared GPU cluster data pool, shared culling/indirect-command scratch buffers, and page streaming state.
@@ -35,7 +35,7 @@ struct LUMIX_RENDERER_API ClusterStreamer {
 	static constexpr u64 STREAM_HEADROOM = 32ull << 20;
 
 	ClusterStreamer(Renderer& renderer, IAllocator& allocator);
-	void destroy(DrawStream& stream);
+	void destroy(gpu::CommandStream& stream);
 
 	// Shared GPU cluster data pool (ranges are DATA_ALIGN-aligned, freed ranges are reused after DATA_FREE_DELAY frames).
 	bool allocData(const void* data, u32 size, u32& offset);

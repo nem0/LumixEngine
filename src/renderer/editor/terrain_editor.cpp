@@ -22,7 +22,7 @@
 #include "engine/resource_manager.h"
 #include "engine/world.h"
 #include "physics/physics_module.h"
-#include "renderer/draw_stream.h"
+#include "renderer/gpu/gpu.h"
 #include "renderer/editor/composite_texture.h"
 #include "renderer/material.h"
 #include "renderer/model.h"
@@ -671,7 +671,7 @@ TerrainEditor::~TerrainEditor()
 	Engine& engine = m_app.getEngine();
 	Lumix::ISystem* system = engine.getSystemManager().getSystem("renderer");
 	Renderer& renderer = *static_cast<Renderer*>(system);
-	DrawStream& stream = renderer.getDrawStream();
+	gpu::CommandStream& stream = renderer.getDrawStream();
 	for (gpu::TextureHandle t : m_layer_views) stream.destroy(t);
 }
 
@@ -1497,7 +1497,7 @@ void TerrainEditor::layerGUI(ComponentUID cmp) {
 	if ((albedo->getPath() != m_albedo_composite_path || albedo->depth != m_layer_views.size()) && albedo->isReady()) {
 		m_albedo_composite_path = albedo->getPath();
 
-		DrawStream& stream = getRenderer().getDrawStream();
+		gpu::CommandStream& stream = getRenderer().getDrawStream();
 		
 		for (gpu::TextureHandle t : m_layer_views) {
 			stream.destroy(t);
