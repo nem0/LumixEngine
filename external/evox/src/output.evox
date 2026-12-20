@@ -1,8 +1,7 @@
-// Port of OutputFormatter (utils.h) and the source location table (token.h).
+// Diagnostic output and source locations.
 
 import "capi_types"
 import "token"
-import "list"
 import "base"
 import "ast"
 
@@ -12,13 +11,13 @@ struct Output {
 	has_error : bool;
 }
 
-fn print_text(out : *Output, text : ex_string_view) : void {
-	if (out.host.print as cptr) == null { return; }
-	out.host.print(out.host.diagnostics_userdata, text);
+fn print_text(out : *Output, text : []const u8) : void {
+	if out.host.print == null { return; }
+	out.host.print(out.host.diagnostics_userdata, view_of(text));
 }
 
-fn print_string(out : *Output, text : cstr) : void {
-	print_text(out, string_of(text));
+fn print_string(out : *Output, text : []const u8) : void {
+	print_text(out, text);
 }
 
 fn print_int(out : *Output, value : i64) : void {
@@ -36,12 +35,12 @@ fn print_int(out : *Output, value : i64) : void {
 		digits[i] = 45;
 	}
 	const text = digits[i:24];
-	print_text(out, ex_string_view { ((text as []byte) as cptr) as cstr, text.length as i64 });
+	print_text(out, text);
 }
 
 fn source_location(module : *Module, token : *Token) : ?*SourceLocEntry {
 	if token.src_loc == EX_INVALID_SOURCE_LOC or token.src_loc >= (module.src_locs.size as u32) { return null; }
-	return vec_at(&module.src_locs, token.src_loc as i32);
+	return module.src_locs.at(token.src_loc as i32);
 }
 
 fn report_location(out : *Output, token : *Token) : void {
@@ -50,14 +49,14 @@ fn report_location(out : *Output, token : *Token) : void {
 	var column : i64 = 0;
 	if const location = source_location(out.module, token) {
 		if location.unit_index < (out.module.units.size as u32) {
-			const unit = list_at(&out.module.units, location.unit_index as i32).*;
+			const unit = out.module.units.at(location.unit_index as i32).*;
 			name = unit.path;
 		}
 		line = location.line as i64;
 		column = location.column as i64;
-		if (out.host.diagnostic as cptr) != null {
+		if out.host.diagnostic != null {
 			const length = token.value.length > 0 ? token.value.length as u32 : 1;
-			out.host.diagnostic(out.host.diagnostics_userdata, name, location.line, location.column, length);
+			out.host.diagnostic(out.host.diagnostics_userdata, view_of(name), location.line, location.column, length);
 		}
 	}
 	if name.length > 0 { print_text(out, name); }
@@ -69,7 +68,7 @@ fn report_location(out : *Output, token : *Token) : void {
 }
 
 // Only the first error is reported, as in OutputFormatter.
-fn error_at(out : *Output, token : Token, message : cstr) : void {
+fn error_at(out : *Output, token : Token, message : []const u8) : void {
 	if out.has_error { return; }
 	out.has_error = true;
 	var t = token;
@@ -79,7 +78,7 @@ fn error_at(out : *Output, token : Token, message : cstr) : void {
 ");
 }
 
-fn error_at_name(out : *Output, token : Token, message : cstr, name : ex_string_view) : void {
+fn error_at_name(out : *Output, token : Token, message : []const u8, name : []const u8) : void {
 	if out.has_error { return; }
 	out.has_error = true;
 	var t = token;
@@ -90,7 +89,7 @@ fn error_at_name(out : *Output, token : Token, message : cstr, name : ex_string_
 ");
 }
 
-fn output_error(out : *Output, message : cstr, name : ex_string_view) : void {
+fn output_error(out : *Output, message : []const u8, name : []const u8) : void {
 	if out.has_error { return; }
 	out.has_error = true;
 	print_string(out, message);

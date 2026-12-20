@@ -1,11 +1,10 @@
-// Public C API (evox.h) on top of the ported compiler.
+// Public C API (evox.h).
 
 import "capi_types"
 import "platform"
 import "arena"
 import "bytecode"
 import "token"
-import "list"
 import "base"
 import "ast"
 import "parser"
@@ -39,8 +38,8 @@ export fn ex_self_capi_resolve_import(user_data : cptr, path : ex_string_view, a
 
 export fn ex_module_create(optional : ?*ex_host) : ?*CModule {
 	const host = optional else return null;
-	if (host.arena.allocate as cptr) == null { return null; }
-	const memory = ex_platform_allocate(sizeof(CModule) as u64, 16);
+	if host.arena.allocate == null { return null; }
+	const memory = ex_platform_allocate(sizeof(CModule), 16);
 	if memory == null { return null; }
 	const m = from_cptr(memory, CModule);
 	m.host = host;
@@ -62,12 +61,12 @@ export fn ex_module_get_unit_count(optional : ?*CModule) : i32 {
 export fn ex_module_get_unit(optional : ?*CModule, index : i32) : ?*Unit {
 	const m = optional else return null;
 	if index < 0 or index >= m.ast.units.size { return null; }
-	return list_get(&m.ast.units, index);
+	return m.ast.units.get(index);
 }
 
 export fn ex_unit_get_path(optional : ?*Unit) : ex_string_view {
-	const u = optional else return empty_string();
-	return u.path;
+	const u = optional else return view_of("");
+	return view_of(u.path);
 }
 
 export fn ex_unit_get_import_count(optional : ?*Unit) : i32 {
@@ -76,9 +75,9 @@ export fn ex_unit_get_import_count(optional : ?*Unit) : i32 {
 }
 
 export fn ex_unit_get_import_path(optional : ?*Unit, index : i32) : ex_string_view {
-	const u = optional else return empty_string();
-	if index < 0 or index >= u.imports.size { return empty_string(); }
-	return list_at(&u.imports, index).path;
+	const u = optional else return view_of("");
+	if index < 0 or index >= u.imports.size { return view_of(""); }
+	return view_of(u.imports.at(index).path);
 }
 
 export fn ex_unit_get_native_function_count(optional : ?*Unit) : i32 {
@@ -87,9 +86,9 @@ export fn ex_unit_get_native_function_count(optional : ?*Unit) : i32 {
 }
 
 export fn ex_unit_get_native_function_name(optional : ?*Unit, index : i32) : ex_string_view {
-	const u = optional else return empty_string();
-	if index < 0 or index >= u.native_symbols.size { return empty_string(); }
-	return list_get(&u.native_symbols, index).name;
+	const u = optional else return view_of("");
+	if index < 0 or index >= u.native_symbols.size { return view_of(""); }
+	return view_of(u.native_symbols.get(index).name);
 }
 
 export fn ex_unit_get_symbols_count(optional : ?*Unit) : i32 {
@@ -98,19 +97,19 @@ export fn ex_unit_get_symbols_count(optional : ?*Unit) : i32 {
 }
 
 export fn ex_unit_get_symbol(optional : ?*Unit, index : i32) : ex_symbol_desc {
-	var desc = ex_symbol_desc { ex_symbol_kind.EX_SYM_KIND_INVALID, empty_string(), 0, 0 };
+	var desc = ex_symbol_desc { .EX_SYM_KIND_INVALID, view_of(""), 0, 0 };
 	const u = optional else return desc;
 	if index < 0 or index >= u.symbols.size { return desc; }
-	const sym = list_at(&u.symbols, index);
+	const sym = u.symbols.at(index);
 	match sym.kind {
-		case SymbolKind.VARIABLE: desc.kind = ex_symbol_kind.EX_SYM_KIND_VARIABLE;
-		case SymbolKind.CONST: desc.kind = ex_symbol_kind.EX_SYM_KIND_CONST;
-		case SymbolKind.COMPTIME: desc.kind = ex_symbol_kind.EX_SYM_KIND_COMPTIME;
-		case SymbolKind.IMPORT: desc.kind = ex_symbol_kind.EX_SYM_KIND_IMPORT;
+		case .VARIABLE: desc.kind = .EX_SYM_KIND_VARIABLE;
+		case .CONST: desc.kind = .EX_SYM_KIND_CONST;
+		case .COMPTIME: desc.kind = .EX_SYM_KIND_COMPTIME;
+		case .IMPORT: desc.kind = .EX_SYM_KIND_IMPORT;
 	}
-	desc.name = sym.name;
+	desc.name = view_of(sym.name);
 	if sym.token.src_loc != EX_INVALID_SOURCE_LOC and sym.token.src_loc < (u.module.src_locs.size as u32) {
-		const loc = vec_at(&u.module.src_locs, sym.token.src_loc as i32);
+		const loc = u.module.src_locs.at(sym.token.src_loc as i32);
 		desc.line = loc.line;
 		desc.column = loc.column;
 	}
@@ -118,21 +117,21 @@ export fn ex_unit_get_symbol(optional : ?*Unit, index : i32) : ex_symbol_desc {
 }
 
 export fn ex_module_parse(optional : ?*CModule, source : ex_string_view, source_name : ex_string_view) : ex_result {
-	const m = optional else { return ex_result.EX_RESULT_FAILURE; };
-	if not module_parse(&m.ast, m.host, source, source_name) { return ex_result.EX_RESULT_FAILURE; }
-	return ex_result.EX_RESULT_OK;
+	const m = optional else { return .EX_RESULT_FAILURE; };
+	if not module_parse(&m.ast, m.host, string_from_view(source), string_from_view(source_name)) { return .EX_RESULT_FAILURE; }
+	return .EX_RESULT_OK;
 }
 
 export fn ex_module_typecheck(optional : ?*CModule) : ex_result {
-	const m = optional else return ex_result.EX_RESULT_FAILURE;
-	if not typecheck_units(&m.checker) { return ex_result.EX_RESULT_FAILURE; }
+	const m = optional else return .EX_RESULT_FAILURE;
+	if not typecheck_units(&m.checker) { return .EX_RESULT_FAILURE; }
 	collect_native_symbols(&m.ast);
-	return ex_result.EX_RESULT_OK;
+	return .EX_RESULT_OK;
 }
 
 export fn ex_module_add_root(optional : ?*CModule, source : ex_string_view, source_name : ex_string_view, import_resolver : cptr, userdata : cptr) : ex_result {
-	const m = optional else return ex_result.EX_RESULT_FAILURE;
-	if ex_module_parse(m, source, source_name) != ex_result.EX_RESULT_OK { return ex_result.EX_RESULT_FAILURE; }
+	const m = optional else return .EX_RESULT_FAILURE;
+	if ex_module_parse(m, source, source_name) != .EX_RESULT_OK { return .EX_RESULT_FAILURE; }
 	var context : CImportResolver = undefined;
 	context.callback = import_resolver as extern fn(cptr, ex_string_view, ex_string_view, *ex_string_view) : i32;
 	context.userdata = userdata;
@@ -143,14 +142,14 @@ export fn ex_module_add_root(optional : ?*CModule, source : ex_string_view, sour
 	if import_resolver != null { active = &resolver; }
 	var i : i32 = 0;
 	while i < m.ast.units.size {
-		if not resolve_imports_for_unit(&m.checker, list_get(&m.ast.units, i), active) { return ex_result.EX_RESULT_FAILURE; }
+		if not resolve_imports_for_unit(&m.checker, m.ast.units.get(i), active) { return .EX_RESULT_FAILURE; }
 		i += 1;
 	}
-	return ex_result.EX_RESULT_OK;
+	return .EX_RESULT_OK;
 }
 
 export fn ex_module_compile(m : ?*CModule, source : ex_string_view, source_name : ex_string_view, import_resolver : cptr, userdata : cptr) : ex_result {
-	if ex_module_add_root(m, source, source_name, import_resolver, userdata) != ex_result.EX_RESULT_OK { return ex_result.EX_RESULT_FAILURE; }
+	if ex_module_add_root(m, source, source_name, import_resolver, userdata) != .EX_RESULT_OK { return .EX_RESULT_FAILURE; }
 	return ex_module_typecheck(m);
 }
 
@@ -158,28 +157,28 @@ export fn ex_module_get_function_count(optional : ?*CModule) : i32 {
 	const m = optional else return 0;
 	var count : i32 = 0;
 	for u in 0..m.ast.units.size {
-		const unit = list_get(&m.ast.units, u);
+		const unit = m.ast.units.get(u);
 		for i in 0..unit.symbols.size {
-			const sym = list_at(&unit.symbols, i);
-			if expression_of_kind(sym, ExpressionKind.FUNCTION) != null { count += 1; }
+			const sym = unit.symbols.at(i);
+			if expression_of_kind(sym, .FUNCTION) != null { count += 1; }
 		}
 	}
 	return count;
 }
 
 export fn ex_module_definition_at(optional : ?*CModule, source_name : ex_string_view, line : u32, column : u32, location : ?*ex_definition_location) : ex_result {
-	const m = optional else return ex_result.EX_RESULT_FAILURE;
-	const out_location = location else return ex_result.EX_RESULT_FAILURE;
-	out_location.* = ex_definition_location { empty_string(), 0, 0, 0 };
-	if not find_definition(&m.ast, source_name, line, column, out_location) { return ex_result.EX_RESULT_FAILURE; }
-	return ex_result.EX_RESULT_OK;
+	const m = optional else return .EX_RESULT_FAILURE;
+	const out_location = location else return .EX_RESULT_FAILURE;
+	out_location.* = ex_definition_location { view_of(""), 0, 0, 0 };
+	if not find_definition(&m.ast, string_from_view(source_name), line, column, out_location) { return .EX_RESULT_FAILURE; }
+	return .EX_RESULT_OK;
 }
 
 // Verifies the lowered IR, and again after optimizing it.
 fn verify_or_dump(mod : *SsaModule, host : *ex_host) : bool {
 	if ssa_verify_module(mod, host) { return true; }
 	for i in 0..mod.functions.size {
-		const f = vec_at(&mod.functions, i).*;
+		const f = mod.functions.at(i).*;
 		if const function = f { if not ssa_verify_function(mod, function, null) { ssa_dump_function(function, host.print as cptr, host.diagnostics_userdata); } }
 	}
 	return false;
@@ -198,19 +197,19 @@ fn lower_and_optimize(mod : *SsaModule, host : *ex_host, optimize : bool) : bool
 
 // Private entry points of the command line tool (evoxc.c).
 export fn evoxc_emit_c(module : ?*CModule, target : ?*ex_host, optimize : bool, export_macro : cstr, write_fn : cptr, userdata : cptr) : ex_result {
-	const m = module else return ex_result.EX_RESULT_FAILURE;
-	const host = target else return ex_result.EX_RESULT_FAILURE;
-	if write_fn == null { return ex_result.EX_RESULT_FAILURE; }
+	const m = module else return .EX_RESULT_FAILURE;
+	const host = target else return .EX_RESULT_FAILURE;
+	if write_fn == null { return .EX_RESULT_FAILURE; }
 	var scratch : ex_arena = undefined;
 	ex_default_arena_create(&scratch);
 	const mod = ssa_lower_module(&m.ast, host, &scratch, true);
 	var result = ex_result.EX_RESULT_FAILURE;
 	if lower_and_optimize_opts(mod, host, optimize, false) {
-		var text = empty_string();
+		var text = view_of("");
 		if ssa_emit_c(mod, host, &scratch, export_macro, &text) {
 			const write_out = write_fn as extern fn(cptr, cptr, u64) : void;
 			write_out(userdata, text.begin as cptr, text.length as u64);
-			result = ex_result.EX_RESULT_OK;
+			result = .EX_RESULT_OK;
 		}
 	}
 	ex_default_arena_destroy(&scratch);
@@ -218,16 +217,16 @@ export fn evoxc_emit_c(module : ?*CModule, target : ?*ex_host, optimize : bool, 
 }
 
 export fn evoxc_format_source(source : ex_string_view, scratch : ?*ex_arena, output : ?*ex_string_view) : ex_result {
-	const arena = scratch else return ex_result.EX_RESULT_INVALID_ARGUMENT;
-	const formatted = output else return ex_result.EX_RESULT_INVALID_ARGUMENT;
+	const arena = scratch else return .EX_RESULT_INVALID_ARGUMENT;
+	const formatted = output else return .EX_RESULT_INVALID_ARGUMENT;
 	const capacity : i64 = source.length * 4 + 65536;
 	const memory = arena.allocate(arena.user_data, capacity as u64, 8);
-	if memory == null { return ex_result.EX_RESULT_FAILURE; }
+	if memory == null { return .EX_RESULT_FAILURE; }
 	const input = mem.bytes_from_ptr(source.begin as cptr, source.length) as []u8;
 	const length = ex_format_source(input, mem.bytes_from_ptr(memory, capacity));
-	if length < 0 { return ex_result.EX_RESULT_FAILURE; }
+	if length < 0 { return .EX_RESULT_FAILURE; }
 	formatted.* = ex_string_view { memory as cstr, length };
-	return ex_result.EX_RESULT_OK;
+	return .EX_RESULT_OK;
 }
 
 export fn ex_bytecode_compile(module : ?*CModule, target : ?*ex_host, options : ?*ex_bytecode_compile_options) : ?*ex_bytecode {

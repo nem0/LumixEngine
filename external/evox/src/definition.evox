@@ -1,4 +1,4 @@
-// Go-to-definition: port of the DefinitionQuery visitor in capi.cpp.
+// Go-to-definition.
 
 import "capi_types"
 import "token"
@@ -22,7 +22,7 @@ fn location_valid(q : *DefinitionQuery, token : Token) : bool {
 
 fn covers(q : *DefinitionQuery, token : Token) : bool {
 	if not location_valid(q, token) { return false; }
-	const l = vec_at(&q.module.src_locs, token.src_loc as i32);
+	const l = q.module.src_locs.at(token.src_loc as i32);
 	if l.unit_index != q.unit_index or l.line != q.line + 1 { return false; }
 	const start : u32 = l.column != 0 ? l.column - 1 : 0;
 	const length : u32 = token.value.length > 0 ? token.value.length as u32 : 1;
@@ -31,9 +31,9 @@ fn covers(q : *DefinitionQuery, token : Token) : bool {
 
 fn set_target(q : *DefinitionQuery, usage : Token, declaration : Token, length : u32) : void {
 	if not covers(q, usage) or not location_valid(q, declaration) { return; }
-	const l = vec_at(&q.module.src_locs, declaration.src_loc as i32);
+	const l = q.module.src_locs.at(declaration.src_loc as i32);
 	if l.unit_index >= (q.module.units.size as u32) { return; }
-	q.result.source_name = list_get(&q.module.units, l.unit_index as i32).path;
+	q.result.source_name = view_of(q.module.units.get(l.unit_index as i32).path);
 	q.result.line = l.line != 0 ? l.line - 1 : 0;
 	q.result.column = l.column != 0 ? l.column - 1 : 0;
 	q.result.length = length;
@@ -51,9 +51,9 @@ fn declaration_of(q : *DefinitionQuery, optional : ?*Symbol, usage : Token) : vo
 fn owner_symbol(q : *DefinitionQuery, optional : ?*FunctionExpression) : ?*Symbol {
 	var function = optional else return null;
 	for u in 0..q.module.units.size {
-		const unit = list_get(&q.module.units, u);
+		const unit = q.module.units.get(u);
 		for i in 0..unit.symbols.size {
-			const s = list_at(&unit.symbols, i);
+			const s = unit.symbols.at(i);
 			if s.expression != null and expression_of(s) == cast(function, Expression) { return s; }
 		}
 	}
@@ -62,8 +62,8 @@ fn owner_symbol(q : *DefinitionQuery, optional : ?*FunctionExpression) : ?*Symbo
 
 fn strip_indirection(type_ : *ResolvedType) : *ResolvedType {
 	var t = type_;
-	while is_resolved(t) and (t.kind == TypeKind.POINTER or t.kind == TypeKind.NULLABLE) {
-		if t.kind == TypeKind.POINTER { t = cast(t, PointerResolvedType).inner; }
+	while is_resolved(t) and (t.kind == .POINTER or t.kind == .NULLABLE) {
+		if t.kind == .POINTER { t = cast(t, PointerResolvedType).inner; }
 		else { t = cast(t, NullableResolvedType).inner; }
 	}
 	return t;
@@ -75,32 +75,32 @@ fn visit_member(q : *DefinitionQuery, x : *MemberExpression) : void {
 	if const object = x.expression {
 		if x.enum_member_index >= 0 and is_resolved(object.resolved_type) {
 			var type_ = object.resolved_type;
-			if type_.kind == TypeKind.META { type_ = cast(type_, MetaType).inner; }
-			if type_.kind == TypeKind.ENUM {
+			if type_.kind == .META { type_ = cast(type_, MetaType).inner; }
+			if type_.kind == .ENUM {
 				const decl = cast(type_, EnumResolvedType).decl;
 				if x.enum_member_index < decl.members.size {
-					const member = list_at(&decl.members, x.enum_member_index);
+					const member = decl.members.at(x.enum_member_index);
 					set_target(q, x.name, member.name, member.name.value.length as u32);
 				}
 			}
 		}
-		if object.kind == ExpressionKind.IDENTIFIER {
+		if object.kind == .IDENTIFIER {
 			const base = cast(object, IdentifierExpression);
 			for u in 0..q.module.units.size {
-				const unit = list_get(&q.module.units, u);
+				const unit = q.module.units.get(u);
 				for i in 0..unit.imports.size {
-					const imp = list_at(&unit.imports, i);
-					if not strings_equal(imp.alias, base.name) { continue; }
+					const imp = unit.imports.at(i);
+					if not imp.alias == base.name { continue; }
 					if base.symbol == null {
 						for k in 0..unit.symbols.size {
-							const s = list_at(&unit.symbols, k);
-							if s.kind == SymbolKind.IMPORT and strings_equal(s.name, base.name) { declaration_of(q, s, base.base.token); }
+							const s = unit.symbols.at(k);
+							if s.kind == .IMPORT and s.name == base.name { declaration_of(q, s, base.base.token); }
 						}
 					}
 					if x.resolved_symbol != null {} else if const imported_unit = imp.unit {
 						for k in 0..imported_unit.symbols.size {
-							const s = list_at(&imported_unit.symbols, k);
-							if strings_equal(s.name, x.name.value) { declaration_of(q, s, x.name); }
+							const s = imported_unit.symbols.at(k);
+							if s.name == x.name.value { declaration_of(q, s, x.name); }
 						}
 					}
 				}
@@ -108,10 +108,10 @@ fn visit_member(q : *DefinitionQuery, x : *MemberExpression) : void {
 		}
 		if x.struct_field_index >= 0 and is_resolved(object.resolved_type) {
 			const t = strip_indirection(object.resolved_type);
-			if t.kind == TypeKind.STRUCT {
+			if t.kind == .STRUCT {
 				const decl = cast(t, StructResolvedType).decl;
 				if x.struct_field_index < decl.fields.size {
-					const field = list_at(&decl.fields, x.struct_field_index);
+					const field = decl.fields.at(x.struct_field_index);
 					set_target(q, x.name, field.name, field.name.value.length as u32);
 				}
 			}
@@ -121,7 +121,7 @@ fn visit_member(q : *DefinitionQuery, x : *MemberExpression) : void {
 }
 
 fn visit_expressions(q : *DefinitionQuery, list : *List(*Expression)) : void {
-	for i in 0..list.size { visit_expression(q, list_get(list, i)); }
+	for i in 0..list.size { visit_expression(q, list.get(i)); }
 }
 
 fn visit_optional(q : *DefinitionQuery, e : ?*Expression) : void {
@@ -135,7 +135,7 @@ fn visit_optional_statement(q : *DefinitionQuery, s : ?*Statement) : void {
 fn visit_attributes(q : *DefinitionQuery, optional : ?*List(Attribute)) : void {
 	var attributes = optional else return;
 	for i in 0..attributes.size {
-		const a = list_at(attributes, i);
+		const a = attributes.at(i);
 		visit_expression(q, a.type_expr);
 		visit_expression(q, cast(a.value, Expression));
 	}
@@ -143,7 +143,7 @@ fn visit_attributes(q : *DefinitionQuery, optional : ?*List(Attribute)) : void {
 
 fn visit_function(q : *DefinitionQuery, function : *FunctionExpression) : void {
 	for i in 0..function.params.size {
-		const p = list_at(&function.params, i);
+		const p = function.params.at(i);
 		set_self(q, p.name);
 		visit_expression(q, p.type_expr);
 	}
@@ -154,7 +154,7 @@ fn visit_function(q : *DefinitionQuery, function : *FunctionExpression) : void {
 fn visit_expression(q : *DefinitionQuery, optional : ?*Expression) : void {
 	const e = optional else return;
 	match e.kind {
-		case ExpressionKind.IDENTIFIER: {
+		case .IDENTIFIER: {
 			const x = cast(e, IdentifierExpression);
 			if x.symbol != null { declaration_of(q, x.symbol, e.token); }
 			else if const declaration = x.declaration_token {
@@ -162,10 +162,10 @@ fn visit_expression(q : *DefinitionQuery, optional : ?*Expression) : void {
 			}
 			else if x.resolved_fn != null { declaration_of(q, owner_symbol(q, x.resolved_fn), e.token); }
 		}
-		case ExpressionKind.MEMBER: visit_member(q, cast(e, MemberExpression));
-		case ExpressionKind.CALL: {
+		case .MEMBER: visit_member(q, cast(e, MemberExpression));
+		case .CALL: {
 			const x = cast(e, CallExpression);
-			if x.callee.kind == ExpressionKind.MEMBER {
+			if x.callee.kind == .MEMBER {
 				if const function = x.resolved_fn {
 					const m = cast(x.callee, MemberExpression);
 					declaration_of(q, owner_symbol(q, function), m.name);
@@ -174,28 +174,28 @@ fn visit_expression(q : *DefinitionQuery, optional : ?*Expression) : void {
 			visit_expression(q, x.callee);
 			visit_expressions(q, &x.args);
 		}
-		case ExpressionKind.PANIC: visit_expression(q, cast(e, PanicExpression).message);
-		case ExpressionKind.UNARY: visit_expression(q, cast(e, UnaryExpression).expression);
-		case ExpressionKind.BINARY: {
+		case .PANIC: visit_expression(q, cast(e, PanicExpression).message);
+		case .UNARY: visit_expression(q, cast(e, UnaryExpression).expression);
+		case .BINARY: {
 			const x = cast(e, BinaryExpression);
 			visit_expression(q, x.lhs);
 			visit_expression(q, x.rhs);
 		}
-		case ExpressionKind.CAST: {
+		case .CAST: {
 			const x = cast(e, CastExpression);
 			visit_expression(q, x.expression);
 			visit_expression(q, x.type_expr);
 		}
-		case ExpressionKind.BRACKET: {
+		case .BRACKET: {
 			const x = cast(e, BracketExpression);
 			if x.struct_field_name.length > 0 and is_resolved(x.subject.resolved_type) and x.args.size > 0 {
 				const t = strip_indirection(x.subject.resolved_type);
-				if t.kind == TypeKind.STRUCT {
+				if t.kind == .STRUCT {
 					const decl = cast(t, StructResolvedType).decl;
 					for i in 0..decl.fields.size {
-						const field = list_at(&decl.fields, i);
-						if not strings_equal(field.name.value, x.struct_field_name) { continue; }
-						const first = list_get(&x.args, 0);
+						const field = decl.fields.at(i);
+						if not field.name.value == x.struct_field_name { continue; }
+						const first = x.args.get(0);
 						set_target(q, first.token, field.name, field.name.value.length as u32);
 						break;
 					}
@@ -204,73 +204,73 @@ fn visit_expression(q : *DefinitionQuery, optional : ?*Expression) : void {
 			visit_expression(q, x.subject);
 			visit_expressions(q, &x.args);
 		}
-		case ExpressionKind.SLICE: {
+		case .SLICE: {
 			const x = cast(e, SliceExpression);
 			visit_expression(q, x.subject);
 			visit_optional(q, x.begin);
 			visit_optional(q, x.end);
 		}
-		case ExpressionKind.STRUCT_LITERAL: {
+		case .STRUCT_LITERAL: {
 			const x = cast(e, StructLiteralExpression);
 			visit_optional(q, x.type_expr);
 			for i in 0..x.entries.size {
-				const entry = list_at(&x.entries, i);
+				const entry = x.entries.at(i);
 				const t = x.base.resolved_type;
-				if entry.resolved_field_index >= 0 and t.kind == TypeKind.STRUCT and entry.name.type == TokenType.IDENTIFIER {
+				if entry.resolved_field_index >= 0 and t.kind == .STRUCT and entry.name.type == .IDENTIFIER {
 					const decl = cast(t, StructResolvedType).decl;
-					const field = list_at(&decl.fields, entry.resolved_field_index);
+					const field = decl.fields.at(entry.resolved_field_index);
 					set_target(q, entry.name, field.name, field.name.value.length as u32);
 				}
 				visit_expression(q, entry.value);
 			}
 		}
-		case ExpressionKind.ARRAY_LITERAL: {
+		case .ARRAY_LITERAL: {
 			const x = cast(e, ArrayLiteralExpression);
 			visit_expressions(q, &x.values);
 		}
-		case ExpressionKind.STRUCT: {
+		case .STRUCT: {
 			const x = cast(e, StructExpression);
 			visit_attributes(q, x.attributes);
 			for i in 0..x.fields.size {
-				const f = list_at(&x.fields, i);
+				const f = x.fields.at(i);
 				set_self(q, f.name);
 				visit_attributes(q, f.attributes);
 				visit_optional(q, f.type_expr);
 			}
 		}
-		case ExpressionKind.ENUM: {
+		case .ENUM: {
 			const x = cast(e, EnumExpression);
 			visit_optional(q, x.backing_type_expr);
 			for i in 0..x.members.size {
-				const m = list_at(&x.members, i);
+				const m = x.members.at(i);
 				set_self(q, m.name);
 				visit_optional(q, m.value);
 			}
 		}
-		case ExpressionKind.TYPE_MEMBER: visit_expression(q, cast(e, TypeMemberExpression).expression);
-		case ExpressionKind.FUNCTION_TYPE: {
+		case .TYPE_MEMBER: visit_expression(q, cast(e, TypeMemberExpression).expression);
+		case .FUNCTION_TYPE: {
 			const x = cast(e, FunctionTypeExpression);
-			for i in 0..x.params.size { visit_expression(q, list_at(&x.params, i).type_expr); }
+			for i in 0..x.params.size { visit_expression(q, x.params.at(i).type_expr); }
 			visit_expression(q, x.return_type);
 		}
-		case ExpressionKind.UNION_TYPE: {
+		case .UNION_TYPE: {
 			const x = cast(e, UnionTypeExpression);
 			visit_expressions(q, &x.members);
 		}
-		case ExpressionKind.FUNCTION: visit_function(q, cast(e, FunctionExpression));
-		case ExpressionKind.TYPEOF: visit_expression(q, cast(e, TypeofExpression).operand);
-		case ExpressionKind.SIZEOF: visit_expression(q, cast(e, SizeofExpression).type_expr);
-		case ExpressionKind.ARRAY_TYPE: {
+		case .FUNCTION: visit_function(q, cast(e, FunctionExpression));
+		case .TYPEOF: visit_expression(q, cast(e, TypeofExpression).operand);
+		case .SIZEOF: visit_expression(q, cast(e, SizeofExpression).type_expr);
+		case .ARRAY_TYPE: {
 			const x = cast(e, ArrayTypeExpression);
 			visit_expression(q, x.size);
 			visit_expression(q, x.element_type);
 		}
-		case ExpressionKind.SLICE_TYPE: visit_expression(q, cast(e, SliceTypeExpression).element_type);
-		case ExpressionKind.NULLABLE_TYPE: visit_expression(q, cast(e, NullableTypeExpression).inner);
-		case ExpressionKind.POINTER_TYPE: visit_expression(q, cast(e, PointerTypeExpression).inner);
-		case ExpressionKind.DEREFERENCE: visit_expression(q, cast(e, DereferenceExpression).subject);
-		case ExpressionKind.ADDRESSOF: visit_expression(q, cast(e, AddressOfExpression).subject);
-		case ExpressionKind.TERNARY: {
+		case .SLICE_TYPE: visit_expression(q, cast(e, SliceTypeExpression).element_type);
+		case .NULLABLE_TYPE: visit_expression(q, cast(e, NullableTypeExpression).inner);
+		case .POINTER_TYPE: visit_expression(q, cast(e, PointerTypeExpression).inner);
+		case .DEREFERENCE: visit_expression(q, cast(e, DereferenceExpression).subject);
+		case .ADDRESSOF: visit_expression(q, cast(e, AddressOfExpression).subject);
+		case .TERNARY: {
 			const x = cast(e, TernaryExpression);
 			visit_expression(q, x.condition);
 			visit_expression(q, x.true_expr);
@@ -282,49 +282,49 @@ fn visit_expression(q : *DefinitionQuery, optional : ?*Expression) : void {
 
 fn visit_statement(q : *DefinitionQuery, s : *Statement) : void {
 	match s.kind {
-		case StatementKind.BLOCK: {
+		case .BLOCK: {
 			const x = cast(s, BlockStatement);
-			for i in 0..x.statements.size { visit_statement(q, list_get(&x.statements, i)); }
+			for i in 0..x.statements.size { visit_statement(q, x.statements.get(i)); }
 		}
-		case StatementKind.EXPRESSION: visit_expression(q, cast(s, ExpressionStatement).expression);
-		case StatementKind.RETURN: visit_optional(q, cast(s, ReturnStatement).expression);
-		case StatementKind.VAR_DECL: {
+		case .EXPRESSION: visit_expression(q, cast(s, ExpressionStatement).expression);
+		case .RETURN: visit_optional(q, cast(s, ReturnStatement).expression);
+		case .VAR_DECL: {
 			const v = cast(s, VarDeclStatement);
 			set_self(q, v.name_token);
 			visit_optional(q, v.type_expr);
 			visit_expression(q, v.expression);
 			visit_optional_statement(q, v.else_guard);
 		}
-		case StatementKind.ASSIGN: {
+		case .ASSIGN: {
 			const a = cast(s, AssignStatement);
 			visit_expression(q, a.lhs);
 			visit_expression(q, a.rhs);
 		}
-		case StatementKind.IF: {
+		case .IF: {
 			const x = cast(s, IfStatement);
 			visit_expression(q, x.condition);
 			visit_statement(q, cast(x.body, Statement));
 			visit_optional_statement(q, x.else_branch);
 		}
-		case StatementKind.MATCH: {
+		case .MATCH: {
 			const x = cast(s, MatchStatement);
 			visit_expression(q, x.subject);
 			for i in 0..x.arms.size {
-				const arm = list_at(&x.arms, i);
+				const arm = x.arms.at(i);
 				for k in 0..arm.patterns.size {
-					const p = list_at(&arm.patterns, k);
+					const p = arm.patterns.at(k);
 					visit_expression(q, p.begin);
 					visit_optional(q, p.end);
 				}
 				visit_statement(q, cast(arm.body, Statement));
 			}
 		}
-		case StatementKind.WHILE: {
+		case .WHILE: {
 			const x = cast(s, WhileStatement);
 			visit_expression(q, x.condition);
 			visit_statement(q, cast(x.body, Statement));
 		}
-		case StatementKind.FOR: {
+		case .FOR: {
 			const x = cast(s, ForStatement);
 			if x.key_token.src_loc != EX_INVALID_SOURCE_LOC { set_target(q, x.key_token, x.key_token, x.key_var.length as u32); }
 			set_target(q, x.value_token, x.value_token, x.value_var.length as u32);
@@ -332,16 +332,16 @@ fn visit_statement(q : *DefinitionQuery, s : *Statement) : void {
 			visit_optional(q, x.end);
 			visit_statement(q, cast(x.body, Statement));
 		}
-		case StatementKind.DEFER: visit_statement(q, cast(s, DeferStatement).statement);
-		case StatementKind.LABEL: visit_statement(q, cast(s, LabelStatement).statement);
+		case .DEFER: visit_statement(q, cast(s, DeferStatement).statement);
+		case .LABEL: visit_statement(q, cast(s, LabelStatement).statement);
 		case: {}
 	}
 }
 
-fn find_definition(module : *Module, source_name : ex_string_view, line : u32, column : u32, out : *ex_definition_location) : bool {
+fn find_definition(module : *Module, source_name : []const u8, line : u32, column : u32, out : *ex_definition_location) : bool {
 	for ui in 0..module.units.size {
-		const unit = list_get(&module.units, ui);
-		if not strings_equal(unit.path, source_name) { continue; }
+		const unit = module.units.get(ui);
+		if not unit.path == source_name { continue; }
 		var q : DefinitionQuery = undefined;
 		q.module = module;
 		q.unit_index = ui as u32;
@@ -349,7 +349,7 @@ fn find_definition(module : *Module, source_name : ex_string_view, line : u32, c
 		q.column = column;
 		q.found = false;
 		for i in 0..unit.symbols.size {
-			const s = list_at(&unit.symbols, i);
+			const s = unit.symbols.at(i);
 			set_target(&q, s.token, s.token, s.name.length as u32);
 			visit_expression(&q, s.expression);
 		}

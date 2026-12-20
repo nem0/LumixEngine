@@ -15,7 +15,7 @@ extern "C" {
 // - Every instruction is a sequence of 32-bit little-endian words (multiple of 4 bytes).
 // - Word 0 packs: op:8 (bits 0..7) | a:8 (bits 8..15) | b:8 (bits 16..23) | c:8 (bits 24..31)
 //   (or op:8 | a:8 | d:16, or op:8 | s24:24 for JUMP).
-// - Because `op` lives in byte 0 of Word 0, `EX_OP_BREAK` patching by debugger.c works unchanged.
+// - Because `op` lives in byte 0 of Word 0, the debugger can patch in `EX_OP_BREAK`.
 // - Scalar registers `a, b, c` (0..255) index 8-byte `union ex_reg` slots in `frame`
 //   (`ex_reg* regs = (ex_reg*)frame`, byte offset = `reg << 3`), covering a 2048-byte
 //   aligned scalar register window with zero `memcpy` on scalar ops.
@@ -287,7 +287,7 @@ typedef struct ex_type_enum_value_info {
 
 // The `const ex_type*` handle returned by the C API (evox.h) points directly
 // into the bytecode's type_info[] array.  The struct is fully defined here
-// (not opaque) so that debugger.c and runtime.c can access the members.
+// (not opaque) so that the debugger and runtime can access the members.
 // Host code only ever sees `const ex_type*` through the public API.
 typedef struct ex_type {
 	const struct ex_bytecode* bytecode;  // owning bytecode (for field/type lookups)
@@ -554,7 +554,7 @@ typedef struct ex_task {
 } ex_task;
 
 // Re-enters the interpreter at the task's suspended frame. Internal entry
-// point used by `ex_debug_resume` (debugger.c); not part of the public C ABI.
+// point used by `ex_debug_resume`; not part of the public C ABI.
 // Fails immediately when the task is not suspended.
 ex_call_result ex_task_resume_suspended(ex_task* task);
 

@@ -1,4 +1,4 @@
-// Port of types.cpp and the free helpers at the top of compiler.cpp: type queries, numeric
+// Type queries, numeric
 // conversions of compile-time values and type names.
 
 import "std:mem" as mem
@@ -21,58 +21,58 @@ fn new_type(arena : *ex_arena, T : comptime type, kind : TypeKind) : *T {
 }
 
 fn make_meta(arena : *ex_arena, inner : *ResolvedType) : *ResolvedType {
-	const meta = new_type(arena, MetaType, TypeKind.META);
+	const meta = new_type(arena, MetaType, .META);
 	meta.inner = inner;
 	return as_type(meta);
 }
 
 fn make_pointer_type(arena : *ex_arena, inner : *ResolvedType, is_const : bool) : *ResolvedType {
-	const pointer = new_type(arena, PointerResolvedType, TypeKind.POINTER);
+	const pointer = new_type(arena, PointerResolvedType, .POINTER);
 	pointer.inner = inner;
 	pointer.is_const = is_const;
 	return as_type(pointer);
 }
 
 fn make_slice_type(arena : *ex_arena, element_type : *ResolvedType, is_const : bool) : *ResolvedType {
-	const slice = new_type(arena, SliceResolvedType, TypeKind.SLICE);
+	const slice = new_type(arena, SliceResolvedType, .SLICE);
 	slice.element_type = element_type;
 	slice.is_const = is_const;
 	return as_type(slice);
 }
 
 fn make_array_type(arena : *ex_arena, element_type : *ResolvedType, size : i64) : *ResolvedType {
-	const array = new_type(arena, ArrayResolvedType, TypeKind.ARRAY);
+	const array = new_type(arena, ArrayResolvedType, .ARRAY);
 	array.element_type = element_type;
 	array.size = size;
 	return as_type(array);
 }
 
 fn make_nullable_type(arena : *ex_arena, inner : *ResolvedType) : *ResolvedType {
-	const nullable = new_type(arena, NullableResolvedType, TypeKind.NULLABLE);
+	const nullable = new_type(arena, NullableResolvedType, .NULLABLE);
 	nullable.inner = inner;
 	return as_type(nullable);
 }
 
 fn new_struct_type(arena : *ex_arena) : *StructResolvedType {
-	const st = new_type(arena, StructResolvedType, TypeKind.STRUCT);
-	list_init(&st.fields, arena);
+	const st = new_type(arena, StructResolvedType, .STRUCT);
+	st.fields.init(arena);
 	st.byte_size = 1;
 	st.alignment = 1;
 	return st;
 }
 
 fn new_tuple_type(arena : *ex_arena) : *TupleResolvedType {
-	const result = new_type(arena, TupleResolvedType, TypeKind.TUPLE);
-	list_init(&result.elements, arena);
-	list_init(&result.offsets, arena);
+	const result = new_type(arena, TupleResolvedType, .TUPLE);
+	result.elements.init(arena);
+	result.offsets.init(arena);
 	result.byte_size = 1;
 	result.alignment = 1;
 	return result;
 }
 
 fn new_function_resolved_type(arena : *ex_arena) : *FunctionResolvedType {
-	const result = new_type(arena, FunctionResolvedType, TypeKind.FUNCTION);
-	list_init(&result.params, arena);
+	const result = new_type(arena, FunctionResolvedType, .FUNCTION);
+	result.params.init(arena);
 	result.return_type = unresolved_type();
 	return result;
 }
@@ -85,19 +85,19 @@ fn kind_in(kind : TypeKind, first : TypeKind, last : TypeKind) : bool {
 }
 
 // is_integer_type and is_numeric_type deliberately report concrete types only.
-fn is_integer_type(t : *ResolvedType) : bool { return kind_in(t.kind, TypeKind.I8, TypeKind.ISIZE); }
-fn is_float_type(t : *ResolvedType) : bool { return kind_in(t.kind, TypeKind.F32, TypeKind.F64); }
-fn is_numeric_type(t : *ResolvedType) : bool { return kind_in(t.kind, TypeKind.I8, TypeKind.F64); }
-fn is_untyped_numeric(t : *ResolvedType) : bool { return t.kind == TypeKind.UNTYPED_INT or t.kind == TypeKind.UNTYPED_FLOAT; }
+fn is_integer_type(t : *ResolvedType) : bool { return kind_in(t.kind, .I8, .ISIZE); }
+fn is_float_type(t : *ResolvedType) : bool { return kind_in(t.kind, .F32, .F64); }
+fn is_numeric_type(t : *ResolvedType) : bool { return kind_in(t.kind, .I8, .F64); }
+fn is_untyped_numeric(t : *ResolvedType) : bool { return t.kind == .UNTYPED_INT or t.kind == .UNTYPED_FLOAT; }
 fn is_numeric_or_untyped(t : *ResolvedType) : bool { return is_numeric_type(t) or is_untyped_numeric(t); }
-fn is_integer_or_untyped(t : *ResolvedType) : bool { return is_integer_type(t) or t.kind == TypeKind.UNTYPED_INT; }
-fn is_unsigned_kind(kind : TypeKind) : bool { return kind_in(kind, TypeKind.U8, TypeKind.U64); }
-fn is_float_kind(kind : TypeKind) : bool { return kind == TypeKind.F32 or kind == TypeKind.F64 or kind == TypeKind.UNTYPED_FLOAT; }
+fn is_integer_or_untyped(t : *ResolvedType) : bool { return is_integer_type(t) or t.kind == .UNTYPED_INT; }
+fn is_unsigned_kind(kind : TypeKind) : bool { return kind_in(kind, .U8, .U64); }
+fn is_float_kind(kind : TypeKind) : bool { return kind == .F32 or kind == .F64 or kind == .UNTYPED_FLOAT; }
 
 fn numeric_storage_kind(t : *ResolvedType) : TypeKind {
-	if t.kind != TypeKind.ENUM { return t.kind; }
+	if t.kind != .ENUM { return t.kind; }
 	const backing = cast(t, EnumResolvedType).backing_type;
-	return is_resolved(backing) ? backing.kind : TypeKind.I32;
+	return is_resolved(backing) ? backing.kind : .I32;
 }
 
 // ---------------------------------------------------------------- layout
@@ -108,78 +108,76 @@ fn align_to(offset : u32, alignment : u32) : u32 {
 
 fn type_alignment(t : *ResolvedType) : u32 {
 	match t.kind {
-		case TypeKind.VOID, TypeKind.BOOL, TypeKind.I8, TypeKind.U8, TypeKind.BYTE: return 1;
-		case TypeKind.I16, TypeKind.U16: return 2;
-		case TypeKind.I32, TypeKind.U32, TypeKind.F32: return 4;
-		case TypeKind.FUNCTION: return cast(t, FunctionResolvedType).is_extern ? 8 : 4;
-		case TypeKind.ENUM:
+		case .VOID, .BOOL, .I8, .U8, .BYTE: return 1;
+		case .I16, .U16: return 2;
+		case .I32, .U32, .F32: return 4;
+		case .FUNCTION: return cast(t, FunctionResolvedType).is_extern ? 8 : 4;
+		case .ENUM:
 			const backing = cast(t, EnumResolvedType).backing_type;
 			return is_resolved(backing) ? type_alignment(backing) : 4;
-		case TypeKind.NULLABLE: return type_alignment(cast(t, NullableResolvedType).inner);
-		case TypeKind.UNION:
+		case .NULLABLE: return type_alignment(cast(t, NullableResolvedType).inner);
+		case .UNION:
 			const un = cast(t, UnionResolvedType);
 			var alignment : u32 = 4;
 			for i in 0..un.members.size {
-				const member = type_alignment(list_at(&un.members, i).*);
+				const member = type_alignment(un.members.at(i).*);
 				if member > alignment { alignment = member; }
 			}
 			return alignment;
-		case TypeKind.ARRAY: return type_alignment(cast(t, ArrayResolvedType).element_type);
-		case TypeKind.TUPLE: return cast(t, TupleResolvedType).alignment;
-		case TypeKind.STRUCT: return cast(t, StructResolvedType).alignment;
-		case TypeKind.META: return cast(t, MetaType).runtime ? 4 : 8;
+		case .ARRAY: return type_alignment(cast(t, ArrayResolvedType).element_type);
+		case .TUPLE: return cast(t, TupleResolvedType).alignment;
+		case .STRUCT: return cast(t, StructResolvedType).alignment;
+		case .META: return cast(t, MetaType).runtime ? 4 : 8;
 		case: return 8;
 	}
-	return 8;
 }
 
 fn type_byte_size(t : *ResolvedType) : u32 {
 	match t.kind {
-		case TypeKind.VOID: return 0;
-		case TypeKind.BOOL, TypeKind.I8, TypeKind.U8, TypeKind.BYTE: return 1;
-		case TypeKind.ANY: return 16;
-		case TypeKind.I16, TypeKind.U16: return 2;
-		case TypeKind.I32, TypeKind.U32, TypeKind.F32: return 4;
-		case TypeKind.FUNCTION: return cast(t, FunctionResolvedType).is_extern ? 8 : 4;
-		case TypeKind.ENUM:
+		case .VOID: return 0;
+		case .BOOL, .I8, .U8, .BYTE: return 1;
+		case .ANY: return 16;
+		case .I16, .U16: return 2;
+		case .I32, .U32, .F32: return 4;
+		case .FUNCTION: return cast(t, FunctionResolvedType).is_extern ? 8 : 4;
+		case .ENUM:
 			const backing = cast(t, EnumResolvedType).backing_type;
 			return is_resolved(backing) ? type_byte_size(backing) : 4;
-		case TypeKind.NULLABLE:
+		case .NULLABLE:
 			const inner = cast(t, NullableResolvedType).inner;
 			return nullable_payload_offset(inner) + type_byte_size(inner);
-		case TypeKind.UNION:
+		case .UNION:
 			const un = cast(t, UnionResolvedType);
 			var max_size : u32 = 0;
 			for i in 0..un.members.size {
-				const member = type_byte_size(list_at(&un.members, i).*);
+				const member = type_byte_size(un.members.at(i).*);
 				if member > max_size { max_size = member; }
 			}
 			return 4 + max_size; // i32 tag followed by the largest member payload
-		case TypeKind.SLICE: return 16;
-		case TypeKind.TUPLE: return cast(t, TupleResolvedType).byte_size;
-		case TypeKind.ARRAY:
+		case .SLICE: return 16;
+		case .TUPLE: return cast(t, TupleResolvedType).byte_size;
+		case .ARRAY:
 			const array = cast(t, ArrayResolvedType);
 			const element_size = type_byte_size(array.element_type);
 			if element_size == 0 { return 0; }
 			const max : u32 = 0xffffffff;
 			if array.size > (max / element_size) as i64 { return max; }
 			return (array.size as u32) * element_size;
-		case TypeKind.STRUCT: return cast(t, StructResolvedType).byte_size;
-		case TypeKind.META: return cast(t, MetaType).runtime ? 4 : 8;
+		case .STRUCT: return cast(t, StructResolvedType).byte_size;
+		case .META: return cast(t, MetaType).runtime ? 4 : 8;
 		case: return 8;
 	}
-	return 8;
 }
 
 fn cache_struct_field_offsets(st : *StructResolvedType) : void {
 	for i in 0..st.fields.size {
-		const cleared = list_at(&st.fields, i);
+		const cleared = st.fields.at(i);
 		cleared.offset = 0;
 	}
 	st.alignment = 1;
 	var size : u32 = 0;
 	for i in 0..st.fields.size {
-		const field = list_at(&st.fields, i);
+		const field = st.fields.at(i);
 		if not is_resolved(field.value_type) {
 			field.offset = size;
 			continue;
@@ -195,9 +193,9 @@ fn cache_struct_field_offsets(st : *StructResolvedType) : void {
 
 fn is_type_factory(function : *FunctionExpression) : bool {
 	const resolved = function.base.resolved_type;
-	if resolved.kind != TypeKind.FUNCTION { return false; }
+	if resolved.kind != .FUNCTION { return false; }
 	const return_type = cast(resolved, FunctionResolvedType).return_type;
-	return return_type.kind == TypeKind.META and not cast(return_type, MetaType).runtime;
+	return return_type.kind == .META and not cast(return_type, MetaType).runtime;
 }
 
 // ---------------------------------------------------------------- equality
@@ -207,51 +205,50 @@ fn types_equal(a : *ResolvedType, b : *ResolvedType) : bool {
 	if a.kind != b.kind { return false; }
 	if (a.kind as i32) < (TypeKind.META as i32) { return true; }
 	match a.kind {
-		case TypeKind.META: return true;
-		case TypeKind.FUNCTION:
+		case .META: return true;
+		case .FUNCTION:
 			const fa = cast(a, FunctionResolvedType);
 			const fb = cast(b, FunctionResolvedType);
 			if fa.is_extern != fb.is_extern { return false; }
 			if fa.params.size != fb.params.size { return false; }
 			if not types_equal(fa.return_type, fb.return_type) { return false; }
 			for i in 0..fa.params.size {
-				const pa = list_at(&fa.params, i);
-				const pb = list_at(&fb.params, i);
+				const pa = fa.params.at(i);
+				const pb = fb.params.at(i);
 				if pa.is_comptime != pb.is_comptime { return false; }
 				if not types_equal(pa.value_type, pb.value_type) { return false; }
 			}
 			return true;
-		case TypeKind.TUPLE:
+		case .TUPLE:
 			const ta = cast(a, TupleResolvedType);
 			const tb = cast(b, TupleResolvedType);
 			if ta.elements.size != tb.elements.size { return false; }
 			for i in 0..ta.elements.size {
-				if not types_equal(list_at(&ta.elements, i).*, list_at(&tb.elements, i).*) { return false; }
+				if not types_equal(ta.elements.at(i).*, tb.elements.at(i).*) { return false; }
 			}
 			return true;
-		case TypeKind.ARRAY:
+		case .ARRAY:
 			const aa = cast(a, ArrayResolvedType);
 			const ab = cast(b, ArrayResolvedType);
 			return aa.size == ab.size and types_equal(aa.element_type, ab.element_type);
-		case TypeKind.POINTER:
+		case .POINTER:
 			const qa = cast(a, PointerResolvedType);
 			const qb = cast(b, PointerResolvedType);
 			return qa.is_const == qb.is_const and types_equal(qa.inner, qb.inner);
-		case TypeKind.SLICE:
+		case .SLICE:
 			const sa = cast(a, SliceResolvedType);
 			const sb = cast(b, SliceResolvedType);
 			return sa.is_const == sb.is_const and types_equal(sa.element_type, sb.element_type);
-		case TypeKind.NULLABLE:
+		case .NULLABLE:
 			return types_equal(cast(a, NullableResolvedType).inner, cast(b, NullableResolvedType).inner);
 		// STRUCT/ENUM/UNION: canonical instances make identity definitive.
 		case: return false;
 	}
-	return false;
 }
 
 fn contains_type(types : *List(*ResolvedType), t : *ResolvedType) : bool {
 	for i in 0..types.size {
-		if types_equal(list_at(types, i).*, t) { return true; }
+		if types_equal(types.at(i).*, t) { return true; }
 	}
 	return false;
 }
@@ -260,31 +257,30 @@ fn contains_type(types : *List(*ResolvedType), t : *ResolvedType) : bool {
 fn is_zeroable(t : *ResolvedType) : bool {
 	if not is_resolved(t) { return true; }
 	match t.kind {
-		case TypeKind.POINTER: return false;
-		case TypeKind.STRUCT:
+		case .POINTER: return false;
+		case .STRUCT:
 			const st = cast(t, StructResolvedType);
 			for i in 0..st.fields.size {
-				if not is_zeroable(list_at(&st.fields, i).value_type) { return false; }
+				if not is_zeroable(st.fields.at(i).value_type) { return false; }
 			}
 			return true;
-		case TypeKind.TUPLE:
+		case .TUPLE:
 			const tu = cast(t, TupleResolvedType);
 			for i in 0..tu.elements.size {
-				if not is_zeroable(list_at(&tu.elements, i).*) { return false; }
+				if not is_zeroable(tu.elements.at(i).*) { return false; }
 			}
 			return true;
-		case TypeKind.ARRAY:
+		case .ARRAY:
 			const array = cast(t, ArrayResolvedType);
 			return array.size == 0 or is_zeroable(array.element_type);
-		case TypeKind.UNION:
+		case .UNION:
 			const un = cast(t, UnionResolvedType);
 			for i in 0..un.members.size {
-				if not is_zeroable(list_at(&un.members, i).*) { return false; }
+				if not is_zeroable(un.members.at(i).*) { return false; }
 			}
 			return true;
 		case: return true;
 	}
-	return true;
 }
 
 // ---------------------------------------------------------------- compile-time numbers
@@ -295,41 +291,38 @@ fn read_bytes(source : *u8, destination : cptr, size : i64) : void {
 
 fn comptime_to_i64(p : *u8, kind : TypeKind) : i64 {
 	match kind {
-		case TypeKind.BOOL: return p.* != 0 ? 1 : 0;
-		case TypeKind.I8: return (cast(p, i8)).* as i64;
-		case TypeKind.U8, TypeKind.BYTE: return p.* as i64;
-		case TypeKind.I16: var a : i16 = 0; read_bytes(p, (&a) as cptr, 2); return a as i64;
-		case TypeKind.U16: var b : u16 = 0; read_bytes(p, (&b) as cptr, 2); return b as i64;
-		case TypeKind.I32, TypeKind.ENUM: var c : i32 = 0; read_bytes(p, (&c) as cptr, 4); return c as i64;
-		case TypeKind.U32: var d : u32 = 0; read_bytes(p, (&d) as cptr, 4); return d as i64;
-		case TypeKind.I64, TypeKind.ISIZE, TypeKind.UNTYPED_INT: var e : i64 = 0; read_bytes(p, (&e) as cptr, 8); return e;
-		case TypeKind.U64: var f : u64 = 0; read_bytes(p, (&f) as cptr, 8); return f as i64;
-		case TypeKind.F32: var g : f32 = 0.0; read_bytes(p, (&g) as cptr, 4); return g as i64;
-		case TypeKind.F64, TypeKind.UNTYPED_FLOAT: var h : f64 = 0.0; read_bytes(p, (&h) as cptr, 8); return h as i64;
+		case .BOOL: return p.* != 0 ? 1 : 0;
+		case .I8: return (cast(p, i8)).* as i64;
+		case .U8, .BYTE: return p.* as i64;
+		case .I16: var a : i16 = 0; read_bytes(p, (&a) as cptr, 2); return a as i64;
+		case .U16: var b : u16 = 0; read_bytes(p, (&b) as cptr, 2); return b as i64;
+		case .I32, .ENUM: var c : i32 = 0; read_bytes(p, (&c) as cptr, 4); return c as i64;
+		case .U32: var d : u32 = 0; read_bytes(p, (&d) as cptr, 4); return d as i64;
+		case .I64, .ISIZE, .UNTYPED_INT: var e : i64 = 0; read_bytes(p, (&e) as cptr, 8); return e;
+		case .U64: var f : u64 = 0; read_bytes(p, (&f) as cptr, 8); return f as i64;
+		case .F32: var g : f32 = 0.0; read_bytes(p, (&g) as cptr, 4); return g as i64;
+		case .F64, .UNTYPED_FLOAT: var h : f64 = 0.0; read_bytes(p, (&h) as cptr, 8); return h as i64;
 		case: return 0;
 	}
-	return 0;
 }
 
 fn comptime_to_u64(p : *u8, kind : TypeKind) : u64 {
 	match kind {
-		case TypeKind.U64: var a : u64 = 0; read_bytes(p, (&a) as cptr, 8); return a;
-		case TypeKind.F32: var b : f32 = 0.0; read_bytes(p, (&b) as cptr, 4); return b as u64;
-		case TypeKind.F64, TypeKind.UNTYPED_FLOAT: var c : f64 = 0.0; read_bytes(p, (&c) as cptr, 8); return c as u64;
+		case .U64: var a : u64 = 0; read_bytes(p, (&a) as cptr, 8); return a;
+		case .F32: var b : f32 = 0.0; read_bytes(p, (&b) as cptr, 4); return b as u64;
+		case .F64, .UNTYPED_FLOAT: var c : f64 = 0.0; read_bytes(p, (&c) as cptr, 8); return c as u64;
 		case: return comptime_to_i64(p, kind) as u64;
 	}
-	return 0;
 }
 
 fn comptime_to_f64(p : *u8, kind : TypeKind) : f64 {
 	match kind {
-		case TypeKind.U64: var a : u64 = 0; read_bytes(p, (&a) as cptr, 8); return a as f64;
-		case TypeKind.F32: var b : f32 = 0.0; read_bytes(p, (&b) as cptr, 4); return b as f64;
-		case TypeKind.F64, TypeKind.UNTYPED_FLOAT: var c : f64 = 0.0; read_bytes(p, (&c) as cptr, 8); return c;
-		case TypeKind.U8, TypeKind.BYTE, TypeKind.U16, TypeKind.U32: return comptime_to_i64(p, kind) as f64;
+		case .U64: var a : u64 = 0; read_bytes(p, (&a) as cptr, 8); return a as f64;
+		case .F32: var b : f32 = 0.0; read_bytes(p, (&b) as cptr, 4); return b as f64;
+		case .F64, .UNTYPED_FLOAT: var c : f64 = 0.0; read_bytes(p, (&c) as cptr, 8); return c;
+		case .U8, .BYTE, .U16, .U32: return comptime_to_i64(p, kind) as f64;
 		case: return comptime_to_i64(p, kind) as f64;
 	}
-	return 0.0;
 }
 
 fn compare_i64(a : i64, b : i64) : i32 { return a < b ? -1 : (a > b ? 1 : 0); }
@@ -363,46 +356,44 @@ fn store_bytes(destination : *u8, source : cptr, size : u32) : u32 {
 // Converts `src` (encoded as `src_kind`) to `dst_kind`, writes it and returns the byte count.
 fn write_comptime_numeric(dst : *u8, src : *u8, src_kind : TypeKind, dst_kind : TypeKind) : u32 {
 	match dst_kind {
-		case TypeKind.I8: var a = comptime_to_i64(src, src_kind) as i8; return store_bytes(dst, (&a) as cptr, 1);
-		case TypeKind.U8: var b = comptime_to_u64(src, src_kind) as u8; return store_bytes(dst, (&b) as cptr, 1);
-		case TypeKind.I16: var c = comptime_to_i64(src, src_kind) as i16; return store_bytes(dst, (&c) as cptr, 2);
-		case TypeKind.U16: var d = comptime_to_u64(src, src_kind) as u16; return store_bytes(dst, (&d) as cptr, 2);
-		case TypeKind.I32, TypeKind.ENUM: var e = comptime_to_i64(src, src_kind) as i32; return store_bytes(dst, (&e) as cptr, 4);
-		case TypeKind.U32: var f = comptime_to_u64(src, src_kind) as u32; return store_bytes(dst, (&f) as cptr, 4);
-		case TypeKind.I64, TypeKind.ISIZE, TypeKind.UNTYPED_INT: var g = comptime_to_i64(src, src_kind); return store_bytes(dst, (&g) as cptr, 8);
-		case TypeKind.U64: var h = comptime_to_u64(src, src_kind); return store_bytes(dst, (&h) as cptr, 8);
-		case TypeKind.F32: var i = comptime_to_f64(src, src_kind) as f32; return store_bytes(dst, (&i) as cptr, 4);
-		case TypeKind.F64, TypeKind.UNTYPED_FLOAT: var j = comptime_to_f64(src, src_kind); return store_bytes(dst, (&j) as cptr, 8);
+		case .I8: var a = comptime_to_i64(src, src_kind) as i8; return store_bytes(dst, (&a) as cptr, 1);
+		case .U8: var b = comptime_to_u64(src, src_kind) as u8; return store_bytes(dst, (&b) as cptr, 1);
+		case .I16: var c = comptime_to_i64(src, src_kind) as i16; return store_bytes(dst, (&c) as cptr, 2);
+		case .U16: var d = comptime_to_u64(src, src_kind) as u16; return store_bytes(dst, (&d) as cptr, 2);
+		case .I32, .ENUM: var e = comptime_to_i64(src, src_kind) as i32; return store_bytes(dst, (&e) as cptr, 4);
+		case .U32: var f = comptime_to_u64(src, src_kind) as u32; return store_bytes(dst, (&f) as cptr, 4);
+		case .I64, .ISIZE, .UNTYPED_INT: var g = comptime_to_i64(src, src_kind); return store_bytes(dst, (&g) as cptr, 8);
+		case .U64: var h = comptime_to_u64(src, src_kind); return store_bytes(dst, (&h) as cptr, 8);
+		case .F32: var i = comptime_to_f64(src, src_kind) as f32; return store_bytes(dst, (&i) as cptr, 4);
+		case .F64, .UNTYPED_FLOAT: var j = comptime_to_f64(src, src_kind); return store_bytes(dst, (&j) as cptr, 8);
 		case: panic("write_comptime_numeric: not a numeric type");
 	}
-	return 0;
 }
 
 // ---------------------------------------------------------------- names
 
-fn primitive_type_name(kind : TypeKind) : cstr {
+fn primitive_type_name(kind : TypeKind) : []const u8 {
 	match kind {
-		case TypeKind.VOID: return "void";
-		case TypeKind.BOOL: return "bool";
-		case TypeKind.I8: return "i8";
-		case TypeKind.I16: return "i16";
-		case TypeKind.I32: return "i32";
-		case TypeKind.I64: return "i64";
-		case TypeKind.U8: return "u8";
-		case TypeKind.U16: return "u16";
-		case TypeKind.U32: return "u32";
-		case TypeKind.U64: return "u64";
-		case TypeKind.ISIZE: return "isize";
-		case TypeKind.F32: return "f32";
-		case TypeKind.F64: return "f64";
-		case TypeKind.CSTR: return "cstr";
-		case TypeKind.CPTR: return "cptr";
-		case TypeKind.BYTE: return "byte";
-		case TypeKind.ANY: return "any";
-		case TypeKind.META: return "type";
+		case .VOID: return "void";
+		case .BOOL: return "bool";
+		case .I8: return "i8";
+		case .I16: return "i16";
+		case .I32: return "i32";
+		case .I64: return "i64";
+		case .U8: return "u8";
+		case .U16: return "u16";
+		case .U32: return "u32";
+		case .U64: return "u64";
+		case .ISIZE: return "isize";
+		case .F32: return "f32";
+		case .F64: return "f64";
+		case .CSTR: return "cstr";
+		case .CPTR: return "cptr";
+		case .BYTE: return "byte";
+		case .ANY: return "any";
+		case .META: return "type";
 		case: return "<invalid>";
 	}
-	return "<invalid>";
 }
 
 // Fixed capacity text builder; output past the end is dropped.
@@ -418,13 +409,13 @@ fn text_byte(out : *TextBuilder, c : u8) : void {
 	}
 }
 
-fn append_view(out : *TextBuilder, value : ex_string_view) : void {
-	const s = string_bytes(value);
+fn append_view(out : *TextBuilder, value : []const u8) : void {
+	const s = value;
 	for i in 0..value.length { text_byte(out, s[i]); }
 }
 
-fn append_text(out : *TextBuilder, value : cstr) : void {
-	append_view(out, string_of(value));
+fn append_text(out : *TextBuilder, value : []const u8) : void {
+	append_view(out, value);
 }
 
 fn append_decimal(out : *TextBuilder, value : u64) : void {
@@ -446,18 +437,18 @@ fn append_signed(out : *TextBuilder, value : i64) : void {
 }
 
 fn append_type_name(out : *TextBuilder, t : *ResolvedType) : void {
-	if kind_in(t.kind, TypeKind.VOID, TypeKind.BYTE) {
+	if kind_in(t.kind, .VOID, .BYTE) {
 		append_text(out, primitive_type_name(t.kind));
 		return;
 	}
 	match t.kind {
-		case TypeKind.ENUM: append_view(out, cast(t, EnumResolvedType).decl.cached_name);
-		case TypeKind.STRUCT: append_view(out, cast(t, StructResolvedType).decl.cached_name);
-		case TypeKind.FUNCTION:
+		case .ENUM: append_view(out, cast(t, EnumResolvedType).decl.cached_name);
+		case .STRUCT: append_view(out, cast(t, StructResolvedType).decl.cached_name);
+		case .FUNCTION:
 			const function = cast(t, FunctionResolvedType);
 			append_text(out, "fn(");
 			for i in 0..function.params.size {
-				const param = list_at(&function.params, i);
+				const param = function.params.at(i);
 				if i != 0 { append_text(out, ", "); }
 				if param.is_comptime { append_text(out, "comptime "); }
 				if param.name.length > 0 {
@@ -468,73 +459,73 @@ fn append_type_name(out : *TextBuilder, t : *ResolvedType) : void {
 			}
 			append_text(out, ") : ");
 			append_type_name(out, function.return_type);
-		case TypeKind.ARRAY:
+		case .ARRAY:
 			const array = cast(t, ArrayResolvedType);
 			append_text(out, "[");
 			append_decimal(out, array.size as u64);
 			append_text(out, "]");
 			append_type_name(out, array.element_type);
-		case TypeKind.TUPLE:
+		case .TUPLE:
 			const tu = cast(t, TupleResolvedType);
 			append_text(out, "tuple { ");
 			for i in 0..tu.elements.size {
 				if i != 0 { append_text(out, ", "); }
-				append_type_name(out, list_at(&tu.elements, i).*);
+				append_type_name(out, tu.elements.at(i).*);
 			}
 			append_text(out, " }");
-		case TypeKind.SLICE:
+		case .SLICE:
 			const slice = cast(t, SliceResolvedType);
 			append_text(out, "[]");
 			if slice.is_const { append_text(out, "const "); }
 			append_type_name(out, slice.element_type);
-		case TypeKind.POINTER:
+		case .POINTER:
 			const pointer = cast(t, PointerResolvedType);
 			append_text(out, "*");
 			if pointer.is_const { append_text(out, "const "); }
 			append_type_name(out, pointer.inner);
-		case TypeKind.NULLABLE:
+		case .NULLABLE:
 			append_text(out, "?");
 			append_type_name(out, cast(t, NullableResolvedType).inner);
-		case TypeKind.UNION:
+		case .UNION:
 			const un = cast(t, UnionResolvedType);
 			append_text(out, "union { ");
 			for i in 0..un.members.size {
 				if i != 0 { append_text(out, ", "); }
-				append_type_name(out, list_at(&un.members, i).*);
+				append_type_name(out, un.members.at(i).*);
 			}
 			append_text(out, " }");
 		case: append_text(out, "type");
 	}
 }
 
-fn builder_to_arena(arena : *ex_arena, out : *TextBuilder) : ex_string_view {
+fn builder_to_arena(arena : *ex_arena, out : *TextBuilder) : []const u8 {
 	if out.length == 0 { return empty_string(); }
 	const memory = arena.allocate(arena.user_data, out.length as u64, 1);
 	const bytes = mem.bytes_from_ptr(memory, out.length as i64) as []u8;
 	for i in 0..out.length { bytes[i] = out.data[i]; }
-	return ex_string_view { memory as cstr, out.length as i64 };
+	return make_string(memory, out.length as i64);
 }
 
-fn reflected_type_name(arena : *ex_arena, t : *ResolvedType) : ex_string_view {
+fn reflected_type_name(arena : *ex_arena, t : *ResolvedType) : []const u8 {
 	var out : TextBuilder = undefined;
 	out.length = 0;
 	append_type_name(&out, t);
 	return builder_to_arena(arena, &out);
 }
 
-fn factory_type_name(arena : *ex_arena, function : *FunctionExpression, args : *List(ComptimeValue)) : ex_string_view {
+fn factory_type_name(arena : *ex_arena, function : *FunctionExpression, args : *List(ComptimeValue)) : []const u8 {
 	var out : TextBuilder = undefined;
 	out.length = 0;
 	append_view(&out, function.base.token.value);
 	append_text(&out, "(");
 	for i in 0..args.size {
 		if i != 0 { append_text(&out, ", "); }
-		const arg = list_at(args, i).*;
-		const is_value = arg.kind == ComptimeKind.VALUE and is_resolved(arg.value_type);
-		if arg.kind == ComptimeKind.TYPE { append_type_name(&out, arg.value_type); }
-		else if is_value and arg.value_type.kind == TypeKind.BOOL { append_text(&out, bytes_of(arg).* != 0 ? "true" : "false"); }
+		const arg = args.at(i).*;
+		const is_value = arg.kind == .VALUE and is_resolved(arg.value_type);
+		if arg.kind == .TYPE { append_type_name(&out, arg.value_type); }
+		else if is_value and arg.value_type.kind == .BOOL { append_text(&out, bytes_of(arg).* != 0 ? "true" : "false"); }
 		else if is_value and is_unsigned_kind(arg.value_type.kind) { append_decimal(&out, comptime_to_u64(bytes_of(arg), arg.value_type.kind)); }
-		else if is_value and (arg.value_type.kind == TypeKind.UNTYPED_INT or kind_in(arg.value_type.kind, TypeKind.I8, TypeKind.ISIZE)) {
+		else if is_value and (arg.value_type.kind == .UNTYPED_INT or kind_in(arg.value_type.kind, .I8, .ISIZE)) {
 			append_signed(&out, comptime_to_i64(bytes_of(arg), arg.value_type.kind));
 		}
 		else { append_text(&out, "value"); }
@@ -545,7 +536,7 @@ fn factory_type_name(arena : *ex_arena, function : *FunctionExpression, args : *
 
 // `?*T` is a plain pointer where null means empty. Every other nullable is a
 // presence byte followed by the value.
-fn is_pointer_payload(inner : *ResolvedType) : bool { return inner.kind == TypeKind.POINTER; }
+fn is_pointer_payload(inner : *ResolvedType) : bool { return inner.kind == .POINTER; }
 fn nullable_payload_offset(inner : *ResolvedType) : u32 { return is_pointer_payload(inner) ? 0 : 1; }
 
 fn nullable_has_value(inner : *ResolvedType, bytes : *u8) : bool {

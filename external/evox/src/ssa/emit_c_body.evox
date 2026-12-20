@@ -1,9 +1,9 @@
-// Port of ssa_emit_c.cpp: function bodies.
+// C emitter: function bodies.
 
 import "std:mem" as mem
 import "capi_types"
 import "bytecode"
-import "list"
+import "vec"
 import "base"
 import "ssa/ir"
 import "ssa/cwriter"
@@ -13,24 +13,24 @@ fn is_compare_op(op : SsaOp) : bool {
 	return (op as u8) >= (SsaOp.EQ as u8) and (op as u8) <= (SsaOp.GE as u8);
 }
 
-fn is_wrapping_op(op : SsaOp) : bool { return op == SsaOp.ADD or op == SsaOp.SUB or op == SsaOp.MUL; }
+fn is_wrapping_op(op : SsaOp) : bool { return op == .ADD or op == .SUB or op == .MUL; }
 
 fn is_inlineable_bin_op(op : SsaOp) : bool {
-	return is_wrapping_op(op) or is_compare_op(op) or op == SsaOp.BIT_AND or op == SsaOp.BIT_OR or op == SsaOp.BIT_XOR or op == SsaOp.CAST or op == SsaOp.PTR_OFFSET;
+	return is_wrapping_op(op) or is_compare_op(op) or op == .BIT_AND or op == .BIT_OR or op == .BIT_XOR or op == .CAST or op == .PTR_OFFSET;
 }
 
 fn is_safe_consumer(op : SsaOp) : bool {
-	return is_inlineable_bin_op(op) or op == SsaOp.SHL or op == SsaOp.SHR or op == SsaOp.IF or op == SsaOp.RETURN
-		or op == SsaOp.CALL_DIRECT or op == SsaOp.CALL_INDIRECT or op == SsaOp.LOAD or op == SsaOp.INDEX_PTR
-		or op == SsaOp.SLICE_PTR or op == SsaOp.SLICE_LEN or op == SsaOp.SLICE_EQ or op == SsaOp.SLICE_MAKE
-		or op == SsaOp.SELECT or op == SsaOp.NOT or op == SsaOp.NEG or op == SsaOp.BIT_NOT or op == SsaOp.SQRT
-		or op == SsaOp.YIELD_BLOCK or op == SsaOp.BREAK or op == SsaOp.CONTINUE or op == SsaOp.LOOP
-		or op == SsaOp.PANIC or op == SsaOp.MEMCPY or op == SsaOp.MEMZERO;
+	return is_inlineable_bin_op(op) or op == .SHL or op == .SHR or op == .IF or op == .RETURN
+		or op == .CALL_DIRECT or op == .CALL_INDIRECT or op == .LOAD or op == .INDEX_PTR
+		or op == .SLICE_PTR or op == .SLICE_LEN or op == .SLICE_EQ or op == .SLICE_MAKE
+		or op == .SELECT or op == .NOT or op == .NEG or op == .BIT_NOT or op == .SQRT
+		or op == .YIELD_BLOCK or op == .BREAK or op == .CONTINUE or op == .LOOP
+		or op == .PANIC or op == .MEMCPY or op == .MEMZERO;
 }
 
 fn add_use(info : *Vec(UseInfo), value : u32, user : u32, safe : bool) : void {
 	if value == SSA_INVALID_VAL or value >= info.size as u32 { return; }
-	const entry = vec_at(info, value as i32);
+	const entry = info.at(value as i32);
 	entry.uses += 1;
 	if entry.first_user == SSA_INVALID_VAL { entry.first_user = user; }
 	if not safe { entry.unsafe_use = true; }
@@ -38,16 +38,16 @@ fn add_use(info : *Vec(UseInfo), value : u32, user : u32, safe : bool) : void {
 
 fn is_inlined(e : *CEmitter, value : u32) : bool {
 	if value >= e.val_inlined.size as u32 { return false; }
-	return vec_at(&e.val_inlined, value as i32).*;
+	return e.val_inlined.at(value as i32).*;
 }
 
 fn mark_inlined(e : *CEmitter, value : u32) : void {
-	const slot = vec_at(&e.val_inlined, value as i32);
+	const slot = e.val_inlined.at(value as i32);
 	slot.* = true;
 }
 
 fn extra_val(f : *SsaFunction, inst : *SsaInst, index : u32) : u32 {
-	return vec_at(&f.extra_vals, (inst.extra_start + index) as i32).*;
+	return f.extra_vals.at((inst.extra_start + index) as i32).*;
 }
 
 fn prepare_inlining(e : *CEmitter, f : *SsaFunction) : void {
@@ -55,25 +55,25 @@ fn prepare_inlining(e : *CEmitter, f : *SsaFunction) : void {
 	e.val_inlined.size = 0;
 	e.use_info.size = 0;
 	if n == 0 { return; }
-	vec_reserve(&e.val_inlined, n);
+	e.val_inlined.reserve(n);
 	mem.memset(mem.bytes_from_ptr(e.val_inlined.data, n as i64), 0);
 	e.val_inlined.size = n;
-	vec_reserve(&e.use_info, n);
+	e.use_info.reserve(n);
 	e.use_info.size = n;
 	for i in 0..n {
-		const slot = vec_at(&e.use_info, i);
+		const slot = e.use_info.at(i);
 		slot.* = UseInfo { 0, false, SSA_INVALID_VAL };
 	}
 
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
 		const user = i as u32;
 		const op = inst.op;
-		const op0_safe = op == SsaOp.STORE or op == SsaOp.INSERT or op == SsaOp.DIV or op == SsaOp.MOD or op == SsaOp.BOUNDS_CHECK or op == SsaOp.SLICE_SUB or is_safe_consumer(op);
-		const op1_safe = op != SsaOp.STORE and op != SsaOp.INSERT and (op == SsaOp.DIV or op == SsaOp.MOD or op == SsaOp.SLICE_SUB or is_safe_consumer(op));
-		const op2_safe = op == SsaOp.SLICE_SUB or is_safe_consumer(op);
-		if op != SsaOp.REGION_RESULT { add_use(&e.use_info, inst.op0, user, op0_safe); }
+		const op0_safe = op == .STORE or op == .INSERT or op == .DIV or op == .MOD or op == .BOUNDS_CHECK or op == .SLICE_SUB or is_safe_consumer(op);
+		const op1_safe = op != .STORE and op != .INSERT and (op == .DIV or op == .MOD or op == .SLICE_SUB or is_safe_consumer(op));
+		const op2_safe = op == .SLICE_SUB or is_safe_consumer(op);
+		if op != .REGION_RESULT { add_use(&e.use_info, inst.op0, user, op0_safe); }
 		add_use(&e.use_info, inst.op1, user, op1_safe);
 		add_use(&e.use_info, inst.op2, user, op2_safe);
 		const extra_safe = is_safe_consumer(op);
@@ -84,23 +84,23 @@ fn prepare_inlining(e : *CEmitter, f : *SsaFunction) : void {
 	if f.entry_block != SSA_INVALID_BLOCK {
 		const entry = ssa_block_at(f, f.entry_block);
 		for i in 0..entry.params.size {
-			mark_inlined(e, vec_at(&entry.params, i).*);
+			mark_inlined(e, entry.params.at(i).*);
 		}
 	}
 
 	// Trivial zero-cost values inline whenever no consumer takes their address
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		if vec_at(&e.use_info, i).*.unsafe_use { continue; }
-		if inst.op == SsaOp.CONST_INT or inst.op == SsaOp.CONST_BOOL or inst.op == SsaOp.ALLOCA or inst.op == SsaOp.CONST_STRING {
+		const inst = f.insts.at(i);
+		if e.use_info.at(i).*.unsafe_use { continue; }
+		if inst.op == .CONST_INT or inst.op == .CONST_BOOL or inst.op == .ALLOCA or inst.op == .CONST_STRING {
 			mark_inlined(e, i as u32);
 		}
 	}
 
 	// Single-use pure binary ops inline when the consumer follows in the same block
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		const usage = vec_at(&e.use_info, i);
+		const inst = f.insts.at(i);
+		const usage = e.use_info.at(i);
 		if usage.unsafe_use or usage.uses != 1 or not is_inlineable_bin_op(inst.op) { continue; }
 		const user = usage.first_user;
 		if user == SSA_INVALID_VAL { continue; }
@@ -110,7 +110,7 @@ fn prepare_inlining(e : *CEmitter, f : *SsaFunction) : void {
 		var seen_def = false;
 		var safe = true;
 		for k in 0..block.insts.size {
-			const current = vec_at(&block.insts, k).*;
+			const current = block.insts.at(k).*;
 			if current == i as u32 { seen_def = true; continue; }
 			if not seen_def { continue; }
 			if current == user { break; }
@@ -120,21 +120,20 @@ fn prepare_inlining(e : *CEmitter, f : *SsaFunction) : void {
 	}
 }
 
-fn compare_text(op : SsaOp) : cstr {
+fn compare_text(op : SsaOp) : []const u8 {
 	match op {
-		case SsaOp.EQ: return "==";
-		case SsaOp.NE: return "!=";
-		case SsaOp.LT: return "<";
-		case SsaOp.LE: return "<=";
-		case SsaOp.GT: return ">";
+		case .EQ: return "==";
+		case .NE: return "!=";
+		case .LT: return "<";
+		case .LE: return "<=";
+		case .GT: return ">";
 		case: return ">=";
 	}
-	return ">=";
 }
 
-fn wrapping_text(op : SsaOp) : cstr {
-	if op == SsaOp.ADD { return "+"; }
-	if op == SsaOp.SUB { return "-"; }
+fn wrapping_text(op : SsaOp) : []const u8 {
+	if op == .ADD { return "+"; }
+	if op == .SUB { return "-"; }
 	return "*";
 }
 
@@ -144,42 +143,42 @@ fn put_v(e : *CEmitter, value : u32) : void {
 	put_u32(&e.w, value);
 }
 
-fn put_cast_prefix(e : *CEmitter, c_type : cstr) : void {
+fn put_cast_prefix(e : *CEmitter, c_type : []const u8) : void {
 	put(&e.w, "(");
 	put(&e.w, c_type);
 	put(&e.w, ")");
 }
 
-fn fail(e : *CEmitter, message : cstr) : void {
+fn fail(e : *CEmitter, message : []const u8) : void {
 	e.ok = false;
-	if (e.host.print as cptr) != null {
-		e.host.print(e.host.diagnostics_userdata, string_of("[SSA emit C] "));
-		e.host.print(e.host.diagnostics_userdata, string_of(message));
+	if e.host.print != null {
+		e.host.print(e.host.diagnostics_userdata, view_of("[SSA emit C] "));
+		e.host.print(e.host.diagnostics_userdata, view_of(message));
 	}
 }
 
 fn emit_const_int_literal(e : *CEmitter, kind : SsaTypeKind, bits : u64) : void {
 	const w = &e.w;
 	match kind {
-		case SsaTypeKind.BOOL: put(w, bits != 0 ? "true" : "false");
-		case SsaTypeKind.I8: put(w, "(i8)"); put_i64(w, (bits as i8) as i64);
-		case SsaTypeKind.I16: put(w, "(i16)"); put_i64(w, (bits as i16) as i64);
-		case SsaTypeKind.I32:
+		case .BOOL: put(w, bits != 0 ? "true" : "false");
+		case .I8: put(w, "(i8)"); put_i64(w, (bits as i8) as i64);
+		case .I16: put(w, "(i16)"); put_i64(w, (bits as i16) as i64);
+		case .I32:
 			const narrow = bits as i32;
 			if narrow == -2147483647 - 1 { put(w, "(-2147483647-1)"); }
 			else { put_i64(w, narrow as i64); }
-		case SsaTypeKind.I64:
+		case .I64:
 			const min_value : u64 = 0x8000000000000000;
 			if bits == min_value { put(w, "(-9223372036854775807LL-1LL)"); }
 			else {
 				put_i64(w, bits as i64);
 				put(w, "LL");
 			}
-		case SsaTypeKind.U8: put(w, "(u8)"); put_u64(w, (bits as u8) as u64); put(w, "U");
-		case SsaTypeKind.U16: put(w, "(u16)"); put_u64(w, (bits as u16) as u64); put(w, "U");
-		case SsaTypeKind.U32: put_u64(w, (bits as u32) as u64); put(w, "U");
-		case SsaTypeKind.U64: put_u64(w, bits); put(w, "ULL");
-		case SsaTypeKind.PTR: put(w, "(void*)(uintptr_t)"); put_u64(w, bits); put(w, "ULL");
+		case .U8: put(w, "(u8)"); put_u64(w, (bits as u8) as u64); put(w, "U");
+		case .U16: put(w, "(u16)"); put_u64(w, (bits as u16) as u64); put(w, "U");
+		case .U32: put_u64(w, (bits as u32) as u64); put(w, "U");
+		case .U64: put_u64(w, bits); put(w, "ULL");
+		case .PTR: put(w, "(void*)(uintptr_t)"); put_u64(w, bits); put(w, "ULL");
 		case: put(w, "0");
 	}
 }
@@ -220,7 +219,7 @@ fn emit_bitwise_expr(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, kind : Ss
 	put_cast_prefix(e, primitive_c_type(kind));
 	put(w, "(");
 	write_val(e, f, inst.op0);
-	put(w, inst.op == SsaOp.BIT_AND ? "&" : (inst.op == SsaOp.BIT_OR ? "|" : "^"));
+	put(w, inst.op == .BIT_AND ? "&" : (inst.op == .BIT_OR ? "|" : "^"));
 	write_val(e, f, inst.op1);
 	put(w, ")");
 }
@@ -237,15 +236,15 @@ fn emit_ptr_offset_expr(e : *CEmitter, f : *SsaFunction, inst : *SsaInst) : void
 fn emit_cast_expr(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, kind : SsaTypeKind) : void {
 	const w = &e.w;
 	const source = emit_type_of(e, ssa_inst_at(f, inst.op0).value_type).kind;
-	if kind == SsaTypeKind.BOOL {
+	if kind == .BOOL {
 		put(w, "(");
 		write_val(e, f, inst.op0);
 		put(w, "!=0)");
 		return;
 	}
 	put(w, "(");
-	if kind == SsaTypeKind.PTR and ssa_type_is_int(source) { put(w, "(void*)(uintptr_t)"); }
-	else if ssa_type_is_int(kind) and source == SsaTypeKind.PTR {
+	if kind == .PTR and ssa_type_is_int(source) { put(w, "(void*)(uintptr_t)"); }
+	else if ssa_type_is_int(kind) and source == .PTR {
 		put_cast_prefix(e, primitive_c_type(kind));
 		put(w, "(uintptr_t)");
 	}
@@ -258,20 +257,20 @@ fn write_val(e : *CEmitter, f : *SsaFunction, value : u32) : void {
 	if is_inlined(e, value) {
 		const inst = ssa_inst_at(f, value);
 		const kind = emit_type_of(e, inst.value_type).kind;
-		if inst.op == SsaOp.PARAM { write_param_c_name(e, f, inst.aux_u32); return; }
-		if inst.op == SsaOp.CONST_INT { emit_const_int_literal(e, kind, inst.imm_u64); return; }
-		if inst.op == SsaOp.CONST_BOOL { put(&e.w, inst.imm_u64 != 0 ? "true" : "false"); return; }
-		if inst.op == SsaOp.ALLOCA { put(&e.w, "&"); write_alloca_c_name(e, f, value); return; }
-		if inst.op == SsaOp.CONST_STRING {
-			if kind == SsaTypeKind.PTR { put(&e.w, "(void*)ex_c_str_"); put_u32(&e.w, inst.aux_u32); }
+		if inst.op == .PARAM { write_param_c_name(e, f, inst.aux_u32); return; }
+		if inst.op == .CONST_INT { emit_const_int_literal(e, kind, inst.imm_u64); return; }
+		if inst.op == .CONST_BOOL { put(&e.w, inst.imm_u64 != 0 ? "true" : "false"); return; }
+		if inst.op == .ALLOCA { put(&e.w, "&"); write_alloca_c_name(e, f, value); return; }
+		if inst.op == .CONST_STRING {
+			if kind == .PTR { put(&e.w, "(void*)ex_c_str_"); put_u32(&e.w, inst.aux_u32); }
 			else { put(&e.w, "ex_c_strings["); put_u32(&e.w, inst.aux_u32); put(&e.w, "]"); }
 			return;
 		}
 		if is_wrapping_op(inst.op) { emit_wrapping(e, f, inst, kind); return; }
 		if is_compare_op(inst.op) { emit_comparison(e, f, inst); return; }
-		if inst.op == SsaOp.BIT_AND or inst.op == SsaOp.BIT_OR or inst.op == SsaOp.BIT_XOR { emit_bitwise_expr(e, f, inst, kind); return; }
-		if inst.op == SsaOp.PTR_OFFSET { emit_ptr_offset_expr(e, f, inst); return; }
-		if inst.op == SsaOp.CAST { emit_cast_expr(e, f, inst, kind); return; }
+		if inst.op == .BIT_AND or inst.op == .BIT_OR or inst.op == .BIT_XOR { emit_bitwise_expr(e, f, inst, kind); return; }
+		if inst.op == .PTR_OFFSET { emit_ptr_offset_expr(e, f, inst); return; }
+		if inst.op == .CAST { emit_cast_expr(e, f, inst, kind); return; }
 	}
 	put_v(e, value);
 }
@@ -290,7 +289,7 @@ fn put_sizeof_end(e : *CEmitter, f : *SsaFunction, sized : u32) : void {
 }
 
 fn emit_region_end(e : *CEmitter, id : u32, ind : i32) : void {
-	const top = vec_at(&e.active_regions, e.active_regions.size - 1);
+	const top = e.active_regions.at(e.active_regions.size - 1);
 	if top.end_used {
 		indent(&e.w, ind);
 		put(&e.w, "L_end_");
@@ -308,7 +307,7 @@ fn put_result_slot(e : *CEmitter, region : u32, index : u32) : void {
 	put_u32(&e.w, index);
 }
 
-fn put_goto(e : *CEmitter, label : cstr, region : u32) : void {
+fn put_goto(e : *CEmitter, label : []const u8, region : u32) : void {
 	put(&e.w, "goto ");
 	put(&e.w, label);
 	put_u32(&e.w, region);
@@ -334,9 +333,9 @@ fn find_region(e : *CEmitter, depth_in : u32, loops_only : bool) : ?*ActiveRegio
 	var depth = depth_in;
 	var r = e.active_regions.size - 1;
 	while r >= 0 {
-		const region = vec_at(&e.active_regions, r);
-		var counts = region.kind == SsaOp.LOOP;
-		if not loops_only and region.kind == SsaOp.BLOCK { counts = true; }
+		const region = e.active_regions.at(r);
+		var counts = region.kind == .LOOP;
+		if not loops_only and region.kind == .BLOCK { counts = true; }
 		if counts {
 			if depth == 0 { return region; }
 			depth -= 1;
@@ -368,7 +367,7 @@ fn emit_continue_inst(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, ind : i3
 		}
 		for p in 0..count {
 			indent(w, ind + 1);
-			put_v(e, vec_at(&body.params, p as i32).*);
+			put_v(e, body.params.at(p as i32).*);
 			put(w, "=_ct");
 			put_u32(w, p);
 			ln(w, ";");
@@ -382,8 +381,8 @@ fn emit_continue_inst(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, ind : i3
 
 fn emit_division(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32, kind : SsaTypeKind, ind : i32) : void {
 	const w = &e.w;
-	const is_div = inst.op == SsaOp.DIV;
-	const op : cstr = is_div ? "/" : "%";
+	const is_div = inst.op == .DIV;
+	const op : []const u8 = is_div ? "/" : "%";
 	indent(w, ind);
 	if ssa_type_is_float(kind) {
 		put_assign(e, id);
@@ -438,10 +437,10 @@ fn emit_shift(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32, kind :
 	indent(w, ind);
 	put_assign(e, id);
 	const rhs = ssa_inst_at(f, inst.op1);
-	if rhs.op == SsaOp.CONST_INT {
+	if rhs.op == .CONST_INT {
 		const sh = rhs.imm_u64;
 		if sh >= (width as u64) {
-			if inst.op == SsaOp.SHR and ssa_type_is_signed_int(kind) {
+			if inst.op == .SHR and ssa_type_is_signed_int(kind) {
 				put(w, "(");
 				write_val(e, f, inst.op0);
 				put(w, "<0?");
@@ -454,9 +453,9 @@ fn emit_shift(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32, kind :
 		}
 		put_cast_prefix(e, c_type);
 		put(w, "(");
-		if inst.op == SsaOp.SHL { put_cast_prefix(e, unsigned_c_type(kind)); }
+		if inst.op == .SHL { put_cast_prefix(e, unsigned_c_type(kind)); }
 		write_val(e, f, inst.op0);
-		put(w, inst.op == SsaOp.SHL ? "<<" : ">>");
+		put(w, inst.op == .SHL ? "<<" : ">>");
 		put_u64(w, sh);
 		ln(w, "U);");
 		return;
@@ -466,7 +465,7 @@ fn emit_shift(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32, kind :
 	put(w, ">=");
 	put_u32(w, width);
 	put(w, "ULL)?");
-	if inst.op == SsaOp.SHR and ssa_type_is_signed_int(kind) {
+	if inst.op == .SHR and ssa_type_is_signed_int(kind) {
 		put(w, "(");
 		write_val(e, f, inst.op0);
 		put(w, "<0?");
@@ -477,9 +476,9 @@ fn emit_shift(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32, kind :
 	put(w, ":");
 	put_cast_prefix(e, c_type);
 	put(w, "(");
-	if inst.op == SsaOp.SHL { put_cast_prefix(e, unsigned_c_type(kind)); }
+	if inst.op == .SHL { put_cast_prefix(e, unsigned_c_type(kind)); }
 	write_val(e, f, inst.op0);
-	put(w, inst.op == SsaOp.SHL ? "<<(unsigned)" : ">>(unsigned)");
+	put(w, inst.op == .SHL ? "<<(unsigned)" : ">>(unsigned)");
 	write_val(e, f, inst.op1);
 	ln(w, ");");
 }
@@ -546,10 +545,10 @@ fn emit_call_direct(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32, 
 	const w = &e.w;
 	const callee = function_at(e, inst.aux_u32 as i32) else { fail(e, "invalid CALL_DIRECT target"); return; };
 	indent(w, ind);
-	if kind != SsaTypeKind.VOID { put_assign(e, id); }
+	if kind != .VOID { put_assign(e, id); }
 	if callee.is_builtin_native {
 		var name = builtin_math_c_name(callee.name);
-		if string_is(callee.name, "leading_zeros") { name = string_of("ex_c_leading_zeros"); }
+		if callee.name == "leading_zeros" { name = "ex_c_leading_zeros"; }
 		if name.length == 0 { name = builtin_mem_c_name(callee.name); }
 		if name.length == 0 { fail(e, "unsupported builtin native in --emit-c"); return; }
 		put_view(w, name);
@@ -562,7 +561,7 @@ fn emit_call_direct(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32, 
 
 fn emit_call_indirect(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32, kind : SsaTypeKind, ind : i32) : void {
 	const w = &e.w;
-	const is_c_pointer = emit_type_of(e, ssa_inst_at(f, inst.op0).value_type).kind == SsaTypeKind.PTR;
+	const is_c_pointer = emit_type_of(e, ssa_inst_at(f, inst.op0).value_type).kind == .PTR;
 	indent(w, ind);
 	if is_c_pointer {
 		put(w, "if(!");
@@ -581,7 +580,7 @@ fn emit_call_indirect(e : *CEmitter, f : *SsaFunction, inst : *SsaInst, id : u32
 		lnq(w, "])ex_c_trap('invalid indirect call');");
 	}
 	indent(w, ind);
-	if kind != SsaTypeKind.VOID { put_assign(e, id); }
+	if kind != .VOID { put_assign(e, id); }
 	put(w, "((");
 	write_type_name(e, inst.value_type);
 	put(w, "(*)(");
@@ -608,15 +607,14 @@ fn is_switch_int_kind(k : SsaTypeKind) : bool {
 
 fn canonical_int_bits(k : SsaTypeKind, bits : u64) : u64 {
 	match k {
-		case SsaTypeKind.I8: return ((bits as i8) as i64) as u64;
-		case SsaTypeKind.I16: return ((bits as i16) as i64) as u64;
-		case SsaTypeKind.I32: return ((bits as i32) as i64) as u64;
-		case SsaTypeKind.U8: return (bits as u8) as u64;
-		case SsaTypeKind.U16: return (bits as u16) as u64;
-		case SsaTypeKind.U32: return (bits as u32) as u64;
+		case .I8: return ((bits as i8) as i64) as u64;
+		case .I16: return ((bits as i16) as i64) as u64;
+		case .I32: return ((bits as i32) as i64) as u64;
+		case .U8: return (bits as u8) as u64;
+		case .U16: return (bits as u16) as u64;
+		case .U32: return (bits as u32) as u64;
 		case: return bits;
 	}
-	return bits;
 }
 
 fn block_always_exits(f : *SsaFunction, bid : u32) : bool {
@@ -624,12 +622,12 @@ fn block_always_exits(f : *SsaFunction, bid : u32) : bool {
 	const blk = ssa_block_at(f, bid);
 	var k = blk.insts.size - 1;
 	while k >= 0 {
-		const op = ssa_inst_at(f, vec_at(&blk.insts, k).*).op;
-		if op == SsaOp.NOP {
+		const op = ssa_inst_at(f, blk.insts.at(k).*).op;
+		if op == .NOP {
 			k -= 1;
 			continue;
 		}
-		return op == SsaOp.BREAK or op == SsaOp.RETURN or op == SsaOp.CONTINUE or op == SsaOp.UNREACHABLE or op == SsaOp.PANIC;
+		return op == .BREAK or op == .RETURN or op == .CONTINUE or op == .UNREACHABLE or op == .PANIC;
 	}
 	return false;
 }
@@ -651,24 +649,24 @@ fn extract_switch_cases(
 ) : bool {
 	if cond_val == SSA_INVALID_VAL or cond_val >= f.insts.size as u32 { return false; }
 	const inst = ssa_inst_at(f, cond_val);
-	if inst.op == SsaOp.BIT_OR {
+	if inst.op == .BIT_OR {
 		if inst.block != cond_block { return false; }
-		if vec_at(&e.use_info, cond_val as i32).*.uses != 1 { return false; }
+		if e.use_info.at(cond_val as i32).*.uses != 1 { return false; }
 		if not extract_switch_cases(e, f, inst.op0, subj_out, kind_out, cases, cond_block) { return false; }
 		return extract_switch_cases(e, f, inst.op1, subj_out, kind_out, cases, cond_block);
 	}
-	if inst.op != SsaOp.EQ { return false; }
+	if inst.op != .EQ { return false; }
 	if inst.block != cond_block { return false; }
-	if vec_at(&e.use_info, cond_val as i32).*.uses != 1 { return false; }
+	if e.use_info.at(cond_val as i32).*.uses != 1 { return false; }
 	if inst.op0 == SSA_INVALID_VAL or inst.op1 == SSA_INVALID_VAL { return false; }
 	const lhs = ssa_inst_at(f, inst.op0);
 	const rhs = ssa_inst_at(f, inst.op1);
 	var s : u32 = SSA_INVALID_VAL;
 	var cbits : u64 = 0;
-	if rhs.op == SsaOp.CONST_INT and lhs.op != SsaOp.CONST_INT {
+	if rhs.op == .CONST_INT and lhs.op != .CONST_INT {
 		s = inst.op0;
 		cbits = rhs.imm_u64;
-	} else if lhs.op == SsaOp.CONST_INT and rhs.op != SsaOp.CONST_INT {
+	} else if lhs.op == .CONST_INT and rhs.op != .CONST_INT {
 		s = inst.op1;
 		cbits = lhs.imm_u64;
 	} else {
@@ -684,9 +682,9 @@ fn extract_switch_cases(
 	}
 	const canon = canonical_int_bits(sk, cbits);
 	for i in 0..cases.size {
-		if vec_at(cases, i).* == canon { return false; }
+		if cases.at(i).* == canon { return false; }
 	}
-	_ = vec_push(cases, canon);
+	_ = cases.push(canon);
 	return true;
 }
 
@@ -698,30 +696,30 @@ fn try_emit_switch(e : *CEmitter, f : *SsaFunction, region_id : u32, block_id : 
 	var subj_kind = SsaTypeKind.VOID;
 	var arms : Vec(SwitchArm) = undefined;
 	var cases : Vec(u64) = undefined;
-	vec_init_cap(&arms, e.arena, 16);
-	vec_init_cap(&cases, e.arena, 16);
+	arms.init_cap(e.arena, 16);
+	cases.init_cap(e.arena, 16);
 
 	var last_if_pos : i32 = -1;
 	var k : i32 = 0;
 	while k < blk.insts.size {
-		const cid = vec_at(&blk.insts, k).*;
+		const cid = blk.insts.at(k).*;
 		const ci = ssa_inst_at(f, cid);
-		if ci.op == SsaOp.NOP {
+		if ci.op == .NOP {
 			k += 1;
 			continue;
 		}
-		if ci.op == SsaOp.EQ or ci.op == SsaOp.BIT_OR {
-			const u = vec_at(&e.use_info, cid as i32);
+		if ci.op == .EQ or ci.op == .BIT_OR {
+			const u = e.use_info.at(cid as i32);
 			if u.uses == 1 and u.first_user != SSA_INVALID_VAL and ssa_inst_at(f, u.first_user).block == block_id {
 				k += 1;
 				continue;
 			}
 			break;
 		}
-		if ci.op == SsaOp.IF and ci.block1 == SSA_INVALID_BLOCK and ci.result_count == 0 and block_always_exits(f, ci.block0) {
+		if ci.op == .IF and ci.block1 == SSA_INVALID_BLOCK and ci.result_count == 0 and block_always_exits(f, ci.block0) {
 			const cstart = cases.size;
 			if extract_switch_cases(e, f, ci.op0, &subj, &subj_kind, &cases, block_id) and cases.size > cstart {
-				_ = vec_push(&arms, SwitchArm { cstart, cases.size - cstart, ci.block0 });
+				_ = arms.push(SwitchArm { cstart, cases.size - cstart, ci.block0 });
 				last_if_pos = k;
 				k += 1;
 				continue;
@@ -734,13 +732,13 @@ fn try_emit_switch(e : *CEmitter, f : *SsaFunction, region_id : u32, block_id : 
 
 	// Verify every non-NOP, non-IF instruction before last_if_pos only feeds a matched IF/BIT_OR in this prefix.
 	for i in 0..last_if_pos {
-		const cid = vec_at(&blk.insts, i).*;
+		const cid = blk.insts.at(i).*;
 		const ci = ssa_inst_at(f, cid);
-		if ci.op == SsaOp.NOP or ci.op == SsaOp.IF { continue; }
-		const u = vec_at(&e.use_info, cid as i32);
+		if ci.op == .NOP or ci.op == .IF { continue; }
+		const u = e.use_info.at(cid as i32);
 		var user_in_prefix = false;
 		for j in i + 1..last_if_pos + 1 {
-			if vec_at(&blk.insts, j).* == u.first_user {
+			if blk.insts.at(j).* == u.first_user {
 				user_in_prefix = true;
 				break;
 			}
@@ -748,18 +746,18 @@ fn try_emit_switch(e : *CEmitter, f : *SsaFunction, region_id : u32, block_id : 
 		if not user_in_prefix { return false; }
 	}
 
-	_ = vec_push(&e.active_regions, ActiveRegion { SsaOp.BLOCK, region_id, block_id, false });
+	_ = e.active_regions.push(ActiveRegion { .BLOCK, region_id, block_id, false });
 	const w = &e.w;
 	indent(w, ind);
 	put(w, "switch (");
 	write_val(e, f, subj);
 	ln(w, ") {");
 	for ai in 0..arms.size {
-		const arm = vec_at(&arms, ai);
+		const arm = arms.at(ai);
 		for ci in 0..arm.case_count {
 			indent(w, ind + 1);
 			put(w, "case ");
-			emit_const_int_literal(e, subj_kind, vec_at(&cases, arm.case_start + ci).*);
+			emit_const_int_literal(e, subj_kind, cases.at(arm.case_start + ci).*);
 			ln(w, ":");
 		}
 		indent(w, ind + 1);
@@ -770,12 +768,12 @@ fn try_emit_switch(e : *CEmitter, f : *SsaFunction, region_id : u32, block_id : 
 	}
 	// Remaining instructions after last_if_pos form the default arm.
 	var last_def : i32 = blk.insts.size - 1;
-	while last_def > last_if_pos and ssa_inst_at(f, vec_at(&blk.insts, last_def).*).op == SsaOp.NOP { last_def -= 1; }
+	while last_def > last_if_pos and ssa_inst_at(f, blk.insts.at(last_def).*).op == .NOP { last_def -= 1; }
 	var has_default = false;
 	for i in last_if_pos + 1..last_def + 1 {
-		const ci = ssa_inst_at(f, vec_at(&blk.insts, i).*);
-		if ci.op == SsaOp.NOP { continue; }
-		if i == last_def and ci.op == SsaOp.YIELD_BLOCK and ci.extra_count == 0 { continue; }
+		const ci = ssa_inst_at(f, blk.insts.at(i).*);
+		if ci.op == .NOP { continue; }
+		if i == last_def and ci.op == .YIELD_BLOCK and ci.extra_count == 0 { continue; }
 		has_default = true;
 		break;
 	}
@@ -784,11 +782,11 @@ fn try_emit_switch(e : *CEmitter, f : *SsaFunction, region_id : u32, block_id : 
 		ln(w, "default: {");
 		for i in last_if_pos + 1..last_def + 1 {
 			if not e.ok { break; }
-			const cid = vec_at(&blk.insts, i).*;
+			const cid = blk.insts.at(i).*;
 			if is_inlined(e, cid) { continue; }
 			const ci = ssa_inst_at(f, cid);
-			if i == last_def and ci.op == SsaOp.YIELD_BLOCK {
-				emit_exit(e, f, ci, vec_at(&e.active_regions, e.active_regions.size - 1), ind + 2, false);
+			if i == last_def and ci.op == .YIELD_BLOCK {
+				emit_exit(e, f, ci, e.active_regions.at(e.active_regions.size - 1), ind + 2, false);
 			} else {
 				emit_instruction(e, f, cid, ind + 2);
 			}
@@ -806,9 +804,9 @@ fn block_is_empty_yield(f : *SsaFunction, block_id : u32) : bool {
 	if block_id == SSA_INVALID_BLOCK { return true; }
 	const block = ssa_block_at(f, block_id);
 	for i in 0..block.insts.size {
-		const inst = ssa_inst_at(f, vec_at(&block.insts, i).*);
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.YIELD_BLOCK and inst.extra_count == 0 { continue; }
+		const inst = ssa_inst_at(f, block.insts.at(i).*);
+		if inst.op == .NOP { continue; }
+		if inst.op == .YIELD_BLOCK and inst.extra_count == 0 { continue; }
 		return false;
 	}
 	return true;
@@ -817,20 +815,20 @@ fn block_is_empty_yield(f : *SsaFunction, block_id : u32) : bool {
 fn emit_block(e : *CEmitter, f : *SsaFunction, block_id : u32, ind : i32) : void {
 	const block = ssa_block_at(f, block_id);
 	var last_non_nop : i32 = block.insts.size - 1;
-	while last_non_nop >= 0 and ssa_inst_at(f, vec_at(&block.insts, last_non_nop).*).op == SsaOp.NOP {
+	while last_non_nop >= 0 and ssa_inst_at(f, block.insts.at(last_non_nop).*).op == .NOP {
 		last_non_nop -= 1;
 	}
 	var k : i32 = 0;
 	while k <= last_non_nop and e.ok {
-		const id = vec_at(&block.insts, k).*;
+		const id = block.insts.at(k).*;
 		const is_last = k == last_non_nop;
 		k += 1;
 		if is_inlined(e, id) { continue; }
 		if is_last and e.active_regions.size > 0 {
 			const inst = ssa_inst_at(f, id);
-			if inst.op == SsaOp.YIELD_BLOCK {
-				const top = vec_at(&e.active_regions, e.active_regions.size - 1);
-				emit_exit(e, f, inst, top, ind, top.kind == SsaOp.LOOP);
+			if inst.op == .YIELD_BLOCK {
+				const top = e.active_regions.at(e.active_regions.size - 1);
+				emit_exit(e, f, inst, top, ind, top.kind == .LOOP);
 				continue;
 			}
 		}
@@ -839,7 +837,7 @@ fn emit_block(e : *CEmitter, f : *SsaFunction, block_id : u32, ind : i32) : void
 }
 
 // `v=<prefix><op0><suffix>` for simple one-line instructions.
-fn emit_simple(e : *CEmitter, f : *SsaFunction, id : u32, prefix : cstr, operand : u32, suffix : cstr, ind : i32) : void {
+fn emit_simple(e : *CEmitter, f : *SsaFunction, id : u32, prefix : []const u8, operand : u32, suffix : []const u8, ind : i32) : void {
 	indent(&e.w, ind);
 	put_assign(e, id);
 	put(&e.w, prefix);
@@ -852,19 +850,19 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 	const inst = ssa_inst_at(f, id);
 	const kind = emit_type_of(e, inst.value_type).kind;
 	match inst.op {
-		case SsaOp.NOP, SsaOp.PARAM: {}
-		case SsaOp.CONST_INT:
+		case .NOP, .PARAM: {}
+		case .CONST_INT:
 			indent(w, ind);
 			put_assign(e, id);
 			emit_const_int_literal(e, kind, inst.imm_u64);
 			ln(w, ";");
-		case SsaOp.CONST_BOOL:
+		case .CONST_BOOL:
 			indent(w, ind);
 			put_assign(e, id);
 			ln(w, inst.imm_u64 != 0 ? "true;" : "false;");
-		case SsaOp.CONST_FLOAT:
+		case .CONST_FLOAT:
 			indent(w, ind);
-			if kind == SsaTypeKind.F32 {
+			if kind == .F32 {
 				put(w, "{u32 _fb=0x");
 				put_hex(w, inst.imm_u64, 8);
 				put(w, "U;memcpy(&");
@@ -878,15 +876,15 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 				put_v(e, id);
 				ln(w, ",&_fb,8);}");
 			}
-		case SsaOp.CONST_ZERO:
+		case .CONST_ZERO:
 			indent(w, ind);
 			put(w, "memset(&");
 			put_v(e, id);
 			put(w, ",0");
 			put_sizeof_end(e, f, id);
-		case SsaOp.CONST_FUNC:
+		case .CONST_FUNC:
 			indent(w, ind);
-			if kind == SsaTypeKind.PTR {
+			if kind == .PTR {
 				const target = function_at(e, inst.aux_u32 as i32) else { fail(e, "invalid CONST_FUNC target"); return; };
 				put_assign(e, id);
 				put(w, "(void*)(uintptr_t)&");
@@ -898,44 +896,44 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 				put_u32(w, inst.aux_u32);
 				ln(w, "U;");
 			}
-		case SsaOp.CONST_STRING:
+		case .CONST_STRING:
 			indent(w, ind);
 			put_assign(e, id);
-			if kind == SsaTypeKind.PTR { put(w, "(void*)ex_c_str_"); }
+			if kind == .PTR { put(w, "(void*)ex_c_str_"); }
 			else { put(w, "ex_c_strings["); }
 			put_u32(w, inst.aux_u32);
-			ln(w, kind == SsaTypeKind.PTR ? ";" : "];");
-		case SsaOp.CONST_BYTES:
+			ln(w, kind == .PTR ? ";" : "];");
+		case .CONST_BYTES:
 			indent(w, ind);
 			put(w, "memcpy(&");
 			put_v(e, id);
 			put(w, ",ex_c_const_data+");
 			put_u32(w, inst.aux_u32);
 			put_sizeof_end(e, f, id);
-		case SsaOp.ALLOCA:
+		case .ALLOCA:
 			indent(w, ind);
 			put_assign(e, id);
 			put(w, "&");
 			write_alloca_c_name(e, f, id);
 			ln(w, ";");
-		case SsaOp.GLOBAL_PTR:
+		case .GLOBAL_PTR:
 			indent(w, ind);
 			put_assign(e, id);
 			put(w, "ex_c_globals+");
 			put_u32(w, inst.aux_u32);
 			ln(w, ";");
-		case SsaOp.CONST_PTR:
+		case .CONST_PTR:
 			indent(w, ind);
 			put_assign(e, id);
 			put(w, "(void*)(ex_c_const_data+");
 			put_u32(w, inst.aux_u32);
 			ln(w, ");");
-		case SsaOp.PTR_OFFSET:
+		case .PTR_OFFSET:
 			indent(w, ind);
 			put_assign(e, id);
 			emit_ptr_offset_expr(e, f, inst);
 			ln(w, ";");
-		case SsaOp.INDEX_PTR:
+		case .INDEX_PTR:
 			indent(w, ind);
 			put_assign(e, id);
 			put(w, "(u8*)");
@@ -945,16 +943,16 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, "*(intptr_t)");
 			put_u32(w, inst.aux_u32);
 			ln(w, ";");
-		case SsaOp.LOAD, SsaOp.EXTRACT:
+		case .LOAD, .EXTRACT:
 			indent(w, ind);
-			put(w, inst.op == SsaOp.LOAD ? "EX_LD(" : "EX_EX(");
+			put(w, inst.op == .LOAD ? "EX_LD(" : "EX_EX(");
 			put_v(e, id);
 			put(w, ",");
 			write_val(e, f, inst.op0);
 			put(w, ",");
 			put_u32(w, inst.aux_u32);
 			ln(w, ");");
-		case SsaOp.STORE:
+		case .STORE:
 			indent(w, ind);
 			put(w, "EX_ST(");
 			write_val(e, f, inst.op0);
@@ -963,7 +961,7 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, ",");
 			write_val(e, f, inst.op1);
 			ln(w, ");");
-		case SsaOp.MEMCPY:
+		case .MEMCPY:
 			indent(w, ind);
 			put(w, "memmove(");
 			write_val(e, f, inst.op0);
@@ -972,14 +970,14 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, ",");
 			put_u32(w, inst.aux_u32);
 			ln(w, ");");
-		case SsaOp.MEMZERO:
+		case .MEMZERO:
 			indent(w, ind);
 			put(w, "memset(");
 			write_val(e, f, inst.op0);
 			put(w, ",0,");
 			put_u32(w, inst.aux_u32);
 			ln(w, ");");
-		case SsaOp.INSERT:
+		case .INSERT:
 			indent(w, ind);
 			put_assign(e, id);
 			write_val(e, f, inst.op0);
@@ -990,13 +988,13 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, ",&");
 			write_val(e, f, inst.op1);
 			put_sizeof_end(e, f, inst.op1);
-		case SsaOp.ADD, SsaOp.SUB, SsaOp.MUL:
+		case .ADD, .SUB, .MUL:
 			indent(w, ind);
 			put_assign(e, id);
 			emit_wrapping(e, f, inst, kind);
 			ln(w, ";");
-		case SsaOp.DIV, SsaOp.MOD: emit_division(e, f, inst, id, kind, ind);
-		case SsaOp.NEG:
+		case .DIV, .MOD: emit_division(e, f, inst, id, kind, ind);
+		case .NEG:
 			indent(w, ind);
 			put_assign(e, id);
 			if ssa_type_is_signed_int(kind) {
@@ -1011,32 +1009,32 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 				write_val(e, f, inst.op0);
 				ln(w, ";");
 			}
-		case SsaOp.SQRT: emit_simple(e, f, id, kind == SsaTypeKind.F32 ? "sqrtf(" : "sqrt(", inst.op0, ");", ind);
-		case SsaOp.NOT: emit_simple(e, f, id, "!", inst.op0, ";", ind);
-		case SsaOp.BIT_NOT:
+		case .SQRT: emit_simple(e, f, id, kind == .F32 ? "sqrtf(" : "sqrt(", inst.op0, ");", ind);
+		case .NOT: emit_simple(e, f, id, "!", inst.op0, ";", ind);
+		case .BIT_NOT:
 			indent(w, ind);
 			put_assign(e, id);
 			put_cast_prefix(e, primitive_c_type(kind));
 			put(w, "(~");
 			write_val(e, f, inst.op0);
 			ln(w, ");");
-		case SsaOp.BIT_AND, SsaOp.BIT_OR, SsaOp.BIT_XOR:
+		case .BIT_AND, .BIT_OR, .BIT_XOR:
 			indent(w, ind);
 			put_assign(e, id);
 			put_cast_prefix(e, primitive_c_type(kind));
 			put(w, "(");
 			write_val(e, f, inst.op0);
-			put(w, inst.op == SsaOp.BIT_AND ? "&" : (inst.op == SsaOp.BIT_OR ? "|" : "^"));
+			put(w, inst.op == .BIT_AND ? "&" : (inst.op == .BIT_OR ? "|" : "^"));
 			write_val(e, f, inst.op1);
 			ln(w, ");");
-		case SsaOp.SHL, SsaOp.SHR: emit_shift(e, f, inst, id, kind, ind);
-		case SsaOp.EQ, SsaOp.NE, SsaOp.LT, SsaOp.LE, SsaOp.GT, SsaOp.GE:
+		case .SHL, .SHR: emit_shift(e, f, inst, id, kind, ind);
+		case .EQ, .NE, .LT, .LE, .GT, .GE:
 			indent(w, ind);
 			put_assign(e, id);
 			emit_comparison(e, f, inst);
 			ln(w, ";");
-		case SsaOp.CAST: emit_cast_inst(e, f, inst, id, kind, ind);
-		case SsaOp.SELECT:
+		case .CAST: emit_cast_inst(e, f, inst, id, kind, ind);
+		case .SELECT:
 			indent(w, ind);
 			put_assign(e, id);
 			write_val(e, f, inst.op0);
@@ -1045,7 +1043,7 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, ":");
 			write_val(e, f, inst.op2);
 			ln(w, ";");
-		case SsaOp.BOUNDS_CHECK:
+		case .BOUNDS_CHECK:
 			indent(w, ind);
 			put(w, "if((i64)");
 			write_val(e, f, inst.op0);
@@ -1054,7 +1052,7 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, ">=");
 			put_u64(w, inst.imm_u64);
 			lnq(w, "ULL)ex_c_trap('index out of bounds');");
-		case SsaOp.SLICE_MAKE:
+		case .SLICE_MAKE:
 			indent(w, ind);
 			put_v(e, id);
 			put(w, ".data=(u8*)");
@@ -1064,8 +1062,8 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, ".length=(i64)");
 			write_val(e, f, inst.op1);
 			ln(w, ";");
-		case SsaOp.SLICE_SUB: emit_slice_sub(e, f, inst, id, ind);
-		case SsaOp.SLICE_PTR:
+		case .SLICE_SUB: emit_slice_sub(e, f, inst, id, ind);
+		case .SLICE_PTR:
 			indent(w, ind);
 			put_assign(e, id);
 			put(w, "ex_c_slice_ptr(");
@@ -1075,8 +1073,8 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, ",");
 			put_u32(w, inst.aux_u32);
 			ln(w, "U);");
-		case SsaOp.SLICE_LEN: emit_simple(e, f, id, "", inst.op0, ".length;", ind);
-		case SsaOp.SLICE_EQ:
+		case .SLICE_LEN: emit_simple(e, f, id, "", inst.op0, ".length;", ind);
+		case .SLICE_EQ:
 			indent(w, ind);
 			put_assign(e, id);
 			put(w, "ex_c_slice_eq(");
@@ -1088,18 +1086,18 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			put(w, "U,");
 			put_u32(w, inst.flags as u32);
 			ln(w, "U);");
-		case SsaOp.CALL_DIRECT: emit_call_direct(e, f, inst, id, kind, ind);
-		case SsaOp.CALL_INDIRECT: emit_call_indirect(e, f, inst, id, kind, ind);
-		case SsaOp.YIELD: fail(e, "yield is not supported in freestanding --emit-c mode");
-		case SsaOp.PANIC:
+		case .CALL_DIRECT: emit_call_direct(e, f, inst, id, kind, ind);
+		case .CALL_INDIRECT: emit_call_indirect(e, f, inst, id, kind, ind);
+		case .YIELD: fail(e, "yield is not supported in freestanding --emit-c mode");
+		case .PANIC:
 			indent(w, ind);
 			put(w, "ex_c_panic(");
 			write_val(e, f, inst.op0);
 			ln(w, ");");
-		case SsaOp.UNREACHABLE:
+		case .UNREACHABLE:
 			indent(w, ind);
 			lnq(w, "ex_c_trap('unreachable');");
-		case SsaOp.RETURN:
+		case .RETURN:
 			indent(w, ind);
 			if inst.op0 != SSA_INVALID_VAL and f.return_type != SSA_TYPE_VOID {
 				put(w, "return ");
@@ -1107,13 +1105,13 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 				ln(w, ";");
 			}
 			else { ln(w, "return;"); }
-		case SsaOp.REGION_RESULT:
+		case .REGION_RESULT:
 			indent(w, ind);
 			put_assign(e, id);
 			put_result_slot(e, inst.op0, inst.aux_u32);
 			ln(w, ";");
-		case SsaOp.IF:
-			_ = vec_push(&e.active_regions, ActiveRegion { SsaOp.IF, id, SSA_INVALID_BLOCK, false });
+		case .IF:
+			_ = e.active_regions.push(ActiveRegion { .IF, id, SSA_INVALID_BLOCK, false });
 			indent(w, ind);
 			put(w, "if(");
 			write_val(e, f, inst.op0);
@@ -1127,17 +1125,17 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			}
 			ln(w, "}");
 			emit_region_end(e, id, ind);
-		case SsaOp.LOOP:
+		case .LOOP:
 			const body = ssa_block_at(f, inst.block0);
 			var count = inst.extra_count as u32;
 			if count > body.params.size as u32 { count = body.params.size as u32; }
 			for p in 0..count {
 				indent(w, ind);
-				put_assign(e, vec_at(&body.params, p as i32).*);
+				put_assign(e, body.params.at(p as i32).*);
 				write_val(e, f, extra_val(f, inst, p));
 				ln(w, ";");
 			}
-			_ = vec_push(&e.active_regions, ActiveRegion { SsaOp.LOOP, id, inst.block0, false });
+			_ = e.active_regions.push(ActiveRegion { .LOOP, id, inst.block0, false });
 			indent(w, ind);
 			ln(w, "for(;;){");
 			indent(w, ind + 1);
@@ -1148,9 +1146,9 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 			indent(w, ind);
 			ln(w, "}");
 			emit_region_end(e, id, ind);
-		case SsaOp.BLOCK:
+		case .BLOCK:
 			if not try_emit_switch(e, f, id, inst.block0, ind) {
-				_ = vec_push(&e.active_regions, ActiveRegion { SsaOp.BLOCK, id, inst.block0, false });
+				_ = e.active_regions.push(ActiveRegion { .BLOCK, id, inst.block0, false });
 				indent(w, ind);
 				ln(w, "{");
 				emit_block(e, f, inst.block0, ind + 1);
@@ -1158,13 +1156,13 @@ fn emit_instruction(e : *CEmitter, f : *SsaFunction, id : u32, ind : i32) : void
 				ln(w, "}");
 				emit_region_end(e, id, ind);
 			}
-		case SsaOp.YIELD_BLOCK:
+		case .YIELD_BLOCK:
 			if e.active_regions.size == 0 { fail(e, "YIELD_BLOCK outside region"); return; }
-			emit_exit(e, f, inst, vec_at(&e.active_regions, e.active_regions.size - 1), ind, true);
-		case SsaOp.BREAK:
+			emit_exit(e, f, inst, e.active_regions.at(e.active_regions.size - 1), ind, true);
+		case .BREAK:
 			var target = find_region(e, inst.aux_u32, false) else { fail(e, "BREAK target not found"); return; };
 			emit_exit(e, f, inst, target, ind, true);
-		case SsaOp.CONTINUE: emit_continue_inst(e, f, inst, ind);
+		case .CONTINUE: emit_continue_inst(e, f, inst, ind);
 		case: {}
 	}
 }
@@ -1179,9 +1177,9 @@ fn emit_grouped_prim_decls(e : *CEmitter, f : *SsaFunction, tid : u32) : void {
 	const is_ptr = tid == SSA_TYPE_PTR;
 	var on_line : i32 = 0;
 	for i in 0..f.insts.size {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.ALLOCA and inst.aux_u32 == tid {
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
+		if inst.op == .ALLOCA and inst.aux_u32 == tid {
 			if on_line == 0 {
 				if is_ptr { put(w, "void "); }
 				else { write_type_name(e, tid); put(w, " "); }
@@ -1203,7 +1201,7 @@ fn emit_grouped_prim_decls(e : *CEmitter, f : *SsaFunction, tid : u32) : void {
 		}
 		if ssa_op_is_region(inst.op) and inst.result_count > 0 {
 			for r in 0..(inst.result_count as u32) {
-				if vec_at(&f.region_result_types, (inst.result_start + r) as i32).* == tid {
+				if f.region_result_types.at((inst.result_start + r) as i32).* == tid {
 					if on_line == 0 {
 						if is_ptr { put(w, "void "); }
 						else { write_type_name(e, tid); put(w, " "); }
@@ -1230,9 +1228,9 @@ fn emit_function_body(e : *CEmitter, f : *SsaFunction) : void {
 	// Track which primitive types (1..12) appear, and emit compound declarations inline.
 	var prim_mask : u32 = 0;
 	for i in 0..f.insts.size {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.ALLOCA {
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
+		if inst.op == .ALLOCA {
 			if inst.aux_u32 >= SSA_TYPE_BOOL and inst.aux_u32 <= SSA_TYPE_PTR { prim_mask |= 1 << inst.aux_u32; }
 			else {
 				emit_local_decl(e, inst.aux_u32);
@@ -1250,7 +1248,7 @@ fn emit_function_body(e : *CEmitter, f : *SsaFunction) : void {
 		}
 		if ssa_op_is_region(inst.op) and inst.result_count > 0 {
 			for r in 0..(inst.result_count as u32) {
-				const rtid = vec_at(&f.region_result_types, (inst.result_start + r) as i32).*;
+				const rtid = f.region_result_types.at((inst.result_start + r) as i32).*;
 				if rtid >= SSA_TYPE_BOOL and rtid <= SSA_TYPE_PTR { prim_mask |= 1 << rtid; }
 				else {
 					emit_local_decl(e, rtid);
@@ -1270,7 +1268,7 @@ fn emit_function_body(e : *CEmitter, f : *SsaFunction) : void {
 	if f.entry_block != SSA_INVALID_BLOCK {
 		const entry = ssa_block_at(f, f.entry_block);
 		for i in 0..entry.params.size {
-			const param = vec_at(&entry.params, i).*;
+			const param = entry.params.at(i).*;
 			if is_inlined(e, param) { continue; }
 			put(w, "	");
 			put_assign(e, param);

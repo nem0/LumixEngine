@@ -1,8 +1,7 @@
-// Port of compiler.cpp: call target resolution (including UFCS) and call expressions.
+// Call target resolution (including UFCS) and call expressions.
 
 import "capi_types"
 import "token"
-import "list"
 import "base"
 import "ast"
 import "types"
@@ -37,22 +36,21 @@ fn target_found(target : CallTarget) : bool {
 	return false;
 }
 
-fn symbol_kind_name(symbol : *Symbol) : cstr {
+fn symbol_kind_name(symbol : *Symbol) : []const u8 {
 	match symbol.kind {
-		case SymbolKind.VARIABLE: return "variable";
-		case SymbolKind.CONST: return "constant";
-		case SymbolKind.IMPORT: return "namespace";
-		case SymbolKind.COMPTIME: return is_kind(symbol.resolved_type, TypeKind.META) ? "type" : "compile-time value";
+		case .VARIABLE: return "variable";
+		case .CONST: return "constant";
+		case .IMPORT: return "namespace";
+		case .COMPTIME: return is_kind(symbol.resolved_type, .META) ? "type" : "compile-time value";
 		case: return "symbol";
 	}
-	return "symbol";
 }
 
 fn resolve_ufcs_call_target(c : *Checker, unit : *Unit, call : *CallExpression) : CallTarget {
 	const member = cast(call.callee, MemberExpression);
 	var object = member.expression else return no_target();
 	var receiver_type = object.resolved_type;
-	if receiver_type.kind == TypeKind.POINTER { receiver_type = cast(receiver_type, PointerResolvedType).inner; }
+	if receiver_type.kind == .POINTER { receiver_type = cast(receiver_type, PointerResolvedType).inner; }
 
 	// The receiver's namespace wins; lexical lookup is only a fallback.
 	var ref = no_symbol_ref();
@@ -62,7 +60,7 @@ fn resolve_ufcs_call_target(c : *Checker, unit : *Unit, call : *CallExpression) 
 			if not check_symbol(c, namespace_unit, candidate) { return no_target(); }
 		}
 	}
-	if ref.symbol == null { ref = resolve_symbol(c, unit, empty_string(), member.name.value, LookupPolicy.CHECKED, no_type()); }
+	if ref.symbol == null { ref = resolve_symbol(c, unit, empty_string(), member.name.value, .CHECKED, no_type()); }
 	if ref.check_failed { return no_target(); }
 	if not symbol_found(ref) {
 		error_name(c, call.base.token, "Could not resolve member function: ", member.name.value);
@@ -84,7 +82,7 @@ fn resolve_ufcs_call_target(c : *Checker, unit : *Unit, call : *CallExpression) 
 
 fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, call : *CallExpression) : CallTarget {
 	var callee : ?*Expression = null;
-	if call.callee.kind == ExpressionKind.IDENTIFIER {
+	if call.callee.kind == .IDENTIFIER {
 		const id = cast(call.callee, IdentifierExpression);
 		var is_value = false;
 		if const slot = id.slot { is_value = is_resolved(slot.value_type); }
@@ -97,11 +95,11 @@ fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext,
 			var first_arg_type = no_type();
 			if call.args.size > 0 {
 				c.suppress_errors += 1;
-				const first_arg = check_expr(c, unit, ctx, list_get(&call.args, 0), no_type());
+				const first_arg = check_expr(c, unit, ctx, call.args.get(0), no_type());
 				c.suppress_errors -= 1;
 				if const first_arg_value = first_arg { first_arg_type = resolved_or_null(first_arg_value.resolved_type); }
 			}
-			var ref = resolve_symbol(c, unit, empty_string(), id.name, LookupPolicy.CHECKED, first_arg_type);
+			var ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, first_arg_type);
 			callee = check_identifier_expr(c, unit, ctx, call.callee, no_type(), no_type(), &ref);
 			if callee == null { return no_target(); }
 			const function = as_function_expression(ref.symbol);
@@ -110,7 +108,7 @@ fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext,
 			}
 		}
 	}
-	else if call.callee.kind == ExpressionKind.MEMBER {
+	else if call.callee.kind == .MEMBER {
 		var lookup : MemberLookupResult = undefined;
 		lookup.missing = false;
 		lookup.symbol = no_symbol_ref();
@@ -128,27 +126,69 @@ fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext,
 	var called = callee else return no_target();
 	const t = called.resolved_type;
 	if not is_resolved(t) { return no_target(); }
-	if t.kind == TypeKind.FUNCTION {
+	if t.kind == .FUNCTION {
 		var target = no_target();
 		target.function_type = cast(t, FunctionResolvedType);
 		return target;
 	}
-	if t.kind == TypeKind.NULLABLE { _ = error_type(c, call.base.token, "Cannot call nullable function type without a null check: ", t); }
+	if t.kind == .NULLABLE { _ = error_type(c, call.base.token, "Cannot call nullable function type without a null check: ", t); }
 	else { _ = error_type(c, call.base.token, "Cannot call non-function type ", t); }
 	return no_target();
+}
+
+// `value.foo()` calls `foo(&value)` when the first parameter of `foo` is a pointer to the type of `value`.
+fn address_ufcs_receiver(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, call : *CallExpression, target : CallTarget) : bool {
+	const member = cast(call.callee, MemberExpression);
+	var object = member.expression else return true;
+	const receiver_type = object.resolved_type;
+	if receiver_type.kind != .STRUCT and receiver_type.kind != .ENUM { return true; }
+
+	var expects_pointer = false;
+	var template_fn : ?*FunctionExpression = null;
+	if const function = target.function { if function.is_template { template_fn = function; } }
+	if const generic = template_fn {
+		// The parameter type is not resolved yet, so go by how it is spelled.
+		if generic.params.size > 0 { expects_pointer = generic.params.at(0).type_expr.kind == .POINTER_TYPE; }
+	}
+	else {
+		const signature = target.function_type else return true;
+		if signature.params.size > 0 {
+			const first = signature.params.at(0).value_type;
+			expects_pointer = first.kind == .POINTER and types_equal(cast(first, PointerResolvedType).inner, receiver_type);
+		}
+	}
+	if not expects_pointer { return true; }
+
+	var addressable = false;
+	match object.kind {
+		case .IDENTIFIER, .MEMBER, .DEREFERENCE, .BRACKET:
+			const address = new_expr_in(unit.arena, AddressOfExpression, .ADDRESSOF);
+			address.base.token = object.token;
+			address.subject = object;
+			c.suppress_errors += 1;
+			const checked = check_expr(c, unit, ctx, cast(address, Expression), no_type());
+			c.suppress_errors -= 1;
+			if const pointer = checked {
+				member.expression = pointer;
+				addressable = true;
+			}
+		case:
+	}
+	if not addressable { error_name(c, call.base.token, "Cannot take the address of the receiver of ", member.name.value); }
+	return addressable;
 }
 
 fn check_attribute_call(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, call : *CallExpression) : ?*Expression {
 	if check_type_member_expr(c, unit, ctx, call.callee) == null { return null; }
 	if call.args.size != 1 { return error_expr(c, call.base.token, "::attribute expects exactly one type argument"); }
-	const argument = list_get(&call.args, 0);
+	const argument = call.args.get(0);
 	if check_expr(c, unit, ctx, argument, no_type()) == null { return null; }
 	const value = eval_comptime(c, unit, argument, ctx, no_bindings(), no_frame(), no_type());
 	var attribute_type = no_type();
-	if value.kind == ComptimeKind.TYPE { attribute_type = value.value_type; }
+	if value.kind == .TYPE { attribute_type = value.value_type; }
 	const reflected = attribute_type else return error_expr(c, argument.token, "::attribute argument must be a compile-time type");
 	call.base.resolved_type = make_nullable_type(unit.arena, reflected);
-	call.base.eval_stage = EvalStage.COMPTIME_ONLY;
+	call.base.eval_stage = .COMPTIME_ONLY;
 	return cast(call, Expression);
 }
 
@@ -156,8 +196,8 @@ fn check_attribute_call(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext
 fn expand_unpacked_arguments(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, call : *CallExpression) : bool {
 	var has_unpack = false;
 	for i in 0..call.args.size {
-		const arg = list_get(&call.args, i);
-		if arg.kind == ExpressionKind.UNPACK_TUPLE {
+		const arg = call.args.get(i);
+		if arg.kind == .UNPACK_TUPLE {
 			has_unpack = true;
 			break;
 		}
@@ -166,24 +206,24 @@ fn expand_unpacked_arguments(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 
 	const normalized = expr_list(unit.arena);
 	for i in 0..call.args.size {
-		const arg = list_get(&call.args, i);
-		if arg.kind != ExpressionKind.UNPACK_TUPLE {
-			_ = list_push(normalized, arg);
+		const arg = call.args.get(i);
+		if arg.kind != .UNPACK_TUPLE {
+			_ = normalized.push(arg);
 			continue;
 		}
 		const unpack = cast(arg, UnpackTupleExpression);
-		if unpack.subject.kind == ExpressionKind.TUPLE_LITERAL {
+		if unpack.subject.kind == .TUPLE_LITERAL {
 			const literal = cast(unpack.subject, TupleLiteralExpression);
 			if literal.values.size == 0 {
 				error_line(c, arg.token, "Cannot unpack an empty tuple");
 				return false;
 			}
-			for k in 0..literal.values.size { _ = list_push(normalized, list_get(&literal.values, k)); }
+			for k in 0..literal.values.size { _ = normalized.push(literal.values.get(k)); }
 			continue;
 		}
 		if check_expr(c, unit, ctx, unpack.subject, no_type()) == null { return false; }
 		const subject_type = unpack.subject.resolved_type;
-		if not is_resolved(subject_type) or subject_type.kind != TypeKind.TUPLE {
+		if not is_resolved(subject_type) or subject_type.kind != .TUPLE {
 			error_line(c, arg.token, "Cannot unpack a non-tuple expression");
 			return false;
 		}
@@ -193,23 +233,23 @@ fn expand_unpacked_arguments(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 			return false;
 		}
 		for k in 0..tuple_type.elements.size {
-			const element = new_expr_in(unit.arena, BracketExpression, ExpressionKind.BRACKET);
-			list_init(&element.args, unit.arena);
+			const element = new_expr_in(unit.arena, BracketExpression, .BRACKET);
+			element.args.init(unit.arena);
 			element.struct_field_name = empty_string();
 			element.base.token = arg.token;
 			element.subject = unpack.subject;
 			element.tuple_index = k as i64;
 			element.is_unpack_element = true;
-			const index = new_expr_in(unit.arena, IntLiteralExpression, ExpressionKind.INT_LITERAL);
+			const index = new_expr_in(unit.arena, IntLiteralExpression, .INT_LITERAL);
 			index.base.token = arg.token;
 			index.value = k as u64;
-			_ = list_push(&element.args, cast(index, Expression));
-			element.base.resolved_type = list_get(&tuple_type.elements, k);
-			_ = list_push(normalized, cast(element, Expression));
+			_ = element.args.push(cast(index, Expression));
+			element.base.resolved_type = tuple_type.elements.get(k);
+			_ = normalized.push(cast(element, Expression));
 		}
 	}
-	list_truncate(&call.args, 0);
-	for i in 0..normalized.size { _ = list_push(&call.args, list_get(normalized, i)); }
+	call.args.truncate(0);
+	for i in 0..normalized.size { _ = call.args.push(normalized.get(i)); }
 	return true;
 }
 
@@ -217,12 +257,13 @@ fn check_call_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, exp
 	const call = cast(expr, CallExpression);
 	if not expand_unpacked_arguments(c, unit, ctx, call) { return null; }
 	// `t::attribute(T)` is a compiler intrinsic rather than a function call.
-	if call.callee.kind == ExpressionKind.TYPE_MEMBER and cast(call.callee, TypeMemberExpression).member == TypeMemberKind.ATTRIBUTE {
+	if call.callee.kind == .TYPE_MEMBER and cast(call.callee, TypeMemberExpression).member == .ATTRIBUTE {
 		return check_attribute_call(c, unit, ctx, call);
 	}
 
 	var target = resolve_call_target(c, unit, ctx, call);
 	if not target_found(target) { return null; }
+	if target.receiver_offset != 0 and not address_ufcs_receiver(c, unit, ctx, call, target) { return null; }
 	if const generic = target.function {
 		if generic.is_template {
 			const owner = target.owner else return null;

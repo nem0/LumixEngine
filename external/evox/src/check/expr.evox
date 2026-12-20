@@ -1,9 +1,8 @@
-// Port of compiler.cpp: checking of expressions.
+// Checking of expressions.
 
 import "std:mem" as mem
 import "capi_types"
 import "token"
-import "list"
 import "base"
 import "ast"
 import "types"
@@ -20,22 +19,22 @@ import "check/stmt"
 
 
 // `message type` diagnostics at `token`.
-fn error_type(c : *Checker, token : Token, message : cstr, t : *ResolvedType) : ?*Expression {
+fn error_type(c : *Checker, token : Token, message : []const u8, t : *ResolvedType) : ?*Expression {
 	error_format(c, token, `{message}{t}`);
 	return null;
 }
 
-fn error_expr(c : *Checker, token : Token, message : cstr) : ?*Expression {
+fn error_expr(c : *Checker, token : Token, message : []const u8) : ?*Expression {
 	error_line(c, token, message);
 	return null;
 }
 
-fn error_expr_name(c : *Checker, token : Token, message : cstr, name : ex_string_view) : ?*Expression {
+fn error_expr_name(c : *Checker, token : Token, message : []const u8, name : []const u8) : ?*Expression {
 	error_name(c, token, message, name);
 	return null;
 }
 
-fn not_found_error(c : *Checker, token : Token, name : ex_string_view, t : *ResolvedType) : ?*Expression {
+fn not_found_error(c : *Checker, token : Token, name : []const u8, t : *ResolvedType) : ?*Expression {
 	error_format(c, token, `{name} not found in {t}`);
 	return null;
 }
@@ -52,61 +51,60 @@ fn check_type_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckConte
 	}
 	var t = named else return null;
 
-	if t.kind == TypeKind.META {
+	if t.kind == .META {
 		const reflected = eval_comptime(c, unit, member.expression, ctx, no_bindings(), no_frame(), no_type());
 		const reflected_as_type = as_type_value(c, reflected, member.expression.token) else return null;
 		t = reflected_as_type;
 	}
 
 	member.reflected_type = t;
-	expr.eval_stage = EvalStage.COMPTIME_ONLY;
+	expr.eval_stage = .COMPTIME_ONLY;
 
 	match member.member {
-		case TypeMemberKind.KIND:
+		case .KIND:
 			expr.resolved_type = c.type_kind;
 			return expr;
-		case TypeMemberKind.NAME:
+		case .NAME:
 			member.comptime_string = reflected_type_name(unit.arena, t);
-			return resolved(expr, c.const_u8_slice, EvalStage.COMPTIME_VALUE);
-		case TypeMemberKind.TYPES:
-			if t.kind != TypeKind.UNION { return error_expr(c, expr.token, "::types requires a union type"); }
+			return resolved(expr, c.const_u8_slice, .COMPTIME_VALUE);
+		case .TYPES:
+			if t.kind != .UNION { return error_expr(c, expr.token, "::types requires a union type"); }
 			expr.resolved_type = c.slice_of_types;
 			return expr;
-		case TypeMemberKind.FIELDS:
-			if t.kind != TypeKind.STRUCT { return error_expr(c, expr.token, "::fields requires a struct type"); }
+		case .FIELDS:
+			if t.kind != .STRUCT { return error_expr(c, expr.token, "::fields requires a struct type"); }
 			expr.resolved_type = c.slice_of_fields;
 			return expr;
-		case TypeMemberKind.VALUES:
-			if t.kind != TypeKind.ENUM { return error_expr(c, expr.token, "::values requires an enum type"); }
+		case .VALUES:
+			if t.kind != .ENUM { return error_expr(c, expr.token, "::values requires an enum type"); }
 			const descriptor = make_struct_type(unit.arena, "name", c.const_u8_slice, "value", t);
 			expr.resolved_type = make_slice_type(unit.arena, descriptor, false);
 			return expr;
-		case TypeMemberKind.PARAMS:
-			if t.kind != TypeKind.FUNCTION { return error_expr(c, expr.token, "::params requires a function type"); }
+		case .PARAMS:
+			if t.kind != .FUNCTION { return error_expr(c, expr.token, "::params requires a function type"); }
 			expr.resolved_type = c.slice_of_params;
 			return expr;
-		case TypeMemberKind.CHILD:
+		case .CHILD:
 			var child = child_type(t) else { return error_expr(c, expr.token, "::child requires a nullable, pointer, slice, or array type"); };
 			expr.resolved_type = make_meta(unit.arena, child);
 			return expr;
-		case TypeMemberKind.LENGTH:
-			if t.kind != TypeKind.ARRAY { return error_expr(c, expr.token, "::length requires an array type"); }
-			return resolved(expr, primitive(c, TypeKind.UNTYPED_INT), EvalStage.COMPTIME_VALUE);
-		case TypeMemberKind.MAX, TypeMemberKind.MIN:
-			if not is_numeric_type(t) and t.kind != TypeKind.BYTE {
-				return error_expr(c, expr.token, member.member == TypeMemberKind.MIN ? "::min requires a numeric type" : "::max requires a numeric type");
+		case .LENGTH:
+			if t.kind != .ARRAY { return error_expr(c, expr.token, "::length requires an array type"); }
+			return resolved(expr, primitive(c, .UNTYPED_INT), .COMPTIME_VALUE);
+		case .MAX, .MIN:
+			if not is_numeric_type(t) and t.kind != .BYTE {
+				return error_expr(c, expr.token, member.member == .MIN ? "::min requires a numeric type" : "::max requires a numeric type");
 			}
 			const bound_kind = is_float_type(t) ? TypeKind.UNTYPED_FLOAT : TypeKind.UNTYPED_INT;
-			return resolved(expr, primitive(c, bound_kind), EvalStage.COMPTIME_VALUE);
+			return resolved(expr, primitive(c, bound_kind), .COMPTIME_VALUE);
 		// The call checker validates the argument and supplies the nullable result type.
-		case TypeMemberKind.ATTRIBUTE: return expr;
-		case TypeMemberKind.RET:
-			if t.kind != TypeKind.FUNCTION { return error_expr(c, expr.token, "::ret requires a function type"); }
+		case .ATTRIBUTE: return expr;
+		case .RET:
+			if t.kind != .FUNCTION { return error_expr(c, expr.token, "::ret requires a function type"); }
 			expr.resolved_type = make_meta(unit.arena, cast(t, FunctionResolvedType).return_type);
 			return expr;
 		case: return null;
 	}
-	return null;
 }
 
 // `lookup` (optional) reports the looked up symbol, or that the member is missing (UFCS).
@@ -124,7 +122,7 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 			return null;
 		};
 		const hint = unwrap_nullable(expected);
-		if hint.kind != TypeKind.ENUM {
+		if hint.kind != .ENUM {
 			error_format(c, expr.token, `Cannot convert .{member.name.value} to {hint}`);
 			return null;
 		}
@@ -133,15 +131,15 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 		if i < 0 { return not_found_error(c, expr.token, member.name.value, hint); }
 		member.enum_member_index = i;
 		member.enum_member_value = enum_member_value(en, i);
-		return resolved(expr, hint, hint == c.type_kind ? EvalStage.COMPTIME_ONLY : EvalStage.COMPTIME_VALUE);
+		return resolved(expr, hint, hint == c.type_kind ? .COMPTIME_ONLY : .COMPTIME_VALUE);
 	};
 
 	// namespace.member
-	if object.kind == ExpressionKind.IDENTIFIER {
+	if object.kind == .IDENTIFIER {
 		const id = cast(object, IdentifierExpression);
 		if find_imported_unit_by_alias(c, unit, id.name) != null {
 			if const imported = find_symbol(unit, id.name) { id.symbol = imported; }
-			const sym = resolve_symbol(c, unit, id.name, member.name.value, LookupPolicy.CHECKED, no_type());
+			const sym = resolve_symbol(c, unit, id.name, member.name.value, .CHECKED, no_type());
 			if sym.symbol == null {
 				error_format(c, expr.token, `{member.name.value} not found in {id.name}`);
 				return null;
@@ -151,14 +149,14 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 			if const out = lookup { out.symbol = sym; }
 
 			expr.resolved_type = symbol_of(sym).resolved_type;
-			expr.eval_stage = symbol_of(sym).kind == SymbolKind.COMPTIME ? comptime_stage_for_type(c, expr.resolved_type) : EvalStage.RUNTIME;
+			expr.eval_stage = symbol_of(sym).kind == .COMPTIME ? comptime_stage_for_type(c, expr.resolved_type) : .RUNTIME;
 			member.resolved_symbol = sym.symbol;
 			// Carry the value on the expression so that pinning an untyped numeric re-encodes it.
-			if symbol_of(sym).kind == SymbolKind.COMPTIME and symbol_of(sym).comptime_value.kind == ComptimeKind.VALUE
+			if symbol_of(sym).kind == .COMPTIME and symbol_of(sym).comptime_value.kind == .VALUE
 				and is_resolved(expr.resolved_type) and is_untyped_numeric(expr.resolved_type) {
 				expr.comptime_value = symbol_of(sym).comptime_value;
 			}
-			if const found = expression_of_kind(symbol_of(sym), ExpressionKind.FUNCTION) {
+			if const found = expression_of_kind(symbol_of(sym), .FUNCTION) {
 				member.resolved_fn = cast(found, FunctionExpression);
 			}
 			return expr;
@@ -169,21 +167,21 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 	var base_expr = check_expr(c, unit, ctx, object, no_type()) else { return null; };
 	var base_type = base_expr.resolved_type;
 
-	if string_is(member.name.value, "length") and (base_type.kind == TypeKind.ARRAY or base_type.kind == TypeKind.SLICE) {
-		expr.resolved_type = primitive(c, TypeKind.ISIZE);
-		const known = base_type.kind == TypeKind.ARRAY or object.eval_stage != EvalStage.RUNTIME;
-		expr.eval_stage = known ? EvalStage.COMPTIME_VALUE : EvalStage.RUNTIME;
-		if expr.eval_stage != EvalStage.RUNTIME {
+	if member.name.value == "length" and (base_type.kind == .ARRAY or base_type.kind == .SLICE) {
+		expr.resolved_type = primitive(c, .ISIZE);
+		const known = base_type.kind == .ARRAY or object.eval_stage != .RUNTIME;
+		expr.eval_stage = known ? .COMPTIME_VALUE : .RUNTIME;
+		if expr.eval_stage != .RUNTIME {
 			const value = eval_quietly(c, unit, expr, ctx);
 			if not failed(value) { expr.comptime_value = value; }
 		}
 		return expr;
 	}
 
-	if base_type.kind == TypeKind.POINTER { base_type = cast(base_type, PointerResolvedType).inner; }
+	if base_type.kind == .POINTER { base_type = cast(base_type, PointerResolvedType).inner; }
 
 	match base_type.kind {
-		case TypeKind.STRUCT:
+		case .STRUCT:
 			const st = cast(base_type, StructResolvedType);
 			const field_index = find_field(st, member.name.value);
 			if field_index < 0 {
@@ -192,10 +190,10 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 				return null;
 			}
 			member.struct_field_index = field_index;
-			const field = list_at(&st.fields, field_index);
+			const field = st.fields.at(field_index);
 			const field_type = field.value_type;
 			expr.resolved_type = field_type;
-			if object.eval_stage != EvalStage.RUNTIME {
+			if object.eval_stage != .RUNTIME {
 				const value = eval_quietly(c, unit, expr, ctx);
 				if not failed(value) {
 					expr.comptime_value = value;
@@ -203,19 +201,19 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 				}
 			}
 			return expr;
-		case TypeKind.META:
+		case .META:
 			// TypeName.member - only enums support member access through a type name
 			const inner = cast(base_type, MetaType).inner;
-			if inner.kind == TypeKind.ENUM {
+			if inner.kind == .ENUM {
 				const en = cast(inner, EnumResolvedType);
 				const i = find_enum_member(en, member.name.value);
 				if i < 0 { return not_found_error(c, expr.token, member.name.value, inner); }
 				member.enum_member_index = i;
 				member.enum_member_value = enum_member_value(en, i);
-				return resolved(expr, inner, EvalStage.COMPTIME_VALUE);
+				return resolved(expr, inner, .COMPTIME_VALUE);
 			}
 			return error_expr_name(c, expr.token, "Cannot access member on type: ", member.name.value);
-		case TypeKind.ENUM:
+		case .ENUM:
 			// Variants accessed through an instance are invalid, not missing.
 			if find_enum_member(cast(base_type, EnumResolvedType), member.name.value) >= 0 {
 				error_name(c, expr.token, "Cannot access enum member through an instance; use the enum type name instead: ", member.name.value);
@@ -223,24 +221,23 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 			else if const out = lookup { out.missing = true; }
 			else { _ = not_found_error(c, expr.token, member.name.value, base_type); }
 			return null;
-		case TypeKind.NULLABLE:
+		case .NULLABLE:
 			return error_expr_name(c, expr.token, "Cannot access member of nullable type without a null check: ", member.name.value);
 		case:
 			error_format(c, expr.token, `Cannot access member {member.name.value} on type {base_type}`);
 			return null;
 	}
-	return null;
 }
 
 fn is_sequence_type_member(member : TypeMemberKind) : bool {
-	return member == TypeMemberKind.FIELDS or member == TypeMemberKind.VALUES or member == TypeMemberKind.TYPES or member == TypeMemberKind.PARAMS;
+	return member == .FIELDS or member == .VALUES or member == .TYPES or member == .PARAMS;
 }
 
 fn check_bracket_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression) : ?*Expression {
 	const br = cast(expr, BracketExpression);
 	c.suppress_errors += 1;
 	var template_type = no_type();
-	if br.subject.kind == ExpressionKind.TYPE_MEMBER {
+	if br.subject.kind == .TYPE_MEMBER {
 		if not is_sequence_type_member(cast(br.subject, TypeMemberExpression).member) {
 			template_type = eval_type(c, unit, expr, no_context(), no_bindings());
 		}
@@ -254,9 +251,9 @@ fn check_bracket_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, 
 	var base_expr = check_expr(c, unit, ctx, br.subject, no_type()) else { return null; };
 	const base_type = base_expr.resolved_type;
 
-	if base_type.kind == TypeKind.STRUCT {
+	if base_type.kind == .STRUCT {
 		if br.args.size != 1 { return error_expr(c, expr.token, "Struct field access expects exactly one argument"); }
-		const arg = list_get(&br.args, 0);
+		const arg = br.args.get(0);
 		var index_expr = check_expr(c, unit, ctx, arg, c.const_u8_slice) else { return null; };
 		if not types_equal(index_expr.resolved_type, c.const_u8_slice) {
 			return error_type(c, expr.token, "Struct field access expects a compile-time []const u8, got ", index_expr.resolved_type);
@@ -265,46 +262,46 @@ fn check_bracket_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, 
 		if failed(index) { return null; }
 		const name_value = read_slice(bytes_of(index));
 		if name_value.data == null { return error_expr(c, expr.token, "Struct field access expects a valid compile-time []const u8"); }
-		const field_name = ex_string_view { name_value.data as cstr, name_value.length };
+		const field_name = make_string(name_value.data, name_value.length);
 		const st = cast(base_type, StructResolvedType);
 		const i = find_field(st, field_name);
 		if i < 0 { return not_found_error(c, expr.token, field_name, base_type); }
-		const decl_field = list_at(&st.decl.fields, i);
+		const decl_field = st.decl.fields.at(i);
 		br.struct_field_name = decl_field.name.value;
-		const field = list_at(&st.fields, i);
+		const field = st.fields.at(i);
 		expr.resolved_type = field.value_type;
 		return expr;
 	}
 
-	if base_type.kind == TypeKind.NULLABLE { return error_expr(c, expr.token, "Cannot index nullable type without a null check"); }
-	if base_type.kind == TypeKind.TUPLE {
+	if base_type.kind == .NULLABLE { return error_expr(c, expr.token, "Cannot index nullable type without a null check"); }
+	if base_type.kind == .TUPLE {
 		const tuple_type = cast(base_type, TupleResolvedType);
 		if br.args.size != 1 { return error_expr(c, expr.token, "Tuple indexing expects exactly one argument"); }
-		const arg = list_get(&br.args, 0);
+		const arg = br.args.get(0);
 		if check_expr(c, unit, ctx, arg, no_type()) == null { return null; }
 		const value = eval_comptime(c, unit, arg, ctx, no_bindings(), no_frame(), no_type());
-		if value.kind != ComptimeKind.VALUE or not is_integer_or_untyped(value.value_type) {
+		if value.kind != .VALUE or not is_integer_or_untyped(value.value_type) {
 			return error_expr(c, expr.token, "Tuple index must be a constant integer");
 		}
 		const index = comptime_to_i64(bytes_of(value), value.value_type.kind);
 		if index < 0 or index >= tuple_type.elements.size as i64 { return error_expr(c, expr.token, "Tuple index out of range"); }
 		br.tuple_index = index;
-		expr.resolved_type = list_get(&tuple_type.elements, index as i32);
+		expr.resolved_type = tuple_type.elements.get(index as i32);
 		return expr;
 	}
-	if base_type.kind != TypeKind.ARRAY and base_type.kind != TypeKind.SLICE { return error_type(c, expr.token, "Cannot index type ", base_type); }
+	if base_type.kind != .ARRAY and base_type.kind != .SLICE { return error_type(c, expr.token, "Cannot index type ", base_type); }
 	if br.args.size != 1 { return error_expr(c, expr.token, "Indexing expects exactly one argument"); }
 
-	const argument = list_get(&br.args, 0);
-	var index_expr = check_expr(c, unit, ctx, argument, primitive(c, TypeKind.I32)) else { return null; };
+	const argument = br.args.get(0);
+	var index_expr = check_expr(c, unit, ctx, argument, primitive(c, .I32)) else { return null; };
 	if not is_integer_or_untyped(index_expr.resolved_type) {
 		error_format(c, expr.token, `Cannot index with type {index_expr.resolved_type}, expected integer type`);
 		return null;
 	}
 	// An untyped constant expression such as `N - 1` must be pinned to index with.
-	if index_expr.resolved_type.kind == TypeKind.UNTYPED_INT and make_concrete(c, index_expr, primitive(c, TypeKind.I32), true) == null { return null; }
+	if index_expr.resolved_type.kind == .UNTYPED_INT and make_concrete(c, index_expr, primitive(c, .I32), true) == null { return null; }
 
-	if base_type.kind == TypeKind.ARRAY {
+	if base_type.kind == .ARRAY {
 		const array = cast(base_type, ArrayResolvedType);
 		var index : i64 = 0;
 		c.suppress_errors += 1;
@@ -319,10 +316,10 @@ fn check_bracket_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, 
 	else {
 		expr.resolved_type = cast(base_type, SliceResolvedType).element_type;
 	}
-	if br.subject.eval_stage != EvalStage.RUNTIME and not is_runtime_materializable(c, expr.resolved_type) {
-		expr.eval_stage = EvalStage.COMPTIME_ONLY;
+	if br.subject.eval_stage != .RUNTIME and not is_runtime_materializable(c, expr.resolved_type) {
+		expr.eval_stage = .COMPTIME_ONLY;
 	}
-	else if br.subject.eval_stage != EvalStage.RUNTIME { expr.eval_stage = EvalStage.COMPTIME_VALUE; }
+	else if br.subject.eval_stage != .RUNTIME { expr.eval_stage = .COMPTIME_VALUE; }
 	return expr;
 }
 
@@ -330,17 +327,17 @@ fn check_address_of_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 	const address = cast(expr, AddressOfExpression);
 	var writable = false;
 	var base = check_assignable_expr(c, unit, ctx, address.subject, &writable) else { return null; };
-	return resolved(expr, make_pointer_type(unit.arena, base.resolved_type, not writable), EvalStage.RUNTIME);
+	return resolved(expr, make_pointer_type(unit.arena, base.resolved_type, not writable), .RUNTIME);
 }
 
-fn slice_bounds_error(c : *Checker, token : Token, message : cstr, value : i64, size : i64) : ?*Expression {
+fn slice_bounds_error(c : *Checker, token : Token, message : []const u8, value : i64, size : i64) : ?*Expression {
 	error_format(c, token, `{message}{value} (array size: {size})`);
 	return null;
 }
 
 fn check_slice_bound(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, optional : ?*Expression, token : Token) : bool {
 	var bound = optional else return true;
-	var bound_expr = check_expr(c, unit, ctx, bound, primitive(c, TypeKind.I32)) else { return false; };
+	var bound_expr = check_expr(c, unit, ctx, bound, primitive(c, .I32)) else { return false; };
 	if not is_integer_or_untyped(bound_expr.resolved_type) {
 		error_format(c, token, `Cannot slice with type {bound_expr.resolved_type}, expected integer type`);
 		return false;
@@ -353,18 +350,18 @@ fn check_slice_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, ex
 	var base_expr = check_expr(c, unit, ctx, sl.subject, no_type()) else { return null; };
 
 	const base_type = base_expr.resolved_type;
-	if base_type.kind != TypeKind.ARRAY and base_type.kind != TypeKind.SLICE {
+	if base_type.kind != .ARRAY and base_type.kind != .SLICE {
 		if sl.begin != null or sl.end != null { return error_expr(c, expr.token, "Scalar slice views require omitted bounds"); }
 		var writable = false;
 		c.suppress_errors += 1;
 		const source = check_assignable_expr(c, unit, ctx, sl.subject, &writable);
 		c.suppress_errors -= 1;
 		if source == null { return error_expr(c, expr.token, "Cannot create a slice from non-addressable storage"); }
-		return resolved(expr, make_slice_type(unit.arena, base_type, not writable), EvalStage.RUNTIME);
+		return resolved(expr, make_slice_type(unit.arena, base_type, not writable), .RUNTIME);
 	}
 
 	var source_writable = true;
-	if base_type.kind == TypeKind.ARRAY {
+	if base_type.kind == .ARRAY {
 		var writable = false;
 		c.suppress_errors += 1;
 		_ = check_assignable_expr(c, unit, ctx, sl.subject, &writable);
@@ -375,10 +372,10 @@ fn check_slice_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, ex
 	if not check_slice_bound(c, unit, ctx, sl.begin, expr.token) { return null; }
 	if not check_slice_bound(c, unit, ctx, sl.end, expr.token) { return null; }
 
-	const slice = new_type(unit.arena, SliceResolvedType, TypeKind.SLICE);
+	const slice = new_type(unit.arena, SliceResolvedType, .SLICE);
 	expr.resolved_type = as_type(slice);
 
-	if base_type.kind == TypeKind.ARRAY {
+	if base_type.kind == .ARRAY {
 		const array = cast(base_type, ArrayResolvedType);
 		var begin : i64 = 0;
 		var end : i64 = array.size;
@@ -409,9 +406,9 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 	var t = no_type();
 	if const type_expr = lit.type_expr {
 		var is_local_type = false;
-		if ctx != null and type_expr.kind == ExpressionKind.IDENTIFIER {
+		if ctx != null and type_expr.kind == .IDENTIFIER {
 			if const local = find_local(ctx, cast(type_expr, IdentifierExpression).name) {
-				if local.is_comptime and local.comptime_value.kind == ComptimeKind.TYPE {
+				if local.is_comptime and local.comptime_value.kind == .TYPE {
 					t = local.comptime_value.value_type;
 					is_local_type = true;
 				}
@@ -422,7 +419,7 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 	}
 	if t == null { t = hint; }
 	const literal_type = t else return error_expr(c, expr.token, "Cannot resolve struct literal type");
-	if literal_type.kind != TypeKind.STRUCT { return error_type(c, expr.token, "Expected struct type, got ", literal_type); }
+	if literal_type.kind != .STRUCT { return error_type(c, expr.token, "Expected struct type, got ", literal_type); }
 	if const type_expr = lit.type_expr { type_expr.resolved_type = literal_type; }
 	const st = cast(literal_type, StructResolvedType);
 	if not lit.is_designated and st.decl.fields.size != lit.entries.size {
@@ -430,7 +427,7 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 		return null;
 	}
 	for i in 0..lit.entries.size {
-		const entry = list_at(&lit.entries, i);
+		const entry = lit.entries.at(i);
 		var field_index = i;
 		if lit.is_designated {
 			field_index = find_field(st, entry.name.value);
@@ -439,17 +436,17 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 				return null;
 			}
 			for j in 0..i {
-				const earlier = list_at(&lit.entries, j);
+				const earlier = lit.entries.at(j);
 				if earlier.resolved_field_index != field_index { continue; }
 				return error_expr_name(c, entry.name, "Duplicate initializer for field ", entry.name.value);
 			}
 		}
 		entry.resolved_field_index = field_index;
-		const field = list_at(&st.fields, field_index);
+		const field = st.fields.at(field_index);
 		const field_type = field.value_type;
 		var value_type = check_expr_for_target(c, unit, ctx, entry.value, field_type) else { return null; };
 		if not can_implicitly_convert(value_type, field_type) {
-			const decl_field = list_at(&st.decl.fields, field_index);
+			const decl_field = st.decl.fields.at(field_index);
 			error_format(c, entry.value.token, `Cannot convert initializer for field {decl_field.name.value} from {value_type} to {field_type}`);
 			return null;
 		}
@@ -458,11 +455,11 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 		for field_index in 0..st.decl.fields.size {
 			var initialized = false;
 			for i in 0..lit.entries.size {
-				const entry = list_at(&lit.entries, i);
+				const entry = lit.entries.at(i);
 				if entry.resolved_field_index == field_index { initialized = true; }
 			}
 			if not initialized {
-				const decl_field = list_at(&st.decl.fields, field_index);
+				const decl_field = st.decl.fields.at(field_index);
 				return error_expr_name(c, expr.token, "Missing initializer for field ", decl_field.name.value);
 			}
 		}
@@ -470,8 +467,8 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 	expr.resolved_type = literal_type;
 	expr.eval_stage = comptime_stage_for_type(c, literal_type);
 	for i in 0..lit.entries.size {
-		const entry = list_at(&lit.entries, i);
-		if entry.value.eval_stage == EvalStage.RUNTIME { expr.eval_stage = EvalStage.RUNTIME; }
+		const entry = lit.entries.at(i);
+		if entry.value.eval_stage == .RUNTIME { expr.eval_stage = .RUNTIME; }
 	}
 	return expr;
 }
@@ -480,19 +477,19 @@ fn check_tuple_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCon
 	const lit = cast(expr, TupleLiteralExpression);
 	var hint = unresolved_type();
 	if const wanted = expected { hint = wanted; }
-	if hint.kind != TypeKind.TUPLE { return error_expr(c, expr.token, "Tuple literal requires an expected tuple type"); }
+	if hint.kind != .TUPLE { return error_expr(c, expr.token, "Tuple literal requires an expected tuple type"); }
 	const tuple_type = cast(hint, TupleResolvedType);
 	if tuple_type.elements.size != lit.values.size { return error_expr(c, expr.token, "Tuple literal has wrong number of elements"); }
 	for i in 0..lit.values.size {
-		const element = list_get(&tuple_type.elements, i);
-		const t = check_expr_for_target(c, unit, ctx, list_get(&lit.values, i), element) else return null;
+		const element = tuple_type.elements.get(i);
+		const t = check_expr_for_target(c, unit, ctx, lit.values.get(i), element) else return null;
 		if not can_implicitly_convert(t, element) { return null; }
 	}
 	expr.resolved_type = hint;
 	expr.eval_stage = comptime_stage_for_type(c, hint);
 	for i in 0..lit.values.size {
-		const value = list_get(&lit.values, i);
-		if value.eval_stage == EvalStage.RUNTIME { expr.eval_stage = EvalStage.RUNTIME; }
+		const value = lit.values.get(i);
+		if value.eval_stage == .RUNTIME { expr.eval_stage = .RUNTIME; }
 	}
 	return expr;
 }
@@ -502,7 +499,7 @@ fn check_array_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCon
 	var expected_element : ?*ResolvedType = null;
 	var context_type = unresolved_type();
 	if const wanted = hint { context_type = wanted; }
-	if context_type.kind == TypeKind.ARRAY {
+	if context_type.kind == .ARRAY {
 		const array = cast(context_type, ArrayResolvedType);
 		if array.size != lit.values.size as i64 {
 			error_format(c, expr.token, `Array literal has {lit.values.size} values, but array type has {array.size} elements`);
@@ -510,17 +507,17 @@ fn check_array_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCon
 		}
 		expected_element = array.element_type;
 	}
-	else if context_type.kind == TypeKind.SLICE {
+	else if context_type.kind == .SLICE {
 		expected_element = cast(context_type, SliceResolvedType).element_type;
 	}
 	if lit.values.size == 0 {
-		if not lit.is_variadic_pack or context_type.kind != TypeKind.SLICE { return error_expr(c, expr.token, "Array literal cannot be empty"); }
-		return resolved(expr, context_type, EvalStage.COMPTIME_VALUE);
+		if not lit.is_variadic_pack or context_type.kind != .SLICE { return error_expr(c, expr.token, "Array literal cannot be empty"); }
+		return resolved(expr, context_type, .COMPTIME_VALUE);
 	}
 
 	var element_type = expected_element;
 	for i in 0..lit.values.size {
-		var value_type = check_expr_for_target(c, unit, ctx, list_get(&lit.values, i), element_type) else { return null; };
+		var value_type = check_expr_for_target(c, unit, ctx, lit.values.get(i), element_type) else { return null; };
 		var expected : *ResolvedType = value_type;
 		if const common = element_type { expected = common; }
 		element_type = expected;
@@ -535,17 +532,17 @@ fn check_array_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCon
 	expr.resolved_type = array;
 	expr.eval_stage = comptime_stage_for_type(c, array);
 	for i in 0..lit.values.size {
-		const value = list_get(&lit.values, i);
-		if value.eval_stage == EvalStage.RUNTIME { expr.eval_stage = EvalStage.RUNTIME; }
+		const value = lit.values.get(i);
+		if value.eval_stage == .RUNTIME { expr.eval_stage = .RUNTIME; }
 	}
 	return expr;
 }
 
 fn symbol_is_reflection_number(sym : *Symbol) : bool {
-	if sym.kind != SymbolKind.COMPTIME { return false; }
-	const expression = expression_of_kind(sym, ExpressionKind.TYPE_MEMBER) else return false;
+	if sym.kind != .COMPTIME { return false; }
+	const expression = expression_of_kind(sym, .TYPE_MEMBER) else return false;
 	const member = cast(expression, TypeMemberExpression).member;
-	return member == TypeMemberKind.LENGTH or member == TypeMemberKind.MIN or member == TypeMemberKind.MAX;
+	return member == .LENGTH or member == .MIN or member == .MAX;
 }
 
 // `selected` is an already resolved symbol, or null.
@@ -554,7 +551,7 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 	if const context = ctx {
 		if const slot = id.slot {
 			for i in 0..context.locals.size {
-				const local = list_at(&context.locals, i);
+				const local = context.locals.at(i);
 				if same_slot(local.slot, slot) {
 					id.declaration_token = local.declaration_token;
 					break;
@@ -563,7 +560,7 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 		}
 	}
 	if const slot = id.slot {
-		if is_resolved(slot.value_type) { return resolved(expr, slot.value_type, EvalStage.RUNTIME); }
+		if is_resolved(slot.value_type) { return resolved(expr, slot.value_type, .RUNTIME); }
 	}
 
 	if ctx != null {
@@ -574,7 +571,7 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 				id.slot = local.slot;
 				if local.is_comptime {
 					expr.comptime_value = local.comptime_value;
-					if local.comptime_value.kind == ComptimeKind.VALUE {
+					if local.comptime_value.kind == .VALUE {
 						const size = type_byte_size(local.value_type);
 						const bytes = arena_bytes(unit.arena, size as u64);
 						copy_bytes(bytes, bytes_of(local.comptime_value), size);
@@ -583,7 +580,7 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 				}
 				expr.resolved_type = local.value_type;
 				if not adopt_runtime_meta(c, unit, expr, hint) {
-					expr.eval_stage = local.is_comptime ? comptime_stage_for_type(c, local.value_type) : EvalStage.RUNTIME;
+					expr.eval_stage = local.is_comptime ? comptime_stage_for_type(c, local.value_type) : .RUNTIME;
 				}
 				return expr;
 			}
@@ -592,7 +589,7 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 
 	var ref : SymbolRef = undefined;
 	if const chosen = selected { ref = chosen.*; }
-	else { ref = resolve_symbol(c, unit, empty_string(), id.name, LookupPolicy.CHECKED, first_arg_type); }
+	else { ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, first_arg_type); }
 	if ref.check_failed { return null; }
 	// TODO list collisions
 	if ref.ambiguous { return error_expr_name(c, expr.token, "Ambiguous identifier ", id.name); }
@@ -601,7 +598,7 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 
 	// fn identity(a : $T) : T { return a; }  fn get_identity() : fn(i32) : i32 { return identity; }
 	if const wanted = hint {
-		if wanted.kind == TypeKind.FUNCTION {
+		if wanted.kind == .FUNCTION {
 			if const function = as_function_expression(ref.symbol) {
 				if function.is_template { return check_template_value(c, expr, id, owner_of(ref), function, cast(wanted, FunctionResolvedType)); }
 			}
@@ -612,11 +609,11 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 	if symbol_has_global_storage(referenced) { id.slot = &referenced.slot; }
 	// Reflection lengths are untyped compile-time integers: each use adopts its numeric context.
 	if const wanted = hint {
-		if is_integer_type(wanted) and symbol_is_reflection_number(symbol_of(ref)) { return resolved(expr, wanted, EvalStage.COMPTIME_VALUE); }
+		if is_integer_type(wanted) and symbol_is_reflection_number(symbol_of(ref)) { return resolved(expr, wanted, .COMPTIME_VALUE); }
 	}
 	expr.resolved_type = symbol_of(ref).resolved_type;
 	if not adopt_runtime_meta(c, unit, expr, hint) {
-		expr.eval_stage = symbol_of(ref).kind == SymbolKind.COMPTIME ? comptime_stage_for_type(c, expr.resolved_type) : EvalStage.RUNTIME;
+		expr.eval_stage = symbol_of(ref).kind == .COMPTIME ? comptime_stage_for_type(c, expr.resolved_type) : .RUNTIME;
 	}
 	return expr;
 }
@@ -629,9 +626,9 @@ fn check_template_value(c : *Checker, expr : *Expression, id : *IdentifierExpres
 		return null;
 	}
 	for i in 0..function.params.size {
-		const param = list_at(&function.params, i);
+		const param = function.params.at(i);
 		if param.is_comptime { return error_expr_name(c, expr.token, "Cannot infer template argument for comptime parameter ", param.name.value); }
-		const wanted = list_at(&target.params, i);
+		const wanted = target.params.at(i);
 		if not infer_from_type(c, owner, bindings, param.type_expr, wanted.value_type) {
 			return error_expr_name(c, expr.token, "Cannot infer template argument for parameter ", param.name.value);
 		}
@@ -660,16 +657,16 @@ fn check_sizeof_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 		expr.resolved_type = int_hint;
 	}
 	else {
-		expr.resolved_type = primitive(c, TypeKind.UNTYPED_INT);
+		expr.resolved_type = primitive(c, .UNTYPED_INT);
 	}
-	expr.eval_stage = EvalStage.COMPTIME_VALUE;
+	expr.eval_stage = .COMPTIME_VALUE;
 	return expr;
 }
 
 fn is_typeof_type_syntax(operand : *Expression) : bool {
 	const kind = operand.kind;
-	return kind == ExpressionKind.TYPE_LITERAL or kind == ExpressionKind.UNION_TYPE or kind == ExpressionKind.FUNCTION_TYPE
-		or kind == ExpressionKind.ARRAY_TYPE or kind == ExpressionKind.SLICE_TYPE or kind == ExpressionKind.NULLABLE_TYPE;
+	return kind == .TYPE_LITERAL or kind == .UNION_TYPE or kind == .FUNCTION_TYPE
+		or kind == .ARRAY_TYPE or kind == .SLICE_TYPE or kind == .NULLABLE_TYPE;
 }
 
 fn check_typeof_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression) : ?*Expression {
@@ -679,7 +676,7 @@ fn check_typeof_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 	if is_untyped_numeric(operand.resolved_type) {
 		return error_expr(c, expr.token, "typeof cannot be applied to an untyped numeric value; cast or annotate it first");
 	}
-	return resolved(expr, operand.resolved_type, EvalStage.COMPTIME_ONLY);
+	return resolved(expr, operand.resolved_type, .COMPTIME_ONLY);
 }
 
 fn check_function_literal(c : *Checker, unit : *Unit, expr : *Expression) : ?*Expression {
@@ -696,13 +693,13 @@ fn check_function_literal(c : *Checker, unit : *Unit, expr : *Expression) : ?*Ex
 	// Nested literals have no symbol, but still need to be emitted as bytecode.
 	var has_symbol = false;
 	for i in 0..unit.symbols.size {
-		const symbol = list_at(&unit.symbols, i);
+		const symbol = unit.symbols.at(i);
 		if symbol.expression != null and expression_of(symbol) == expr {
 			has_symbol = true;
 			break;
 		}
 	}
-	if not has_symbol { _ = list_push(&unit.anonymous_functions, function); }
+	if not has_symbol { _ = unit.anonymous_functions.push(function); }
 	return expr;
 }
 
@@ -713,102 +710,101 @@ fn check_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *
 fn check_expr_first(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, hint : ?*ResolvedType, first_arg_type : ?*ResolvedType) : ?*Expression {
 	const wanted = or_unresolved(hint);
 	match expr.kind {
-		case ExpressionKind.CONSTANT: return expr;
-		case ExpressionKind.INT_LITERAL: return resolved(expr, primitive(c, TypeKind.UNTYPED_INT), EvalStage.COMPTIME_VALUE);
-		case ExpressionKind.FLOAT_LITERAL: return resolved(expr, primitive(c, TypeKind.UNTYPED_FLOAT), EvalStage.COMPTIME_VALUE);
-		case ExpressionKind.SIZEOF: return check_sizeof_expr(c, unit, ctx, expr, hint);
-		case ExpressionKind.UNDEFINED: return resolved(expr, wanted, EvalStage.RUNTIME);
-		case ExpressionKind.ZERO:
+		case .CONSTANT: return expr;
+		case .INT_LITERAL: return resolved(expr, primitive(c, .UNTYPED_INT), .COMPTIME_VALUE);
+		case .FLOAT_LITERAL: return resolved(expr, primitive(c, .UNTYPED_FLOAT), .COMPTIME_VALUE);
+		case .SIZEOF: return check_sizeof_expr(c, unit, ctx, expr, hint);
+		case .UNDEFINED: return resolved(expr, wanted, .RUNTIME);
+		case .ZERO:
 			if not is_zeroable(wanted) {
 				error_format(c, expr.token, `Cannot zero-initialize {wanted}: it contains a non-null pointer; use a nullable pointer (?*T) or initialize it explicitly`);
 				return null;
 			}
-			return resolved(expr, wanted, EvalStage.RUNTIME);
-		case ExpressionKind.BOOL_LITERAL: return resolved(expr, primitive(c, TypeKind.BOOL), EvalStage.COMPTIME_VALUE);
-		case ExpressionKind.STRING_LITERAL:
+			return resolved(expr, wanted, .RUNTIME);
+		case .BOOL_LITERAL: return resolved(expr, primitive(c, .BOOL), .COMPTIME_VALUE);
+		case .STRING_LITERAL:
 			const literal = cast(expr, StringLiteralExpression);
-			if is_kind(wanted, TypeKind.CSTR) {
-				for byte_value in string_bytes(literal.value) {
+			if is_kind(wanted, .CSTR) {
+				for byte_value in literal.value {
 					if byte_value == 0 { return error_expr(c, expr.token, "String literal containing a null byte cannot convert to cstr"); }
 				}
 				expr.resolved_type = wanted;
 			}
 			else { expr.resolved_type = c.const_u8_slice; }
-			expr.eval_stage = EvalStage.COMPTIME_VALUE;
+			expr.eval_stage = .COMPTIME_VALUE;
 			return expr;
-		case ExpressionKind.NULL_LITERAL:
+		case .NULL_LITERAL:
 			if not is_resolved(wanted) { return error_expr(c, expr.token, "Cannot use null literal without a type hint"); }
-			var nullable = wanted.kind == TypeKind.NULLABLE or wanted.kind == TypeKind.SLICE or wanted.kind == TypeKind.CPTR;
-			if wanted.kind == TypeKind.FUNCTION { nullable = cast(wanted, FunctionResolvedType).is_extern; }
+			var nullable = wanted.kind == .NULLABLE or wanted.kind == .SLICE or wanted.kind == .CPTR;
+			if wanted.kind == .FUNCTION { nullable = cast(wanted, FunctionResolvedType).is_extern; }
 			if not nullable { return error_type(c, expr.token, "Cannot use null literal as ", wanted); }
-			return resolved(expr, wanted, EvalStage.COMPTIME_VALUE);
-		case ExpressionKind.RESOLVED_TYPE:
+			return resolved(expr, wanted, .COMPTIME_VALUE);
+		case .RESOLVED_TYPE:
 			if is_runtime_meta(wanted) {
 				expr.resolved_type = runtime_meta_type(c, unit, expr.resolved_type);
-				expr.eval_stage = EvalStage.COMPTIME_VALUE;
+				expr.eval_stage = .COMPTIME_VALUE;
 			}
-			else { expr.eval_stage = EvalStage.COMPTIME_ONLY; }
+			else { expr.eval_stage = .COMPTIME_ONLY; }
 			return expr;
-		case ExpressionKind.TYPEOF: return check_typeof_expr(c, unit, ctx, expr);
-		case ExpressionKind.TYPE_LITERAL:
+		case .TYPEOF: return check_typeof_expr(c, unit, ctx, expr);
+		case .TYPE_LITERAL:
 			const meta = make_meta(unit.arena, unresolved_type());
 			const meta_node = cast(meta, MetaType);
 			meta_node.runtime = is_runtime_meta(wanted);
 			expr.resolved_type = meta;
-			expr.eval_stage = meta_node.runtime ? EvalStage.COMPTIME_VALUE : EvalStage.COMPTIME_ONLY;
+			expr.eval_stage = meta_node.runtime ? .COMPTIME_VALUE : .COMPTIME_ONLY;
 			const kind = cast(expr, TypeLiteralExpression).literal;
 			// TODO what about meta->inner for `type` itself?
-			if kind != TypeKind.META { meta_node.inner = primitive(c, kind); }
+			if kind != .META { meta_node.inner = primitive(c, kind); }
 			return expr;
-		case ExpressionKind.UNION_TYPE, ExpressionKind.TUPLE_TYPE, ExpressionKind.ARRAY_TYPE, ExpressionKind.SLICE_TYPE,
-			ExpressionKind.NULLABLE_TYPE, ExpressionKind.POINTER_TYPE, ExpressionKind.FUNCTION_TYPE:
+		case .UNION_TYPE, .TUPLE_TYPE, .ARRAY_TYPE, .SLICE_TYPE,
+			.NULLABLE_TYPE, .POINTER_TYPE, .FUNCTION_TYPE:
 			var t = eval_type(c, unit, expr, ctx, no_bindings()) else { return null; };
-			return resolved(expr, make_meta(unit.arena, t), EvalStage.COMPTIME_ONLY);
-		case ExpressionKind.FUNCTION: return check_function_literal(c, unit, expr);
-		case ExpressionKind.STRUCT:
+			return resolved(expr, make_meta(unit.arena, t), .COMPTIME_ONLY);
+		case .FUNCTION: return check_function_literal(c, unit, expr);
+		case .STRUCT:
 			const st = cast(expr, StructExpression);
 			if is_resolved(expr.resolved_type) { return expr; }
 			st.cached_owner = unit;
 			const st_type = new_struct_type(unit.arena);
 			st_type.decl = st;
 			if not resolve_struct_fields(c, unit, null, st, st_type) { return null; }
-			return resolved(expr, make_meta(unit.arena, as_type(st_type)), EvalStage.COMPTIME_ONLY);
-		case ExpressionKind.IDENTIFIER: return check_identifier_expr(c, unit, ctx, expr, hint, first_arg_type, null);
-		case ExpressionKind.YIELD:
+			return resolved(expr, make_meta(unit.arena, as_type(st_type)), .COMPTIME_ONLY);
+		case .IDENTIFIER: return check_identifier_expr(c, unit, ctx, expr, hint, first_arg_type, null);
+		case .YIELD:
 			var context = ctx else return error_expr(c, expr.token, "Yield expression cannot be used in a defer statement");
 			if context.in_defer != 0 { return error_expr(c, expr.token, "Yield expression cannot be used in a defer statement"); }
-			if not is_resolved(wanted) or wanted.kind == TypeKind.UNTYPED_INT or wanted.kind == TypeKind.UNTYPED_FLOAT {
+			if not is_resolved(wanted) or wanted.kind == .UNTYPED_INT or wanted.kind == .UNTYPED_FLOAT {
 				return error_expr(c, expr.token, "Yield expression requires an explicit concrete type");
 			}
-			return resolved(expr, wanted, EvalStage.RUNTIME);
-		case ExpressionKind.PANIC:
+			return resolved(expr, wanted, .RUNTIME);
+		case .PANIC:
 			if check_expr_for_target(c, unit, ctx, cast(expr, PanicExpression).message, c.const_u8_slice) == null { return null; }
-			return resolved(expr, primitive(c, TypeKind.VOID), EvalStage.RUNTIME);
-		case ExpressionKind.CALL: return check_call_expr(c, unit, ctx, expr);
-		case ExpressionKind.UNARY: return check_unary_expr(c, unit, ctx, expr, hint);
-		case ExpressionKind.BINARY: return check_binary_expr(c, unit, ctx, expr, hint);
-		case ExpressionKind.TERNARY: return check_ternary_expr(c, unit, ctx, expr, hint);
-		case ExpressionKind.CAST: return check_cast_expr(c, unit, ctx, expr);
-		case ExpressionKind.MEMBER: return check_member_expr(c, unit, ctx, expr, hint, null);
-		case ExpressionKind.TYPE_MEMBER: return check_type_member_expr(c, unit, ctx, expr);
-		case ExpressionKind.BRACKET: return check_bracket_expr(c, unit, ctx, expr);
-		case ExpressionKind.SLICE: return check_slice_expr(c, unit, ctx, expr);
-		case ExpressionKind.STRUCT_LITERAL: return check_struct_literal_expr(c, unit, ctx, expr, hint);
-		case ExpressionKind.TUPLE_LITERAL: return check_tuple_literal_expr(c, unit, ctx, expr, hint);
-		case ExpressionKind.ARRAY_LITERAL: return check_array_literal_expr(c, unit, ctx, expr, hint);
-		case ExpressionKind.DEREFERENCE:
+			return resolved(expr, primitive(c, .VOID), .RUNTIME);
+		case .CALL: return check_call_expr(c, unit, ctx, expr);
+		case .UNARY: return check_unary_expr(c, unit, ctx, expr, hint);
+		case .BINARY: return check_binary_expr(c, unit, ctx, expr, hint);
+		case .TERNARY: return check_ternary_expr(c, unit, ctx, expr, hint);
+		case .CAST: return check_cast_expr(c, unit, ctx, expr);
+		case .MEMBER: return check_member_expr(c, unit, ctx, expr, hint, null);
+		case .TYPE_MEMBER: return check_type_member_expr(c, unit, ctx, expr);
+		case .BRACKET: return check_bracket_expr(c, unit, ctx, expr);
+		case .SLICE: return check_slice_expr(c, unit, ctx, expr);
+		case .STRUCT_LITERAL: return check_struct_literal_expr(c, unit, ctx, expr, hint);
+		case .TUPLE_LITERAL: return check_tuple_literal_expr(c, unit, ctx, expr, hint);
+		case .ARRAY_LITERAL: return check_array_literal_expr(c, unit, ctx, expr, hint);
+		case .DEREFERENCE:
 			const deref = cast(expr, DereferenceExpression);
 			var pointer = check_expr(c, unit, ctx, deref.subject, no_type()) else { return null; };
-			if pointer.resolved_type.kind != TypeKind.POINTER { return error_type(c, expr.token, "Cannot dereference non-pointer type ", pointer.resolved_type); }
+			if pointer.resolved_type.kind != .POINTER { return error_type(c, expr.token, "Cannot dereference non-pointer type ", pointer.resolved_type); }
 			expr.resolved_type = cast(pointer.resolved_type, PointerResolvedType).inner;
 			return expr;
-		case ExpressionKind.ADDRESSOF: return check_address_of_expr(c, unit, ctx, expr);
-		case ExpressionKind.UNPACK_TUPLE: return error_expr(c, expr.token, "Tuple unpacking only allowed as a function parameter");
+		case .ADDRESSOF: return check_address_of_expr(c, unit, ctx, expr);
+		case .UNPACK_TUPLE: return error_expr(c, expr.token, "Tuple unpacking only allowed as a function parameter");
 		case:
 			error_format(c, expr.token, `Cannot resolve expression of kind {expr.kind as i64}`);
 			return null;
 	}
-	return null;
 }
 
 fn check_assignable_identifier(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, is_writable : *bool) : ?*Expression {
@@ -830,7 +826,7 @@ fn check_assignable_identifier(c : *Checker, unit : *Unit, ctx : ?*FunctionCheck
 	}
 	if const slot = id.slot {
 		if is_resolved(slot.value_type) {
-			is_writable.* = slot.storage == StorageKind.LOCAL;
+			is_writable.* = slot.storage == .LOCAL;
 			expr.resolved_type = slot.value_type;
 			return expr;
 		}
@@ -840,7 +836,7 @@ fn check_assignable_identifier(c : *Checker, unit : *Unit, ctx : ?*FunctionCheck
 		if const imported = find_symbol(unit, id.name) { id.symbol = imported; }
 		return null;
 	}
-	const ref = resolve_symbol(c, unit, empty_string(), id.name, LookupPolicy.CHECKED, no_type());
+	const ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, no_type());
 	if not symbol_found(ref) {
 		error_name(c, expr.token, "Unknown identifier ", id.name);
 		is_writable.* = false;
@@ -850,7 +846,7 @@ fn check_assignable_identifier(c : *Checker, unit : *Unit, ctx : ?*FunctionCheck
 	// TODO why is this here?
 	const referenced = symbol_of(ref);
 	if symbol_has_global_storage(referenced) { id.slot = &referenced.slot; }
-	is_writable.* = symbol_of(ref).kind == SymbolKind.VARIABLE;
+	is_writable.* = symbol_of(ref).kind == .VARIABLE;
 	expr.resolved_type = unwrap_meta(symbol_of(ref).resolved_type);
 	return expr;
 }
@@ -859,17 +855,17 @@ fn check_assignable_member(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCont
 	const member = cast(expr, MemberExpression);
 	var object = member.expression else { return error_expr_name(c, expr.token, "Cannot resolve .", member.name.value); };
 	var ref = no_symbol_ref();
-	if object.kind == ExpressionKind.IDENTIFIER {
-		ref = resolve_symbol(c, unit, cast(object, IdentifierExpression).name, member.name.value, LookupPolicy.CHECKED, no_type());
+	if object.kind == .IDENTIFIER {
+		ref = resolve_symbol(c, unit, cast(object, IdentifierExpression).name, member.name.value, .CHECKED, no_type());
 	}
 	if symbol_found(ref) {
 		if ref.check_failed {
 			is_writable.* = false;
 			return null;
 		}
-		is_writable.* = symbol_of(ref).kind == SymbolKind.VARIABLE;
+		is_writable.* = symbol_of(ref).kind == .VARIABLE;
 		member.resolved_symbol = ref.symbol;
-		if const found = expression_of_kind(symbol_of(ref), ExpressionKind.FUNCTION) {
+		if const found = expression_of_kind(symbol_of(ref), .FUNCTION) {
 			member.resolved_fn = cast(found, FunctionExpression);
 		}
 		expr.resolved_type = unwrap_meta(symbol_of(ref).resolved_type);
@@ -880,7 +876,7 @@ fn check_assignable_member(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCont
 		is_writable.* = false;
 		return null;
 	};
-	if base.resolved_type.kind == TypeKind.POINTER { base_writable = not cast(base.resolved_type, PointerResolvedType).is_const; }
+	if base.resolved_type.kind == .POINTER { base_writable = not cast(base.resolved_type, PointerResolvedType).is_const; }
 	var field = check_expr(c, unit, ctx, expr, no_type()) else { return null; };
 
 	is_writable.* = base_writable;
@@ -890,15 +886,15 @@ fn check_assignable_member(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCont
 
 fn check_assignable_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, is_writable : *bool) : ?*Expression {
 	match expr.kind {
-		case ExpressionKind.IDENTIFIER: return check_assignable_identifier(c, unit, ctx, expr, is_writable);
-		case ExpressionKind.MEMBER: return check_assignable_member(c, unit, ctx, expr, is_writable);
-		case ExpressionKind.DEREFERENCE:
+		case .IDENTIFIER: return check_assignable_identifier(c, unit, ctx, expr, is_writable);
+		case .MEMBER: return check_assignable_member(c, unit, ctx, expr, is_writable);
+		case .DEREFERENCE:
 			const deref = cast(expr, DereferenceExpression);
 			var inner = check_expr(c, unit, ctx, deref.subject, no_type()) else {
 				is_writable.* = false;
 				return null;
 			};
-			if inner.resolved_type.kind != TypeKind.POINTER {
+			if inner.resolved_type.kind != .POINTER {
 				is_writable.* = false;
 				return error_type(c, expr.token, "Cannot dereference non-pointer type ", inner.resolved_type);
 			}
@@ -910,7 +906,7 @@ fn check_assignable_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 			}
 			expr.resolved_type = pointer.inner;
 			return expr;
-		case ExpressionKind.BRACKET:
+		case .BRACKET:
 			const br = cast(expr, BracketExpression);
 			var base_writable = false;
 			var base_expr = check_assignable_expr(c, unit, ctx, br.subject, &base_writable) else {
@@ -919,7 +915,7 @@ fn check_assignable_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 			};
 			var value = check_expr(c, unit, ctx, expr, no_type()) else { return null; };
 			// A mutable slice writes through even if the slice binding is immutable.
-			if base_expr.resolved_type.kind == TypeKind.SLICE { is_writable.* = not cast(base_expr.resolved_type, SliceResolvedType).is_const; }
+			if base_expr.resolved_type.kind == .SLICE { is_writable.* = not cast(base_expr.resolved_type, SliceResolvedType).is_const; }
 			else { is_writable.* = base_writable; }
 			expr.resolved_type = value.resolved_type;
 			return expr;
@@ -927,5 +923,4 @@ fn check_assignable_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 			is_writable.* = false;
 			return error_expr(c, expr.token, "Expression is not assignable");
 	}
-	return null;
 }

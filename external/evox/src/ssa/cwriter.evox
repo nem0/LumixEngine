@@ -40,29 +40,27 @@ fn cw_reserve(w : *CWriter, extra : i64) : void {
 
 fn put_byte(w : *CWriter, c : u8) : void {
 	cw_reserve(w, 1);
-	const dst = mem.bytes_from_ptr(((w.data as u64) + (w.size as u64)) as cptr, 1) as []u8;
+	const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), 1) as []u8;
 	dst[0] = c;
 	w.size += 1;
 }
 
-fn put_view(w : *CWriter, text : ex_string_view) : void {
+fn put_view(w : *CWriter, text : []const u8) : void {
 	if text.length <= 0 { return; }
-	cw_reserve(w, text.length);
-	mem.memcpy(
-		mem.bytes_from_ptr(((w.data as u64) + (w.size as u64)) as cptr, text.length),
-		mem.bytes_from_ptr(text.begin as cptr, text.length)
-	);
-	w.size += text.length;
+	const length = text.length as i64;
+	cw_reserve(w, length);
+	mem.memcpy(mem.bytes_from_ptr(offset_ptr(w.data, w.size), length), text as []const byte);
+	w.size += length;
 }
 
-fn put(w : *CWriter, text : cstr) : void { put_view(w, string_of(text)); }
+fn put(w : *CWriter, text : []const u8) : void { put_view(w, text); }
 
-fn putq(w : *CWriter, text : cstr) : void {
-	const src = string_bytes(string_of(text));
+fn putq(w : *CWriter, text : []const u8) : void {
+	const src = text;
 	const n = src.length as i64;
 	if n <= 0 { return; }
 	cw_reserve(w, n);
-	const dst = mem.bytes_from_ptr(((w.data as u64) + (w.size as u64)) as cptr, n) as []u8;
+	const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), n) as []u8;
 	for i in 0..n {
 		const c = src[i];
 		dst[i] = c == 39 ? 34 : c;
@@ -72,12 +70,12 @@ fn putq(w : *CWriter, text : cstr) : void {
 
 fn nl(w : *CWriter) : void { put_byte(w, 10); }
 
-fn ln(w : *CWriter, text : cstr) : void {
+fn ln(w : *CWriter, text : []const u8) : void {
 	put(w, text);
 	nl(w);
 }
 
-fn lnq(w : *CWriter, text : cstr) : void {
+fn lnq(w : *CWriter, text : []const u8) : void {
 	putq(w, text);
 	nl(w);
 }
@@ -94,7 +92,7 @@ fn put_u64(w : *CWriter, value : u64) : void {
 	}
 	const count = (24 - i) as i64;
 	cw_reserve(w, count);
-	const dst = mem.bytes_from_ptr(((w.data as u64) + (w.size as u64)) as cptr, count) as []u8;
+	const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), count) as []u8;
 	for k in 0..count { dst[k] = digits[(i as i64 + k) as i32]; }
 	w.size += count;
 }
@@ -114,7 +112,7 @@ fn put_hex(w : *CWriter, value : u64, width : i32) : void {
 	if width <= 0 { return; }
 	const n = width as i64;
 	cw_reserve(w, n);
-	const dst = mem.bytes_from_ptr(((w.data as u64) + (w.size as u64)) as cptr, n) as []u8;
+	const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), n) as []u8;
 	for k in 0..width {
 		const shift = ((width - 1 - k) * 4) as u64;
 		const nibble = ((value >> shift) & 15) as u8;

@@ -1,4 +1,4 @@
-// Port of external/evox/ssa_opt.cpp: optimization passes over the structured SSA IR.
+// Optimization passes over the structured SSA IR.
 
 import "std:mem" as mem
 import "std:math" as math
@@ -6,6 +6,7 @@ import "capi_types"
 import "arena"
 import "bytecode"
 import "list"
+import "vec"
 import "base"
 import "check/core"
 import "ssa/ir"
@@ -53,18 +54,18 @@ fn identity_map(arena : *ex_arena, count : i32) : []u32 {
 
 fn value_list(arena : *ex_arena) : *Vec(u32) {
 	const list = alloc_zeroed(arena, Vec(u32));
-	vec_init(list, arena);
+	list.init(arena);
 	return list;
 }
 
-fn get_val(list : *Vec(u32), i : i32) : u32 { return vec_at(list, i).*; }
+fn get_val(list : *Vec(u32), i : i32) : u32 { return list.at(i).*; }
 
 fn set_val(list : *Vec(u32), i : i32, value : u32) : void {
-	const slot = vec_at(list, i);
+	const slot = list.at(i);
 	slot.* = value;
 }
 
-fn push_val(list : *Vec(u32), value : u32) : void { _ = vec_push(list, value); }
+fn push_val(list : *Vec(u32), value : u32) : void { _ = list.push(value); }
 
 fn insert_val(list : *Vec(u32), pos : i32, value : u32) : void {
 	push_val(list, value);
@@ -77,8 +78,8 @@ fn insert_val(list : *Vec(u32), pos : i32, value : u32) : void {
 }
 
 fn assign_vals(dst : *Vec(u32), src : *Vec(u32)) : void {
-	vec_truncate(dst, 0);
-	vec_reserve(dst, src.size);
+	dst.truncate(0);
+	dst.reserve(src.size);
 	if src.size > 0 {
 		mem.memcpy(
 			mem.bytes_from_ptr(dst.data, (src.size as i64) * 4),
@@ -109,8 +110,8 @@ fn resolve_repl(repl : []u32, v : u32) : u32 {
 
 fn apply_replacements(f : *SsaFunction, repl : []u32) : void {
 	for i in 0..f.insts.size {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
 		if inst.op0 != SSA_INVALID_VAL { inst.op0 = resolve_repl(repl, inst.op0); }
 		if inst.op1 != SSA_INVALID_VAL { inst.op1 = resolve_repl(repl, inst.op1); }
 		if inst.op2 != SSA_INVALID_VAL { inst.op2 = resolve_repl(repl, inst.op2); }
@@ -130,8 +131,8 @@ fn bump_use(uses : []u32, v : u32) : void {
 fn compute_use_counts(mod : *SsaModule, f : *SsaFunction) : []u32 {
 	const uses = words(opt_arena(mod), f.insts.size, 0);
 	for i in 0..f.insts.size {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
 		bump_use(uses, inst.op0);
 		bump_use(uses, inst.op1);
 		bump_use(uses, inst.op2);
@@ -151,8 +152,8 @@ fn clear_operands(inst : *SsaInst) : void {
 // ---------------------------------------------------------------- constant hoisting
 
 fn is_hoistable_const(op : SsaOp) : bool {
-	return op == SsaOp.CONST_INT or op == SsaOp.CONST_FLOAT or op == SsaOp.CONST_BOOL or op == SsaOp.CONST_FUNC
-		or op == SsaOp.GLOBAL_PTR or op == SsaOp.CONST_PTR;
+	return op == .CONST_INT or op == .CONST_FLOAT or op == .CONST_BOOL or op == .CONST_FUNC
+		or op == .GLOBAL_PTR or op == .CONST_PTR;
 }
 
 fn pass_hoist_constants(mod : *SsaModule, f : *SsaFunction) : bool {
@@ -160,14 +161,14 @@ fn pass_hoist_constants(mod : *SsaModule, f : *SsaFunction) : bool {
 	var changed = false;
 	const entry = ssa_block_at(f, f.entry_block);
 	var insert_pos : i32 = 0;
-	while insert_pos < entry.insts.size and ssa_inst_at(f, get_val(&entry.insts, insert_pos)).op == SsaOp.ALLOCA { insert_pos += 1; }
+	while insert_pos < entry.insts.size and ssa_inst_at(f, get_val(&entry.insts, insert_pos)).op == .ALLOCA { insert_pos += 1; }
 
 	var to_hoist_header : Vec(u32) = undefined;
-	vec_init(&to_hoist_header, opt_arena(mod));
+	to_hoist_header.init(opt_arena(mod));
 	const to_hoist = &to_hoist_header;
 	for bi in 0..f.blocks.size {
 		if (bi as u32) == f.entry_block { continue; }
-		const blk = vec_at(&f.blocks, bi);
+		const blk = f.blocks.at(bi);
 		var write : i32 = 0;
 		for i in 0..blk.insts.size {
 			const id = get_val(&blk.insts, i);
@@ -181,12 +182,12 @@ fn pass_hoist_constants(mod : *SsaModule, f : *SsaFunction) : bool {
 				write += 1;
 			}
 		}
-		vec_truncate(&blk.insts, write);
+		blk.insts.truncate(write);
 	}
 
 	if to_hoist.size > 0 {
 		var rebuilt_header : Vec(u32) = undefined;
-		vec_init(&rebuilt_header, opt_arena(mod));
+		rebuilt_header.init(opt_arena(mod));
 		const rebuilt = &rebuilt_header;
 		for i in 0..insert_pos { push_val(rebuilt, get_val(&entry.insts, i)); }
 		for i in 0..to_hoist.size { push_val(rebuilt, get_val(to_hoist, i)); }
@@ -234,7 +235,7 @@ struct Mem2Reg {
 }
 
 fn mark_escape(f : *SsaFunction, escapes : []u8, v : u32) : void {
-	if v != SSA_INVALID_VAL and v < (escapes.length as u32) and ssa_inst_at(f, v).op == SsaOp.ALLOCA { escapes[v] = 1; }
+	if v != SSA_INVALID_VAL and v < (escapes.length as u32) and ssa_inst_at(f, v).op == .ALLOCA { escapes[v] = 1; }
 }
 
 fn block_ends_with_yield(f : *SsaFunction, bid : u32) : bool {
@@ -243,7 +244,7 @@ fn block_ends_with_yield(f : *SsaFunction, bid : u32) : bool {
 	var i = b.insts.size - 1;
 	while i >= 0 {
 		const op = ssa_inst_at(f, get_val(&b.insts, i)).op;
-		if op != SsaOp.NOP { return op == SsaOp.YIELD_BLOCK; }
+		if op != .NOP { return op == .YIELD_BLOCK; }
 		i -= 1;
 	}
 	return false;
@@ -255,16 +256,16 @@ fn collect_writes(m : *Mem2Reg, bid : u32) : u64 {
 	for i in 0..blk.insts.size {
 		const id = get_val(&blk.insts, i);
 		const inst = ssa_inst_at(m.f, id);
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.STORE and inst.op0 < m.n {
+		if inst.op == .NOP { continue; }
+		if inst.op == .STORE and inst.op0 < m.n {
 			const s = m.val_to_slot[inst.op0];
 			if s != SSA_INVALID_VAL { mask |= (1 as u64) << (s as u64); }
-		} else if inst.op == SsaOp.IF {
+		} else if inst.op == .IF {
 			var w = collect_writes(m, inst.block0);
 			if inst.block1 != SSA_INVALID_BLOCK { w |= collect_writes(m, inst.block1); }
 			m.region_writes[id] = w;
 			mask |= w;
-		} else if inst.op == SsaOp.LOOP or inst.op == SsaOp.BLOCK {
+		} else if inst.op == .LOOP or inst.op == .BLOCK {
 			const w = collect_writes(m, inst.block0);
 			m.region_writes[id] = w;
 			mask |= w;
@@ -275,7 +276,7 @@ fn collect_writes(m : *Mem2Reg, bid : u32) : u64 {
 
 fn zero_val(m : *Mem2Reg, s : i32) : u32 {
 	if m.init_zero[s] == SSA_INVALID_VAL {
-		const z = ssa_inst(SsaOp.CONST_ZERO, m.promo_types[s]);
+		const z = ssa_inst(.CONST_ZERO, m.promo_types[s]);
 		m.init_zero[s] = ssa_insert_after_allocas(m.f, m.f.entry_block, z, get_val(&m.f.locs, m.promo_allocas[s] as i32));
 	}
 	return m.init_zero[s];
@@ -331,15 +332,15 @@ fn push_region(m : *Mem2Reg, kind : SsaOp, id : u32, param_mask : u64, result_ma
 	const region = ActivePromoRegion { kind, id, param_mask, result_mask };
 	if m.depth < 256 { m.active[m.depth] = region; }
 	else if m.depth - 256 < m.overflow.size {
-		const slot = list_at(m.overflow, m.depth - 256);
+		const slot = m.overflow.at(m.depth - 256);
 		slot.* = region;
-	} else { _ = list_push(m.overflow, region); }
+	} else { _ = m.overflow.push(region); }
 	m.depth += 1;
 }
 
 fn region_at(m : *Mem2Reg, i : i32) : ActivePromoRegion {
 	if i < 256 { return m.active[i]; }
-	return list_at(m.overflow, i - 256).*;
+	return m.overflow.at(i - 256).*;
 }
 
 fn emit_region_results(m : *Mem2Reg, id : u32, bid : u32, mask : u64, base_index : u32, cur : []u32, rebuilt : *Vec(u32)) : bool {
@@ -347,7 +348,7 @@ fn emit_region_results(m : *Mem2Reg, id : u32, bid : u32, mask : u64, base_index
 	var emitted = false;
 	for s in 0..m.P {
 		if not in_mask(mask, s) { continue; }
-		var rr = ssa_inst(SsaOp.REGION_RESULT, m.promo_types[s]);
+		var rr = ssa_inst(.REGION_RESULT, m.promo_types[s]);
 		rr.op0 = id;
 		rr.aux_u32 = ridx;
 		ridx += 1;
@@ -384,12 +385,12 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 
 	// Copy the instruction list: REGION_RESULTs or CONST_ZEROs may be inserted while walking.
 	var orig_header : Vec(u32) = undefined;
-	vec_init(&orig_header, arena);
+	orig_header.init(arena);
 	const orig = &orig_header;
 	const source = ssa_block_at(f, bid);
 	for i in 0..source.insts.size { push_val(orig, get_val(&source.insts, i)); }
 	var rebuilt_header : Vec(u32) = undefined;
-	vec_init(&rebuilt_header, arena);
+	rebuilt_header.init(arena);
 	const rebuilt = &rebuilt_header;
 	var blk_rebuilt = false;
 
@@ -397,17 +398,17 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 		const id = get_val(orig, i);
 		const inst = ssa_inst_at(f, id);
 		const op = inst.op;
-		if op == SsaOp.NOP {
+		if op == .NOP {
 			push_val(rebuilt, id);
 			continue;
 		}
 
-		if op == SsaOp.STORE and inst.op0 < m.n {
+		if op == .STORE and inst.op0 < m.n {
 			const dst = inst.op0;
 			const s = m.val_to_slot[dst];
 			if s != SSA_INVALID_VAL {
 				cur_promo[s] = resolve_repl(m.repl, inst.op1);
-				inst.op = SsaOp.NOP;
+				inst.op = .NOP;
 				m.changed = true;
 				push_val(rebuilt, id);
 				continue;
@@ -421,12 +422,12 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 			continue;
 		}
 
-		if op == SsaOp.LOAD and inst.op0 < m.n {
+		if op == .LOAD and inst.op0 < m.n {
 			const src = inst.op0;
 			const s = m.val_to_slot[src];
 			if s != SSA_INVALID_VAL {
 				m.repl[id] = current_or_zero(m, cur_promo, s as i32);
-				inst.op = SsaOp.NOP;
+				inst.op = .NOP;
 				m.changed = true;
 				push_val(rebuilt, id);
 				continue;
@@ -436,7 +437,7 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 				const known = cur_agg[a];
 				if known != SSA_INVALID_VAL {
 					m.repl[id] = known;
-					inst.op = SsaOp.NOP;
+					inst.op = .NOP;
 					m.changed = true;
 				} else {
 					cur_agg[a] = id;
@@ -446,7 +447,7 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 			continue;
 		}
 
-		if op == SsaOp.IF {
+		if op == .IF {
 			const b0 = inst.block0;
 			var b1 = inst.block1;
 			const wmask : u64 = id < m.n ? m.region_writes[id] : 0;
@@ -467,13 +468,13 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 					b1 = ssa_create_block(m.mod.arena, f, bid, id);
 					const if_inst = ssa_inst_at(f, id);
 					if_inst.block1 = b1;
-					_ = ssa_add_inst(f, b1, ssa_inst(SsaOp.YIELD_BLOCK, SSA_TYPE_VOID), get_val(&f.locs, id as i32));
+					_ = ssa_add_inst(f, b1, ssa_inst(.YIELD_BLOCK, SSA_TYPE_VOID), get_val(&f.locs, id as i32));
 					has_else = true;
 				}
 				m.changed = true;
 			}
 
-			push_region(m, SsaOp.IF, id, 0, rmask);
+			push_region(m, .IF, id, 0, rmask);
 			walk_promote(m, b0, cur_promo, true, cur_agg, true);
 			if has_else { walk_promote(m, b1, cur_promo, true, cur_agg, true); }
 			m.depth -= 1;
@@ -484,7 +485,7 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 			continue;
 		}
 
-		if op == SsaOp.BLOCK {
+		if op == .BLOCK {
 			const b0 = inst.block0;
 			const rmask : u64 = id < m.n ? m.region_writes[id] : 0;
 			var base_res_idx : u32 = 0;
@@ -493,7 +494,7 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 				base_res_idx = append_result_types(m, id, rmask);
 				m.changed = true;
 			}
-			push_region(m, SsaOp.BLOCK, id, 0, rmask);
+			push_region(m, .BLOCK, id, 0, rmask);
 			walk_promote(m, b0, cur_promo, true, cur_agg, true);
 			m.depth -= 1;
 
@@ -503,7 +504,7 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 			continue;
 		}
 
-		if op == SsaOp.LOOP {
+		if op == .LOOP {
 			const b0 = inst.block0;
 			const wmask : u64 = id < m.n ? m.region_writes[id] : 0;
 			const loop_promo = words(arena, m.P, SSA_INVALID_VAL);
@@ -514,7 +515,7 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 				for s in 0..m.P {
 					if not in_mask(wmask, s) { continue; }
 					_ = current_or_zero(m, cur_promo, s);
-					var pinst = ssa_inst(SsaOp.PARAM, m.promo_types[s]);
+					var pinst = ssa_inst(.PARAM, m.promo_types[s]);
 					pinst.aux_u32 = ssa_block_at(f, b0).params.size as u32;
 					loop_promo[s] = ssa_add_inst(f, b0, pinst, get_val(&f.locs, id as i32));
 				}
@@ -523,7 +524,7 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 				m.changed = true;
 			}
 
-			push_region(m, SsaOp.LOOP, id, wmask, wmask);
+			push_region(m, .LOOP, id, wmask, wmask);
 			walk_promote(m, b0, loop_promo, true, cur_agg, false);
 			m.depth -= 1;
 
@@ -533,20 +534,20 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 			continue;
 		}
 
-		if op == SsaOp.YIELD_BLOCK and m.depth > 0 {
+		if op == .YIELD_BLOCK and m.depth > 0 {
 			const top = region_at(m, m.depth - 1);
 			if top.result_mask != 0 { append_slot_vals(m, id, cur_promo, top.result_mask); }
 			push_val(rebuilt, id);
 			continue;
 		}
 
-		if op == SsaOp.BREAK {
+		if op == .BREAK {
 			var depth = inst.aux_u32;
 			var k = m.depth - 1;
 			var found : i32 = -1;
 			while k >= 0 {
 				const kind = region_at(m, k).kind;
-				if kind == SsaOp.LOOP or kind == SsaOp.BLOCK {
+				if kind == .LOOP or kind == .BLOCK {
 					if depth == 0 {
 						found = k;
 						break;
@@ -560,12 +561,12 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 			continue;
 		}
 
-		if op == SsaOp.CONTINUE {
+		if op == .CONTINUE {
 			var depth = inst.aux_u32;
 			var k = m.depth - 1;
 			var found : i32 = -1;
 			while k >= 0 {
-				if region_at(m, k).kind == SsaOp.LOOP {
+				if region_at(m, k).kind == .LOOP {
 					if depth == 0 {
 						found = k;
 						break;
@@ -586,9 +587,9 @@ fn walk_promote(m : *Mem2Reg, bid : u32, inherited_promo : []u32, has_promo : bo
 		const blk = ssa_block_at(f, bid);
 		if bid == f.entry_block {
 			// Keep the CONST_ZEROs that were inserted after the allocas.
-			vec_truncate(&blk.insts, 0);
+			blk.insts.truncate(0);
 			var pos : i32 = 0;
-			while pos < rebuilt.size and ssa_inst_at(f, get_val(rebuilt, pos)).op == SsaOp.ALLOCA {
+			while pos < rebuilt.size and ssa_inst_at(f, get_val(rebuilt, pos)).op == .ALLOCA {
 				push_val(&blk.insts, get_val(rebuilt, pos));
 				pos += 1;
 			}
@@ -617,14 +618,14 @@ fn pass_mem2reg(mod : *SsaModule, f : *SsaFunction) : bool {
 	const un = n as u32;
 
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.LOAD and inst.op0 < un and ssa_inst_at(f, inst.op0).op == SsaOp.ALLOCA {
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
+		if inst.op == .LOAD and inst.op0 < un and ssa_inst_at(f, inst.op0).op == .ALLOCA {
 			if inst.aux_u32 != 0 or inst.value_type != ssa_inst_at(f, inst.op0).aux_u32 { escapes[inst.op0] = 1; }
 			else { load_count[inst.op0] += 1; }
 			continue;
 		}
-		if inst.op == SsaOp.STORE and inst.op0 < un and ssa_inst_at(f, inst.op0).op == SsaOp.ALLOCA {
+		if inst.op == .STORE and inst.op0 < un and ssa_inst_at(f, inst.op0).op == .ALLOCA {
 			if inst.aux_u32 != 0 or ssa_inst_at(f, inst.op1).value_type != ssa_inst_at(f, inst.op0).aux_u32 { escapes[inst.op0] = 1; }
 			else {
 				store_count[inst.op0] += 1;
@@ -660,7 +661,7 @@ fn pass_mem2reg(mod : *SsaModule, f : *SsaFunction) : bool {
 	for i in 0..entry.insts.size {
 		const id = get_val(&entry.insts, i);
 		const inst = ssa_inst_at(f, id);
-		if inst.op != SsaOp.ALLOCA or escapes[id] != 0 { continue; }
+		if inst.op != .ALLOCA or escapes[id] != 0 { continue; }
 		if load_count[id] == 0 and store_count[id] == 0 { continue; }
 		const tid = inst.aux_u32;
 		const scalar = ssa_type_is_scalar(type_kind_of(mod, tid));
@@ -686,7 +687,7 @@ fn pass_mem2reg(mod : *SsaModule, f : *SsaFunction) : bool {
 	m.init_zero = words(arena, m.P, SSA_INVALID_VAL);
 	m.agg_entry_store_seen = flags(arena, m.A);
 	m.overflow = alloc_zeroed(arena, List(ActivePromoRegion));
-	list_init(m.overflow, arena);
+	m.overflow.init(arena);
 
 	walk_promote(m, f.entry_block, m.init_zero, false, m.init_zero, false);
 	if m.changed { apply_replacements(f, m.repl); }
@@ -719,11 +720,11 @@ struct Gvn {
 
 fn can_gvn(op : SsaOp) : bool {
 	match op {
-		case SsaOp.CONST_INT, SsaOp.CONST_FLOAT, SsaOp.CONST_BOOL, SsaOp.CONST_FUNC, SsaOp.GLOBAL_PTR,
-			SsaOp.CONST_PTR, SsaOp.PTR_OFFSET, SsaOp.INDEX_PTR, SsaOp.ADD, SsaOp.SUB, SsaOp.MUL, SsaOp.BIT_AND,
-			SsaOp.BIT_OR, SsaOp.BIT_XOR, SsaOp.SHL, SsaOp.SHR, SsaOp.NEG, SsaOp.SQRT, SsaOp.NOT, SsaOp.BIT_NOT,
-			SsaOp.EQ, SsaOp.NE, SsaOp.LT, SsaOp.LE, SsaOp.GT, SsaOp.GE, SsaOp.CAST, SsaOp.EXTRACT,
-			SsaOp.SLICE_PTR, SsaOp.SLICE_LEN:
+		case .CONST_INT, .CONST_FLOAT, .CONST_BOOL, .CONST_FUNC, .GLOBAL_PTR,
+			.CONST_PTR, .PTR_OFFSET, .INDEX_PTR, .ADD, .SUB, .MUL, .BIT_AND,
+			.BIT_OR, .BIT_XOR, .SHL, .SHR, .NEG, .SQRT, .NOT, .BIT_NOT,
+			.EQ, .NE, .LT, .LE, .GT, .GE, .CAST, .EXTRACT,
+			.SLICE_PTR, .SLICE_LEN:
 			return true;
 		case: return false;
 	}
@@ -731,11 +732,11 @@ fn can_gvn(op : SsaOp) : bool {
 }
 
 fn is_commutative(op : SsaOp) : bool {
-	return op == SsaOp.ADD or op == SsaOp.MUL or op == SsaOp.BIT_AND or op == SsaOp.BIT_OR or op == SsaOp.BIT_XOR
-		or op == SsaOp.EQ or op == SsaOp.NE;
+	return op == .ADD or op == .MUL or op == .BIT_AND or op == .BIT_OR or op == .BIT_XOR
+		or op == .EQ or op == .NE;
 }
 
-fn is_literal_const(op : SsaOp) : bool { return op == SsaOp.CONST_INT or op == SsaOp.CONST_FLOAT or op == SsaOp.CONST_BOOL; }
+fn is_literal_const(op : SsaOp) : bool { return op == .CONST_INT or op == .CONST_FLOAT or op == .CONST_BOOL; }
 
 fn same_inst(a : *SsaInst, b : *SsaInst) : bool {
 	if a.op != b.op or a.value_type != b.value_type or a.aux_u32 != b.aux_u32 or a.flags != b.flags { return false; }
@@ -768,14 +769,14 @@ fn walk_gvn(g : *Gvn, bid : u32) : void {
 	for i in 0..blk.insts.size {
 		const id = get_val(&blk.insts, i);
 		const inst = ssa_inst_at(g.f, id);
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.BOUNDS_CHECK {
+		if inst.op == .NOP { continue; }
+		if inst.op == .BOUNDS_CHECK {
 			var covered = false;
 			var k = g.checks.size - 1;
 			while k >= 0 {
-				const fact = list_at(&g.checks, k);
+				const fact = g.checks.at(k);
 				if fact.index == inst.op0 and fact.length <= inst.imm_u64 {
-					inst.op = SsaOp.NOP;
+					inst.op = .NOP;
 					inst.op0 = SSA_INVALID_VAL;
 					g.changed = true;
 					covered = true;
@@ -783,17 +784,17 @@ fn walk_gvn(g : *Gvn, bid : u32) : void {
 				}
 				k -= 1;
 			}
-			if not covered { _ = list_push(&g.checks, BoundsFact { inst.op0, inst.imm_u64 }); }
+			if not covered { _ = g.checks.push(BoundsFact { inst.op0, inst.imm_u64 }); }
 		} else if can_gvn(inst.op) {
 			const h = hash_inst(inst);
 			const b = (h as u32) & g.bucket_mask;
 			var found = false;
 			var k = g.buckets[b];
 			while k >= 0 {
-				const entry = list_at(&g.entries, k);
+				const entry = g.entries.at(k);
 				if entry.hash == h and same_inst(inst, ssa_inst_at(g.f, entry.value)) {
 					g.repl[id] = entry.value;
-					inst.op = SsaOp.NOP;
+					inst.op = .NOP;
 					g.changed = true;
 					found = true;
 					break;
@@ -802,18 +803,18 @@ fn walk_gvn(g : *Gvn, bid : u32) : void {
 			}
 			if not found {
 				const index = g.entries.size;
-				_ = list_push(&g.entries, GvnEntry { id, h, g.buckets[b], b });
+				_ = g.entries.push(GvnEntry { id, h, g.buckets[b], b });
 				g.buckets[b] = index;
 			}
-		} else if inst.op == SsaOp.IF {
+		} else if inst.op == .IF {
 			walk_gvn(g, inst.block0);
 			if inst.block1 != SSA_INVALID_BLOCK { walk_gvn(g, inst.block1); }
-		} else if inst.op == SsaOp.LOOP or inst.op == SsaOp.BLOCK {
+		} else if inst.op == .LOOP or inst.op == .BLOCK {
 			walk_gvn(g, inst.block0);
 		}
 	}
 	while g.entries.size > mark {
-		const top = list_at(&g.entries, g.entries.size - 1);
+		const top = g.entries.at(g.entries.size - 1);
 		g.buckets[top.bucket] = top.next_in_bucket;
 		g.entries.size -= 1;
 	}
@@ -826,8 +827,8 @@ fn pass_gvn(mod : *SsaModule, f : *SsaFunction) : bool {
 	const g = alloc_zeroed(opt_arena(mod), Gvn);
 	g.f = f;
 	g.repl = identity_map(opt_arena(mod), n);
-	list_init(&g.entries, opt_arena(mod));
-	list_init(&g.checks, opt_arena(mod));
+	g.entries.init(opt_arena(mod));
+	g.checks.init(opt_arena(mod));
 	var bucket_cap : u32 = 16;
 	while bucket_cap < (n as u32) * 2 { bucket_cap = bucket_cap << 1; }
 	g.bucket_mask = bucket_cap - 1;
@@ -843,9 +844,9 @@ fn pass_gvn(mod : *SsaModule, f : *SsaFunction) : bool {
 
 fn mask_int_bits(v : u64, k : SsaTypeKind) : u64 {
 	match k {
-		case SsaTypeKind.I8, SsaTypeKind.U8: return v & 0xff;
-		case SsaTypeKind.I16, SsaTypeKind.U16: return v & 0xffff;
-		case SsaTypeKind.I32, SsaTypeKind.U32: return v & 0xffffffff;
+		case .I8, .U8: return v & 0xff;
+		case .I16, .U16: return v & 0xffff;
+		case .I32, .U32: return v & 0xffffffff;
 		case: return v;
 	}
 	return v;
@@ -853,9 +854,9 @@ fn mask_int_bits(v : u64, k : SsaTypeKind) : u64 {
 
 fn sign_extend_int(v : u64, k : SsaTypeKind) : i64 {
 	match k {
-		case SsaTypeKind.I8: return (v as i8) as i64;
-		case SsaTypeKind.I16: return (v as i16) as i64;
-		case SsaTypeKind.I32: return (v as i32) as i64;
+		case .I8: return (v as i8) as i64;
+		case .I16: return (v as i16) as i64;
+		case .I32: return (v as i32) as i64;
 		case: return v as i64;
 	}
 	return v as i64;
@@ -863,9 +864,9 @@ fn sign_extend_int(v : u64, k : SsaTypeKind) : i64 {
 
 fn int_bit_width(k : SsaTypeKind) : u32 {
 	match k {
-		case SsaTypeKind.I8, SsaTypeKind.U8: return 8;
-		case SsaTypeKind.I16, SsaTypeKind.U16: return 16;
-		case SsaTypeKind.I32, SsaTypeKind.U32: return 32;
+		case .I8, .U8: return 8;
+		case .I16, .U16: return 16;
+		case .I32, .U32: return 32;
 		case: return 64;
 	}
 	return 64;
@@ -881,27 +882,27 @@ fn power_of_two(v : u64, shift_out : *u32) : bool {
 
 fn invert_comparison(op : SsaOp) : SsaOp {
 	match op {
-		case SsaOp.EQ: return SsaOp.NE;
-		case SsaOp.NE: return SsaOp.EQ;
-		case SsaOp.LT: return SsaOp.GE;
-		case SsaOp.LE: return SsaOp.GT;
-		case SsaOp.GT: return SsaOp.LE;
-		case SsaOp.GE: return SsaOp.LT;
-		case: return SsaOp.NOP;
+		case .EQ: return .NE;
+		case .NE: return .EQ;
+		case .LT: return .GE;
+		case .LE: return .GT;
+		case .GT: return .LE;
+		case .GE: return .LT;
+		case: return .NOP;
 	}
-	return SsaOp.NOP;
+	return .NOP;
 }
 
-fn is_const_op(op : SsaOp) : bool { return is_literal_const(op) or op == SsaOp.CONST_ZERO; }
+fn is_const_op(op : SsaOp) : bool { return is_literal_const(op) or op == .CONST_ZERO; }
 
 fn const_int_val(mod : *SsaModule, f : *SsaFunction, v : u32, out : *u64) : bool {
 	if v == SSA_INVALID_VAL { return false; }
 	const ci = ssa_inst_at(f, v);
-	if ci.op == SsaOp.CONST_INT {
+	if ci.op == .CONST_INT {
 		out.* = mask_int_bits(ci.imm_u64, type_kind_of(mod, ci.value_type));
 		return true;
 	}
-	if ci.op == SsaOp.CONST_ZERO and ssa_type_is_int(type_kind_of(mod, ci.value_type)) {
+	if ci.op == .CONST_ZERO and ssa_type_is_int(type_kind_of(mod, ci.value_type)) {
 		out.* = 0;
 		return true;
 	}
@@ -911,11 +912,11 @@ fn const_int_val(mod : *SsaModule, f : *SsaFunction, v : u32, out : *u64) : bool
 fn const_float_val(mod : *SsaModule, f : *SsaFunction, v : u32, out : *u64) : bool {
 	if v == SSA_INVALID_VAL { return false; }
 	const ci = ssa_inst_at(f, v);
-	if ci.op == SsaOp.CONST_FLOAT {
+	if ci.op == .CONST_FLOAT {
 		out.* = ci.imm_u64;
 		return true;
 	}
-	if ci.op == SsaOp.CONST_ZERO and ssa_type_is_float(type_kind_of(mod, ci.value_type)) {
+	if ci.op == .CONST_ZERO and ssa_type_is_float(type_kind_of(mod, ci.value_type)) {
 		out.* = 0;
 		return true;
 	}
@@ -949,18 +950,18 @@ fn bits_of_f64(value : f64) : u64 {
 fn const_float_equal(mod : *SsaModule, f : *SsaFunction, v : u32, expected : f64) : bool {
 	var imm : u64 = 0;
 	if not const_float_val(mod, f, v, &imm) { return false; }
-	if value_kind(mod, f, v) == SsaTypeKind.F32 { return (imm as u32) == bits_of_f32(expected as f32); }
+	if value_kind(mod, f, v) == .F32 { return (imm as u32) == bits_of_f32(expected as f32); }
 	return imm == bits_of_f64(expected);
 }
 
 fn const_bool_val(f : *SsaFunction, v : u32, out : *bool) : bool {
 	if v == SSA_INVALID_VAL { return false; }
 	const ci = ssa_inst_at(f, v);
-	if ci.op == SsaOp.CONST_BOOL {
+	if ci.op == .CONST_BOOL {
 		out.* = ci.imm_u64 != 0;
 		return true;
 	}
-	if ci.op == SsaOp.CONST_ZERO and ci.value_type == SSA_TYPE_BOOL {
+	if ci.op == .CONST_ZERO and ci.value_type == SSA_TYPE_BOOL {
 		out.* = false;
 		return true;
 	}
@@ -973,7 +974,7 @@ fn canonicalize_commutative(f : *SsaFunction, repl : []u32, inst : *SsaInst) : v
 	const op0 = ssa_inst_at(f, resolve_repl(repl, inst.op0)).op;
 	const op1 = ssa_inst_at(f, resolve_repl(repl, inst.op1)).op;
 	const swap = (is_const_op(op0) and not is_const_op(op1))
-		or (inst.op == SsaOp.ADD and op0 == SsaOp.NEG and op1 != SsaOp.NEG);
+		or (inst.op == .ADD and op0 == .NEG and op1 != .NEG);
 	if swap {
 		const tmp = inst.op0;
 		inst.op0 = inst.op1;
@@ -983,27 +984,27 @@ fn canonicalize_commutative(f : *SsaFunction, repl : []u32, inst : *SsaInst) : v
 
 fn replace_with(repl : []u32, i : i32, inst : *SsaInst, target : u32) : bool {
 	repl[i] = target;
-	inst.op = SsaOp.NOP;
+	inst.op = .NOP;
 	clear_operands(inst);
 	return true;
 }
 
 fn into_int(inst : *SsaInst, value : u64, tk : SsaTypeKind) : bool {
-	inst.op = SsaOp.CONST_INT;
+	inst.op = .CONST_INT;
 	clear_operands(inst);
 	inst.imm_u64 = mask_int_bits(value, tk);
 	return true;
 }
 
 fn into_bool(inst : *SsaInst, value : bool) : bool {
-	inst.op = SsaOp.CONST_BOOL;
+	inst.op = .CONST_BOOL;
 	clear_operands(inst);
 	inst.imm_u64 = value ? 1 : 0;
 	return true;
 }
 
 fn into_float(inst : *SsaInst, bits : u64) : bool {
-	inst.op = SsaOp.CONST_FLOAT;
+	inst.op = .CONST_FLOAT;
 	clear_operands(inst);
 	inst.imm_u64 = bits;
 	return true;
@@ -1024,14 +1025,14 @@ fn into_binary(inst : *SsaInst, op : SsaOp, lhs : u32, rhs : u32) : bool {
 }
 
 fn op_of(f : *SsaFunction, v : u32) : SsaOp {
-	if v == SSA_INVALID_VAL { return SsaOp.NOP; }
+	if v == SSA_INVALID_VAL { return .NOP; }
 	return ssa_inst_at(f, v).op;
 }
 
 fn operand_of(f : *SsaFunction, repl : []u32, v : u32) : u32 { return resolve_repl(repl, ssa_inst_at(f, v).op0); }
 
 fn try_simplify_algebra(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i32) : bool {
-	const inst = vec_at(&f.insts, i);
+	const inst = f.insts.at(i);
 	const tk = type_kind_of(mod, inst.value_type);
 	const v0 = resolve_repl(repl, inst.op0);
 	const v1 = resolve_repl(repl, inst.op1);
@@ -1043,50 +1044,50 @@ fn try_simplify_algebra(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i3
 	const is_int = ssa_type_is_int(tk);
 	const is_float = ssa_type_is_float(tk);
 	const all_ones = mask_int_bits(~(0 as u64), tk);
-	const both_neg = op_of(f, v0) == SsaOp.NEG and op_of(f, v1) == SsaOp.NEG;
+	const both_neg = op_of(f, v0) == .NEG and op_of(f, v1) == .NEG;
 
 	match inst.op {
-		case SsaOp.ADD: {
+		case .ADD: {
 			if is_int and const_int_val(mod, f, v1, &b) and b == 0 { return replace_with(repl, i, inst, v0); }
-			if (is_int or is_float) and op_of(f, v1) == SsaOp.NEG { return into_binary(inst, SsaOp.SUB, v0, operand_of(f, repl, v1)); }
+			if (is_int or is_float) and op_of(f, v1) == .NEG { return into_binary(inst, .SUB, v0, operand_of(f, repl, v1)); }
 		}
-		case SsaOp.SUB: {
+		case .SUB: {
 			if is_int {
 				if const_int_val(mod, f, v1, &b) and b == 0 { return replace_with(repl, i, inst, v0); }
 				if v0 == v1 { return into_int(inst, 0, tk); }
-				if const_int_val(mod, f, v0, &a) and a == 0 { return into_unary(inst, SsaOp.NEG, v1); }
+				if const_int_val(mod, f, v0, &a) and a == 0 { return into_unary(inst, .NEG, v1); }
 			}
-			if (is_int or is_float) and op_of(f, v1) == SsaOp.NEG { return into_binary(inst, SsaOp.ADD, v0, operand_of(f, repl, v1)); }
+			if (is_int or is_float) and op_of(f, v1) == .NEG { return into_binary(inst, .ADD, v0, operand_of(f, repl, v1)); }
 		}
-		case SsaOp.MUL: {
+		case .MUL: {
 			if is_int and const_int_val(mod, f, v1, &b) {
 				if b == 0 { return into_int(inst, 0, tk); }
 				if b == 1 { return replace_with(repl, i, inst, v0); }
-				if b == all_ones { return into_unary(inst, SsaOp.NEG, v0); }
+				if b == all_ones { return into_unary(inst, .NEG, v0); }
 			}
 			if is_float {
 				if const_float_equal(mod, f, v1, 1.0) { return replace_with(repl, i, inst, v0); }
-				if const_float_equal(mod, f, v1, -1.0) { return into_unary(inst, SsaOp.NEG, v0); }
+				if const_float_equal(mod, f, v1, -1.0) { return into_unary(inst, .NEG, v0); }
 			}
 			if (is_int or is_float) and both_neg {
-				return into_binary(inst, SsaOp.MUL, operand_of(f, repl, v0), operand_of(f, repl, v1));
+				return into_binary(inst, .MUL, operand_of(f, repl, v0), operand_of(f, repl, v1));
 			}
 		}
-		case SsaOp.DIV: {
+		case .DIV: {
 			if is_int and const_int_val(mod, f, v1, &b) and b == 1 { return replace_with(repl, i, inst, v0); }
 			if is_float {
 				if const_float_equal(mod, f, v1, 1.0) { return replace_with(repl, i, inst, v0); }
-				if const_float_equal(mod, f, v1, -1.0) { return into_unary(inst, SsaOp.NEG, v0); }
-				if both_neg { return into_binary(inst, SsaOp.DIV, operand_of(f, repl, v0), operand_of(f, repl, v1)); }
+				if const_float_equal(mod, f, v1, -1.0) { return into_unary(inst, .NEG, v0); }
+				if both_neg { return into_binary(inst, .DIV, operand_of(f, repl, v0), operand_of(f, repl, v1)); }
 			}
 		}
-		case SsaOp.MOD: {
+		case .MOD: {
 			if is_int and const_int_val(mod, f, v1, &b) and b == 1 { return into_int(inst, 0, tk); }
 		}
-		case SsaOp.NEG: {
-			if (is_int or is_float) and op_of(f, v0) == SsaOp.NEG { return replace_with(repl, i, inst, operand_of(f, repl, v0)); }
+		case .NEG: {
+			if (is_int or is_float) and op_of(f, v0) == .NEG { return replace_with(repl, i, inst, operand_of(f, repl, v0)); }
 		}
-		case SsaOp.BIT_AND: {
+		case .BIT_AND: {
 			if is_int {
 				if const_int_val(mod, f, v1, &b) {
 					if b == 0 { return into_int(inst, 0, tk); }
@@ -1095,7 +1096,7 @@ fn try_simplify_algebra(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i3
 				if v0 == v1 { return replace_with(repl, i, inst, v0); }
 			}
 		}
-		case SsaOp.BIT_OR: {
+		case .BIT_OR: {
 			if is_int {
 				if const_int_val(mod, f, v1, &b) {
 					if b == 0 { return replace_with(repl, i, inst, v0); }
@@ -1104,30 +1105,30 @@ fn try_simplify_algebra(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i3
 				if v0 == v1 { return replace_with(repl, i, inst, v0); }
 			}
 		}
-		case SsaOp.BIT_XOR: {
+		case .BIT_XOR: {
 			if is_int {
 				if const_int_val(mod, f, v1, &b) {
 					if b == 0 { return replace_with(repl, i, inst, v0); }
-					if b == all_ones { return into_unary(inst, SsaOp.BIT_NOT, v0); }
+					if b == all_ones { return into_unary(inst, .BIT_NOT, v0); }
 				}
 				if v0 == v1 { return into_int(inst, 0, tk); }
 			}
 		}
-		case SsaOp.BIT_NOT: {
-			if is_int and op_of(f, v0) == SsaOp.BIT_NOT { return replace_with(repl, i, inst, operand_of(f, repl, v0)); }
+		case .BIT_NOT: {
+			if is_int and op_of(f, v0) == .BIT_NOT { return replace_with(repl, i, inst, operand_of(f, repl, v0)); }
 		}
-		case SsaOp.SHL, SsaOp.SHR: {
+		case .SHL, .SHR: {
 			if is_int {
 				if const_int_val(mod, f, v1, &b) and b == 0 { return replace_with(repl, i, inst, v0); }
 				if const_int_val(mod, f, v0, &a) and a == 0 { return into_int(inst, 0, tk); }
 			}
 		}
-		case SsaOp.NOT: {
+		case .NOT: {
 			if v0 != SSA_INVALID_VAL {
 				const src = ssa_inst_at(f, v0);
-				if src.op == SsaOp.NOT { return replace_with(repl, i, inst, resolve_repl(repl, src.op0)); }
+				if src.op == .NOT { return replace_with(repl, i, inst, resolve_repl(repl, src.op0)); }
 				const inv = invert_comparison(src.op);
-				if inv != SsaOp.NOP {
+				if inv != .NOP {
 					const cmp_a = resolve_repl(repl, src.op0);
 					if cmp_a != SSA_INVALID_VAL and not ssa_type_is_float(value_kind(mod, f, cmp_a)) {
 						return into_binary(inst, inv, cmp_a, resolve_repl(repl, src.op1));
@@ -1135,31 +1136,31 @@ fn try_simplify_algebra(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i3
 				}
 			}
 		}
-		case SsaOp.EQ, SsaOp.NE, SsaOp.LT, SsaOp.LE, SsaOp.GT, SsaOp.GE: {
+		case .EQ, .NE, .LT, .LE, .GT, .GE: {
 			if v0 != SSA_INVALID_VAL and v1 != SSA_INVALID_VAL {
 				const otk = value_kind(mod, f, v0);
 				if ssa_type_is_int(otk) and v0 == v1 {
-					return into_bool(inst, inst.op == SsaOp.EQ or inst.op == SsaOp.LE or inst.op == SsaOp.GE);
+					return into_bool(inst, inst.op == .EQ or inst.op == .LE or inst.op == .GE);
 				}
-				if otk == SsaTypeKind.BOOL and (inst.op == SsaOp.EQ or inst.op == SsaOp.NE) and const_bool_val(f, v1, &bb) {
-					if (inst.op == SsaOp.EQ and bb) or (inst.op == SsaOp.NE and not bb) { return replace_with(repl, i, inst, v0); }
-					return into_unary(inst, SsaOp.NOT, v0);
+				if otk == .BOOL and (inst.op == .EQ or inst.op == .NE) and const_bool_val(f, v1, &bb) {
+					if (inst.op == .EQ and bb) or (inst.op == .NE and not bb) { return replace_with(repl, i, inst, v0); }
+					return into_unary(inst, .NOT, v0);
 				}
 			}
 		}
-		case SsaOp.SELECT: {
+		case .SELECT: {
 			if const_bool_val(f, v0, &ba) { return replace_with(repl, i, inst, ba ? v1 : v2); }
 			if v1 == v2 { return replace_with(repl, i, inst, v1); }
-			if op_of(f, v0) == SsaOp.NOT {
+			if op_of(f, v0) == .NOT {
 				inst.op0 = operand_of(f, repl, v0);
 				inst.op1 = v2;
 				inst.op2 = v1;
 				return true;
 			}
-			if tk == SsaTypeKind.BOOL and const_bool_val(f, v1, &ba) and const_bool_val(f, v2, &bb) {
+			if tk == .BOOL and const_bool_val(f, v1, &ba) and const_bool_val(f, v2, &bb) {
 				if ba and not bb { return replace_with(repl, i, inst, v0); }
 				if not ba and bb {
-					_ = into_unary(inst, SsaOp.NOT, v0);
+					_ = into_unary(inst, .NOT, v0);
 					inst.op2 = SSA_INVALID_VAL;
 					return true;
 				}
@@ -1172,19 +1173,19 @@ fn try_simplify_algebra(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i3
 
 fn compare_result(op : SsaOp, less : bool, equal : bool) : bool {
 	match op {
-		case SsaOp.EQ: return equal;
-		case SsaOp.NE: return not equal;
-		case SsaOp.LT: return less;
-		case SsaOp.LE: return less or equal;
-		case SsaOp.GT: return not less and not equal;
-		case SsaOp.GE: return not less;
+		case .EQ: return equal;
+		case .NE: return not equal;
+		case .LT: return less;
+		case .LE: return less or equal;
+		case .GT: return not less and not equal;
+		case .GE: return not less;
 		case: return false;
 	}
 	return false;
 }
 
 fn try_fold_constants(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i32) : bool {
-	const inst = vec_at(&f.insts, i);
+	const inst = f.insts.at(i);
 	const tk = type_kind_of(mod, inst.value_type);
 	const v0 = resolve_repl(repl, inst.op0);
 	const v1 = resolve_repl(repl, inst.op1);
@@ -1195,51 +1196,51 @@ fn try_fold_constants(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i32)
 	const is_float = ssa_type_is_float(tk);
 
 	match inst.op {
-		case SsaOp.ADD, SsaOp.SUB, SsaOp.MUL: {
+		case .ADD, .SUB, .MUL: {
 			if is_int and const_int_val(mod, f, v0, &a) and const_int_val(mod, f, v1, &b) {
-				const res : u64 = inst.op == SsaOp.ADD ? a + b : (inst.op == SsaOp.SUB ? a - b : a * b);
+				const res : u64 = inst.op == .ADD ? a + b : (inst.op == .SUB ? a - b : a * b);
 				return into_int(inst, res, tk);
 			}
 			if is_float and const_float_val(mod, f, v0, &a) and const_float_val(mod, f, v1, &b) {
-				if tk == SsaTypeKind.F32 {
+				if tk == .F32 {
 					const fa = f32_of_bits(a as u32);
 					const fb = f32_of_bits(b as u32);
-					const fr : f32 = inst.op == SsaOp.ADD ? fa + fb : (inst.op == SsaOp.SUB ? fa - fb : fa * fb);
+					const fr : f32 = inst.op == .ADD ? fa + fb : (inst.op == .SUB ? fa - fb : fa * fb);
 					return into_float(inst, bits_of_f32(fr) as u64);
 				}
 				const da = f64_of_bits(a);
 				const db = f64_of_bits(b);
-				const dr : f64 = inst.op == SsaOp.ADD ? da + db : (inst.op == SsaOp.SUB ? da - db : da * db);
+				const dr : f64 = inst.op == .ADD ? da + db : (inst.op == .SUB ? da - db : da * db);
 				return into_float(inst, bits_of_f64(dr));
 			}
 		}
-		case SsaOp.NEG: {
+		case .NEG: {
 			if is_int and const_int_val(mod, f, v0, &a) { return into_int(inst, (0 as u64) - a, tk); }
 			if is_float and const_float_val(mod, f, v0, &a) {
-				const sign : u64 = tk == SsaTypeKind.F32 ? 0x80000000 : 0x8000000000000000;
+				const sign : u64 = tk == .F32 ? 0x80000000 : 0x8000000000000000;
 				return into_float(inst, a ^ sign);
 			}
 		}
-		case SsaOp.SQRT: {
+		case .SQRT: {
 			if is_float and const_float_val(mod, f, v0, &a) {
-				if tk == SsaTypeKind.F32 { return into_float(inst, bits_of_f32(math.sqrt(f32_of_bits(a as u32))) as u64); }
+				if tk == .F32 { return into_float(inst, bits_of_f32(math.sqrt(f32_of_bits(a as u32))) as u64); }
 				return into_float(inst, bits_of_f64(math.sqrt_f64(f64_of_bits(a))));
 			}
 		}
-		case SsaOp.BIT_AND, SsaOp.BIT_OR, SsaOp.BIT_XOR: {
+		case .BIT_AND, .BIT_OR, .BIT_XOR: {
 			if is_int and const_int_val(mod, f, v0, &a) and const_int_val(mod, f, v1, &b) {
-				const res : u64 = inst.op == SsaOp.BIT_AND ? a & b : (inst.op == SsaOp.BIT_OR ? a | b : a ^ b);
+				const res : u64 = inst.op == .BIT_AND ? a & b : (inst.op == .BIT_OR ? a | b : a ^ b);
 				return into_int(inst, res, tk);
 			}
 		}
-		case SsaOp.BIT_NOT: {
+		case .BIT_NOT: {
 			if is_int and const_int_val(mod, f, v0, &a) { return into_int(inst, ~a, tk); }
 		}
-		case SsaOp.SHL, SsaOp.SHR: {
+		case .SHL, .SHR: {
 			if is_int and const_int_val(mod, f, v0, &a) and const_int_val(mod, f, v1, &b) {
 				const w = int_bit_width(tk) as u64;
 				var res : u64 = 0;
-				if inst.op == SsaOp.SHL {
+				if inst.op == .SHL {
 					if b < w { res = mask_int_bits(a << b, tk); }
 				} else if ssa_type_is_signed_int(tk) {
 					const sv = sign_extend_int(a, tk);
@@ -1251,10 +1252,10 @@ fn try_fold_constants(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i32)
 				return into_int(inst, res, tk);
 			}
 		}
-		case SsaOp.NOT: {
+		case .NOT: {
 			if const_bool_val(f, v0, &ba) { return into_bool(inst, not ba); }
 		}
-		case SsaOp.EQ, SsaOp.NE, SsaOp.LT, SsaOp.LE, SsaOp.GT, SsaOp.GE: {
+		case .EQ, .NE, .LT, .LE, .GT, .GE: {
 			if v0 != SSA_INVALID_VAL and v1 != SSA_INVALID_VAL {
 				const otk = value_kind(mod, f, v0);
 				if ssa_type_is_int(otk) and const_int_val(mod, f, v0, &a) and const_int_val(mod, f, v1, &b) {
@@ -1264,11 +1265,11 @@ fn try_fold_constants(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i32)
 				}
 			}
 		}
-		case SsaOp.CAST: {
+		case .CAST: {
 			if v0 != SSA_INVALID_VAL {
 				const src = ssa_inst_at(f, v0);
 				const sk = type_kind_of(mod, src.value_type);
-				if src.op == SsaOp.CONST_INT and ssa_type_is_int(sk) and is_int {
+				if src.op == .CONST_INT and ssa_type_is_int(sk) and is_int {
 					var wide = mask_int_bits(src.imm_u64, sk);
 					if ssa_type_is_signed_int(sk) { wide = sign_extend_int(src.imm_u64, sk) as u64; }
 					return into_int(inst, wide, tk);
@@ -1281,7 +1282,7 @@ fn try_fold_constants(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i32)
 }
 
 fn try_simplify_special(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i32) : bool {
-	const inst = vec_at(&f.insts, i);
+	const inst = f.insts.at(i);
 	const tk = type_kind_of(mod, inst.value_type);
 	const v0 = resolve_repl(repl, inst.op0);
 	const v1 = resolve_repl(repl, inst.op1);
@@ -1290,62 +1291,62 @@ fn try_simplify_special(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i3
 	var ba = false;
 
 	match inst.op {
-		case SsaOp.DIV: {
+		case .DIV: {
 			if ssa_type_is_unsigned_int(tk) and const_int_val(mod, f, v1, &b) {
 				var sh : u32 = 0;
 				if power_of_two(b, &sh) {
-					var c = ssa_inst(SsaOp.CONST_INT, SSA_TYPE_U64);
+					var c = ssa_inst(.CONST_INT, SSA_TYPE_U64);
 					c.imm_u64 = sh as u64;
 					const cv = ssa_insert_after_allocas(f, f.entry_block, c, get_val(&f.locs, i));
-					const cur = vec_at(&f.insts, i);
-					cur.op = SsaOp.SHR;
+					const cur = f.insts.at(i);
+					cur.op = .SHR;
 					cur.op1 = cv;
 					return true;
 				}
 			}
 		}
-		case SsaOp.MOD: {
-			if (tk == SsaTypeKind.U32 or tk == SsaTypeKind.U64) and const_int_val(mod, f, v1, &b) {
+		case .MOD: {
+			if (tk == .U32 or tk == .U64) and const_int_val(mod, f, v1, &b) {
 				var sh : u32 = 0;
 				if power_of_two(b, &sh) {
-					var c = ssa_inst(SsaOp.CONST_INT, inst.value_type);
+					var c = ssa_inst(.CONST_INT, inst.value_type);
 					c.imm_u64 = b - 1;
 					const cv = ssa_insert_after_allocas(f, f.entry_block, c, get_val(&f.locs, i));
-					const cur = vec_at(&f.insts, i);
-					cur.op = SsaOp.BIT_AND;
+					const cur = f.insts.at(i);
+					cur.op = .BIT_AND;
 					cur.op1 = cv;
 					return true;
 				}
 			}
 		}
-		case SsaOp.EXTRACT: {
+		case .EXTRACT: {
 			if v0 != SSA_INVALID_VAL {
 				const src = ssa_inst_at(f, v0);
-				if src.op == SsaOp.INSERT and src.aux_u32 == inst.aux_u32 and src.op1 != SSA_INVALID_VAL {
+				if src.op == .INSERT and src.aux_u32 == inst.aux_u32 and src.op1 != SSA_INVALID_VAL {
 					const inserted = resolve_repl(repl, src.op1);
 					if ssa_inst_at(f, inserted).value_type == inst.value_type {
 						repl[i] = inserted;
-						inst.op = SsaOp.NOP;
+						inst.op = .NOP;
 						return true;
 					}
 				}
 			}
 		}
-		case SsaOp.CAST: {
+		case .CAST: {
 			if v0 != SSA_INVALID_VAL and ssa_inst_at(f, v0).value_type == inst.value_type {
 				repl[i] = v0;
-				inst.op = SsaOp.NOP;
+				inst.op = .NOP;
 				return true;
 			}
 		}
-		case SsaOp.PTR_OFFSET: {
+		case .PTR_OFFSET: {
 			if inst.aux_u32 == 0 {
 				repl[i] = v0;
-				inst.op = SsaOp.NOP;
+				inst.op = .NOP;
 				return true;
 			}
 		}
-		case SsaOp.BOUNDS_CHECK: {
+		case .BOUNDS_CHECK: {
 			if const_int_val(mod, f, v0, &a) {
 				const ik = value_kind(mod, f, v0);
 				var in_bounds = false;
@@ -1356,31 +1357,31 @@ fn try_simplify_special(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i3
 					in_bounds = mask_int_bits(a, ik) < inst.imm_u64;
 				}
 				if in_bounds {
-					inst.op = SsaOp.NOP;
+					inst.op = .NOP;
 					inst.op0 = SSA_INVALID_VAL;
 					return true;
 				}
 			}
 		}
-		case SsaOp.INDEX_PTR: {
+		case .INDEX_PTR: {
 			if const_int_val(mod, f, v1, &b) {
 				const byte_off = b * (inst.aux_u32 as u64);
 				if inst.aux_u32 == 0 or (byte_off / (inst.aux_u32 as u64) == b and byte_off <= 0xffffffff) {
-					inst.op = SsaOp.PTR_OFFSET;
+					inst.op = .PTR_OFFSET;
 					inst.op1 = SSA_INVALID_VAL;
 					inst.aux_u32 = byte_off as u32;
 					if inst.aux_u32 == 0 {
 						repl[i] = v0;
-						inst.op = SsaOp.NOP;
+						inst.op = .NOP;
 					}
 					return true;
 				}
 			}
 		}
-		case SsaOp.LOAD, SsaOp.STORE: {
+		case .LOAD, .STORE: {
 			if v0 != SSA_INVALID_VAL {
 				const base = ssa_inst_at(f, v0);
-				if base.op == SsaOp.PTR_OFFSET {
+				if base.op == .PTR_OFFSET {
 					const sum = (base.aux_u32 as u64) + (inst.aux_u32 as u64);
 					if sum <= 0xffffffff {
 						inst.op0 = resolve_repl(repl, base.op0);
@@ -1390,25 +1391,25 @@ fn try_simplify_special(mod : *SsaModule, f : *SsaFunction, repl : []u32, i : i3
 				}
 			}
 		}
-		case SsaOp.IF: {
+		case .IF: {
 			if inst.result_count == 0 and inst.block1 == SSA_INVALID_BLOCK and const_bool_val(f, v0, &ba) and not ba {
-				inst.op = SsaOp.NOP;
+				inst.op = .NOP;
 				inst.op0 = SSA_INVALID_VAL;
 				return true;
 			}
 		}
-		case SsaOp.CALL_DIRECT: {
+		case .CALL_DIRECT: {
 			if inst.extra_count == 1 and inst.aux_u32 < (mod.functions.size as u32) {
-				const slot = vec_at(&mod.functions, inst.aux_u32 as i32).*;
+				const slot = mod.functions.at(inst.aux_u32 as i32).*;
 
 				const callee = slot else return false;
 				if callee.is_builtin_native and callee.param_types.size == 1 {
-					const param = list_at(&callee.param_types, 0).*;
-					const is_sqrt_f32 = string_is(callee.name, "sqrt") and inst.value_type == SSA_TYPE_F32 and param == SSA_TYPE_F32;
-					const is_sqrt_f64 = string_is(callee.name, "sqrt_f64") and inst.value_type == SSA_TYPE_F64 and param == SSA_TYPE_F64;
+					const param = callee.param_types.at(0).*;
+					const is_sqrt_f32 = callee.name == "sqrt" and inst.value_type == SSA_TYPE_F32 and param == SSA_TYPE_F32;
+					const is_sqrt_f64 = callee.name == "sqrt_f64" and inst.value_type == SSA_TYPE_F64 and param == SSA_TYPE_F64;
 					if is_sqrt_f32 or is_sqrt_f64 {
 						const argument = extra_val(f, inst.extra_start);
-						inst.op = SsaOp.SQRT;
+						inst.op = .SQRT;
 						inst.op0 = argument;
 						inst.op1 = SSA_INVALID_VAL;
 						inst.op2 = SSA_INVALID_VAL;
@@ -1430,8 +1431,8 @@ fn pass_simplify(mod : *SsaModule, f : *SsaFunction) : bool {
 	const orig_n = f.insts.size;
 	const repl = identity_map(opt_arena(mod), orig_n);
 	for i in 0..orig_n {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
 		canonicalize_commutative(f, repl, inst);
 		if try_fold_constants(mod, f, repl, i) {
 			changed = true;
@@ -1450,7 +1451,7 @@ fn pass_simplify(mod : *SsaModule, f : *SsaFunction) : bool {
 // ---------------------------------------------------------------- dead code elimination
 
 fn is_alloca_value(f : *SsaFunction, v : u32, n : u32) : bool {
-	return v < n and ssa_inst_at(f, v).op == SsaOp.ALLOCA;
+	return v < n and ssa_inst_at(f, v).op == .ALLOCA;
 }
 
 fn mark_read(f : *SsaFunction, read : []u8, v : u32) : void {
@@ -1465,13 +1466,13 @@ fn pass_dce(mod : *SsaModule, f : *SsaFunction) : bool {
 	// Stores into allocas that are never read and do not escape are dead.
 	const read = flags(opt_arena(mod), n);
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.STORE and is_alloca_value(f, inst.op0, un) {
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
+		if inst.op == .STORE and is_alloca_value(f, inst.op0, un) {
 			mark_read(f, read, inst.op1);
 			continue;
 		}
-		if inst.op == SsaOp.MEMZERO and is_alloca_value(f, inst.op0, un) { continue; }
+		if inst.op == .MEMZERO and is_alloca_value(f, inst.op0, un) { continue; }
 		mark_read(f, read, inst.op0);
 		mark_read(f, read, inst.op1);
 		mark_read(f, read, inst.op2);
@@ -1483,17 +1484,17 @@ fn pass_dce(mod : *SsaModule, f : *SsaFunction) : bool {
 	var changed = false;
 	var i = n - 1;
 	while i >= 0 {
-		const inst = vec_at(&f.insts, i);
-		if inst.op != SsaOp.NOP {
-			if (inst.op == SsaOp.STORE or inst.op == SsaOp.MEMZERO) and is_alloca_value(f, inst.op0, un) and read[inst.op0] == 0 {
-				inst.op = SsaOp.NOP;
+		const inst = f.insts.at(i);
+		if inst.op != .NOP {
+			if (inst.op == .STORE or inst.op == .MEMZERO) and is_alloca_value(f, inst.op0, un) and read[inst.op0] == 0 {
+				inst.op = .NOP;
 				clear_operands(inst);
 				changed = true;
-			} else if inst.op == SsaOp.ALLOCA and read[i] == 0 and uses[i] == 0 {
-				inst.op = SsaOp.NOP;
+			} else if inst.op == .ALLOCA and read[i] == 0 and uses[i] == 0 {
+				inst.op = .NOP;
 				changed = true;
 			} else if uses[i] == 0 and ssa_op_is_pure(inst.op) {
-				inst.op = SsaOp.NOP;
+				inst.op = .NOP;
 				clear_operands(inst);
 				changed = true;
 			}
@@ -1519,10 +1520,10 @@ fn is_inlineable(f : *SsaFunction, callee : *SsaFunction) : bool {
 	if callee.func_index == 0 { return false; }
 	var live : u32 = 0;
 	for i in 0..callee.insts.size {
-		const ci = vec_at(&callee.insts, i);
-		if ci.op == SsaOp.NOP { continue; }
-		if ci.op == SsaOp.YIELD { return false; }
-		if ci.op == SsaOp.CALL_DIRECT and ci.aux_u32 == callee.func_index { return false; } // direct recursion
+		const ci = callee.insts.at(i);
+		if ci.op == .NOP { continue; }
+		if ci.op == .YIELD { return false; }
+		if ci.op == .CALL_DIRECT and ci.aux_u32 == callee.func_index { return false; } // direct recursion
 		live += 1;
 	}
 	return live <= 48;
@@ -1549,17 +1550,17 @@ fn clone_block(s : *Inliner, src_bid : u32, dst_bid : u32, break_depth : u32) : 
 	for i in 0..sblk.insts.size {
 		const sid = get_val(&sblk.insts, i);
 		var si = ssa_inst_at(callee, sid).*;
-		if si.op == SsaOp.NOP { continue; }
+		if si.op == .NOP { continue; }
 		const loc = get_val(&callee.locs, sid as i32);
 
-		if si.op == SsaOp.ALLOCA {
+		if si.op == .ALLOCA {
 			si.flags = si.flags & (~(SSA_ALLOCA_IS_PARAM | SSA_ALLOCA_HAS_INIT) as u8);
 			s.vmap[sid] = ssa_insert_after_allocas(f, f.entry_block, si, loc);
 			continue;
 		}
 
-		if si.op == SsaOp.RETURN {
-			var br = ssa_inst(SsaOp.BREAK, SSA_TYPE_VOID);
+		if si.op == .RETURN {
+			var br = ssa_inst(.BREAK, SSA_TYPE_VOID);
 			br.aux_u32 = break_depth;
 			if s.has_ret and si.op0 != SSA_INVALID_VAL {
 				br.extra_count = 1;
@@ -1575,7 +1576,7 @@ fn clone_block(s : *Inliner, src_bid : u32, dst_bid : u32, break_depth : u32) : 
 
 		if ssa_op_has_extra_vals(si.op) and si.extra_count > 0 {
 			var tmp_header : Vec(u32) = undefined;
-			vec_init(&tmp_header, arena);
+			tmp_header.init(arena);
 			const tmp = &tmp_header;
 			for k in 0..(si.extra_count as u32) { push_val(tmp, map_value(s, extra_val(callee, si.extra_start + k))); }
 			si.extra_start = ssa_add_extra_vals_vec(f, tmp);
@@ -1586,7 +1587,7 @@ fn clone_block(s : *Inliner, src_bid : u32, dst_bid : u32, break_depth : u32) : 
 			si.result_start = start;
 		}
 
-		if si.op == SsaOp.IF {
+		if si.op == .IF {
 			const new_if = f.insts.size as u32;
 			const nt = ssa_create_block(s.mod.arena, f, dst_bid, new_if);
 			const ne : u32 = si.block1 != SSA_INVALID_BLOCK ? ssa_create_block(s.mod.arena, f, dst_bid, new_if) : SSA_INVALID_BLOCK;
@@ -1597,7 +1598,7 @@ fn clone_block(s : *Inliner, src_bid : u32, dst_bid : u32, break_depth : u32) : 
 			s.vmap[sid] = ssa_add_inst(f, dst_bid, si, loc);
 			clone_block(s, orig_t, nt, break_depth);
 			if ne != SSA_INVALID_BLOCK { clone_block(s, orig_e, ne, break_depth); }
-		} else if si.op == SsaOp.LOOP or si.op == SsaOp.BLOCK {
+		} else if si.op == .LOOP or si.op == .BLOCK {
 			const new_r = f.insts.size as u32;
 			const nb = ssa_create_block(s.mod.arena, f, dst_bid, new_r);
 			const orig_b = si.block0;
@@ -1619,18 +1620,18 @@ fn inline_call_in_block(s : *Inliner, bid : u32) : bool {
 		if s.budget == 0 { return false; }
 		const call_id = get_val(&blk.insts, pos);
 		const call_inst = ssa_inst_at(f, call_id).*;
-		if call_inst.op == SsaOp.IF {
+		if call_inst.op == .IF {
 			if inline_call_in_block(s, call_inst.block0) { return true; }
 			if call_inst.block1 != SSA_INVALID_BLOCK and inline_call_in_block(s, call_inst.block1) { return true; }
 			continue;
 		}
-		if call_inst.op == SsaOp.LOOP or call_inst.op == SsaOp.BLOCK {
+		if call_inst.op == .LOOP or call_inst.op == .BLOCK {
 			if inline_call_in_block(s, call_inst.block0) { return true; }
 			continue;
 		}
-		if call_inst.op != SsaOp.CALL_DIRECT { continue; }
+		if call_inst.op != .CALL_DIRECT { continue; }
 		if call_inst.aux_u32 >= (mod.functions.size as u32) { continue; }
-		const slot = vec_at(&mod.functions, call_inst.aux_u32 as i32).*;
+		const slot = mod.functions.at(call_inst.aux_u32 as i32).*;
 		const callee = slot else continue;
 		if not is_inlineable(f, callee) { continue; }
 
@@ -1641,14 +1642,14 @@ fn inline_call_in_block(s : *Inliner, bid : u32) : bool {
 		const call_extra_start = call_inst.extra_start;
 		const blk_inst_id = f.insts.size as u32;
 		const inl_body = ssa_create_block(mod.arena, f, bid, blk_inst_id);
-		var blk_reg = ssa_inst(SsaOp.BLOCK, SSA_TYPE_VOID);
+		var blk_reg = ssa_inst(.BLOCK, SSA_TYPE_VOID);
 		blk_reg.block = bid;
 		blk_reg.block0 = inl_body;
 		if s.has_ret {
 			blk_reg.result_count = 1;
 			blk_reg.result_start = ssa_add_region_result_type(f, callee.return_type);
 		}
-		_ = vec_push(&f.insts, blk_reg);
+		_ = f.insts.push(blk_reg);
 		push_val(&f.locs, get_val(&f.locs, call_id as i32));
 
 		s.vmap = words(opt_arena(mod), callee.insts.size, SSA_INVALID_VAL);
@@ -1672,7 +1673,7 @@ fn inline_call_in_block(s : *Inliner, bid : u32) : bool {
 
 		if s.has_ret {
 			const rr = ssa_inst_at(f, call_id);
-			rr.op = SsaOp.REGION_RESULT;
+			rr.op = .REGION_RESULT;
 			rr.value_type = callee.return_type;
 			rr.op0 = blk_inst_id;
 			rr.op1 = SSA_INVALID_VAL;
@@ -1682,7 +1683,7 @@ fn inline_call_in_block(s : *Inliner, bid : u32) : bool {
 			insert_val(&cur_blk.insts, call_pos, blk_inst_id);
 		} else {
 			const call = ssa_inst_at(f, call_id);
-			call.op = SsaOp.NOP;
+			call.op = .NOP;
 			set_val(&cur_blk.insts, call_pos, blk_inst_id);
 		}
 		return true;
@@ -1705,7 +1706,7 @@ fn pass_inline(mod : *SsaModule, f : *SsaFunction) : bool {
 
 fn sroa_field(mod : *SsaModule, t : *SsaType, offset : u32, value_type : u32) : i32 {
 	for fi in 0..t.field_count {
-		const fl = vec_at(&mod.fields, (t.field_start + fi) as i32);
+		const fl = mod.fields.at((t.field_start + fi) as i32);
 		if fl.offset == offset and fl.value_type == value_type { return fi as i32; }
 	}
 	return -1;
@@ -1718,19 +1719,19 @@ fn reject_value(eligible : []u8, v : u32) : void {
 // Appends `store field, zero` pairs for every field of the split aggregate.
 fn zero_fields(mod : *SsaModule, f : *SsaFunction, t : *SsaType, field_allocas : []u32, bi : u32, loc : u32, rebuilt : *Vec(u32)) : void {
 	for fi in 0..t.field_count {
-		const fl = vec_at(&mod.fields, (t.field_start + fi) as i32);
-		var z = ssa_inst(SsaOp.CONST_ZERO, fl.value_type);
+		const fl = mod.fields.at((t.field_start + fi) as i32);
+		var z = ssa_inst(.CONST_ZERO, fl.value_type);
 		z.block = bi;
 		const zv = f.insts.size as u32;
-		_ = vec_push(&f.insts, z);
+		_ = f.insts.push(z);
 		push_val(&f.locs, loc);
 		push_val(rebuilt, zv);
-		var st = ssa_inst(SsaOp.STORE, SSA_TYPE_VOID);
+		var st = ssa_inst(.STORE, SSA_TYPE_VOID);
 		st.op0 = field_allocas[fi];
 		st.op1 = zv;
 		st.block = bi;
 		const stv = f.insts.size as u32;
-		_ = vec_push(&f.insts, st);
+		_ = f.insts.push(st);
 		push_val(&f.locs, loc);
 		push_val(rebuilt, stv);
 	}
@@ -1742,13 +1743,13 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 	const un = n as u32;
 	const eligible = flags(opt_arena(mod), n);
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		if inst.op != SsaOp.ALLOCA { continue; }
+		const inst = f.insts.at(i);
+		if inst.op != .ALLOCA { continue; }
 		const t = ssa_get_type(mod, inst.aux_u32);
-		if t.kind != SsaTypeKind.AGGREGATE or t.field_count == 0 or t.field_count > 16 { continue; }
+		if t.kind != .AGGREGATE or t.field_count == 0 or t.field_count > 16 { continue; }
 		var ok = true;
 		for fi in 0..t.field_count {
-			const fl = vec_at(&mod.fields, (t.field_start + fi) as i32);
+			const fl = mod.fields.at((t.field_start + fi) as i32);
 			if fl.value_type == SSA_INVALID_TYPE or not ssa_type_is_scalar(type_kind_of(mod, fl.value_type)) {
 				ok = false;
 				break;
@@ -1758,15 +1759,15 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 	}
 
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
 		const on_candidate = inst.op0 < un and eligible[inst.op0] != 0;
-		if inst.op == SsaOp.LOAD and on_candidate {
+		if inst.op == .LOAD and on_candidate {
 			const t = ssa_get_type(mod, ssa_inst_at(f, inst.op0).aux_u32);
 			if sroa_field(mod, t, inst.aux_u32, inst.value_type) < 0 { eligible[inst.op0] = 0; }
 			continue;
 		}
-		if inst.op == SsaOp.STORE and on_candidate {
+		if inst.op == .STORE and on_candidate {
 			const t = ssa_get_type(mod, ssa_inst_at(f, inst.op0).aux_u32);
 			reject_value(eligible, inst.op1);
 			if inst.op1 == inst.op0 {
@@ -1774,11 +1775,11 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 				continue;
 			}
 			const stored = ssa_inst_at(f, inst.op1);
-			if inst.aux_u32 == 0 and stored.op == SsaOp.CONST_ZERO and stored.value_type == ssa_inst_at(f, inst.op0).aux_u32 { continue; }
+			if inst.aux_u32 == 0 and stored.op == .CONST_ZERO and stored.value_type == ssa_inst_at(f, inst.op0).aux_u32 { continue; }
 			if sroa_field(mod, t, inst.aux_u32, stored.value_type) < 0 { eligible[inst.op0] = 0; }
 			continue;
 		}
-		if inst.op == SsaOp.MEMZERO and on_candidate {
+		if inst.op == .MEMZERO and on_candidate {
 			const t = ssa_get_type(mod, ssa_inst_at(f, inst.op0).aux_u32);
 			if inst.aux_u32 != t.byte_size { eligible[inst.op0] = 0; }
 			continue;
@@ -1799,13 +1800,13 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 		const fc = t.field_count;
 		const field_allocas = words(opt_arena(mod), 16, SSA_INVALID_VAL);
 		for fi in 0..fc {
-			const fl = vec_at(&mod.fields, (t.field_start + fi) as i32);
-			var fa = ssa_inst(SsaOp.ALLOCA, SSA_TYPE_PTR);
+			const fl = mod.fields.at((t.field_start + fi) as i32);
+			var fa = ssa_inst(.ALLOCA, SSA_TYPE_PTR);
 			fa.aux_u32 = fl.value_type;
 			const fav = ssa_add_inst(f, f.entry_block, fa, get_val(&f.locs, a));
 			const eb = ssa_block_at(f, f.entry_block);
 			var pos = eb.insts.size - 1;
-			while pos > 0 and ssa_inst_at(f, get_val(&eb.insts, pos - 1)).op != SsaOp.ALLOCA {
+			while pos > 0 and ssa_inst_at(f, get_val(&eb.insts, pos - 1)).op != .ALLOCA {
 				set_val(&eb.insts, pos, get_val(&eb.insts, pos - 1));
 				pos -= 1;
 			}
@@ -1815,24 +1816,24 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 
 		const ua = a as u32;
 		for bi in 0..f.blocks.size {
-			const blk = vec_at(&f.blocks, bi);
+			const blk = f.blocks.at(bi);
 			var modified = false;
 			var rebuilt_header : Vec(u32) = undefined;
-			vec_init(&rebuilt_header, opt_arena(mod));
+			rebuilt_header.init(opt_arena(mod));
 			const rebuilt = &rebuilt_header;
 			for k in 0..blk.insts.size {
 				const id = get_val(&blk.insts, k);
 				const inst = ssa_inst_at(f, id);
-				if inst.op == SsaOp.LOAD and inst.op0 == ua {
+				if inst.op == .LOAD and inst.op0 == ua {
 					const fi = sroa_field(mod, t, inst.aux_u32, inst.value_type);
 					inst.op0 = field_allocas[fi];
 					inst.aux_u32 = 0;
 					push_val(rebuilt, id);
-				} else if inst.op == SsaOp.STORE and inst.op0 == ua {
+				} else if inst.op == .STORE and inst.op0 == ua {
 					const stored = ssa_inst_at(f, inst.op1);
-					if inst.aux_u32 == 0 and stored.op == SsaOp.CONST_ZERO and stored.value_type == aggregate_type {
+					if inst.aux_u32 == 0 and stored.op == .CONST_ZERO and stored.value_type == aggregate_type {
 						const loc = get_val(&f.locs, id as i32);
-						inst.op = SsaOp.NOP;
+						inst.op = .NOP;
 						inst.op0 = SSA_INVALID_VAL;
 						inst.op1 = SSA_INVALID_VAL;
 						modified = true;
@@ -1843,9 +1844,9 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 						inst.aux_u32 = 0;
 						push_val(rebuilt, id);
 					}
-				} else if inst.op == SsaOp.MEMZERO and inst.op0 == ua {
+				} else if inst.op == .MEMZERO and inst.op0 == ua {
 					const loc = get_val(&f.locs, id as i32);
-					inst.op = SsaOp.NOP;
+					inst.op = .NOP;
 					inst.op0 = SSA_INVALID_VAL;
 					modified = true;
 					zero_fields(mod, f, t, field_allocas, bi as u32, loc, rebuilt);
@@ -1857,7 +1858,7 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 		}
 
 		const split = ssa_inst_at(f, ua);
-		split.op = SsaOp.NOP;
+		split.op = .NOP;
 		changed = true;
 	}
 	return changed;
@@ -1867,9 +1868,9 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 
 fn is_licm_hoistable(op : SsaOp) : bool {
 	match op {
-		case SsaOp.ADD, SsaOp.SUB, SsaOp.MUL, SsaOp.NEG, SsaOp.NOT, SsaOp.BIT_NOT, SsaOp.BIT_AND, SsaOp.BIT_OR,
-			SsaOp.BIT_XOR, SsaOp.SHL, SsaOp.SHR, SsaOp.CAST, SsaOp.SELECT, SsaOp.PTR_OFFSET, SsaOp.EXTRACT,
-			SsaOp.INSERT, SsaOp.SLICE_LEN, SsaOp.SLICE_MAKE:
+		case .ADD, .SUB, .MUL, .NEG, .NOT, .BIT_NOT, .BIT_AND, .BIT_OR,
+			.BIT_XOR, .SHL, .SHR, .CAST, .SELECT, .PTR_OFFSET, .EXTRACT,
+			.INSERT, .SLICE_LEN, .SLICE_MAKE:
 			return true;
 		case: return false;
 	}
@@ -1882,10 +1883,10 @@ fn mark_loop_blocks(f : *SsaFunction, in_loop : []u8, bid : u32) : void {
 	const blk = ssa_block_at(f, bid);
 	for i in 0..blk.insts.size {
 		const inst = ssa_inst_at(f, get_val(&blk.insts, i));
-		if inst.op == SsaOp.IF {
+		if inst.op == .IF {
 			mark_loop_blocks(f, in_loop, inst.block0);
 			if inst.block1 != SSA_INVALID_BLOCK { mark_loop_blocks(f, in_loop, inst.block1); }
-		} else if inst.op == SsaOp.LOOP or inst.op == SsaOp.BLOCK {
+		} else if inst.op == .LOOP or inst.op == .BLOCK {
 			mark_loop_blocks(f, in_loop, inst.block0);
 		}
 	}
@@ -1905,10 +1906,10 @@ fn pass_licm(mod : *SsaModule, f : *SsaFunction) : bool {
 
 	var li : i32 = 0;
 	while li < f.insts.size {
-		const loop_inst = vec_at(&f.insts, li);
+		const loop_inst = f.insts.at(li);
 		const id_of_loop = li as u32;
 		li += 1;
-		if loop_inst.op != SsaOp.LOOP or loop_inst.block == SSA_INVALID_BLOCK { continue; }
+		if loop_inst.op != .LOOP or loop_inst.block == SSA_INVALID_BLOCK { continue; }
 		const parent_bid = loop_inst.block;
 		const body_bid = loop_inst.block0;
 		if body_bid == SSA_INVALID_BLOCK { continue; }
@@ -1917,7 +1918,7 @@ fn pass_licm(mod : *SsaModule, f : *SsaFunction) : bool {
 		mark_loop_blocks(f, in_loop, body_bid);
 
 		var hoisted_header : Vec(u32) = undefined;
-		vec_init(&hoisted_header, opt_arena(mod));
+		hoisted_header.init(opt_arena(mod));
 		const hoisted = &hoisted_header;
 		var progress = true;
 		while progress and hoisted.size < 8 {
@@ -1938,13 +1939,13 @@ fn pass_licm(mod : *SsaModule, f : *SsaFunction) : bool {
 					write += 1;
 				}
 			}
-			vec_truncate(&body.insts, write);
+			body.insts.truncate(write);
 		}
 
 		if hoisted.size > 0 {
 			const parent = ssa_block_at(f, parent_bid);
 			var rebuilt_header : Vec(u32) = undefined;
-			vec_init(&rebuilt_header, opt_arena(mod));
+			rebuilt_header.init(opt_arena(mod));
 			const rebuilt = &rebuilt_header;
 			for i in 0..parent.insts.size {
 				if get_val(&parent.insts, i) == id_of_loop {
@@ -1987,8 +1988,8 @@ fn const_non_neg(b : *Bce, v : u32, out : *i64) : bool {
 	const tk = type_kind_of(b.mod, ci.value_type);
 	if not ssa_type_is_int(tk) { return false; }
 	var raw : u64 = 0;
-	if ci.op == SsaOp.CONST_INT { raw = mask_int_bits(ci.imm_u64, tk); }
-	else if ci.op != SsaOp.CONST_ZERO { return false; }
+	if ci.op == .CONST_INT { raw = mask_int_bits(ci.imm_u64, tk); }
+	else if ci.op != .CONST_ZERO { return false; }
 	if ssa_type_is_signed_int(tk) {
 		const sv = sign_extend_int(raw, tk);
 		if sv < 0 { return false; }
@@ -2004,7 +2005,7 @@ fn is_valid_step(b : *Bce, next_v : u32, param_v : u32) : bool {
 	if next_v == param_v { return true; }
 	if next_v == SSA_INVALID_VAL or next_v >= (b.f.insts.size as u32) { return false; }
 	const add = ssa_inst_at(b.f, next_v);
-	if add.op != SsaOp.ADD { return false; }
+	if add.op != .ADD { return false; }
 	var step : i64 = 0;
 	if add.op0 == param_v and const_non_neg(b, add.op1, &step) and step == 1 { return true; }
 	if add.op1 == param_v and const_non_neg(b, add.op0, &step) and step == 1 { return true; }
@@ -2022,7 +2023,7 @@ fn block_always_exits(f : *SsaFunction, bid : u32) : bool {
 	var i = blk.insts.size - 1;
 	while i >= 0 {
 		const op = ssa_inst_at(f, get_val(&blk.insts, i)).op;
-		if op != SsaOp.NOP { return op == SsaOp.RETURN or op == SsaOp.UNREACHABLE or op == SsaOp.BREAK; }
+		if op != .NOP { return op == .RETURN or op == .UNREACHABLE or op == .BREAK; }
 		i -= 1;
 	}
 	return false;
@@ -2034,19 +2035,19 @@ fn check_continues(b : *Bce, bid : u32, loop_depth : u32) : void {
 	for k in 0..blk.insts.size {
 		if not b.steps_ok { return; }
 		const inst = ssa_inst_at(f, get_val(&blk.insts, k));
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.CONTINUE and inst.aux_u32 == loop_depth {
+		if inst.op == .NOP { continue; }
+		if inst.op == .CONTINUE and inst.aux_u32 == loop_depth {
 			if b.iv_param_idx >= (inst.extra_count as u32)
 				or not is_valid_step(b, extra_val(f, inst.extra_start + b.iv_param_idx), b.iv_param) {
 				b.steps_ok = false;
 				return;
 			}
-		} else if inst.op == SsaOp.IF {
+		} else if inst.op == .IF {
 			check_continues(b, inst.block0, loop_depth);
 			if inst.block1 != SSA_INVALID_BLOCK { check_continues(b, inst.block1, loop_depth); }
-		} else if inst.op == SsaOp.BLOCK {
+		} else if inst.op == .BLOCK {
 			check_continues(b, inst.block0, loop_depth);
-		} else if inst.op == SsaOp.LOOP {
+		} else if inst.op == .LOOP {
 			check_continues(b, inst.block0, loop_depth + 1);
 		}
 	}
@@ -2054,7 +2055,7 @@ fn check_continues(b : *Bce, bid : u32, loop_depth : u32) : void {
 
 fn add_proven_slice(b : *Bce, can_rewrite : bool, sv : u32) : void {
 	if not can_rewrite or not outside_loop(b, sv) { return; }
-	if value_kind(b.mod, b.f, sv) != SsaTypeKind.SLICE { return; }
+	if value_kind(b.mod, b.f, sv) != .SLICE { return; }
 	for p in 0..b.proven_slices.size { if get_val(b.proven_slices, p) == sv { return; } }
 	push_val(b.proven_slices, sv);
 	push_val(b.slice_data_ptrs, SSA_INVALID_VAL);
@@ -2066,7 +2067,7 @@ fn matches_bound(b : *Bce, v : u32) : bool {
 	return b.has_const_bound and const_non_neg(b, v, &cv) and cv >= b.bound_val;
 }
 
-fn is_slice_len(f : *SsaFunction, v : u32) : bool { return ssa_inst_at(f, v).op == SsaOp.SLICE_LEN; }
+fn is_slice_len(f : *SsaFunction, v : u32) : bool { return ssa_inst_at(f, v).op == .SLICE_LEN; }
 
 fn insert_before_loop(b : *Bce, inst_id : u32) : void {
 	const pblk = ssa_block_at(b.f, b.parent_bid);
@@ -2082,7 +2083,7 @@ fn insert_before_loop(b : *Bce, inst_id : u32) : void {
 
 fn append_detached(f : *SsaFunction, inst : SsaInst, loc : u32) : u32 {
 	const id = f.insts.size as u32;
-	_ = vec_push(&f.insts, inst);
+	_ = f.insts.push(inst);
 	push_val(&f.locs, loc);
 	return id;
 }
@@ -2090,7 +2091,7 @@ fn append_detached(f : *SsaFunction, inst : SsaInst, loc : u32) : u32 {
 fn slice_data_ptr(b : *Bce, idx : i32) : u32 {
 	const existing = get_val(b.slice_data_ptrs, idx);
 	if existing != SSA_INVALID_VAL { return existing; }
-	var ext = ssa_inst(SsaOp.EXTRACT, SSA_TYPE_PTR);
+	var ext = ssa_inst(.EXTRACT, SSA_TYPE_PTR);
 	ext.block = b.parent_bid;
 	ext.op0 = get_val(b.proven_slices, idx);
 	ext.aux_u32 = 0;
@@ -2109,13 +2110,13 @@ fn byte_offset(b : *Bce, elem_size : u32) : u32 {
 	const f = b.f;
 	const iv_type = ssa_inst_at(f, b.iv_param).value_type;
 	const loc = get_val(&f.locs, b.li as i32);
-	var ci = ssa_inst(SsaOp.CONST_INT, iv_type);
+	var ci = ssa_inst(.CONST_INT, iv_type);
 	ci.block = b.parent_bid;
 	ci.imm_u64 = elem_size as u64;
 	const ci_id = append_detached(f, ci, loc);
 	insert_before_loop(b, ci_id);
 
-	var mul = ssa_inst(SsaOp.MUL, iv_type);
+	var mul = ssa_inst(.MUL, iv_type);
 	mul.block = b.body_bid;
 	mul.op0 = b.iv_param;
 	mul.op1 = ci_id;
@@ -2137,11 +2138,11 @@ fn elim_in_block(b : *Bce, bid : u32, start_k : i32) : void {
 		const id = get_val(&blk.insts, k);
 		const inst = ssa_inst_at(f, id);
 		const op = inst.op;
-		if b.has_const_bound and op == SsaOp.BOUNDS_CHECK and inst.op0 == b.iv_param and (b.bound_val as u64) <= inst.imm_u64 {
-			inst.op = SsaOp.NOP;
+		if b.has_const_bound and op == .BOUNDS_CHECK and inst.op0 == b.iv_param and (b.bound_val as u64) <= inst.imm_u64 {
+			inst.op = .NOP;
 			inst.op0 = SSA_INVALID_VAL;
 			b.changed = true;
-		} else if op == SsaOp.SLICE_PTR and inst.op1 == b.iv_param and b.proven_slices.size > 0 {
+		} else if op == .SLICE_PTR and inst.op1 == b.iv_param and b.proven_slices.size > 0 {
 			const sv = inst.op0;
 			const elem_size = inst.aux_u32;
 			for p in 0..b.proven_slices.size {
@@ -2150,19 +2151,19 @@ fn elim_in_block(b : *Bce, bid : u32, start_k : i32) : void {
 				const prev = b.body_insert_pos;
 				const byte_off = byte_offset(b, elem_size);
 				if bid == b.body_bid and b.body_insert_pos != prev { k += 1; }
-				inst.op = SsaOp.INDEX_PTR;
+				inst.op = .INDEX_PTR;
 				inst.op0 = data_ptr;
 				inst.op1 = byte_off;
 				inst.aux_u32 = 1;
 				b.changed = true;
 				break;
 			}
-		} else if op == SsaOp.IF {
+		} else if op == .IF {
 			const b0 = inst.block0;
 			const b1 = inst.block1;
 			elim_in_block(b, b0, 0);
 			if b1 != SSA_INVALID_BLOCK { elim_in_block(b, b1, 0); }
-		} else if op == SsaOp.BLOCK or op == SsaOp.LOOP {
+		} else if op == .BLOCK or op == .LOOP {
 			elim_in_block(b, inst.block0, 0);
 		}
 		k += 1;
@@ -2175,25 +2176,25 @@ fn find_guard(b : *Bce) : i32 {
 	const body = ssa_block_at(f, b.body_bid);
 	for k in 0..body.insts.size {
 		const ki = ssa_inst_at(f, get_val(&body.insts, k));
-		if ki.op == SsaOp.NOP { continue; }
-		if ki.op == SsaOp.IF and ki.result_count == 0 and ki.block1 == SSA_INVALID_BLOCK and ki.op0 != SSA_INVALID_VAL {
+		if ki.op == .NOP { continue; }
+		if ki.op == .IF and ki.result_count == 0 and ki.block1 == SSA_INVALID_BLOCK and ki.op0 != SSA_INVALID_VAL {
 			const tb = ssa_block_at(f, ki.block0);
 			var lc : u32 = 0;
 			var only : u32 = SSA_INVALID_VAL;
 			for j in 0..tb.insts.size {
 				const cand = get_val(&tb.insts, j);
-				if ssa_inst_at(f, cand).op != SsaOp.NOP {
+				if ssa_inst_at(f, cand).op != .NOP {
 					only = cand;
 					lc += 1;
 				}
 			}
 			if lc != 1 { return -1; }
 			const exit_inst = ssa_inst_at(f, only);
-			if exit_inst.op != SsaOp.BREAK or exit_inst.aux_u32 != 0 { return -1; }
+			if exit_inst.op != .BREAK or exit_inst.aux_u32 != 0 { return -1; }
 			const cmp = ssa_inst_at(f, ki.op0);
-			if cmp.op != SsaOp.GE or cmp.op0 == SSA_INVALID_VAL or cmp.op1 == SSA_INVALID_VAL { return -1; }
+			if cmp.op != .GE or cmp.op0 == SSA_INVALID_VAL or cmp.op1 == SSA_INVALID_VAL { return -1; }
 			const pinst = ssa_inst_at(f, cmp.op0);
-			if pinst.op != SsaOp.PARAM or pinst.block != b.body_bid or not ssa_type_is_int(type_kind_of(b.mod, pinst.value_type)) { return -1; }
+			if pinst.op != .PARAM or pinst.block != b.body_bid or not ssa_type_is_int(type_kind_of(b.mod, pinst.value_type)) { return -1; }
 			const is_const = const_non_neg(b, cmp.op1, &b.bound_val);
 			if not is_const and not outside_loop(b, cmp.op1) { return -1; }
 			b.has_const_bound = is_const;
@@ -2218,7 +2219,7 @@ fn pass_bce(mod : *SsaModule, f : *SsaFunction) : bool {
 
 	for li in 0..n {
 		const loop_inst = ssa_inst_at(f, li as u32).*;
-		if loop_inst.op != SsaOp.LOOP or loop_inst.block == SSA_INVALID_BLOCK { continue; }
+		if loop_inst.op != .LOOP or loop_inst.block == SSA_INVALID_BLOCK { continue; }
 		b.li = li as u32;
 		b.parent_bid = loop_inst.block;
 		b.body_bid = loop_inst.block0;
@@ -2245,12 +2246,12 @@ fn pass_bce(mod : *SsaModule, f : *SsaFunction) : bool {
 
 		// Slices proven to be at least `bound` long (only 64-bit induction variables are rewritten).
 		const iv_kind = value_kind(mod, f, b.iv_param);
-		const can_rewrite = iv_kind == SsaTypeKind.I64 or iv_kind == SsaTypeKind.U64;
+		const can_rewrite = iv_kind == .I64 or iv_kind == .U64;
 		b.proven_slices = value_list(opt_arena(mod));
 		b.slice_data_ptrs = value_list(opt_arena(mod));
 		if can_rewrite and b.bound_ssa != SSA_INVALID_VAL {
 			const bound = ssa_inst_at(f, b.bound_ssa);
-			if bound.op == SsaOp.SLICE_LEN { add_proven_slice(b, can_rewrite, bound.op0); }
+			if bound.op == .SLICE_LEN { add_proven_slice(b, can_rewrite, bound.op0); }
 
 			// Dominating pre-loop guards: `if (s.length < bound) return/panic/break`
 			const pblk = ssa_block_at(f, b.parent_bid);
@@ -2258,17 +2259,17 @@ fn pass_bce(mod : *SsaModule, f : *SsaFunction) : bool {
 				const pid = get_val(&pblk.insts, k);
 				if pid == b.li { break; }
 				const pi = ssa_inst_at(f, pid);
-				if pi.op != SsaOp.IF or pi.block1 != SSA_INVALID_BLOCK or pi.op0 == SSA_INVALID_VAL { continue; }
+				if pi.op != .IF or pi.block1 != SSA_INVALID_BLOCK or pi.op0 == SSA_INVALID_VAL { continue; }
 				if not block_always_exits(f, pi.block0) { continue; }
 				const gcmp = ssa_inst_at(f, pi.op0);
 				if gcmp.op0 == SSA_INVALID_VAL or gcmp.op1 == SSA_INVALID_VAL { continue; }
 				const lhs = gcmp.op0;
 				const rhs = gcmp.op1;
-				if gcmp.op == SsaOp.LT {
+				if gcmp.op == .LT {
 					if is_slice_len(f, lhs) and matches_bound(b, rhs) { add_proven_slice(b, can_rewrite, ssa_inst_at(f, lhs).op0); }
-				} else if gcmp.op == SsaOp.GT {
+				} else if gcmp.op == .GT {
 					if is_slice_len(f, rhs) and matches_bound(b, lhs) { add_proven_slice(b, can_rewrite, ssa_inst_at(f, rhs).op0); }
-				} else if gcmp.op == SsaOp.NE {
+				} else if gcmp.op == .NE {
 					if is_slice_len(f, lhs) and rhs == b.bound_ssa { add_proven_slice(b, can_rewrite, ssa_inst_at(f, lhs).op0); }
 					else if is_slice_len(f, rhs) and lhs == b.bound_ssa { add_proven_slice(b, can_rewrite, ssa_inst_at(f, rhs).op0); }
 				}
@@ -2299,13 +2300,13 @@ fn can_flatten_body(s : *Flatten, bid : u32, depth : u32) : bool {
 		const cid = get_val(&blk.insts, k);
 		if cid == s.last_id { continue; }
 		const ci = ssa_inst_at(s.f, cid);
-		if ci.op == SsaOp.NOP { continue; }
+		if ci.op == .NOP { continue; }
 		if depth == 0 and ssa_op_is_terminator(ci.op) { return false; }
-		if ci.op == SsaOp.BREAK and ci.aux_u32 == depth { return false; }
-		if ci.op == SsaOp.IF {
+		if ci.op == .BREAK and ci.aux_u32 == depth { return false; }
+		if ci.op == .IF {
 			if not can_flatten_body(s, ci.block0, depth) { return false; }
 			if ci.block1 != SSA_INVALID_BLOCK and not can_flatten_body(s, ci.block1, depth) { return false; }
-		} else if ci.op == SsaOp.LOOP or ci.op == SsaOp.BLOCK {
+		} else if ci.op == .LOOP or ci.op == .BLOCK {
 			if not can_flatten_body(s, ci.block0, depth + 1) { return false; }
 		}
 	}
@@ -2319,13 +2320,13 @@ fn adjust_depths(s : *Flatten, bid : u32, depth : u32) : void {
 		const cid = get_val(&blk.insts, k);
 		if cid == s.last_id { continue; }
 		const ci = ssa_inst_at(s.f, cid);
-		if ci.op == SsaOp.NOP { continue; }
-		if ci.op == SsaOp.BREAK and ci.aux_u32 > depth {
+		if ci.op == .NOP { continue; }
+		if ci.op == .BREAK and ci.aux_u32 > depth {
 			ci.aux_u32 -= 1;
-		} else if ci.op == SsaOp.IF {
+		} else if ci.op == .IF {
 			adjust_depths(s, ci.block0, depth);
 			if ci.block1 != SSA_INVALID_BLOCK { adjust_depths(s, ci.block1, depth); }
-		} else if ci.op == SsaOp.LOOP or ci.op == SsaOp.BLOCK {
+		} else if ci.op == .LOOP or ci.op == .BLOCK {
 			adjust_depths(s, ci.block0, depth + 1);
 		}
 	}
@@ -2342,22 +2343,22 @@ fn walk_flatten(s : *Flatten, mod : *SsaModule, bid : u32) : void {
 	const blk = ssa_block_at(f, bid);
 	for i in 0..blk.insts.size {
 		const inst = ssa_inst_at(f, get_val(&blk.insts, i));
-		if inst.op == SsaOp.IF {
+		if inst.op == .IF {
 			walk_flatten(s, mod, inst.block0);
 			if inst.block1 != SSA_INVALID_BLOCK { walk_flatten(s, mod, inst.block1); }
-		} else if inst.op == SsaOp.LOOP or inst.op == SsaOp.BLOCK {
+		} else if inst.op == .LOOP or inst.op == .BLOCK {
 			walk_flatten(s, mod, inst.block0);
 		}
 	}
 
 	var blk_changed = false;
 	var rebuilt_header : Vec(u32) = undefined;
-	vec_init(&rebuilt_header, opt_arena(mod));
+	rebuilt_header.init(opt_arena(mod));
 	const rebuilt = &rebuilt_header;
 	for i in 0..blk.insts.size {
 		const id = get_val(&blk.insts, i);
 		const inst = ssa_inst_at(f, id);
-		if inst.op != SsaOp.BLOCK {
+		if inst.op != .BLOCK {
 			push_val(rebuilt, id);
 			continue;
 		}
@@ -2367,7 +2368,7 @@ fn walk_flatten(s : *Flatten, mod : *SsaModule, bid : u32) : void {
 		if body.params.size == 0 {
 			var k = body.insts.size - 1;
 			while k >= 0 {
-				if ssa_inst_at(f, get_val(&body.insts, k)).op != SsaOp.NOP {
+				if ssa_inst_at(f, get_val(&body.insts, k)).op != .NOP {
 					last_idx = k;
 					break;
 				}
@@ -2380,7 +2381,7 @@ fn walk_flatten(s : *Flatten, mod : *SsaModule, bid : u32) : void {
 		}
 		const last_id = get_val(&body.insts, last_idx);
 		const last_inst = ssa_inst_at(f, last_id);
-		const valid_exit = last_inst.op == SsaOp.YIELD_BLOCK or (last_inst.op == SsaOp.BREAK and last_inst.aux_u32 == 0);
+		const valid_exit = last_inst.op == .YIELD_BLOCK or (last_inst.op == .BREAK and last_inst.aux_u32 == 0);
 		if not valid_exit or last_inst.extra_count != inst.result_count {
 			push_val(rebuilt, id);
 			continue;
@@ -2397,12 +2398,12 @@ fn walk_flatten(s : *Flatten, mod : *SsaModule, bid : u32) : void {
 			const cid = get_val(&body.insts, k);
 			if cid == last_id { continue; }
 			const ci = ssa_inst_at(f, cid);
-			if ci.op == SsaOp.NOP { continue; }
+			if ci.op == .NOP { continue; }
 			ci.block = bid;
-			if ci.op == SsaOp.IF {
+			if ci.op == .IF {
 				reparent_block(f, ci.block0, bid);
 				if ci.block1 != SSA_INVALID_BLOCK { reparent_block(f, ci.block1, bid); }
-			} else if ci.op == SsaOp.LOOP or ci.op == SsaOp.BLOCK {
+			} else if ci.op == .LOOP or ci.op == .BLOCK {
 				reparent_block(f, ci.block0, bid);
 			}
 			push_val(rebuilt, cid);
@@ -2414,19 +2415,19 @@ fn walk_flatten(s : *Flatten, mod : *SsaModule, bid : u32) : void {
 		if res_count > 0 {
 			for r in 0..s.n {
 				const ri = ssa_inst_at(f, r as u32);
-				if ri.op == SsaOp.REGION_RESULT and ri.op0 == id and ri.aux_u32 < res_count {
+				if ri.op == .REGION_RESULT and ri.op0 == id and ri.aux_u32 < res_count {
 					s.repl[r] = extra_val(f, res_start + ri.aux_u32);
-					ri.op = SsaOp.NOP;
+					ri.op = .NOP;
 					ri.op0 = SSA_INVALID_VAL;
 				}
 			}
 		}
 
-		last_inst.op = SsaOp.NOP;
+		last_inst.op = .NOP;
 		last_inst.extra_count = 0;
-		inst.op = SsaOp.NOP;
+		inst.op = .NOP;
 		inst.result_count = 0;
-		vec_truncate(&body.insts, 0);
+		body.insts.truncate(0);
 		blk_changed = true;
 		s.changed = true;
 	}
@@ -2463,7 +2464,7 @@ fn break_target_region(f : *SsaFunction, bid : u32, depth : u32) : u32 {
 		const owner = ssa_block_at(f, cur).owner_region;
 		if owner != SSA_INVALID_VAL {
 			const op = ssa_inst_at(f, owner).op;
-			if op == SsaOp.LOOP or op == SsaOp.BLOCK {
+			if op == .LOOP or op == .BLOCK {
 				if left == 0 { return owner; }
 				left -= 1;
 			}
@@ -2478,7 +2479,7 @@ fn continue_target_region(f : *SsaFunction, bid : u32, depth : u32) : u32 {
 	var left = depth;
 	while cur != SSA_INVALID_BLOCK {
 		const owner = ssa_block_at(f, cur).owner_region;
-		if owner != SSA_INVALID_VAL and ssa_inst_at(f, owner).op == SsaOp.LOOP {
+		if owner != SSA_INVALID_VAL and ssa_inst_at(f, owner).op == .LOOP {
 			if left == 0 { return owner; }
 			left -= 1;
 		}
@@ -2489,8 +2490,8 @@ fn continue_target_region(f : *SsaFunction, bid : u32, depth : u32) : u32 {
 
 fn replace_all_uses(f : *SsaFunction, old_val : u32, new_val : u32) : void {
 	for i in 0..f.insts.size {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
 		if inst.op0 == old_val { inst.op0 = new_val; }
 		if inst.op1 == old_val { inst.op1 = new_val; }
 		if inst.op2 == old_val { inst.op2 = new_val; }
@@ -2509,7 +2510,7 @@ fn block_yield_inst(f : *SsaFunction, bid : u32) : u32 {
 	while i >= 0 {
 		const id = get_val(&blk.insts, i);
 		const op = ssa_inst_at(f, id).op;
-		if op != SsaOp.NOP { return op == SsaOp.YIELD_BLOCK ? id : SSA_INVALID_VAL; }
+		if op != .NOP { return op == .YIELD_BLOCK ? id : SSA_INVALID_VAL; }
 		i -= 1;
 	}
 	return SSA_INVALID_VAL;
@@ -2524,7 +2525,7 @@ struct Liveness {
 }
 
 fn mark_live(s : *Liveness, v : u32) : void {
-	if v != SSA_INVALID_VAL and v < (s.live.length as u32) and s.live[v] == 0 and ssa_inst_at(s.f, v).op != SsaOp.NOP {
+	if v != SSA_INVALID_VAL and v < (s.live.length as u32) and s.live[v] == 0 and ssa_inst_at(s.f, v).op != .NOP {
 		s.live[v] = 1;
 		push_val(s.worklist, v);
 	}
@@ -2545,8 +2546,8 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 	const next_result = words(opt_arena(mod), n, SSA_INVALID_VAL);
 	var last = n - 1;
 	while last >= 0 {
-		const result = vec_at(&f.insts, last);
-		if result.op == SsaOp.REGION_RESULT and result.op0 < un {
+		const result = f.insts.at(last);
+		if result.op == .REGION_RESULT and result.op0 < un {
 			next_result[last] = first_result[result.op0 as i32];
 			first_result[result.op0 as i32] = last as u32;
 		}
@@ -2557,8 +2558,8 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 	var step1_repl : ?[]u32 = null;
 	var step1_changed = false;
 	for i in 0..n {
-		const r = vec_at(&f.insts, i);
-		if r.op != SsaOp.IF or r.result_count == 0 { continue; }
+		const r = f.insts.at(i);
+		if r.op != .IF or r.result_count == 0 { continue; }
 		const yb0 = block_yield_inst(f, r.block0);
 		const yb1 = block_yield_inst(f, r.block1);
 		if yb0 == SSA_INVALID_VAL and yb1 == SSA_INVALID_VAL { continue; }
@@ -2566,7 +2567,7 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 		while next != SSA_INVALID_VAL {
 			const j = next as i32;
 			next = next_result[j];
-			const rr = vec_at(&f.insts, j);
+			const rr = f.insts.at(j);
 			const k = rr.aux_u32;
 			var v : u32 = SSA_INVALID_VAL;
 			if yb0 != SSA_INVALID_VAL and yb1 == SSA_INVALID_VAL { v = yield_value(f, yb0, k); }
@@ -2578,7 +2579,7 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 			if v != SSA_INVALID_VAL and v < un and block_is_ancestor(f, ssa_inst_at(f, v).block, r.block) {
 				if step1_repl == null { step1_repl = identity_map(opt_arena(mod), n); }
 				if const repl = step1_repl { repl[j] = v; }
-				rr.op = SsaOp.NOP;
+				rr.op = .NOP;
 				clear_operands(rr);
 				step1_changed = true;
 				changed = true;
@@ -2597,11 +2598,11 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 
 	const term_target = words(opt_arena(mod), n, SSA_INVALID_VAL);
 	for i in 0..n {
-		const t = vec_at(&f.insts, i);
+		const t = f.insts.at(i);
 		if t.block == SSA_INVALID_BLOCK { continue; }
-		if t.op == SsaOp.YIELD_BLOCK { term_target[i] = ssa_block_at(f, t.block).owner_region; }
-		else if t.op == SsaOp.BREAK { term_target[i] = break_target_region(f, t.block, t.aux_u32); }
-		else if t.op == SsaOp.CONTINUE { term_target[i] = continue_target_region(f, t.block, t.aux_u32); }
+		if t.op == .YIELD_BLOCK { term_target[i] = ssa_block_at(f, t.block).owner_region; }
+		else if t.op == .BREAK { term_target[i] = break_target_region(f, t.block, t.aux_u32); }
+		else if t.op == .CONTINUE { term_target[i] = continue_target_region(f, t.block, t.aux_u32); }
 	}
 	const first_term = words(opt_arena(mod), n, SSA_INVALID_VAL);
 	const next_term = words(opt_arena(mod), n, SSA_INVALID_VAL);
@@ -2616,23 +2617,23 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 	}
 
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		if inst.op == SsaOp.NOP { continue; }
-		if inst.op == SsaOp.IF {
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
+		if inst.op == .IF {
 			mark_live(s, inst.op0);
 			continue;
 		}
-		if inst.op == SsaOp.YIELD_BLOCK or inst.op == SsaOp.BREAK {
+		if inst.op == .YIELD_BLOCK or inst.op == .BREAK {
 			const r = term_target[i];
 			const can_compact = r != SSA_INVALID_VAL and r < un and ssa_op_is_region(ssa_inst_at(f, r).op)
 				and inst.extra_count == ssa_inst_at(f, r).result_count;
 			if not can_compact { mark_extra_live(s, inst); }
 			continue;
 		}
-		if inst.op == SsaOp.CONTINUE {
+		if inst.op == .CONTINUE {
 			const lid = term_target[i];
 			var can_compact = false;
-			if lid != SSA_INVALID_VAL and lid < un and ssa_inst_at(f, lid).op == SsaOp.LOOP {
+			if lid != SSA_INVALID_VAL and lid < un and ssa_inst_at(f, lid).op == .LOOP {
 				const header = ssa_inst_at(f, lid);
 				if header.block0 != SSA_INVALID_BLOCK {
 					const pc = ssa_block_at(f, header.block0).params.size as u32;
@@ -2642,7 +2643,7 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 			if not can_compact { mark_extra_live(s, inst); }
 			continue;
 		}
-		if inst.op == SsaOp.LOOP {
+		if inst.op == .LOOP {
 			const bid = inst.block0;
 			const can_compact = bid != SSA_INVALID_BLOCK and (inst.extra_count as u32) == (ssa_block_at(f, bid).params.size as u32);
 			if not can_compact {
@@ -2654,8 +2655,8 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 			}
 			continue;
 		}
-		if inst.op == SsaOp.BLOCK or inst.op == SsaOp.REGION_RESULT { continue; }
-		if inst.op == SsaOp.PARAM {
+		if inst.op == .BLOCK or inst.op == .REGION_RESULT { continue; }
+		if inst.op == .PARAM {
 			if inst.block == f.entry_block { mark_live(s, i as u32); }
 			continue;
 		}
@@ -2667,7 +2668,7 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 		const v = get_val(s.worklist, wi);
 		wi += 1;
 		const inst = ssa_inst_at(f, v);
-		if inst.op == SsaOp.REGION_RESULT {
+		if inst.op == .REGION_RESULT {
 			const r = inst.op0;
 			const k = inst.aux_u32;
 			// An invalid target has no chain: mark_extra_live already covered those terminators.
@@ -2675,24 +2676,24 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 			while next != SSA_INVALID_VAL {
 				const j = next as i32;
 				next = next_term[j];
-				const term = vec_at(&f.insts, j);
-				if (term.op == SsaOp.YIELD_BLOCK or term.op == SsaOp.BREAK) and k < (term.extra_count as u32) {
+				const term = f.insts.at(j);
+				if (term.op == .YIELD_BLOCK or term.op == .BREAK) and k < (term.extra_count as u32) {
 					mark_live(s, extra_val(f, term.extra_start + k));
 				}
 			}
-		} else if inst.op == SsaOp.PARAM {
+		} else if inst.op == .PARAM {
 			if inst.block != SSA_INVALID_BLOCK and inst.block != f.entry_block {
 				const loop_id = ssa_block_at(f, inst.block).owner_region;
 				const k = inst.aux_u32;
-				if loop_id != SSA_INVALID_VAL and ssa_inst_at(f, loop_id).op == SsaOp.LOOP {
+				if loop_id != SSA_INVALID_VAL and ssa_inst_at(f, loop_id).op == .LOOP {
 					const header = ssa_inst_at(f, loop_id);
 					if k < (header.extra_count as u32) { mark_live(s, extra_val(f, header.extra_start + k)); }
 					var next = first_term[loop_id as i32];
 					while next != SSA_INVALID_VAL {
 						const j = next as i32;
 						next = next_term[j];
-						const term = vec_at(&f.insts, j);
-						if term.op == SsaOp.CONTINUE and k < (term.extra_count as u32) { mark_live(s, extra_val(f, term.extra_start + k)); }
+						const term = f.insts.at(j);
+						if term.op == .CONTINUE and k < (term.extra_count as u32) { mark_live(s, extra_val(f, term.extra_start + k)); }
 					}
 				}
 			}
@@ -2706,9 +2707,9 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 	const live = s.live;
 
 	for i in 0..n {
-		const inst = vec_at(&f.insts, i);
-		if live[i] == 0 and inst.op == SsaOp.REGION_RESULT {
-			inst.op = SsaOp.NOP;
+		const inst = f.insts.at(i);
+		if live[i] == 0 and inst.op == .REGION_RESULT {
+			inst.op = .NOP;
 			clear_operands(inst);
 			inst.extra_count = 0;
 			changed = true;
@@ -2716,14 +2717,14 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 	}
 
 	for i in 0..n {
-		const r = vec_at(&f.insts, i);
+		const r = f.insts.at(i);
 		if not ssa_op_is_region(r.op) or r.result_count == 0 { continue; }
 		const rc = r.result_count as u32;
 		const new_idx = words(opt_arena(mod), rc as i32, 0xffffffff);
 		var result = first_result[i];
 		while result != SSA_INVALID_VAL {
-			const rr = vec_at(&f.insts, result as i32);
-			if rr.op == SsaOp.REGION_RESULT and rr.aux_u32 < rc { new_idx[rr.aux_u32] = 1; }
+			const rr = f.insts.at(result as i32);
+			if rr.op == .REGION_RESULT and rr.aux_u32 < rc { new_idx[rr.aux_u32] = 1; }
 			result = next_result[result as i32];
 		}
 		var kept : u32 = 0;
@@ -2749,15 +2750,15 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 
 		result = first_result[i];
 		while result != SSA_INVALID_VAL {
-			const rr = vec_at(&f.insts, result as i32);
-			if rr.op == SsaOp.REGION_RESULT { rr.aux_u32 = new_idx[rr.aux_u32]; }
+			const rr = f.insts.at(result as i32);
+			if rr.op == .REGION_RESULT { rr.aux_u32 = new_idx[rr.aux_u32]; }
 			result = next_result[result as i32];
 		}
 		var next = first_term[i];
 		while next != SSA_INVALID_VAL {
-			const term = vec_at(&f.insts, next as i32);
+			const term = f.insts.at(next as i32);
 			next = next_term[next as i32];
-			if term.op != SsaOp.YIELD_BLOCK and term.op != SsaOp.BREAK { continue; }
+			if term.op != .YIELD_BLOCK and term.op != .BREAK { continue; }
 			if (term.extra_count as u32) != rc { continue; }
 			var w : u32 = 0;
 			for k in 0..rc {
@@ -2773,8 +2774,8 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 
 	// 3) Prune dead LOOP PARAMs.
 	for i in 0..n {
-		const header = vec_at(&f.insts, i);
-		if header.op != SsaOp.LOOP { continue; }
+		const header = f.insts.at(i);
+		if header.op != .LOOP { continue; }
 		const body_id = header.block0;
 		if body_id == SSA_INVALID_BLOCK { continue; }
 		const body = ssa_block_at(f, body_id);
@@ -2797,7 +2798,7 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 			const pv = get_val(&body.params, k as i32);
 			const param = ssa_inst_at(f, pv);
 			if new_idx[k] == 0xffffffff {
-				param.op = SsaOp.NOP;
+				param.op = .NOP;
 				clear_operands(param);
 			} else {
 				param.aux_u32 = w;
@@ -2805,7 +2806,7 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 				w += 1;
 			}
 		}
-		vec_truncate(&body.params, kept as i32);
+		body.params.truncate(kept as i32);
 
 		w = 0;
 		for k in 0..pc {
@@ -2818,9 +2819,9 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 
 		var next = first_term[i];
 		while next != SSA_INVALID_VAL {
-			const c = vec_at(&f.insts, next as i32);
+			const c = f.insts.at(next as i32);
 			next = next_term[next as i32];
-			if c.op != SsaOp.CONTINUE or (c.extra_count as u32) != pc { continue; }
+			if c.op != .CONTINUE or (c.extra_count as u32) != pc { continue; }
 			w = 0;
 			for k in 0..pc {
 				if new_idx[k] != 0xffffffff {
@@ -2840,9 +2841,9 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 			var local_changed = false;
 			var i = n - 1;
 			while i >= 0 {
-				const inst = vec_at(&f.insts, i);
-				if inst.op != SsaOp.NOP and live[i] == 0 and uses[i] == 0 and ssa_op_is_pure(inst.op) {
-					inst.op = SsaOp.NOP;
+				const inst = f.insts.at(i);
+				if inst.op != .NOP and live[i] == 0 and uses[i] == 0 and ssa_op_is_pure(inst.op) {
+					inst.op = .NOP;
 					clear_operands(inst);
 					inst.extra_count = 0;
 					local_changed = true;
@@ -2870,11 +2871,11 @@ fn ssa_optimize_function(mod : *SsaModule, f : *SsaFunction) : void {
 		var has_loop = false;
 		var has_region_result = false;
 		for i in 0..f.insts.size {
-			const op = vec_at(&f.insts, i).op;
-			if op == SsaOp.BLOCK { has_block = true; }
-			else if op == SsaOp.ALLOCA { has_alloca = true; }
-			else if op == SsaOp.LOOP { has_loop = true; }
-			else if op == SsaOp.REGION_RESULT { has_region_result = true; }
+			const op = f.insts.at(i).op;
+			if op == .BLOCK { has_block = true; }
+			else if op == .ALLOCA { has_alloca = true; }
+			else if op == .LOOP { has_loop = true; }
+			else if op == .REGION_RESULT { has_region_result = true; }
 		}
 		var iter_changed = false;
 		var next_flatten_trigger = false;
@@ -2914,12 +2915,12 @@ fn ssa_optimize_module_opts(mod : *SsaModule, run_inline : bool) : void {
 	mod.opt_scratch = &scratch;
 	// Optimize functions first so callees are compact before inlining.
 	for i in 0..mod.functions.size {
-		const f = vec_at(&mod.functions, i).*;
+		const f = mod.functions.at(i).*;
 		if const function = f { ssa_optimize_function(mod, function); }
 	}
 	if run_inline {
 		for i in 0..mod.functions.size {
-			const f = vec_at(&mod.functions, i).*;
+			const f = mod.functions.at(i).*;
 			if const function = f {
 				const inlined = pass_inline(mod, function);
 				reset_opt_scratch(mod);

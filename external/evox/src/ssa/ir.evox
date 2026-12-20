@@ -1,9 +1,10 @@
-// Port of external/evox/ssa_ir.h: the structured SSA IR.
+// The structured SSA IR.
 
 import "capi_types"
 import "bytecode"
 import "token"
 import "list"
+import "vec"
 import "base"
 
 def SSA_INVALID_VAL = 0xffffffff;
@@ -63,13 +64,12 @@ extern struct SsaType {
 fn ssa_type_kind_in(k : SsaTypeKind, first : SsaTypeKind, last : SsaTypeKind) : bool {
 	return (k as u8) >= (first as u8) and (k as u8) <= (last as u8);
 }
-fn ssa_type_is_int(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, SsaTypeKind.I8, SsaTypeKind.U64); }
-fn ssa_type_is_signed_int(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, SsaTypeKind.I8, SsaTypeKind.I64); }
-fn ssa_type_is_unsigned_int(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, SsaTypeKind.U8, SsaTypeKind.U64); }
-fn ssa_type_is_float(k : SsaTypeKind) : bool { return k == SsaTypeKind.F32 or k == SsaTypeKind.F64; }
-fn ssa_type_is_scalar(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, SsaTypeKind.BOOL, SsaTypeKind.PTR); }
+fn ssa_type_is_int(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, .I8, .U64); }
+fn ssa_type_is_signed_int(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, .I8, .I64); }
+fn ssa_type_is_unsigned_int(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, .U8, .U64); }
+fn ssa_type_is_float(k : SsaTypeKind) : bool { return k == .F32 or k == .F64; }
+fn ssa_type_is_scalar(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, .BOOL, .PTR); }
 
-// Operand conventions are documented in ssa_ir.h.
 enum SsaOp : u8 {
 	NOP,
 	PARAM,
@@ -135,24 +135,23 @@ enum SsaOp : u8 {
 }
 
 fn ssa_op_is_terminator(op : SsaOp) : bool { return (op as u8) >= (SsaOp.YIELD_BLOCK as u8) and (op as u8) <= (SsaOp.UNREACHABLE as u8); }
-fn ssa_op_is_region(op : SsaOp) : bool { return op == SsaOp.IF or op == SsaOp.LOOP or op == SsaOp.BLOCK; }
+fn ssa_op_is_region(op : SsaOp) : bool { return op == .IF or op == .LOOP or op == .BLOCK; }
 fn ssa_op_has_extra_vals(op : SsaOp) : bool {
-	return op == SsaOp.CALL_DIRECT or op == SsaOp.CALL_INDIRECT or op == SsaOp.YIELD_BLOCK or op == SsaOp.BREAK
-		or op == SsaOp.CONTINUE or op == SsaOp.LOOP;
+	return op == .CALL_DIRECT or op == .CALL_INDIRECT or op == .YIELD_BLOCK or op == .BREAK
+		or op == .CONTINUE or op == .LOOP;
 }
 
 fn ssa_op_is_pure(op : SsaOp) : bool {
 	match op {
-		case SsaOp.CONST_INT, SsaOp.CONST_FLOAT, SsaOp.CONST_BOOL, SsaOp.CONST_ZERO, SsaOp.CONST_BYTES,
-			SsaOp.CONST_STRING, SsaOp.CONST_FUNC, SsaOp.GLOBAL_PTR, SsaOp.CONST_PTR, SsaOp.PTR_OFFSET,
-			SsaOp.INDEX_PTR, SsaOp.EXTRACT, SsaOp.INSERT, SsaOp.ADD, SsaOp.SUB, SsaOp.MUL, SsaOp.NEG,
-			SsaOp.SQRT, SsaOp.NOT, SsaOp.BIT_AND, SsaOp.BIT_OR, SsaOp.BIT_XOR, SsaOp.BIT_NOT, SsaOp.SHL,
-			SsaOp.SHR, SsaOp.EQ, SsaOp.NE, SsaOp.LT, SsaOp.LE, SsaOp.GT, SsaOp.GE, SsaOp.CAST,
-			SsaOp.SELECT, SsaOp.SLICE_MAKE, SsaOp.SLICE_LEN, SsaOp.SLICE_EQ:
+		case .CONST_INT, .CONST_FLOAT, .CONST_BOOL, .CONST_ZERO, .CONST_BYTES,
+			.CONST_STRING, .CONST_FUNC, .GLOBAL_PTR, .CONST_PTR, .PTR_OFFSET,
+			.INDEX_PTR, .EXTRACT, .INSERT, .ADD, .SUB, .MUL, .NEG,
+			.SQRT, .NOT, .BIT_AND, .BIT_OR, .BIT_XOR, .BIT_NOT, .SHL,
+			.SHR, .EQ, .NE, .LT, .LE, .GT, .GE, .CAST,
+			.SELECT, .SLICE_MAKE, .SLICE_LEN, .SLICE_EQ:
 			return true;
 		case: return false;
 	}
-	return false;
 }
 
 def SSA_SLICE_SOURCE_IS_ARRAY = 1;
@@ -185,7 +184,7 @@ fn ssa_inst(op : SsaOp, value_type : u32) : SsaInst {
 
 extern struct SsaAllocaMeta {
 	alloca_inst : u32;
-	name : ex_string_view;
+	name : []const u8;
 	ex_type_index : u32;
 }
 
@@ -197,8 +196,8 @@ struct SsaBlock {
 }
 
 struct SsaFunction {
-	name : ex_string_view;
-	unit_path : ex_string_view;
+	name : []const u8;
+	unit_path : []const u8;
 	func_index : u32;
 	is_extern : bool;
 	is_export : bool;
@@ -214,7 +213,7 @@ struct SsaFunction {
 	extra_vals : Vec(u32);
 	region_result_types : Vec(u32);
 	param_types : List(u32);
-	param_names : List(ex_string_view);
+	param_names : List([]const u8);
 	allocas : List(SsaAllocaMeta);
 }
 
@@ -247,69 +246,69 @@ fn ssa_new_function(arena : *ex_arena) : *SsaFunction {
 	f.return_type = SSA_TYPE_VOID;
 	f.return_ex_type_index = 0xffffffff;
 	f.entry_block = SSA_INVALID_BLOCK;
-	vec_init_cap(&f.insts, arena, 64);
-	vec_init_cap(&f.locs, arena, 64);
-	vec_init_cap(&f.blocks, arena, 4);
-	vec_init_cap(&f.extra_vals, arena, 32);
-	vec_init(&f.region_result_types, arena);
-	list_init(&f.param_types, arena);
-	list_init(&f.param_names, arena);
-	list_init(&f.allocas, arena);
+	f.insts.init_cap(arena, 64);
+	f.locs.init_cap(arena, 64);
+	f.blocks.init_cap(arena, 4);
+	f.extra_vals.init_cap(arena, 32);
+	f.region_result_types.init(arena);
+	f.param_types.init(arena);
+	f.param_names.init(arena);
+	f.allocas.init(arena);
 	return f;
 }
 
 fn ssa_add_type_entry(mod : *SsaModule, kind : SsaTypeKind, size : u32, alignment : u32) : u32 {
 	const id = mod.types.size as u32;
-	_ = vec_push(&mod.types, SsaType { kind, size, alignment, SSA_INVALID_TYPE, 0, 0, 0 });
+	_ = mod.types.push(SsaType { kind, size, alignment, SSA_INVALID_TYPE, 0, 0, 0 });
 	return id;
 }
 
 fn ssa_new_module(arena : *ex_arena) : *SsaModule {
 	const mod = alloc_zeroed(arena, SsaModule);
 	mod.arena = arena;
-	vec_init_cap(&mod.types, arena, 64);
-	vec_init_cap(&mod.fields, arena, 128);
-	vec_init_cap(&mod.functions, arena, 64);
-	list_init(&mod.strings, arena);
-	list_init(&mod.const_data, arena);
-	list_init(&mod.const_relocs, arena);
-	list_init(&mod.units, arena);
-	list_init(&mod.unit_imports, arena);
-	list_init(&mod.global_debug, arena);
-	list_init(&mod.locations, arena);
-	list_init(&mod.type_info, arena);
-	list_init(&mod.type_fields, arena);
-	list_init(&mod.type_attributes, arena);
-	list_init(&mod.type_member_indices, arena);
-	list_init(&mod.type_enum_values, arena);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.VOID, 0, 1);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.BOOL, 1, 1);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.I8, 1, 1);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.I16, 2, 2);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.I32, 4, 4);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.I64, 8, 8);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.U8, 1, 1);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.U16, 2, 2);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.U32, 4, 4);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.U64, 8, 8);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.F32, 4, 4);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.F64, 8, 8);
-	_ = ssa_add_type_entry(mod, SsaTypeKind.PTR, 8, 8);
+	mod.types.init_cap(arena, 64);
+	mod.fields.init_cap(arena, 128);
+	mod.functions.init_cap(arena, 64);
+	mod.strings.init(arena);
+	mod.const_data.init(arena);
+	mod.const_relocs.init(arena);
+	mod.units.init(arena);
+	mod.unit_imports.init(arena);
+	mod.global_debug.init(arena);
+	mod.locations.init(arena);
+	mod.type_info.init(arena);
+	mod.type_fields.init(arena);
+	mod.type_attributes.init(arena);
+	mod.type_member_indices.init(arena);
+	mod.type_enum_values.init(arena);
+	_ = ssa_add_type_entry(mod, .VOID, 0, 1);
+	_ = ssa_add_type_entry(mod, .BOOL, 1, 1);
+	_ = ssa_add_type_entry(mod, .I8, 1, 1);
+	_ = ssa_add_type_entry(mod, .I16, 2, 2);
+	_ = ssa_add_type_entry(mod, .I32, 4, 4);
+	_ = ssa_add_type_entry(mod, .I64, 8, 8);
+	_ = ssa_add_type_entry(mod, .U8, 1, 1);
+	_ = ssa_add_type_entry(mod, .U16, 2, 2);
+	_ = ssa_add_type_entry(mod, .U32, 4, 4);
+	_ = ssa_add_type_entry(mod, .U64, 8, 8);
+	_ = ssa_add_type_entry(mod, .F32, 4, 4);
+	_ = ssa_add_type_entry(mod, .F64, 8, 8);
+	_ = ssa_add_type_entry(mod, .PTR, 8, 8);
 	return mod;
 }
 
-fn ssa_get_type(mod : *SsaModule, id : u32) : *SsaType { return vec_at(&mod.types, id as i32); }
-fn ssa_inst_at(f : *SsaFunction, v : u32) : *SsaInst { return vec_at(&f.insts, v as i32); }
-fn ssa_block_at(f : *SsaFunction, b : u32) : *SsaBlock { return vec_at(&f.blocks, b as i32); }
+fn ssa_get_type(mod : *SsaModule, id : u32) : *SsaType { return mod.types.at(id as i32); }
+fn ssa_inst_at(f : *SsaFunction, v : u32) : *SsaInst { return f.insts.at(v as i32); }
+fn ssa_block_at(f : *SsaFunction, b : u32) : *SsaBlock { return f.blocks.at(b as i32); }
 
 fn ssa_create_block(mod_arena : *ex_arena, f : *SsaFunction, parent : u32, owner_region : u32) : u32 {
 	const id = f.blocks.size as u32;
 	var block : SsaBlock = undefined;
 	block.parent = parent;
 	block.owner_region = owner_region;
-	vec_init(&block.params, mod_arena);
-	vec_init_cap(&block.insts, mod_arena, 16);
-	_ = vec_push(&f.blocks, block);
+	block.params.init(mod_arena);
+	block.insts.init_cap(mod_arena, 16);
+	_ = f.blocks.push(block);
 	return id;
 }
 
@@ -317,12 +316,12 @@ fn ssa_add_inst(f : *SsaFunction, block_id : u32, inst : SsaInst, loc : u32) : u
 	const id = f.insts.size as u32;
 	var copy = inst;
 	copy.block = block_id;
-	_ = vec_push(&f.insts, copy);
-	_ = vec_push(&f.locs, loc);
+	_ = f.insts.push(copy);
+	_ = f.locs.push(loc);
 	if block_id != SSA_INVALID_BLOCK {
 		const block = ssa_block_at(f, block_id);
-		if copy.op == SsaOp.PARAM { _ = vec_push(&block.params, id); }
-		else { _ = vec_push(&block.insts, id); }
+		if copy.op == .PARAM { _ = block.params.push(id); }
+		else { _ = block.insts.push(id); }
 	}
 	return id;
 }
@@ -334,77 +333,77 @@ fn ssa_insert_after_allocas(f : *SsaFunction, block_id : u32, inst : SsaInst, lo
 	const block = ssa_block_at(f, block_id);
 	var pos : i32 = 0;
 	while pos < block.insts.size {
-		const existing = ssa_inst_at(f, vec_at(&block.insts, pos).*);
-		if existing.op != SsaOp.ALLOCA { break; }
+		const existing = ssa_inst_at(f, block.insts.at(pos).*);
+		if existing.op != .ALLOCA { break; }
 		pos += 1;
 	}
-	_ = vec_push(&block.insts, id);
+	_ = block.insts.push(id);
 	var k = block.insts.size - 1;
 	while k > pos {
-		const to = vec_at(&block.insts, k);
-		to.* = vec_at(&block.insts, k - 1).*;
+		const to = block.insts.at(k);
+		to.* = block.insts.at(k - 1).*;
 		k -= 1;
 	}
-	const slot = vec_at(&block.insts, pos);
+	const slot = block.insts.at(pos);
 	slot.* = id;
 	return id;
 }
 
 fn ssa_add_extra_vals(f : *SsaFunction, vals : *List(u32)) : u32 {
 	const start = f.extra_vals.size as u32;
-	vec_reserve(&f.extra_vals, f.extra_vals.size + vals.size);
-	for i in 0..vals.size { _ = vec_push(&f.extra_vals, list_at(vals, i).*); }
+	f.extra_vals.reserve(f.extra_vals.size + vals.size);
+	for i in 0..vals.size { _ = f.extra_vals.push(vals.at(i).*); }
 	return start;
 }
 
 fn ssa_add_extra_vals_vec(f : *SsaFunction, vals : *Vec(u32)) : u32 {
 	const start = f.extra_vals.size as u32;
-	vec_reserve(&f.extra_vals, f.extra_vals.size + vals.size);
-	for i in 0..vals.size { _ = vec_push(&f.extra_vals, vec_at(vals, i).*); }
+	f.extra_vals.reserve(f.extra_vals.size + vals.size);
+	for i in 0..vals.size { _ = f.extra_vals.push(vals.at(i).*); }
 	return start;
 }
 
 fn ssa_add_extra_val(f : *SsaFunction, value : u32) : u32 {
 	const start = f.extra_vals.size as u32;
-	_ = vec_push(&f.extra_vals, value);
+	_ = f.extra_vals.push(value);
 	return start;
 }
 
 fn ssa_add_region_result_type(f : *SsaFunction, value_type : u32) : u32 {
 	const start = f.region_result_types.size as u32;
-	_ = vec_push(&f.region_result_types, value_type);
+	_ = f.region_result_types.push(value_type);
 	return start;
 }
 
 fn ssa_add_slice_type(mod : *SsaModule, elem_type : u32) : u32 {
 	var i : i32 = SSA_TYPE_FIRST_COMPOUND;
 	while i < mod.types.size {
-		const t = vec_at(&mod.types, i);
-		if t.kind == SsaTypeKind.SLICE and t.element_type == elem_type { return i as u32; }
+		const t = mod.types.at(i);
+		if t.kind == .SLICE and t.element_type == elem_type { return i as u32; }
 		i += 1;
 	}
-	const id = ssa_add_type_entry(mod, SsaTypeKind.SLICE, 16, 8);
+	const id = ssa_add_type_entry(mod, .SLICE, 16, 8);
 	const added = ssa_get_type(mod, id);
 	added.element_type = elem_type;
 	return id;
 }
 
 fn ssa_add_aggregate_type(mod : *SsaModule, byte_size : u32, alignment : u32) : u32 {
-	return ssa_add_type_entry(mod, SsaTypeKind.AGGREGATE, byte_size, alignment != 0 ? alignment : 1);
+	return ssa_add_type_entry(mod, .AGGREGATE, byte_size, alignment != 0 ? alignment : 1);
 }
 
 fn ssa_append_const_data(mod : *SsaModule, data : cptr, size : u32, alignment : u32) : u32 {
 	if alignment > 1 {
 		const rem = (mod.const_data.size as u32) % alignment;
 		if rem != 0 {
-			for i in 0..(alignment - rem) { _ = list_push(&mod.const_data, 0 as u8); }
+			for i in 0..(alignment - rem) { _ = mod.const_data.push(0 as u8); }
 		}
 	}
 	const offset = mod.const_data.size as u32;
 	const base = data as u64;
 	for i in 0..size {
 		const source = from_cptr((base + (i as u64)) as cptr, u8);
-		_ = list_push(&mod.const_data, source.*);
+		_ = mod.const_data.push(source.*);
 	}
 	return offset;
 }

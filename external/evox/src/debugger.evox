@@ -1,4 +1,4 @@
-// Port of external/evox/debugger.c (breakpoints, frame/local/global/type inspection)
+// Debugger: breakpoints and frame/local/global/type inspection.
 
 import "std:mem" as mem
 import "capi_types"
@@ -42,7 +42,7 @@ fn debug_active_frame_count(task : *ex_task) : u32 {
 fn debug_active_frame(task : *ex_task, frame_index : u32) : *runtime_call_frame {
 	var depth : u32 = debug_clamped_depth(task);
 	var cs_base : u64 = task.*.call_stack as u64;
-	var stride : u64 = sizeof(runtime_call_frame) as u64;
+	var stride : u64 = sizeof(runtime_call_frame);
 	if task.*.is_suspended {
 		if frame_index == 0 {
 			return (&task.*.suspended_frame) as *runtime_call_frame;
@@ -62,13 +62,14 @@ fn debug_frame_lookup_offset(task : *ex_task, frame_index : u32, frame : *runtim
 	return off;
 }
 
-export fn ex_debug_stack_depth(task : *ex_task) : u32 {
-	if (task as cptr) == null { return 0; }
+export fn ex_debug_stack_depth(maybe_task : ?*ex_task) : u32 {
+	const task = maybe_task else return 0;
 	return debug_active_frame_count(task);
 }
 
-export fn ex_debug_frame_function_name(task : *ex_task, frame_index : u32) : ex_string_view {
-	if (task as cptr) == null or frame_index >= debug_active_frame_count(task) {
+export fn ex_debug_frame_function_name(maybe_task : ?*ex_task, frame_index : u32) : ex_string_view {
+	const task = maybe_task else return empty_sv();
+	if frame_index >= debug_active_frame_count(task) {
 		return empty_sv();
 	}
 	var frame : *runtime_call_frame = debug_active_frame(task, frame_index);
@@ -77,22 +78,21 @@ export fn ex_debug_frame_function_name(task : *ex_task, frame_index : u32) : ex_
 	return fn_bc.*.name;
 }
 
-export fn ex_debug_frame_location(task : *ex_task, frame_index : u32, out_location : *ex_debug_location) : ex_result {
-	if (task as cptr) == null or (out_location as cptr) == null {
-		return ex_result.EX_RESULT_FAILURE;
-	}
+export fn ex_debug_frame_location(maybe_task : ?*ex_task, frame_index : u32, maybe_out_location : ?*ex_debug_location) : ex_result {
+	const task = maybe_task else return .EX_RESULT_FAILURE;
+	const out_location = maybe_out_location else return .EX_RESULT_FAILURE;
 	out_location.*.source_name = empty_sv();
 	out_location.*.line = 0;
 	out_location.*.column = 0;
 	if frame_index >= debug_active_frame_count(task) {
-		return ex_result.EX_RESULT_FAILURE;
+		return .EX_RESULT_FAILURE;
 	}
 	var frame : *runtime_call_frame = debug_active_frame(task, frame_index);
-	if frame.*.function == null { return ex_result.EX_RESULT_FAILURE; }
+	if frame.*.function == null { return .EX_RESULT_FAILURE; }
 	var fn_bc : *ex_function_bc = from_cptr(frame.*.function, ex_function_bc);
 	var lookup_off : u32 = debug_frame_lookup_offset(task, frame_index, frame);
-	var sm_base : u64 = fn_bc.*.source_map as u64;
-	var sm_stride : u64 = sizeof(ex_bytecode_source_map_entry) as u64;
+	var sm_base : u64 = cptr_of(fn_bc.*.source_map) as u64;
+	var sm_stride : u64 = sizeof(ex_bytecode_source_map_entry);
 	var found : bool = false;
 	var best_loc_idx : u32 = 0;
 	for i in 0..fn_bc.*.source_map_count {
@@ -101,59 +101,60 @@ export fn ex_debug_frame_location(task : *ex_task, frame_index : u32, out_locati
 		found = true;
 		best_loc_idx = entry.*.location_index;
 	}
-	if not found or task.*.bytecode == null { return ex_result.EX_RESULT_FAILURE; }
+	if not found or task.*.bytecode == null { return .EX_RESULT_FAILURE; }
 	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
-	if best_loc_idx >= bc.*.location_count { return ex_result.EX_RESULT_FAILURE; }
-	var loc_base : u64 = bc.*.locations as u64;
-	var loc : *ex_bytecode_location = from_cptr((loc_base + (best_loc_idx as u64) * (sizeof(ex_bytecode_location) as u64)) as cptr, ex_bytecode_location);
-	var unit_base : u64 = bc.*.units as u64;
-	var unit : *ex_bytecode_unit = from_cptr((unit_base + (loc.*.unit_index as u64) * (sizeof(ex_bytecode_unit) as u64)) as cptr, ex_bytecode_unit);
+	if best_loc_idx >= bc.*.location_count { return .EX_RESULT_FAILURE; }
+	var loc_base : u64 = cptr_of(bc.*.locations) as u64;
+	var loc : *ex_bytecode_location = from_cptr((loc_base + array_bytes(ex_bytecode_location, best_loc_idx)) as cptr, ex_bytecode_location);
+	var unit_base : u64 = cptr_of(bc.*.units) as u64;
+	var unit : *ex_bytecode_unit = from_cptr((unit_base + array_bytes(ex_bytecode_unit, loc.*.unit_index)) as cptr, ex_bytecode_unit);
 	out_location.*.source_name = unit.*.source_name;
 	out_location.*.line = loc.*.line;
 	out_location.*.column = loc.*.column;
-	return ex_result.EX_RESULT_OK;
+	return .EX_RESULT_OK;
 }
 
-export fn ex_debug_pause_event(task : *ex_task, out_event : *ex_debug_event) : ex_result {
-	if (task as cptr) == null or (out_event as cptr) == null {
-		return ex_result.EX_RESULT_FAILURE;
-	}
-	if not task.*.is_suspended { return ex_result.EX_RESULT_FAILURE; }
+export fn ex_debug_pause_event(maybe_task : ?*ex_task, maybe_out_event : ?*ex_debug_event) : ex_result {
+	const task = maybe_task else return .EX_RESULT_FAILURE;
+	const out_event = maybe_out_event else return .EX_RESULT_FAILURE;
+	if not task.*.is_suspended { return .EX_RESULT_FAILURE; }
 	out_event.* = task.*.pause_event;
-	return ex_result.EX_RESULT_OK;
+	return .EX_RESULT_OK;
 }
 
-export fn ex_debug_remove_all_breakpoints(bc : *ex_bytecode) : void {
-	if (bc as cptr) == null { return; }
+export fn ex_debug_remove_all_breakpoints(maybe_bc : ?*ex_bytecode) : void {
+	const bc = maybe_bc else return;
 	bc.*.breakpoint_count = 0;
 }
 
-export fn ex_debug_resume(task : *ex_task, action : ex_debug_action) : ex_call_result {
-	if (task as cptr) == null { return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT; }
-	if task.*.executing or not task.*.is_suspended { return ex_call_result.EX_CALL_RESULT_INVALID_STATE; }
+export fn ex_debug_resume(maybe_task : ?*ex_task, action : ex_debug_action) : ex_call_result {
+	const task = maybe_task else return .EX_CALL_RESULT_INVALID_ARGUMENT;
+	if task.*.executing or not task.*.is_suspended { return .EX_CALL_RESULT_INVALID_STATE; }
 	task.*.step_action = action;
 	task.*.step_start_line = task.*.pause_event.location.line;
 	task.*.step_start_call_depth = task.*.call_depth;
 	task.*.executing = true;
 	var result : ex_call_result = ex_task_resume_suspended(task as cptr);
 	task.*.executing = false;
-	if task.*.is_suspended { task.*.state = ex_task_state.EX_TASK_SUSPENDED; }
-	else if result == ex_call_result.EX_CALL_RESULT_OK { task.*.state = ex_task_state.EX_TASK_READY; }
-	else { task.*.state = ex_task_state.EX_TASK_FAILED; }
+	if task.*.is_suspended { task.*.state = .EX_TASK_SUSPENDED; }
+	else if result == .EX_CALL_RESULT_OK { task.*.state = .EX_TASK_READY; }
+	else { task.*.state = .EX_TASK_FAILED; }
 	return result;
 }
 
-export fn ex_debug_unit_count(rt : *ex_runtime) : u32 {
-	if (rt as cptr) == null or rt.*.bytecode == null { return 0; }
+export fn ex_debug_unit_count(maybe_rt : ?*ex_runtime) : u32 {
+	const rt = maybe_rt else return 0;
+	if rt.*.bytecode == null { return 0; }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	return bc.*.unit_count;
 }
 
-export fn ex_debug_unit_source_name(rt : *ex_runtime, unit_index : u32) : ex_string_view {
-	if (rt as cptr) == null or rt.*.bytecode == null { return empty_sv(); }
+export fn ex_debug_unit_source_name(maybe_rt : ?*ex_runtime, unit_index : u32) : ex_string_view {
+	const rt = maybe_rt else return empty_sv();
+	if rt.*.bytecode == null { return empty_sv(); }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	if unit_index >= bc.*.unit_count { return empty_sv(); }
-	var unit : *ex_bytecode_unit = from_cptr(((bc.*.units as u64) + (unit_index as u64) * (sizeof(ex_bytecode_unit) as u64)) as cptr, ex_bytecode_unit);
+	var unit : *ex_bytecode_unit = element_at(bc.*.units, unit_index);
 	return unit.*.source_name;
 }
 
@@ -165,154 +166,169 @@ export fn ex_debug_find_unit(rt : *ex_runtime, source_name : ex_string_view) : u
 	return EX_DEBUG_UNIT_NONE;
 }
 
-export fn ex_debug_global_count(rt : *ex_runtime) : u32 {
-	if (rt as cptr) == null or rt.*.bytecode == null { return 0; }
+export fn ex_debug_global_count(maybe_rt : ?*ex_runtime) : u32 {
+	const rt = maybe_rt else return 0;
+	if rt.*.bytecode == null { return 0; }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	return bc.*.global_debug_count;
 }
 
-export fn ex_debug_global_name(rt : *ex_runtime, global_index : u32) : ex_string_view {
-	if (rt as cptr) == null or rt.*.bytecode == null { return empty_sv(); }
+export fn ex_debug_global_name(maybe_rt : ?*ex_runtime, global_index : u32) : ex_string_view {
+	const rt = maybe_rt else return empty_sv();
+	if rt.*.bytecode == null { return empty_sv(); }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	if global_index >= bc.*.global_debug_count { return empty_sv(); }
-	var g : *ex_bytecode_global_debug_entry = from_cptr(((bc.*.global_debug as u64) + (global_index as u64) * (sizeof(ex_bytecode_global_debug_entry) as u64)) as cptr, ex_bytecode_global_debug_entry);
+	var g : *ex_bytecode_global_debug_entry = element_at(bc.*.global_debug, global_index);
 	return g.*.name;
 }
 
-export fn ex_debug_global_value(rt : *ex_runtime, global_index : u32, size : *u32) : cptr {
-	if (size as cptr) != null { size.* = 0; }
-	if (rt as cptr) == null or rt.*.bytecode == null { return null; }
+export fn ex_debug_global_value(maybe_rt : ?*ex_runtime, global_index : u32, maybe_size : ?*u32) : cptr {
+	if const size = maybe_size { size.* = 0; }
+	const rt = maybe_rt else return null;
+	if rt.*.bytecode == null { return null; }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	if global_index >= bc.*.global_debug_count { return null; }
-	var g : *ex_bytecode_global_debug_entry = from_cptr(((bc.*.global_debug as u64) + (global_index as u64) * (sizeof(ex_bytecode_global_debug_entry) as u64)) as cptr, ex_bytecode_global_debug_entry);
+	var g : *ex_bytecode_global_debug_entry = element_at(bc.*.global_debug, global_index);
 	if (g.*.offset as u64) + (g.*.byte_size as u64) > (rt.*.global_size as u64) { return null; }
-	if (size as cptr) != null { size.* = g.*.byte_size; }
-	return ((rt.*.globals as u64) + (g.*.offset as u64)) as cptr;
+	if const size = maybe_size { size.* = g.*.byte_size; }
+	return offset_ptr(rt.*.globals, g.*.offset);
 }
 
 // --- Type introspection ---
 
-export fn ex_type_get_kind(t : *ex_type) : ex_type_kind {
-	if (t as cptr) == null { return ex_type_kind.EX_TYPE_INVALID; }
+export fn ex_type_get_kind(maybe_t : ?*ex_type) : ex_type_kind {
+	const t = maybe_t else return .EX_TYPE_INVALID;
 	return t.*.kind;
 }
 
-export fn ex_type_get_name(t : *ex_type) : ex_string_view {
-	if (t as cptr) == null { return empty_sv(); }
+export fn ex_type_get_name(maybe_t : ?*ex_type) : ex_string_view {
+	const t = maybe_t else return empty_sv();
 	return t.*.name;
 }
 
-export fn ex_type_get_bytecode(t : *ex_type) : cptr {
-	if (t as cptr) == null { return null; }
+export fn ex_type_get_bytecode(maybe_t : ?*ex_type) : cptr {
+	const t = maybe_t else return null;
 	return t.*.bytecode as cptr;
 }
 
-export fn ex_type_get_size(t : *ex_type) : u32 {
-	if (t as cptr) == null { return 0; }
+export fn ex_type_get_size(maybe_t : ?*ex_type) : u32 {
+	const t = maybe_t else return 0;
 	return t.*.byte_size;
 }
 
-export fn ex_type_get_alignment(t : *ex_type) : u32 {
-	if (t as cptr) == null { return 0; }
+export fn ex_type_get_alignment(maybe_t : ?*ex_type) : u32 {
+	const t = maybe_t else return 0;
 	return t.*.alignment;
 }
 
-export fn ex_type_struct_field_count(t : *ex_type) : u32 {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_STRUCT { return 0; }
+export fn ex_type_struct_field_count(maybe_t : ?*ex_type) : u32 {
+	const t = maybe_t else return 0;
+	if t.*.kind != .EX_TYPE_STRUCT { return 0; }
 	return t.*.field_count;
 }
 
-export fn ex_type_enum_value_count(t : *ex_type) : u32 {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_ENUM { return 0; }
+export fn ex_type_enum_value_count(maybe_t : ?*ex_type) : u32 {
+	const t = maybe_t else return 0;
+	if t.*.kind != .EX_TYPE_ENUM { return 0; }
 	return t.*.value_count;
 }
 
-export fn ex_type_array_length(t : *ex_type) : u32 {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_ARRAY { return 0; }
+export fn ex_type_array_length(maybe_t : ?*ex_type) : u32 {
+	const t = maybe_t else return 0;
+	if t.*.kind != .EX_TYPE_ARRAY { return 0; }
 	return t.*.array_length;
 }
 
-export fn ex_type_is_const(t : *ex_type) : bool {
-	if (t as cptr) == null { return false; }
+export fn ex_type_is_const(maybe_t : ?*ex_type) : bool {
+	const t = maybe_t else return false;
 	return t.*.is_const;
 }
 
-export fn ex_type_enum_backing_kind(t : *ex_type) : ex_type_kind {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_ENUM { return ex_type_kind.EX_TYPE_INVALID; }
+export fn ex_type_enum_backing_kind(maybe_t : ?*ex_type) : ex_type_kind {
+	const t = maybe_t else return .EX_TYPE_INVALID;
+	if t.*.kind != .EX_TYPE_ENUM { return .EX_TYPE_INVALID; }
 	return t.*.enum_backing_kind;
 }
 
-export fn ex_type_struct_field_name(t : *ex_type, field_index : u32) : ex_string_view {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_STRUCT or t.*.bytecode == null { return empty_sv(); }
+export fn ex_type_struct_field_name(maybe_t : ?*ex_type, field_index : u32) : ex_string_view {
+	const t = maybe_t else return empty_sv();
+	if t.*.kind != .EX_TYPE_STRUCT or t.*.bytecode == null { return empty_sv(); }
 	if field_index >= t.*.field_count { return empty_sv(); }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var fi : u32 = t.*.first_field_index + field_index;
 	if fi >= bc.*.type_field_count { return empty_sv(); }
-	var f : *ex_type_field_info = from_cptr(((bc.*.type_fields as u64) + (fi as u64) * (sizeof(ex_type_field_info) as u64)) as cptr, ex_type_field_info);
+	var f : *ex_type_field_info = element_at(bc.*.type_fields, fi);
 	return f.*.name;
 }
 
-export fn ex_type_struct_field_offset(t : *ex_type, field_index : u32) : u32 {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_STRUCT or t.*.bytecode == null { return 0; }
+export fn ex_type_struct_field_offset(maybe_t : ?*ex_type, field_index : u32) : u32 {
+	const t = maybe_t else return 0;
+	if t.*.kind != .EX_TYPE_STRUCT or t.*.bytecode == null { return 0; }
 	if field_index >= t.*.field_count { return 0; }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var fi : u32 = t.*.first_field_index + field_index;
 	if fi >= bc.*.type_field_count { return 0; }
-	var f : *ex_type_field_info = from_cptr(((bc.*.type_fields as u64) + (fi as u64) * (sizeof(ex_type_field_info) as u64)) as cptr, ex_type_field_info);
+	var f : *ex_type_field_info = element_at(bc.*.type_fields, fi);
 	return f.*.offset;
 }
 
-export fn ex_type_struct_field_type(t : *ex_type, field_index : u32) : cptr {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_STRUCT or t.*.bytecode == null { return null; }
+export fn ex_type_struct_field_type(maybe_t : ?*ex_type, field_index : u32) : cptr {
+	const t = maybe_t else return null;
+	if t.*.kind != .EX_TYPE_STRUCT or t.*.bytecode == null { return null; }
 	if field_index >= t.*.field_count { return null; }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var fi : u32 = t.*.first_field_index + field_index;
 	if fi >= bc.*.type_field_count { return null; }
-	var f : *ex_type_field_info = from_cptr(((bc.*.type_fields as u64) + (fi as u64) * (sizeof(ex_type_field_info) as u64)) as cptr, ex_type_field_info);
+	var f : *ex_type_field_info = element_at(bc.*.type_fields, fi);
 	if f.*.type_index >= bc.*.type_info_count { return null; }
-	return ((bc.*.type_info as u64) + (f.*.type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+	return element_at(bc.*.type_info, f.*.type_index) as cptr;
 }
 
-export fn ex_type_enum_value_name(t : *ex_type, value_index : u32) : ex_string_view {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_ENUM or t.*.bytecode == null { return empty_sv(); }
+export fn ex_type_enum_value_name(maybe_t : ?*ex_type, value_index : u32) : ex_string_view {
+	const t = maybe_t else return empty_sv();
+	if t.*.kind != .EX_TYPE_ENUM or t.*.bytecode == null { return empty_sv(); }
 	if value_index >= t.*.value_count { return empty_sv(); }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var vi : u32 = t.*.first_value_index + value_index;
 	if vi >= bc.*.type_enum_value_count { return empty_sv(); }
-	var ev : *ex_type_enum_value_info = from_cptr(((bc.*.type_enum_values as u64) + (vi as u64) * (sizeof(ex_type_enum_value_info) as u64)) as cptr, ex_type_enum_value_info);
+	var ev : *ex_type_enum_value_info = element_at(bc.*.type_enum_values, vi);
 	return ev.*.name;
 }
 
-export fn ex_type_enum_value_bits(t : *ex_type, value_index : u32) : u64 {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_ENUM or t.*.bytecode == null { return 0; }
+export fn ex_type_enum_value_bits(maybe_t : ?*ex_type, value_index : u32) : u64 {
+	const t = maybe_t else return 0;
+	if t.*.kind != .EX_TYPE_ENUM or t.*.bytecode == null { return 0; }
 	if value_index >= t.*.value_count { return 0; }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var vi : u32 = t.*.first_value_index + value_index;
 	if vi >= bc.*.type_enum_value_count { return 0; }
-	var ev : *ex_type_enum_value_info = from_cptr(((bc.*.type_enum_values as u64) + (vi as u64) * (sizeof(ex_type_enum_value_info) as u64)) as cptr, ex_type_enum_value_info);
+	var ev : *ex_type_enum_value_info = element_at(bc.*.type_enum_values, vi);
 	return ev.*.value_bits;
 }
 
-export fn ex_type_array_element_type(t : *ex_type) : cptr {
-	if (t as cptr) == null or t.*.bytecode == null { return null; }
-	if t.*.kind != ex_type_kind.EX_TYPE_ARRAY and t.*.kind != ex_type_kind.EX_TYPE_SLICE { return null; }
+export fn ex_type_array_element_type(maybe_t : ?*ex_type) : cptr {
+	const t = maybe_t else return null;
+	if t.*.bytecode == null { return null; }
+	if t.*.kind != .EX_TYPE_ARRAY and t.*.kind != .EX_TYPE_SLICE { return null; }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	if t.*.element_type_index >= bc.*.type_info_count { return null; }
-	return ((bc.*.type_info as u64) + (t.*.element_type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+	return element_at(bc.*.type_info, t.*.element_type_index) as cptr;
 }
 
-export fn ex_type_pointer_inner_type(t : *ex_type) : cptr {
-	if (t as cptr) == null or t.*.bytecode == null or t.*.kind != ex_type_kind.EX_TYPE_CPTR { return null; }
+export fn ex_type_pointer_inner_type(maybe_t : ?*ex_type) : cptr {
+	const t = maybe_t else return null;
+	if t.*.bytecode == null or t.*.kind != .EX_TYPE_CPTR { return null; }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	if t.*.element_type_index >= bc.*.type_info_count { return null; }
-	return ((bc.*.type_info as u64) + (t.*.element_type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+	return element_at(bc.*.type_info, t.*.element_type_index) as cptr;
 }
 
-export fn ex_type_nullable_inner_type(t : *ex_type) : cptr {
-	if (t as cptr) == null or t.*.bytecode == null or t.*.kind != ex_type_kind.EX_TYPE_NULLABLE { return null; }
+export fn ex_type_nullable_inner_type(maybe_t : ?*ex_type) : cptr {
+	const t = maybe_t else return null;
+	if t.*.bytecode == null or t.*.kind != .EX_TYPE_NULLABLE { return null; }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	if t.*.element_type_index >= bc.*.type_info_count { return null; }
-	return ((bc.*.type_info as u64) + (t.*.element_type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+	return element_at(bc.*.type_info, t.*.element_type_index) as cptr;
 }
 
 // `?*T` is a plain pointer. Typed pointers reflect as EX_TYPE_CPTR; only they have a pointee.
@@ -320,7 +336,7 @@ fn is_pointer_nullable_info(t : *ex_type) : bool {
 	const inner_address = ex_type_nullable_inner_type(t);
 	if inner_address == null { return false; }
 	const inner : *ex_type = from_cptr(inner_address, ex_type);
-	return inner.*.kind == ex_type_kind.EX_TYPE_CPTR and inner.*.element_type_index != 0xffffffff;
+	return inner.*.kind == .EX_TYPE_CPTR and inner.*.element_type_index != 0xffffffff;
 }
 
 export fn ex_type_nullable_is_null(t : *ex_type, value : cptr) : bool {
@@ -344,16 +360,16 @@ fn debug_find_bp_target(bc : *ex_bytecode, source_name : ex_string_view, line : 
 	var best_line : u32 = 0;
 	var best_fn : u32 = 0;
 	var best_off : u32 = 0;
-	var fns_base : u64 = bc.*.functions as u64;
-	var fn_stride : u64 = sizeof(ex_function_bc) as u64;
-	var sm_stride : u64 = sizeof(ex_bytecode_source_map_entry) as u64;
-	var loc_base : u64 = bc.*.locations as u64;
-	var loc_stride : u64 = sizeof(ex_bytecode_location) as u64;
-	var unit_base : u64 = bc.*.units as u64;
-	var unit_stride : u64 = sizeof(ex_bytecode_unit) as u64;
+	var fns_base : u64 = cptr_of(bc.*.functions) as u64;
+	var fn_stride : u64 = sizeof(ex_function_bc);
+	var sm_stride : u64 = sizeof(ex_bytecode_source_map_entry);
+	var loc_base : u64 = cptr_of(bc.*.locations) as u64;
+	var loc_stride : u64 = sizeof(ex_bytecode_location);
+	var unit_base : u64 = cptr_of(bc.*.units) as u64;
+	var unit_stride : u64 = sizeof(ex_bytecode_unit);
 	for fi in 0..bc.*.function_count {
 		var fn_bc : *ex_function_bc = from_cptr((fns_base + (fi as u64) * fn_stride) as cptr, ex_function_bc);
-		var sm_base : u64 = fn_bc.*.source_map as u64;
+		var sm_base : u64 = cptr_of(fn_bc.*.source_map) as u64;
 		for si in 0..fn_bc.*.source_map_count {
 			var e : *ex_bytecode_source_map_entry = from_cptr((sm_base + (si as u64) * sm_stride) as cptr, ex_bytecode_source_map_entry);
 			if e.*.location_index >= bc.*.location_count { continue; }
@@ -376,59 +392,59 @@ fn debug_find_bp_target(bc : *ex_bytecode, source_name : ex_string_view, line : 
 	return true;
 }
 
-export fn ex_debug_set_breakpoint(bc : *ex_bytecode, source_name : ex_string_view, line : u32, resolved_line : *u32) : ex_result {
-	if (resolved_line as cptr) != null { resolved_line.* = 0; }
-	if (bc as cptr) == null { return ex_result.EX_RESULT_FAILURE; }
+export fn ex_debug_set_breakpoint(maybe_bc : ?*ex_bytecode, source_name : ex_string_view, line : u32, maybe_resolved_line : ?*u32) : ex_result {
+	if const resolved_line = maybe_resolved_line { resolved_line.* = 0; }
+	const bc = maybe_bc else return .EX_RESULT_FAILURE;
 	var fi : u32 = 0;
 	var off : u32 = 0;
 	var fline : u32 = 0;
-	if not debug_find_bp_target(bc, source_name, line, &fi, &off, &fline) { return ex_result.EX_RESULT_FAILURE; }
-	var fn_bc : *ex_function_bc = from_cptr(((bc.*.functions as u64) + (fi as u64) * (sizeof(ex_function_bc) as u64)) as cptr, ex_function_bc);
-	var code_ptr : cptr = ((fn_bc.*.code as u64) + (off as u64)) as cptr;
+	if not debug_find_bp_target(bc, source_name, line, &fi, &off, &fline) { return .EX_RESULT_FAILURE; }
+	var fn_bc : *ex_function_bc = element_at(bc.*.functions, fi);
+	var code_ptr : cptr = offset_ptr(fn_bc.*.code, off);
 	for i in 0..bc.*.breakpoint_count {
-		var bp : *ex_bytecode_breakpoint = from_cptr(((bc.*.breakpoints as u64) + (i as u64) * (sizeof(ex_bytecode_breakpoint) as u64)) as cptr, ex_bytecode_breakpoint);
+		var bp : *ex_bytecode_breakpoint = element_at(bc.*.breakpoints, i);
 		if bp.*.code == code_ptr {
-			if (resolved_line as cptr) != null { resolved_line.* = fline; }
-			return ex_result.EX_RESULT_OK;
+			if const resolved_line = maybe_resolved_line { resolved_line.* = fline; }
+			return .EX_RESULT_OK;
 		}
 	}
 	if bc.*.breakpoint_count == bc.*.breakpoint_capacity {
 		var new_cap : u32 = 8;
 		if bc.*.breakpoint_capacity != 0 { new_cap = bc.*.breakpoint_capacity * 2; }
-		var grown : cptr = realloc(bc.*.breakpoints, (new_cap as u64) * (sizeof(ex_bytecode_breakpoint) as u64));
-		if grown == null { return ex_result.EX_RESULT_FAILURE; }
-		bc.*.breakpoints = grown;
+		var grown : cptr = realloc(cptr_of(bc.*.breakpoints), array_bytes(ex_bytecode_breakpoint, new_cap));
+		if grown == null { return .EX_RESULT_FAILURE; }
+		bc.*.breakpoints = grown as ?*ex_bytecode_breakpoint;
 		bc.*.breakpoint_capacity = new_cap;
 	}
-	var dst : *ex_bytecode_breakpoint = from_cptr(((bc.*.breakpoints as u64) + (bc.*.breakpoint_count as u64) * (sizeof(ex_bytecode_breakpoint) as u64)) as cptr, ex_bytecode_breakpoint);
+	var dst : *ex_bytecode_breakpoint = element_at(bc.*.breakpoints, bc.*.breakpoint_count);
 	dst.*.code = code_ptr;
 	bc.*.breakpoint_count += 1;
-	if (resolved_line as cptr) != null { resolved_line.* = fline; }
-	return ex_result.EX_RESULT_OK;
+	if const resolved_line = maybe_resolved_line { resolved_line.* = fline; }
+	return .EX_RESULT_OK;
 }
 
-export fn ex_debug_remove_breakpoint(bc : *ex_bytecode, source_name : ex_string_view, line : u32) : ex_result {
-	if (bc as cptr) == null { return ex_result.EX_RESULT_FAILURE; }
+export fn ex_debug_remove_breakpoint(maybe_bc : ?*ex_bytecode, source_name : ex_string_view, line : u32) : ex_result {
+	const bc = maybe_bc else return .EX_RESULT_FAILURE;
 	var fi : u32 = 0;
 	var off : u32 = 0;
 	var fline : u32 = 0;
-	if not debug_find_bp_target(bc, source_name, line, &fi, &off, &fline) { return ex_result.EX_RESULT_FAILURE; }
-	var fn_bc : *ex_function_bc = from_cptr(((bc.*.functions as u64) + (fi as u64) * (sizeof(ex_function_bc) as u64)) as cptr, ex_function_bc);
-	var code_ptr : cptr = ((fn_bc.*.code as u64) + (off as u64)) as cptr;
-	var stride : u64 = sizeof(ex_bytecode_breakpoint) as u64;
+	if not debug_find_bp_target(bc, source_name, line, &fi, &off, &fline) { return .EX_RESULT_FAILURE; }
+	var fn_bc : *ex_function_bc = element_at(bc.*.functions, fi);
+	var code_ptr : cptr = offset_ptr(fn_bc.*.code, off);
+	var stride : u64 = sizeof(ex_bytecode_breakpoint);
 	for i in 0..bc.*.breakpoint_count {
-		var bp : *ex_bytecode_breakpoint = from_cptr(((bc.*.breakpoints as u64) + (i as u64) * stride) as cptr, ex_bytecode_breakpoint);
+		var bp : *ex_bytecode_breakpoint = from_cptr(((cptr_of(bc.*.breakpoints) as u64) + (i as u64) * stride) as cptr, ex_bytecode_breakpoint);
 		if bp.*.code == code_ptr {
-			var last : *ex_bytecode_breakpoint = from_cptr(((bc.*.breakpoints as u64) + ((bc.*.breakpoint_count - 1) as u64) * stride) as cptr, ex_bytecode_breakpoint);
+			var last : *ex_bytecode_breakpoint = from_cptr(((cptr_of(bc.*.breakpoints) as u64) + ((bc.*.breakpoint_count - 1) as u64) * stride) as cptr, ex_bytecode_breakpoint);
 			bp.* = last.*;
 			bc.*.breakpoint_count -= 1;
-			return ex_result.EX_RESULT_OK;
+			return .EX_RESULT_OK;
 		}
 	}
-	return ex_result.EX_RESULT_FAILURE;
+	return .EX_RESULT_FAILURE;
 }
 
-// --- Remaining debugger.c exports for drop-in parity ---
+// --- Remaining exports ---
 
 fn debug_local_at(task : *ex_task, frame_index : u32, local_index : u32, out_visible : ?*u32) : ?*ex_bytecode_local_debug_entry {
 	if frame_index >= debug_active_frame_count(task) {
@@ -444,8 +460,8 @@ fn debug_local_at(task : *ex_task, frame_index : u32, local_index : u32, out_vis
 	var lookup_off : u32 = debug_frame_lookup_offset(task, frame_index, frame);
 	var found : ?*ex_bytecode_local_debug_entry = null;
 	var visible : u32 = 0;
-	var base : u64 = fn_bc.*.locals as u64;
-	var stride : u64 = sizeof(ex_bytecode_local_debug_entry) as u64;
+	var base : u64 = cptr_of(fn_bc.*.locals) as u64;
+	var stride : u64 = sizeof(ex_bytecode_local_debug_entry);
 	for i in 0..fn_bc.*.local_count {
 		var e : *ex_bytecode_local_debug_entry = from_cptr((base + (i as u64) * stride) as cptr, ex_bytecode_local_debug_entry);
 		if e.*.scope_begin_offset > lookup_off { continue; }
@@ -456,91 +472,96 @@ fn debug_local_at(task : *ex_task, frame_index : u32, local_index : u32, out_vis
 	return found;
 }
 
-export fn ex_debug_frame_local_count(task : *ex_task, frame_index : u32) : u32 {
-	if (task as cptr) == null { return 0; }
+export fn ex_debug_frame_local_count(maybe_task : ?*ex_task, frame_index : u32) : u32 {
+	const task = maybe_task else return 0;
 	var count : u32 = 0;
 	_ = debug_local_at(task, frame_index, 0xffffffff, &count);
 	return count;
 }
 
-export fn ex_debug_local_name(task : *ex_task, frame_index : u32, local_index : u32) : ex_string_view {
-	if (task as cptr) == null { return empty_sv(); }
+export fn ex_debug_local_name(maybe_task : ?*ex_task, frame_index : u32, local_index : u32) : ex_string_view {
+	const task = maybe_task else return empty_sv();
 	const found = debug_local_at(task, frame_index, local_index, null);
 	const e = found else return empty_sv();
 	return e.*.name;
 }
 
-export fn ex_debug_local_value(task : *ex_task, frame_index : u32, local_index : u32, size : *u32) : cptr {
-	if (size as cptr) != null { size.* = 0; }
-	if (task as cptr) == null { return null; }
+export fn ex_debug_local_value(maybe_task : ?*ex_task, frame_index : u32, local_index : u32, maybe_size : ?*u32) : cptr {
+	if const size = maybe_size { size.* = 0; }
+	const task = maybe_task else return null;
 	const found = debug_local_at(task, frame_index, local_index, null);
 	const e = found else return null;
 	var frame : *runtime_call_frame = debug_active_frame(task, frame_index);
 	var val_addr : u64 = (frame.*.frame as u64) + (e.*.offset as u64);
 	if val_addr + (e.*.byte_size as u64) > (task.*.stack_end as u64) { return null; }
-	if (size as cptr) != null { size.* = e.*.byte_size; }
+	if const size = maybe_size { size.* = e.*.byte_size; }
 	return val_addr as cptr;
 }
 
-export fn ex_debug_local_type(task : *ex_task, frame_index : u32, local_index : u32) : cptr {
-	if (task as cptr) == null { return null; }
+export fn ex_debug_local_type(maybe_task : ?*ex_task, frame_index : u32, local_index : u32) : cptr {
+	const task = maybe_task else return null;
 	const found = debug_local_at(task, frame_index, local_index, null);
 	const e = found else return null;
 	if task.*.bytecode == null { return null; }
 	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
 	if e.*.type_index >= bc.*.type_info_count { return null; }
-	return ((bc.*.type_info as u64) + (e.*.type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+	return element_at(bc.*.type_info, e.*.type_index) as cptr;
 }
 
-export fn ex_debug_unit_import_count(rt : *ex_runtime, unit_index : u32) : u32 {
-	if (rt as cptr) == null or rt.*.bytecode == null { return 0; }
+export fn ex_debug_unit_import_count(maybe_rt : ?*ex_runtime, unit_index : u32) : u32 {
+	const rt = maybe_rt else return 0;
+	if rt.*.bytecode == null { return 0; }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	if unit_index >= bc.*.unit_count { return 0; }
-	var u : *ex_bytecode_unit = from_cptr(((bc.*.units as u64) + (unit_index as u64) * (sizeof(ex_bytecode_unit) as u64)) as cptr, ex_bytecode_unit);
+	var u : *ex_bytecode_unit = element_at(bc.*.units, unit_index);
 	return u.*.import_count;
 }
 
 export fn ex_debug_unit_import(rt : *ex_runtime, unit_index : u32, import_index : u32) : u32 {
 	if import_index >= ex_debug_unit_import_count(rt, unit_index) { return EX_DEBUG_UNIT_NONE; }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
-	var u : *ex_bytecode_unit = from_cptr(((bc.*.units as u64) + (unit_index as u64) * (sizeof(ex_bytecode_unit) as u64)) as cptr, ex_bytecode_unit);
+	var u : *ex_bytecode_unit = element_at(bc.*.units, unit_index);
 	var idx : u32 = u.*.first_import + import_index;
-	var p : *u32 = from_cptr(((bc.*.unit_imports as u64) + (idx as u64) * 4) as cptr, u32);
+	var p : *u32 = element_at(bc.*.unit_imports, idx);
 	return p.*;
 }
 
-export fn ex_debug_global_unit(rt : *ex_runtime, global_index : u32) : u32 {
-	if (rt as cptr) == null or rt.*.bytecode == null { return EX_DEBUG_UNIT_NONE; }
+export fn ex_debug_global_unit(maybe_rt : ?*ex_runtime, global_index : u32) : u32 {
+	const rt = maybe_rt else return EX_DEBUG_UNIT_NONE;
+	if rt.*.bytecode == null { return EX_DEBUG_UNIT_NONE; }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	if global_index >= bc.*.global_debug_count { return EX_DEBUG_UNIT_NONE; }
-	var g : *ex_bytecode_global_debug_entry = from_cptr(((bc.*.global_debug as u64) + (global_index as u64) * (sizeof(ex_bytecode_global_debug_entry) as u64)) as cptr, ex_bytecode_global_debug_entry);
+	var g : *ex_bytecode_global_debug_entry = element_at(bc.*.global_debug, global_index);
 	return g.*.unit_index;
 }
 
-export fn ex_debug_global_type(rt : *ex_runtime, global_index : u32) : cptr {
-	if (rt as cptr) == null or rt.*.bytecode == null { return null; }
+export fn ex_debug_global_type(maybe_rt : ?*ex_runtime, global_index : u32) : cptr {
+	const rt = maybe_rt else return null;
+	if rt.*.bytecode == null { return null; }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	if global_index >= bc.*.global_debug_count { return null; }
-	var g : *ex_bytecode_global_debug_entry = from_cptr(((bc.*.global_debug as u64) + (global_index as u64) * (sizeof(ex_bytecode_global_debug_entry) as u64)) as cptr, ex_bytecode_global_debug_entry);
+	var g : *ex_bytecode_global_debug_entry = element_at(bc.*.global_debug, global_index);
 	if g.*.type_index >= bc.*.type_info_count { return null; }
-	return ((bc.*.type_info as u64) + (g.*.type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+	return element_at(bc.*.type_info, g.*.type_index) as cptr;
 }
 
-export fn ex_type_union_member_count(t : *ex_type) : u32 {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_TAGGED_UNION { return 0; }
+export fn ex_type_union_member_count(maybe_t : ?*ex_type) : u32 {
+	const t = maybe_t else return 0;
+	if t.*.kind != .EX_TYPE_TAGGED_UNION { return 0; }
 	return t.*.member_count;
 }
 
-export fn ex_type_union_member_type(t : *ex_type, member_index : u32) : cptr {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_TAGGED_UNION or t.*.bytecode == null { return null; }
+export fn ex_type_union_member_type(maybe_t : ?*ex_type, member_index : u32) : cptr {
+	const t = maybe_t else return null;
+	if t.*.kind != .EX_TYPE_TAGGED_UNION or t.*.bytecode == null { return null; }
 	if member_index >= t.*.member_count { return null; }
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var mi : u32 = t.*.first_member_index + member_index;
 	if mi >= bc.*.type_member_count { return null; }
-	var ti_ptr : *u32 = from_cptr(((bc.*.type_member_indices as u64) + (mi as u64) * 4) as cptr, u32);
+	var ti_ptr : *u32 = element_at(bc.*.type_member_indices, mi);
 	var ti : u32 = ti_ptr.*;
 	if ti >= bc.*.type_info_count { return null; }
-	return ((bc.*.type_info as u64) + (ti as u64) * (sizeof(ex_type) as u64)) as cptr;
+	return element_at(bc.*.type_info, ti) as cptr;
 }
 
 export fn ex_type_union_tag(t : *ex_type, value : cptr) : i32 {

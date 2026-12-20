@@ -1,4 +1,4 @@
-// Port of compiler.cpp: interpretation of function bodies at compile time.
+// Interpretation of function bodies at compile time.
 
 import "std:mem" as mem
 import "capi_types"
@@ -19,7 +19,7 @@ import "check/call"
 import "check/stmt"
 
 struct ComptimeLocal {
-	name : ex_string_view;
+	name : []const u8;
 	bytes : ?*u8;
 	value_type : *ResolvedType;
 	value : ComptimeValue;
@@ -35,16 +35,16 @@ fn no_frame() : ?*ComptimeFrame { return null; }
 fn new_frame(unit : *Unit) : *ComptimeFrame {
 	const frame = alloc_zeroed(unit.arena, ComptimeFrame);
 	frame.unit = unit;
-	list_init(&frame.locals, unit.arena);
+	frame.locals.init(unit.arena);
 	return frame;
 }
 
-fn find_frame_local(optional : ?*ComptimeFrame, name : ex_string_view) : ?*ComptimeLocal {
+fn find_frame_local(optional : ?*ComptimeFrame, name : []const u8) : ?*ComptimeLocal {
 	var frame = optional else return null;
 	var i = frame.locals.size - 1;
 	while i >= 0 {
-		const local = list_at(&frame.locals, i);
-		if strings_equal(local.name, name) { return local; }
+		const local = frame.locals.at(i);
+		if local.name == name { return local; }
 		i -= 1;
 	}
 	return null;
@@ -56,14 +56,14 @@ fn storage_of(local : *ComptimeLocal) : *u8 {
 	return bytes;
 }
 
-fn add_frame_local(frame : *ComptimeFrame, name : ex_string_view, value : ComptimeValue) : void {
-	_ = list_push(&frame.locals, ComptimeLocal { name, value.value, value.value_type, value });
+fn add_frame_local(frame : *ComptimeFrame, name : []const u8, value : ComptimeValue) : void {
+	_ = frame.locals.push(ComptimeLocal { name, value.value, value.value_type, value });
 }
 
 // Result of a statement that did not return.
-fn void_value() : ComptimeValue { return ComptimeValue { ComptimeKind.VOID, unresolved_type(), null }; }
+fn void_value() : ComptimeValue { return ComptimeValue { .VOID, unresolved_type(), null }; }
 
-fn interpret_error(c : *Checker, token : Token, message : cstr) : ComptimeValue {
+fn interpret_error(c : *Checker, token : Token, message : []const u8) : ComptimeValue {
 	error_line(c, token, message);
 	return no_value();
 }
@@ -78,15 +78,15 @@ struct LoopLocals {
 	key : ?*ComptimeLocal;
 }
 
-fn add_loop_local(unit : *Unit, frame : *ComptimeFrame, name : ex_string_view, value_type : *ResolvedType) : *ComptimeLocal {
+fn add_loop_local(unit : *Unit, frame : *ComptimeFrame, name : []const u8, value_type : *ResolvedType) : *ComptimeLocal {
 	const bytes = arena_bytes(unit.arena, type_byte_size(value_type) as u64);
-	return list_push(&frame.locals, ComptimeLocal { name, bytes, value_type, no_value() });
+	return frame.locals.push(ComptimeLocal { name, bytes, value_type, no_value() });
 }
 
 fn add_loop_locals(c : *Checker, unit : *Unit, frame : *ComptimeFrame, fs : *ForStatement, value_type : *ResolvedType) : LoopLocals {
 	const value = add_loop_local(unit, frame, fs.value_var, value_type);
 	var key : ?*ComptimeLocal = null;
-	if fs.is_key_value { key = add_loop_local(unit, frame, fs.key_var, primitive(c, TypeKind.ISIZE)); }
+	if fs.is_key_value { key = add_loop_local(unit, frame, fs.key_var, primitive(c, .ISIZE)); }
 	return LoopLocals { value, key };
 }
 
@@ -99,16 +99,16 @@ fn store_index(optional : ?*ComptimeLocal, index : i64) : void {
 fn eval_sequence_for(c : *Checker, unit : *Unit, fs : *ForStatement, frame : *ComptimeFrame) : ComptimeValue {
 	const elements = fs.unroll_elements else return interpret_error(c, fs.base.token, "Comptime for loop requires an unrolled array or range");
 	const container_type = fs.begin.resolved_type;
-	if not is_resolved(container_type) or (container_type.kind != TypeKind.ARRAY and container_type.kind != TypeKind.SLICE) {
+	if not is_resolved(container_type) or (container_type.kind != .ARRAY and container_type.kind != .SLICE) {
 		return interpret_error(c, fs.begin.token, "Comptime array for loop requires an array or slice");
 	}
 	const element_type = child_type(container_type) else return no_value();
 	const element_size = type_byte_size(element_type);
 	const locals = add_loop_locals(c, unit, frame, fs, element_type);
 	for i in 0..elements.values.size {
-		const element = evaluate(c, unit, list_get(&elements.values, i), frame);
+		const element = evaluate(c, unit, elements.values.get(i), frame);
 		if failed(element) { return element; }
-		var convertible = element.kind == ComptimeKind.VALUE;
+		var convertible = element.kind == .VALUE;
 		if convertible { convertible = can_implicitly_convert(element.value_type, element_type); }
 		if not convertible {
 			_ = error_type(c, fs.body.base.token, "Cannot convert comptime for element to ", element_type);
@@ -117,7 +117,7 @@ fn eval_sequence_for(c : *Checker, unit : *Unit, fs : *ForStatement, frame : *Co
 		copy_bytes(storage_of(locals.value), bytes_of(element), element_size);
 		store_index(locals.key, i as i64);
 		const body = eval_statement(c, unit, cast(fs.body, Statement), frame);
-		if failed(body) or body.kind != ComptimeKind.VOID { return body; }
+		if failed(body) or body.kind != .VOID { return body; }
 	}
 	return void_value();
 }
@@ -129,7 +129,7 @@ fn eval_for(c : *Checker, unit : *Unit, fs : *ForStatement, frame : *ComptimeFra
 	if failed(begin) { return begin; }
 	const end = evaluate(c, unit, end_node, frame);
 	if failed(end) { return end; }
-	var integers = begin.kind == ComptimeKind.VALUE and end.kind == ComptimeKind.VALUE;
+	var integers = begin.kind == .VALUE and end.kind == .VALUE;
 	if integers { integers = is_integer_or_untyped(begin.value_type) and is_integer_or_untyped(end.value_type); }
 	if not integers { return interpret_error(c, fs.base.token, "Comptime for loop bounds must be integer values"); }
 	const begin_value = comptime_to_i64(bytes_of(begin), begin.value_type.kind);
@@ -137,14 +137,14 @@ fn eval_for(c : *Checker, unit : *Unit, fs : *ForStatement, frame : *ComptimeFra
 	var loop_type = fs.begin.resolved_type;
 	var is_integer = is_resolved(loop_type);
 	if is_integer { is_integer = is_integer_type(loop_type); }
-	if not is_integer { loop_type = primitive(c, TypeKind.I64); }
+	if not is_integer { loop_type = primitive(c, .I64); }
 	const locals = add_loop_locals(c, unit, frame, fs, loop_type);
 	for value in begin_value..end_value {
 		var bits = value as u64;
-		_ = write_comptime_numeric(storage_of(locals.value), cast((&bits), u8), TypeKind.U64, loop_type.kind);
+		_ = write_comptime_numeric(storage_of(locals.value), cast((&bits), u8), .U64, loop_type.kind);
 		store_index(locals.key, value);
 		const body = eval_statement(c, unit, cast(fs.body, Statement), frame);
-		if failed(body) or body.kind != ComptimeKind.VOID { return body; }
+		if failed(body) or body.kind != .VOID { return body; }
 	}
 	return void_value();
 }
@@ -156,34 +156,34 @@ struct LValue {
 
 fn resolve_comptime_lvalue(c : *Checker, unit : *Unit, expr : *Expression, frame : *ComptimeFrame, out_value : *LValue) : bool {
 	match expr.kind {
-		case ExpressionKind.IDENTIFIER:
+		case .IDENTIFIER:
 			var local = find_frame_local(frame, cast(expr, IdentifierExpression).name) else { return false; };
 			out_value.bytes = storage_of(local);
 			out_value.value_type = local.value_type;
 			return true;
-		case ExpressionKind.MEMBER:
+		case .MEMBER:
 			const member = cast(expr, MemberExpression);
 			var object = member.expression else { return false; };
 			var base : LValue = undefined;
 			if not resolve_comptime_lvalue(c, unit, object, frame, &base) { return false; }
-			if base.value_type.kind != TypeKind.STRUCT { return false; }
+			if base.value_type.kind != .STRUCT { return false; }
 			const st = cast(base.value_type, StructResolvedType);
 			const i = find_field(st, member.name.value);
 			if i < 0 { return false; }
-			const field = list_at(&st.fields, i);
+			const field = st.fields.at(i);
 			if not is_resolved(field.value_type) { return false; }
 			out_value.bytes = offset_of(base.bytes, field.offset as u64);
 			out_value.value_type = field.value_type;
 			return true;
-		case ExpressionKind.BRACKET:
+		case .BRACKET:
 			const br = cast(expr, BracketExpression);
 			if br.args.size != 1 { return false; }
 			var container : LValue = undefined;
 			if not resolve_comptime_lvalue(c, unit, br.subject, frame, &container) { return false; }
-			if container.value_type.kind != TypeKind.ARRAY { return false; }
+			if container.value_type.kind != .ARRAY { return false; }
 			const array = cast(container.value_type, ArrayResolvedType);
-			const index = evaluate(c, unit, list_get(&br.args, 0), frame);
-			if index.kind != ComptimeKind.VALUE { return false; }
+			const index = evaluate(c, unit, br.args.get(0), frame);
+			if index.kind != .VALUE { return false; }
 			if not is_integer_or_untyped(index.value_type) { return false; }
 			const at = comptime_to_i64(bytes_of(index), index.value_type.kind);
 			if at < 0 or at >= array.size { return false; }
@@ -192,7 +192,6 @@ fn resolve_comptime_lvalue(c : *Checker, unit : *Unit, expr : *Expression, frame
 			return true;
 		case: return false;
 	}
-	return false;
 }
 
 fn apply_compound(c : *Checker, token : Token, op : TokenType, t : *ResolvedType, lhs : *u8, rhs : *u8) : bool {
@@ -201,10 +200,10 @@ fn apply_compound(c : *Checker, token : Token, op : TokenType, t : *ResolvedType
 		var a = comptime_to_f64(lhs, kind);
 		const b = comptime_to_f64(rhs, kind);
 		match op {
-			case TokenType.PLUS_EQUAL: a += b;
-			case TokenType.MINUS_EQUAL: a -= b;
-			case TokenType.STAR_EQUAL: a *= b;
-			case TokenType.SLASH_EQUAL:
+			case .PLUS_EQUAL: a += b;
+			case .MINUS_EQUAL: a -= b;
+			case .STAR_EQUAL: a *= b;
+			case .SLASH_EQUAL:
 				if b == 0.0 {
 					error_line(c, token, "Division by zero");
 					return false;
@@ -212,27 +211,27 @@ fn apply_compound(c : *Checker, token : Token, op : TokenType, t : *ResolvedType
 				a /= b;
 			case: return false;
 		}
-		_ = write_comptime_numeric(lhs, cast((&a), u8), TypeKind.F64, kind);
+		_ = write_comptime_numeric(lhs, cast((&a), u8), .F64, kind);
 		return true;
 	}
-	const is_unsigned = is_unsigned_kind(kind) or kind == TypeKind.BYTE;
+	const is_unsigned = is_unsigned_kind(kind) or kind == .BYTE;
 	const x = comptime_to_u64(lhs, kind);
 	const y = comptime_to_u64(rhs, kind);
 	var result : u64 = 0;
 	match op {
-		case TokenType.PLUS_EQUAL: result = x + y;
-		case TokenType.MINUS_EQUAL: result = x - y;
-		case TokenType.STAR_EQUAL: result = x * y;
-		case TokenType.SLASH_EQUAL:
+		case .PLUS_EQUAL: result = x + y;
+		case .MINUS_EQUAL: result = x - y;
+		case .STAR_EQUAL: result = x * y;
+		case .SLASH_EQUAL:
 			if y == 0 {
 				error_line(c, token, "Division by zero");
 				return false;
 			}
 			if is_unsigned { result = x / y; }
 			else { result = ((x as i64) / (y as i64)) as u64; }
-		case TokenType.AMPERSAND_EQUAL: result = x & y;
-		case TokenType.PIPE_EQUAL: result = x | y;
-		case TokenType.CARET_EQUAL: result = x ^ y;
+		case .AMPERSAND_EQUAL: result = x & y;
+		case .PIPE_EQUAL: result = x | y;
+		case .CARET_EQUAL: result = x ^ y;
 		case: return false;
 	}
 	// truncate to the storage size
@@ -253,19 +252,19 @@ fn eval_assign(c : *Checker, unit : *Unit, assign : *AssignStatement, frame : *C
 		_ = error_type(c, assign.lhs.token, "Cannot assign comptime value to variable of type ", lhs_type);
 		return no_value();
 	}
-	if assign.op == TokenType.EQUAL {
+	if assign.op == .EQUAL {
 		if is_untyped_numeric(value.value_type) { _ = write_comptime_numeric(target.bytes, bytes_of(value), value.value_type.kind, lhs_type.kind); }
 		else { copy_bytes(target.bytes, bytes_of(value), type_byte_size(lhs_type)); }
 		return void_value();
 	}
 	if not is_numeric_type(lhs_type) or not is_numeric_or_untyped(value.value_type) { return interpret_error(c, token, "Comptime compound assignment requires numeric values"); }
-	if assign.op == TokenType.SHIFT_LEFT_EQUAL or assign.op == TokenType.SHIFT_RIGHT_EQUAL {
+	if assign.op == .SHIFT_LEFT_EQUAL or assign.op == .SHIFT_RIGHT_EQUAL {
 		if not is_integer_or_untyped(lhs_type) or not is_integer_or_untyped(value.value_type) { return interpret_error(c, token, "Shift requires integer values"); }
 		const size = type_byte_size(lhs_type);
 		const raw = read_raw(target.bytes, size);
 		var negative = false;
 		const count = comptime_shift_count(value, &negative);
-		var bits = comptime_shift(assign.op == TokenType.SHIFT_LEFT_EQUAL, is_signed_integer_kind(lhs_type.kind), size, raw, negative, count);
+		var bits = comptime_shift(assign.op == .SHIFT_LEFT_EQUAL, is_signed_integer_kind(lhs_type.kind), size, raw, negative, count);
 		_ = store_bytes(target.bytes, (&bits) as cptr, size);
 		return void_value();
 	}
@@ -280,7 +279,7 @@ fn eval_if(c : *Checker, unit : *Unit, ifs : *IfStatement, frame : *ComptimeFram
 	const cond = evaluate(c, unit, ifs.condition, frame);
 	if failed(cond) { return cond; }
 	if const binding = ifs.nullable_binding {
-		if cond.kind != ComptimeKind.VALUE or cond.value_type.kind != TypeKind.NULLABLE {
+		if cond.kind != .VALUE or cond.value_type.kind != .NULLABLE {
 			return interpret_error(c, ifs.condition.token, "Comptime nullable if binding requires a nullable value");
 		}
 		const payload = cast(cond.value_type, NullableResolvedType).inner;
@@ -288,13 +287,13 @@ fn eval_if(c : *Checker, unit : *Unit, ifs : *IfStatement, frame : *ComptimeFram
 			const mark = frame.locals.size;
 			add_frame_local(frame, binding.name, value_of(payload, offset_of(bytes_of(cond), nullable_payload_offset(payload) as u64)));
 			const result = eval_statement(c, unit, cast(ifs.body, Statement), frame);
-			list_truncate(&frame.locals, mark);
+			frame.locals.truncate(mark);
 			return result;
 		}
 		if const else_branch = ifs.else_branch { return eval_statement(c, unit, else_branch, frame); }
 		return void_value();
 	}
-	if cond.kind != ComptimeKind.VALUE or cond.value_type.kind != TypeKind.BOOL {
+	if cond.kind != .VALUE or cond.value_type.kind != .BOOL {
 		_ = error_type(c, ifs.condition.token, "Comptime if condition must be a boolean value, got ", cond.value_type);
 		return no_value();
 	}
@@ -305,47 +304,46 @@ fn eval_if(c : *Checker, unit : *Unit, ifs : *IfStatement, frame : *ComptimeFram
 
 fn eval_statement(c : *Checker, unit : *Unit, statement : *Statement, frame : *ComptimeFrame) : ComptimeValue {
 	match statement.kind {
-		case StatementKind.FOR: return eval_for(c, unit, cast(statement, ForStatement), frame);
-		case StatementKind.WHILE:
+		case .FOR: return eval_for(c, unit, cast(statement, ForStatement), frame);
+		case .WHILE:
 			const ws = cast(statement, WhileStatement);
 			while true {
 				const cond = evaluate(c, unit, ws.condition, frame);
 				if failed(cond) { return cond; }
-				if cond.kind != ComptimeKind.VALUE or cond.value_type.kind != TypeKind.BOOL {
+				if cond.kind != .VALUE or cond.value_type.kind != .BOOL {
 					_ = error_type(c, ws.condition.token, "Comptime while condition must be a boolean value, got ", cond.value_type);
 					return no_value();
 				}
 				if bytes_of(cond).* == 0 { break; }
 				const body = eval_statement(c, unit, cast(ws.body, Statement), frame);
-				if failed(body) or body.kind != ComptimeKind.VOID { return body; }
+				if failed(body) or body.kind != .VOID { return body; }
 			}
 			return void_value();
-		case StatementKind.ASSIGN: return eval_assign(c, unit, cast(statement, AssignStatement), frame);
-		case StatementKind.IF: return eval_if(c, unit, cast(statement, IfStatement), frame);
-		case StatementKind.VAR_DECL:
+		case .ASSIGN: return eval_assign(c, unit, cast(statement, AssignStatement), frame);
+		case .IF: return eval_if(c, unit, cast(statement, IfStatement), frame);
+		case .VAR_DECL:
 			const decl = cast(statement, VarDeclStatement);
 			const result = evaluate(c, unit, decl.expression, frame);
 			if failed(result) { return result; }
 			add_frame_local(frame, decl.name, result);
 			return void_value();
-		case StatementKind.RETURN:
+		case .RETURN:
 			var result = cast(statement, ReturnStatement).expression else return interpret_error(c, statement.token, "Void function cannot be called in comptime context");
 			return evaluate(c, unit, result, frame);
-		case StatementKind.BLOCK:
+		case .BLOCK:
 			const block = cast(statement, BlockStatement);
 			const mark = frame.locals.size;
 			for i in 0..block.statements.size {
-				const result = eval_statement(c, unit, list_get(&block.statements, i), frame);
-				if failed(result) or result.kind != ComptimeKind.VOID {
-					list_truncate(&frame.locals, mark);
+				const result = eval_statement(c, unit, block.statements.get(i), frame);
+				if failed(result) or result.kind != .VOID {
+					frame.locals.truncate(mark);
 					return result;
 				}
 			}
-			list_truncate(&frame.locals, mark);
+			frame.locals.truncate(mark);
 			return void_value();
 		case:
 			error_format(c, statement.token, "Comptime evaluation of this statement kind is not implemented yet");
 			return no_value();
 	}
-	return no_value();
 }

@@ -1,4 +1,4 @@
-// Port of external/evox/tools/bytecode.h structs, instruction encoding/decoding,
+// Bytecode structs, instruction encoding/decoding,
 // relocation, and lifecycle helpers.
 
 import "std:mem" as mem
@@ -37,23 +37,23 @@ export fn ex_dec_s8c(insn : u32) : i8 { return ((insn >> 24) & 0xff) as i8; }
 export fn ex_dec_s24(insn : u32) : i32 { return (insn as i32) >> 8; }
 
 export fn ex_op_extra_words(op : ex_op) : u32 {
-	if op == ex_op.EX_OP_LOAD_CONST_32 or op == ex_op.EX_OP_FRAME_PTR or op == ex_op.EX_OP_GLOBAL_PTR or op == ex_op.EX_OP_CONST_PTR or op == ex_op.EX_OP_LOAD_INDEXED_32 or op == ex_op.EX_OP_LOAD_INDEXED_64 or op == ex_op.EX_OP_STORE_INDEXED_32 or op == ex_op.EX_OP_STORE_INDEXED_64 or op == ex_op.EX_OP_MADD_F32 or op == ex_op.EX_OP_MADD_F64 or op == ex_op.EX_OP_MSUB_F32 or op == ex_op.EX_OP_MSUB_F64 or op == ex_op.EX_OP_NMADD_F32 or op == ex_op.EX_OP_NMADD_F64 or op == ex_op.EX_OP_NMSUB_F32 or op == ex_op.EX_OP_NMSUB_F64 or op == ex_op.EX_OP_CAST or op == ex_op.EX_OP_JZ or op == ex_op.EX_OP_JNZ or op == ex_op.EX_OP_PANIC {
+	if op == .EX_OP_LOAD_CONST_32 or op == .EX_OP_FRAME_PTR or op == .EX_OP_GLOBAL_PTR or op == .EX_OP_CONST_PTR or op == .EX_OP_LOAD_INDEXED_32 or op == .EX_OP_LOAD_INDEXED_64 or op == .EX_OP_STORE_INDEXED_32 or op == .EX_OP_STORE_INDEXED_64 or op == .EX_OP_MADD_F32 or op == .EX_OP_MADD_F64 or op == .EX_OP_MSUB_F32 or op == .EX_OP_MSUB_F64 or op == .EX_OP_NMADD_F32 or op == .EX_OP_NMADD_F64 or op == .EX_OP_NMSUB_F32 or op == .EX_OP_NMSUB_F64 or op == .EX_OP_CAST or op == .EX_OP_JZ or op == .EX_OP_JNZ or op == .EX_OP_PANIC {
 		return 1;
 	}
 	var opv : u8 = op as u8;
 	if opv >= (ex_op.EX_OP_EQ as u8) and opv <= (ex_op.EX_OP_INC_JLT_I64 as u8) {
 		return 1;
 	}
-	if op == ex_op.EX_OP_LOAD_CONST_64 or op == ex_op.EX_OP_STRING_SLICE or op == ex_op.EX_OP_MEMZERO or op == ex_op.EX_OP_BOUNDS_CHECK or op == ex_op.EX_OP_SLICE_REF or op == ex_op.EX_OP_CALL_DIRECT or op == ex_op.EX_OP_CALL_NATIVE or op == ex_op.EX_OP_RETURN {
+	if op == .EX_OP_LOAD_CONST_64 or op == .EX_OP_STRING_SLICE or op == .EX_OP_MEMZERO or op == .EX_OP_BOUNDS_CHECK or op == .EX_OP_SLICE_REF or op == .EX_OP_CALL_DIRECT or op == .EX_OP_CALL_NATIVE or op == .EX_OP_RETURN {
 		return 2;
 	}
-	if op == ex_op.EX_OP_COPY or op == ex_op.EX_OP_SLICE_EQ or op == ex_op.EX_OP_CALL_INDIRECT or op == ex_op.EX_OP_YIELD {
+	if op == .EX_OP_COPY or op == .EX_OP_SLICE_EQ or op == .EX_OP_CALL_INDIRECT or op == .EX_OP_YIELD {
 		return 3;
 	}
-	if op == ex_op.EX_OP_LOAD_PTR or op == ex_op.EX_OP_STORE_PTR {
+	if op == .EX_OP_LOAD_PTR or op == .EX_OP_STORE_PTR {
 		return 4;
 	}
-	if op == ex_op.EX_OP_SLICE {
+	if op == .EX_OP_SLICE {
 		return 5;
 	}
 	return 0;
@@ -317,9 +317,9 @@ extern struct ex_function_bc {
 	code : cptr;
 	code_size : u32;
 	fast_entry_offset : u32;
-	source_map : cptr;
+	source_map : ?*ex_bytecode_source_map_entry;
 	source_map_count : u32;
-	locals : cptr;
+	locals : ?*ex_bytecode_local_debug_entry;
 	local_count : u32;
 }
 
@@ -342,43 +342,43 @@ extern struct ex_bytecode_unit {
 }
 
 extern struct ex_bytecode {
-	units : cptr;
+	units : ?*ex_bytecode_unit;
 	unit_count : u32;
-	unit_imports : cptr;
+	unit_imports : ?*u32;
 	unit_import_count : u32;
 	host : cptr;
 	arena : cptr;
-	functions : cptr;
+	functions : ?*ex_function_bc;
 	function_count : u32;
 	function_capacity : u32;
 	global_size : u32;
 	has_global_init : bool;
-	strings : cptr;
+	strings : ?*ex_string_view;
 	string_count : u32;
-	const_data : cptr;
+	const_data : ?*u8;
 	const_data_size : u32;
-	const_relocs : cptr;
+	const_relocs : ?*u32;
 	const_reloc_count : u32;
-	locations : cptr;
+	locations : ?*ex_bytecode_location;
 	location_count : u32;
-	global_debug : cptr;
+	global_debug : ?*ex_bytecode_global_debug_entry;
 	global_debug_count : u32;
-	type_info : cptr;
+	type_info : ?*ex_type;
 	type_info_count : u32;
 	type_info_capacity : u32;
-	type_fields : cptr;
+	type_fields : ?*ex_type_field_info;
 	type_field_count : u32;
 	type_field_capacity : u32;
-	type_attributes : cptr;
+	type_attributes : ?*ex_type_attribute_info;
 	type_attribute_count : u32;
 	type_attribute_capacity : u32;
-	type_member_indices : cptr;
+	type_member_indices : ?*u32;
 	type_member_count : u32;
 	type_member_capacity : u32;
-	type_enum_values : cptr;
+	type_enum_values : ?*ex_type_enum_value_info;
 	type_enum_value_count : u32;
 	type_enum_value_capacity : u32;
-	breakpoints : cptr;
+	breakpoints : ?*ex_bytecode_breakpoint;
 	breakpoint_count : u32;
 	breakpoint_capacity : u32;
 }
@@ -449,9 +449,9 @@ export fn ex_self_bytecode_relocate_const_data(bc : *ex_bytecode, data : cptr, t
 	if bc.*.const_reloc_count == 0 or bc.*.const_relocs == null or data == null {
 		return;
 	}
-	var base : u64 = bc.*.const_data as u64;
+	var base : u64 = cptr_of(bc.*.const_data) as u64;
 	var data_addr : u64 = data as u64;
-	var reloc_bytes : []byte = mem.bytes_from_ptr(bc.*.const_relocs, (bc.*.const_reloc_count as i64) * 4);
+	var reloc_bytes : []byte = mem.bytes_from_ptr(cptr_of(bc.*.const_relocs), (bc.*.const_reloc_count as i64) * 4);
 	var relocs : []u32 = reloc_bytes as []u32;
 	for i in 0..bc.*.const_reloc_count {
 		var off : u64 = relocs[i] as u64;
@@ -466,92 +466,98 @@ export fn ex_self_bytecode_relocate_const_data(bc : *ex_bytecode, data : cptr, t
 	}
 }
 
-export fn ex_bytecode_destroy(bc : *ex_bytecode) : void {
-	if (bc as cptr) == null { return; }
+export fn ex_bytecode_destroy(maybe_bc : ?*ex_bytecode) : void {
+	const bc = maybe_bc else return;
 	if bc.*.breakpoints != null {
-		free(bc.*.breakpoints);
+		free(cptr_of(bc.*.breakpoints));
 		bc.*.breakpoints = null;
 		bc.*.breakpoint_count = 0;
 		bc.*.breakpoint_capacity = 0;
 	}
 }
 
-export fn ex_bytecode_type_count(bc : *ex_bytecode) : u32 {
-	if (bc as cptr) == null { return 0; }
+export fn ex_bytecode_type_count(maybe_bc : ?*ex_bytecode) : u32 {
+	const bc = maybe_bc else return 0;
 	return bc.*.type_info_count;
 }
 
-export fn ex_bytecode_type(bc : *ex_bytecode, index : u32) : cptr {
-	if (bc as cptr) == null or index >= bc.*.type_info_count { return null; }
-	return ((bc.*.type_info as u64) + (index as u64) * (sizeof(ex_type) as u64)) as cptr;
+export fn ex_bytecode_type(maybe_bc : ?*ex_bytecode, index : u32) : cptr {
+	const bc = maybe_bc else return null;
+	if index >= bc.*.type_info_count { return null; }
+	return element_at(bc.*.type_info, index) as cptr;
 }
 
-export fn ex_type_from_any(rt : *ex_runtime, value : cptr) : cptr {
-	if (rt as cptr) == null or value == null { return null; }
+export fn ex_type_from_any(maybe_rt : ?*ex_runtime, value : cptr) : cptr {
+	const rt = maybe_rt else return null;
+	if value == null { return null; }
 	var idx_ptr : *u32 = from_cptr(((value as u64) + 8) as cptr, u32);
 	return ex_bytecode_type(from_cptr(rt.*.bytecode, ex_bytecode), idx_ptr.*);
 }
 
-export fn ex_primitive_type_from_kind(rt : *ex_runtime, kind : ex_type_kind) : cptr {
+export fn ex_primitive_type_from_kind(maybe_rt : ?*ex_runtime, kind : ex_type_kind) : cptr {
 	var is_prim : bool = false;
-	if kind == ex_type_kind.EX_TYPE_VOID or kind == ex_type_kind.EX_TYPE_BOOL or kind == ex_type_kind.EX_TYPE_I8 or kind == ex_type_kind.EX_TYPE_U8 or kind == ex_type_kind.EX_TYPE_I16 or kind == ex_type_kind.EX_TYPE_U16 or kind == ex_type_kind.EX_TYPE_I32 or kind == ex_type_kind.EX_TYPE_U32 or kind == ex_type_kind.EX_TYPE_I64 or kind == ex_type_kind.EX_TYPE_U64 or kind == ex_type_kind.EX_TYPE_F32 or kind == ex_type_kind.EX_TYPE_F64 or kind == ex_type_kind.EX_TYPE_CPTR {
+	if kind == .EX_TYPE_VOID or kind == .EX_TYPE_BOOL or kind == .EX_TYPE_I8 or kind == .EX_TYPE_U8 or kind == .EX_TYPE_I16 or kind == .EX_TYPE_U16 or kind == .EX_TYPE_I32 or kind == .EX_TYPE_U32 or kind == .EX_TYPE_I64 or kind == .EX_TYPE_U64 or kind == .EX_TYPE_F32 or kind == .EX_TYPE_F64 or kind == .EX_TYPE_CPTR {
 		is_prim = true;
 	}
 	if not is_prim { return null; }
-	if (rt as cptr) == null or rt.*.bytecode == null { return null; }
+	const rt = maybe_rt else return null;
+	if rt.*.bytecode == null { return null; }
 	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
 	for i in 0..bc.*.type_info_count {
-		var t : *ex_type = from_cptr(((bc.*.type_info as u64) + (i as u64) * (sizeof(ex_type) as u64)) as cptr, ex_type);
+		var t : *ex_type = element_at(bc.*.type_info, i);
 		if t.*.kind == kind { return t as cptr; }
 	}
 	return null;
 }
 
-export fn ex_type_attribute_count(t : *ex_type) : u32 {
-	if (t as cptr) == null { return 0; }
+export fn ex_type_attribute_count(maybe_t : ?*ex_type) : u32 {
+	const t = maybe_t else return 0;
 	return t.*.attribute_count;
 }
 
-export fn ex_type_attribute_value(t : *ex_type, attribute_index : u32) : ex_attribute {
-	if (t as cptr) == null or t.*.bytecode == null or attribute_index >= t.*.attribute_count {
+export fn ex_type_attribute_value(maybe_t : ?*ex_type, attribute_index : u32) : ex_attribute {
+	const t = maybe_t else return ex_attribute { null, null };
+	if t.*.bytecode == null or attribute_index >= t.*.attribute_count {
 		return ex_attribute { null, null };
 	}
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var attr_idx : u32 = t.*.first_attribute_index + attribute_index;
-	var info : *ex_type_attribute_info = from_cptr(((bc.*.type_attributes as u64) + (attr_idx as u64) * (sizeof(ex_type_attribute_info) as u64)) as cptr, ex_type_attribute_info);
+	var info : *ex_type_attribute_info = element_at(bc.*.type_attributes, attr_idx);
 	if info.*.type_index >= bc.*.type_info_count {
 		return ex_attribute { null, null };
 	}
-	var attr_type : cptr = ((bc.*.type_info as u64) + (info.*.type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+	var attr_type : cptr = element_at(bc.*.type_info, info.*.type_index) as cptr;
 	return ex_attribute { attr_type, info.*.value };
 }
 
-export fn ex_type_struct_field_attribute_count(t : *ex_type, field_index : u32) : u32 {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_STRUCT or t.*.bytecode == null or field_index >= t.*.field_count {
+export fn ex_type_struct_field_attribute_count(maybe_t : ?*ex_type, field_index : u32) : u32 {
+	const t = maybe_t else return 0;
+	if t.*.kind != .EX_TYPE_STRUCT or t.*.bytecode == null or field_index >= t.*.field_count {
 		return 0;
 	}
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var f_idx : u32 = t.*.first_field_index + field_index;
-	var f : *ex_type_field_info = from_cptr(((bc.*.type_fields as u64) + (f_idx as u64) * (sizeof(ex_type_field_info) as u64)) as cptr, ex_type_field_info);
+	var f : *ex_type_field_info = element_at(bc.*.type_fields, f_idx);
 	return f.*.attribute_count;
 }
 
-export fn ex_type_struct_field_attribute_value(t : *ex_type, field_index : u32, attribute_index : u32) : ex_attribute {
-	if (t as cptr) == null or t.*.kind != ex_type_kind.EX_TYPE_STRUCT or t.*.bytecode == null or field_index >= t.*.field_count {
+export fn ex_type_struct_field_attribute_value(maybe_t : ?*ex_type, field_index : u32, attribute_index : u32) : ex_attribute {
+	const t = maybe_t else return ex_attribute { null, null };
+	if t.*.kind != .EX_TYPE_STRUCT or t.*.bytecode == null or field_index >= t.*.field_count {
 		return ex_attribute { null, null };
 	}
 	var bc : *ex_bytecode = from_cptr(t.*.bytecode, ex_bytecode);
 	var f_idx : u32 = t.*.first_field_index + field_index;
-	var f : *ex_type_field_info = from_cptr(((bc.*.type_fields as u64) + (f_idx as u64) * (sizeof(ex_type_field_info) as u64)) as cptr, ex_type_field_info);
+	var f : *ex_type_field_info = element_at(bc.*.type_fields, f_idx);
 	if attribute_index >= f.*.attribute_count {
 		return ex_attribute { null, null };
 	}
 	var attr_idx : u32 = f.*.first_attribute_index + attribute_index;
-	var info : *ex_type_attribute_info = from_cptr(((bc.*.type_attributes as u64) + (attr_idx as u64) * (sizeof(ex_type_attribute_info) as u64)) as cptr, ex_type_attribute_info);
+	var info : *ex_type_attribute_info = element_at(bc.*.type_attributes, attr_idx);
 	if info.*.type_index >= bc.*.type_info_count {
 		return ex_attribute { null, null };
 	}
-	var attr_type : cptr = ((bc.*.type_info as u64) + (info.*.type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+	var attr_type : cptr = element_at(bc.*.type_info, info.*.type_index) as cptr;
 	return ex_attribute { attr_type, info.*.value };
 }
 
@@ -673,7 +679,7 @@ fn bcr_string(r : *BcReader) : ex_string_view {
 	if length > 0 {
 		mem.memcpy(mem.bytes_from_ptr(p, length as i64), mem.bytes_from_ptr(r.*.cursor as cptr, length as i64));
 	}
-	var nul : *u8 = from_cptr(((p as u64) + (length as u64)) as cptr, u8);
+	var nul : *u8 = from_cptr(offset_ptr(p, length), u8);
 	nul.* = 0;
 	r.*.cursor += (length as u64);
 	return ex_string_view { p as cstr, length as i64 };
@@ -687,24 +693,25 @@ fn bc_valid_range(first : u32, n : u32, count : u32) : bool {
 	return n == 0 or ((first as u64) + (n as u64) <= (count as u64));
 }
 
-export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) : ex_result {
-	if (bc as cptr) == null or write_fn == null {
-		return ex_result.EX_RESULT_INVALID_ARGUMENT;
+export fn ex_bytecode_save(maybe_bc : ?*ex_bytecode, write_fn : cptr, userdata : cptr) : ex_result {
+	const bc = maybe_bc else return .EX_RESULT_INVALID_ARGUMENT;
+	if write_fn == null {
+		return .EX_RESULT_INVALID_ARGUMENT;
 	}
-	var w : BcWriter = BcWriter { write_fn, userdata };
+	var w = BcWriter { write_fn, userdata };
 	bcw_u32(&w, BYTECODE_IMAGE_MAGIC as u32);
 	bcw_u32(&w, BYTECODE_IMAGE_VERSION as u32);
 
 	bcw_u32(&w, bc.*.unit_count);
 	for i in 0..bc.*.unit_count {
-		var u : *ex_bytecode_unit = from_cptr(((bc.*.units as u64) + (i as u64) * (sizeof(ex_bytecode_unit) as u64)) as cptr, ex_bytecode_unit);
+		var u : *ex_bytecode_unit = element_at(bc.*.units, i);
 		bcw_string(&w, u.*.source_name);
 		bcw_u32(&w, u.*.first_import);
 		bcw_u32(&w, u.*.import_count);
 	}
 	bcw_u32(&w, bc.*.unit_import_count);
 	for i in 0..bc.*.unit_import_count {
-		var imp : *u32 = from_cptr(((bc.*.unit_imports as u64) + (i as u64) * 4) as cptr, u32);
+		var imp : *u32 = element_at(bc.*.unit_imports, i);
 		bcw_u32(&w, imp.*);
 	}
 
@@ -713,7 +720,7 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 
 	bcw_u32(&w, bc.*.function_count);
 	for i in 0..bc.*.function_count {
-		var f : *ex_function_bc = from_cptr(((bc.*.functions as u64) + (i as u64) * (sizeof(ex_function_bc) as u64)) as cptr, ex_function_bc);
+		var f : *ex_function_bc = element_at(bc.*.functions, i);
 		bcw_string(&w, f.*.name);
 		bcw_string(&w, f.*.unit_path);
 		bcw_u32(&w, f.*.kind as u32);
@@ -728,13 +735,13 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 		bcw_bytes(&w, f.*.code, f.*.code_size as u64);
 		bcw_u32(&w, f.*.source_map_count);
 		for j in 0..f.*.source_map_count {
-			var sm : *ex_bytecode_source_map_entry = from_cptr(((f.*.source_map as u64) + (j as u64) * (sizeof(ex_bytecode_source_map_entry) as u64)) as cptr, ex_bytecode_source_map_entry);
+			var sm : *ex_bytecode_source_map_entry = element_at(f.*.source_map, j);
 			bcw_u32(&w, sm.*.code_offset);
 			bcw_u32(&w, sm.*.location_index);
 		}
 		bcw_u32(&w, f.*.local_count);
 		for j in 0..f.*.local_count {
-			var loc : *ex_bytecode_local_debug_entry = from_cptr(((f.*.locals as u64) + (j as u64) * (sizeof(ex_bytecode_local_debug_entry) as u64)) as cptr, ex_bytecode_local_debug_entry);
+			var loc : *ex_bytecode_local_debug_entry = element_at(f.*.locals, j);
 			bcw_string(&w, loc.*.name);
 			bcw_u32(&w, loc.*.offset);
 			bcw_u32(&w, loc.*.byte_size);
@@ -745,13 +752,13 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 
 	bcw_u32(&w, bc.*.string_count);
 	for i in 0..bc.*.string_count {
-		var sv : *ex_string_view = from_cptr(((bc.*.strings as u64) + (i as u64) * (sizeof(ex_string_view) as u64)) as cptr, ex_string_view);
+		var sv : *ex_string_view = element_at(bc.*.strings, i);
 		bcw_string(&w, sv.*);
 	}
 
 	bcw_u32(&w, bc.*.location_count);
 	for i in 0..bc.*.location_count {
-		var loc : *ex_bytecode_location = from_cptr(((bc.*.locations as u64) + (i as u64) * (sizeof(ex_bytecode_location) as u64)) as cptr, ex_bytecode_location);
+		var loc : *ex_bytecode_location = element_at(bc.*.locations, i);
 		bcw_u32(&w, loc.*.unit_index);
 		bcw_u32(&w, loc.*.line);
 		bcw_u32(&w, loc.*.column);
@@ -759,7 +766,7 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 
 	bcw_u32(&w, bc.*.global_debug_count);
 	for i in 0..bc.*.global_debug_count {
-		var g : *ex_bytecode_global_debug_entry = from_cptr(((bc.*.global_debug as u64) + (i as u64) * (sizeof(ex_bytecode_global_debug_entry) as u64)) as cptr, ex_bytecode_global_debug_entry);
+		var g : *ex_bytecode_global_debug_entry = element_at(bc.*.global_debug, i);
 		bcw_string(&w, g.*.name);
 		bcw_u32(&w, g.*.unit_index);
 		bcw_u32(&w, g.*.offset);
@@ -769,7 +776,7 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 
 	bcw_u32(&w, bc.*.type_info_count);
 	for i in 0..bc.*.type_info_count {
-		var t : *ex_type = from_cptr(((bc.*.type_info as u64) + (i as u64) * (sizeof(ex_type) as u64)) as cptr, ex_type);
+		var t : *ex_type = element_at(bc.*.type_info, i);
 		bcw_u32(&w, t.*.kind as u32);
 		bcw_u32(&w, t.*.byte_size);
 		bcw_u32(&w, t.*.alignment);
@@ -790,7 +797,7 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 
 	bcw_u32(&w, bc.*.type_field_count);
 	for i in 0..bc.*.type_field_count {
-		var tf : *ex_type_field_info = from_cptr(((bc.*.type_fields as u64) + (i as u64) * (sizeof(ex_type_field_info) as u64)) as cptr, ex_type_field_info);
+		var tf : *ex_type_field_info = element_at(bc.*.type_fields, i);
 		bcw_string(&w, tf.*.name);
 		bcw_u32(&w, tf.*.type_index);
 		bcw_u32(&w, tf.*.offset);
@@ -800,11 +807,11 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 
 	bcw_u32(&w, bc.*.type_attribute_count);
 	for i in 0..bc.*.type_attribute_count {
-		var ta : *ex_type_attribute_info = from_cptr(((bc.*.type_attributes as u64) + (i as u64) * (sizeof(ex_type_attribute_info) as u64)) as cptr, ex_type_attribute_info);
+		var ta : *ex_type_attribute_info = element_at(bc.*.type_attributes, i);
 		bcw_u32(&w, ta.*.type_index);
 		var val_sz : u32 = 0;
 		if ta.*.type_index < bc.*.type_info_count {
-			var at : *ex_type = from_cptr(((bc.*.type_info as u64) + (ta.*.type_index as u64) * (sizeof(ex_type) as u64)) as cptr, ex_type);
+			var at : *ex_type = element_at(bc.*.type_info, ta.*.type_index);
 			val_sz = at.*.byte_size;
 		}
 		bcw_bytes(&w, ta.*.value, val_sz as u64);
@@ -812,13 +819,13 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 
 	bcw_u32(&w, bc.*.type_member_count);
 	for i in 0..bc.*.type_member_count {
-		var m : *u32 = from_cptr(((bc.*.type_member_indices as u64) + (i as u64) * 4) as cptr, u32);
+		var m : *u32 = element_at(bc.*.type_member_indices, i);
 		bcw_u32(&w, m.*);
 	}
 
 	bcw_u32(&w, bc.*.type_enum_value_count);
 	for i in 0..bc.*.type_enum_value_count {
-		var ev : *ex_type_enum_value_info = from_cptr(((bc.*.type_enum_values as u64) + (i as u64) * (sizeof(ex_type_enum_value_info) as u64)) as cptr, ex_type_enum_value_info);
+		var ev : *ex_type_enum_value_info = element_at(bc.*.type_enum_values, i);
 		bcw_string(&w, ev.*.name);
 		bcw_u64(&w, ev.*.value_bits);
 	}
@@ -826,57 +833,58 @@ export fn ex_bytecode_save(bc : *ex_bytecode, write_fn : cptr, userdata : cptr) 
 	bcw_u32(&w, bc.*.const_data_size);
 	if bc.*.const_data_size > 0 {
 		var tmp : cptr = malloc(bc.*.const_data_size as u64);
-		if tmp == null { return ex_result.EX_RESULT_FAILURE; }
-		mem.memcpy(mem.bytes_from_ptr(tmp, bc.*.const_data_size as i64), mem.bytes_from_ptr(bc.*.const_data, bc.*.const_data_size as i64));
+		if tmp == null { return .EX_RESULT_FAILURE; }
+		mem.memcpy(mem.bytes_from_ptr(tmp, bc.*.const_data_size as i64), mem.bytes_from_ptr(cptr_of(bc.*.const_data), bc.*.const_data_size as i64));
 		ex_self_bytecode_relocate_const_data(bc, tmp, false);
 		bcw_bytes(&w, tmp, bc.*.const_data_size as u64);
 		free(tmp);
 	}
 	bcw_u32(&w, bc.*.const_reloc_count);
 	for i in 0..bc.*.const_reloc_count {
-		var rel : *u32 = from_cptr(((bc.*.const_relocs as u64) + (i as u64) * 4) as cptr, u32);
+		var rel : *u32 = element_at(bc.*.const_relocs, i);
 		bcw_u32(&w, rel.*);
 	}
-	return ex_result.EX_RESULT_OK;
+	return .EX_RESULT_OK;
 }
 
-export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_bytecode {
-	if (host as cptr) == null or (host.*.arena.allocate as cptr) == null or data == null {
+export fn ex_bytecode_load(maybe_host : ?*ex_host, data : cptr, size : u64) : ?*ex_bytecode {
+	const host = maybe_host else return null;
+	if host.*.arena.allocate == null or data == null {
 		return null;
 	}
-	var r : BcReader = BcReader { host, data as u64, (data as u64) + size, true };
+	var r = BcReader { host, data as u64, (data as u64) + size, true };
 	var magic : u32 = bcr_u32(&r);
 	var version : u32 = bcr_u32(&r);
 	if magic != (BYTECODE_IMAGE_MAGIC as u32) or version != (BYTECODE_IMAGE_VERSION as u32) {
 		return null;
 	}
 
-	const memory = bcr_alloc_zero(&r, 1, sizeof(ex_bytecode) as u64, 8);
+	const memory = bcr_alloc_zero(&r, 1, sizeof(ex_bytecode), 8);
 	if memory == null { return null; }
 	var bc : *ex_bytecode = from_cptr(memory, ex_bytecode);
 	bc.*.host = host as cptr;
 	bc.*.arena = (&host.*.arena) as cptr;
 
 	bc.*.unit_count = bcr_count(&r);
-	bc.*.units = bcr_alloc_zero(&r, bc.*.unit_count, sizeof(ex_bytecode_unit) as u64, 8);
+	bc.*.units = bcr_alloc_zero(&r, bc.*.unit_count, sizeof(ex_bytecode_unit), 8) as ?*ex_bytecode_unit;
 	for i in 0..bc.*.unit_count {
 		if not r.ok { break; }
-		var u : *ex_bytecode_unit = from_cptr(((bc.*.units as u64) + (i as u64) * (sizeof(ex_bytecode_unit) as u64)) as cptr, ex_bytecode_unit);
+		var u : *ex_bytecode_unit = element_at(bc.*.units, i);
 		u.*.source_name = bcr_string(&r);
 		u.*.first_import = bcr_u32(&r);
 		u.*.import_count = bcr_u32(&r);
 	}
 	bc.*.unit_import_count = bcr_count(&r);
-	bc.*.unit_imports = bcr_alloc_zero(&r, bc.*.unit_import_count, 4, 4);
+	bc.*.unit_imports = bcr_alloc_zero(&r, bc.*.unit_import_count, 4, 4) as ?*u32;
 	for i in 0..bc.*.unit_import_count {
 		if not r.ok { break; }
-		var imp : *u32 = from_cptr(((bc.*.unit_imports as u64) + (i as u64) * 4) as cptr, u32);
+		var imp : *u32 = element_at(bc.*.unit_imports, i);
 		imp.* = bcr_u32(&r);
 		if imp.* >= bc.*.unit_count { return null; }
 	}
 	for i in 0..bc.*.unit_count {
 		if not r.ok { break; }
-		var u : *ex_bytecode_unit = from_cptr(((bc.*.units as u64) + (i as u64) * (sizeof(ex_bytecode_unit) as u64)) as cptr, ex_bytecode_unit);
+		var u : *ex_bytecode_unit = element_at(bc.*.units, i);
 		if not bc_valid_range(u.*.first_import, u.*.import_count, bc.*.unit_import_count) {
 			return null;
 		}
@@ -887,10 +895,10 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 
 	bc.*.function_count = bcr_count(&r);
 	bc.*.function_capacity = bc.*.function_count;
-	bc.*.functions = bcr_alloc_zero(&r, bc.*.function_count, sizeof(ex_function_bc) as u64, 8);
+	bc.*.functions = bcr_alloc_zero(&r, bc.*.function_count, sizeof(ex_function_bc), 8) as ?*ex_function_bc;
 	for i in 0..bc.*.function_count {
 		if not r.ok { break; }
-		var f : *ex_function_bc = from_cptr(((bc.*.functions as u64) + (i as u64) * (sizeof(ex_function_bc) as u64)) as cptr, ex_function_bc);
+		var f : *ex_function_bc = element_at(bc.*.functions, i);
 		f.*.name = bcr_string(&r);
 		f.*.unit_path = bcr_string(&r);
 		f.*.kind = (bcr_u32(&r) as i32) as ex_function_kind;
@@ -908,18 +916,18 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 		f.*.code = bcr_alloc(&r, f.*.code_size as u64, 8);
 		bcr_bytes(&r, f.*.code, f.*.code_size as u64);
 		f.*.source_map_count = bcr_count(&r);
-		f.*.source_map = bcr_alloc_zero(&r, f.*.source_map_count, sizeof(ex_bytecode_source_map_entry) as u64, 4);
+		f.*.source_map = bcr_alloc_zero(&r, f.*.source_map_count, sizeof(ex_bytecode_source_map_entry), 4) as ?*ex_bytecode_source_map_entry;
 		for j in 0..f.*.source_map_count {
 			if not r.ok { break; }
-			var sm : *ex_bytecode_source_map_entry = from_cptr(((f.*.source_map as u64) + (j as u64) * (sizeof(ex_bytecode_source_map_entry) as u64)) as cptr, ex_bytecode_source_map_entry);
+			var sm : *ex_bytecode_source_map_entry = element_at(f.*.source_map, j);
 			sm.*.code_offset = bcr_u32(&r);
 			sm.*.location_index = bcr_u32(&r);
 		}
 		f.*.local_count = bcr_count(&r);
-		f.*.locals = bcr_alloc_zero(&r, f.*.local_count, sizeof(ex_bytecode_local_debug_entry) as u64, 8);
+		f.*.locals = bcr_alloc_zero(&r, f.*.local_count, sizeof(ex_bytecode_local_debug_entry), 8) as ?*ex_bytecode_local_debug_entry;
 		for j in 0..f.*.local_count {
 			if not r.ok { break; }
-			var loc : *ex_bytecode_local_debug_entry = from_cptr(((f.*.locals as u64) + (j as u64) * (sizeof(ex_bytecode_local_debug_entry) as u64)) as cptr, ex_bytecode_local_debug_entry);
+			var loc : *ex_bytecode_local_debug_entry = element_at(f.*.locals, j);
 			loc.*.name = bcr_string(&r);
 			loc.*.offset = bcr_u32(&r);
 			loc.*.byte_size = bcr_u32(&r);
@@ -929,18 +937,18 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 	}
 
 	bc.*.string_count = bcr_count(&r);
-	bc.*.strings = bcr_alloc_zero(&r, bc.*.string_count, sizeof(ex_string_view) as u64, 8);
+	bc.*.strings = bcr_alloc_zero(&r, bc.*.string_count, sizeof(ex_string_view), 8) as ?*ex_string_view;
 	for i in 0..bc.*.string_count {
 		if not r.ok { break; }
-		var sv : *ex_string_view = from_cptr(((bc.*.strings as u64) + (i as u64) * (sizeof(ex_string_view) as u64)) as cptr, ex_string_view);
+		var sv : *ex_string_view = element_at(bc.*.strings, i);
 		sv.* = bcr_string(&r);
 	}
 
 	bc.*.location_count = bcr_count(&r);
-	bc.*.locations = bcr_alloc_zero(&r, bc.*.location_count, sizeof(ex_bytecode_location) as u64, 4);
+	bc.*.locations = bcr_alloc_zero(&r, bc.*.location_count, sizeof(ex_bytecode_location), 4) as ?*ex_bytecode_location;
 	for i in 0..bc.*.location_count {
 		if not r.ok { break; }
-		var loc : *ex_bytecode_location = from_cptr(((bc.*.locations as u64) + (i as u64) * (sizeof(ex_bytecode_location) as u64)) as cptr, ex_bytecode_location);
+		var loc : *ex_bytecode_location = element_at(bc.*.locations, i);
 		loc.*.unit_index = bcr_u32(&r);
 		loc.*.line = bcr_u32(&r);
 		loc.*.column = bcr_u32(&r);
@@ -948,10 +956,10 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 	}
 
 	bc.*.global_debug_count = bcr_count(&r);
-	bc.*.global_debug = bcr_alloc_zero(&r, bc.*.global_debug_count, sizeof(ex_bytecode_global_debug_entry) as u64, 8);
+	bc.*.global_debug = bcr_alloc_zero(&r, bc.*.global_debug_count, sizeof(ex_bytecode_global_debug_entry), 8) as ?*ex_bytecode_global_debug_entry;
 	for i in 0..bc.*.global_debug_count {
 		if not r.ok { break; }
-		var g : *ex_bytecode_global_debug_entry = from_cptr(((bc.*.global_debug as u64) + (i as u64) * (sizeof(ex_bytecode_global_debug_entry) as u64)) as cptr, ex_bytecode_global_debug_entry);
+		var g : *ex_bytecode_global_debug_entry = element_at(bc.*.global_debug, i);
 		g.*.name = bcr_string(&r);
 		g.*.unit_index = bcr_u32(&r);
 		g.*.offset = bcr_u32(&r);
@@ -962,10 +970,10 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 
 	bc.*.type_info_count = bcr_count(&r);
 	bc.*.type_info_capacity = bc.*.type_info_count;
-	bc.*.type_info = bcr_alloc_zero(&r, bc.*.type_info_count, sizeof(ex_type) as u64, 8);
+	bc.*.type_info = bcr_alloc_zero(&r, bc.*.type_info_count, sizeof(ex_type), 8) as ?*ex_type;
 	for i in 0..bc.*.type_info_count {
 		if not r.ok { break; }
-		var t : *ex_type = from_cptr(((bc.*.type_info as u64) + (i as u64) * (sizeof(ex_type) as u64)) as cptr, ex_type);
+		var t : *ex_type = element_at(bc.*.type_info, i);
 		t.*.bytecode = bc as cptr;
 		t.*.kind = (bcr_u32(&r) as i32) as ex_type_kind;
 		t.*.byte_size = bcr_u32(&r);
@@ -987,10 +995,10 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 
 	bc.*.type_field_count = bcr_count(&r);
 	bc.*.type_field_capacity = bc.*.type_field_count;
-	bc.*.type_fields = bcr_alloc_zero(&r, bc.*.type_field_count, sizeof(ex_type_field_info) as u64, 8);
+	bc.*.type_fields = bcr_alloc_zero(&r, bc.*.type_field_count, sizeof(ex_type_field_info), 8) as ?*ex_type_field_info;
 	for i in 0..bc.*.type_field_count {
 		if not r.ok { break; }
-		var tf : *ex_type_field_info = from_cptr(((bc.*.type_fields as u64) + (i as u64) * (sizeof(ex_type_field_info) as u64)) as cptr, ex_type_field_info);
+		var tf : *ex_type_field_info = element_at(bc.*.type_fields, i);
 		tf.*.name = bcr_string(&r);
 		tf.*.type_index = bcr_u32(&r);
 		tf.*.offset = bcr_u32(&r);
@@ -1000,13 +1008,13 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 
 	bc.*.type_attribute_count = bcr_count(&r);
 	bc.*.type_attribute_capacity = bc.*.type_attribute_count;
-	bc.*.type_attributes = bcr_alloc_zero(&r, bc.*.type_attribute_count, sizeof(ex_type_attribute_info) as u64, 8);
+	bc.*.type_attributes = bcr_alloc_zero(&r, bc.*.type_attribute_count, sizeof(ex_type_attribute_info), 8) as ?*ex_type_attribute_info;
 	for i in 0..bc.*.type_attribute_count {
 		if not r.ok { break; }
-		var ta : *ex_type_attribute_info = from_cptr(((bc.*.type_attributes as u64) + (i as u64) * (sizeof(ex_type_attribute_info) as u64)) as cptr, ex_type_attribute_info);
+		var ta : *ex_type_attribute_info = element_at(bc.*.type_attributes, i);
 		ta.*.type_index = bcr_u32(&r);
 		if ta.*.type_index >= bc.*.type_info_count { return null; }
-		var at : *ex_type = from_cptr(((bc.*.type_info as u64) + (ta.*.type_index as u64) * (sizeof(ex_type) as u64)) as cptr, ex_type);
+		var at : *ex_type = element_at(bc.*.type_info, ta.*.type_index);
 		var val_sz : u32 = at.*.byte_size;
 		var val_ptr : cptr = bcr_alloc(&r, val_sz as u64, 16);
 		bcr_bytes(&r, val_ptr, val_sz as u64);
@@ -1015,57 +1023,57 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 
 	bc.*.type_member_count = bcr_count(&r);
 	bc.*.type_member_capacity = bc.*.type_member_count;
-	bc.*.type_member_indices = bcr_alloc_zero(&r, bc.*.type_member_count, 4, 4);
+	bc.*.type_member_indices = bcr_alloc_zero(&r, bc.*.type_member_count, 4, 4) as ?*u32;
 	for i in 0..bc.*.type_member_count {
 		if not r.ok { break; }
-		var m : *u32 = from_cptr(((bc.*.type_member_indices as u64) + (i as u64) * 4) as cptr, u32);
+		var m : *u32 = element_at(bc.*.type_member_indices, i);
 		m.* = bcr_u32(&r);
 	}
 
 	bc.*.type_enum_value_count = bcr_count(&r);
 	bc.*.type_enum_value_capacity = bc.*.type_enum_value_count;
-	bc.*.type_enum_values = bcr_alloc_zero(&r, bc.*.type_enum_value_count, sizeof(ex_type_enum_value_info) as u64, 8);
+	bc.*.type_enum_values = bcr_alloc_zero(&r, bc.*.type_enum_value_count, sizeof(ex_type_enum_value_info), 8) as ?*ex_type_enum_value_info;
 	for i in 0..bc.*.type_enum_value_count {
 		if not r.ok { break; }
-		var ev : *ex_type_enum_value_info = from_cptr(((bc.*.type_enum_values as u64) + (i as u64) * (sizeof(ex_type_enum_value_info) as u64)) as cptr, ex_type_enum_value_info);
+		var ev : *ex_type_enum_value_info = element_at(bc.*.type_enum_values, i);
 		ev.*.name = bcr_string(&r);
 		ev.*.value_bits = bcr_u64(&r);
 	}
 
 	bc.*.const_data_size = bcr_count(&r);
-	bc.*.const_data = bcr_alloc(&r, bc.*.const_data_size as u64, 16);
-	bcr_bytes(&r, bc.*.const_data, bc.*.const_data_size as u64);
+	bc.*.const_data = bcr_alloc(&r, bc.*.const_data_size as u64, 16) as ?*u8;
+	bcr_bytes(&r, cptr_of(bc.*.const_data), bc.*.const_data_size as u64);
 	bc.*.const_reloc_count = bcr_count(&r);
-	bc.*.const_relocs = bcr_alloc_zero(&r, bc.*.const_reloc_count, 4, 4);
+	bc.*.const_relocs = bcr_alloc_zero(&r, bc.*.const_reloc_count, 4, 4) as ?*u32;
 	for i in 0..bc.*.const_reloc_count {
 		if not r.ok { break; }
-		var rel : *u32 = from_cptr(((bc.*.const_relocs as u64) + (i as u64) * 4) as cptr, u32);
+		var rel : *u32 = element_at(bc.*.const_relocs, i);
 		rel.* = bcr_u32(&r);
 		if not r.ok { return null; }
 		if not bc_valid_range(rel.*, 8, bc.*.const_data_size) { return null; }
-		var tgt_ptr : *u64 = from_cptr(((bc.*.const_data as u64) + (rel.* as u64)) as cptr, u64);
+		var tgt_ptr : *u64 = from_cptr((cptr_of(bc.*.const_data) as u64 + (rel.* as u64)) as cptr, u64);
 		if tgt_ptr.* > (bc.*.const_data_size as u64) { return null; }
 	}
 	if not r.ok { return null; }
 
 	for i in 0..bc.*.function_count {
-		var f : *ex_function_bc = from_cptr(((bc.*.functions as u64) + (i as u64) * (sizeof(ex_function_bc) as u64)) as cptr, ex_function_bc);
+		var f : *ex_function_bc = element_at(bc.*.functions, i);
 		if not bc_valid_index_or_none(f.*.return_type_index, bc.*.type_info_count) { return null; }
 		for j in 0..f.*.source_map_count {
-			var sm : *ex_bytecode_source_map_entry = from_cptr(((f.*.source_map as u64) + (j as u64) * (sizeof(ex_bytecode_source_map_entry) as u64)) as cptr, ex_bytecode_source_map_entry);
+			var sm : *ex_bytecode_source_map_entry = element_at(f.*.source_map, j);
 			if sm.*.location_index >= bc.*.location_count { return null; }
 		}
 		for j in 0..f.*.local_count {
-			var loc : *ex_bytecode_local_debug_entry = from_cptr(((f.*.locals as u64) + (j as u64) * (sizeof(ex_bytecode_local_debug_entry) as u64)) as cptr, ex_bytecode_local_debug_entry);
+			var loc : *ex_bytecode_local_debug_entry = element_at(f.*.locals, j);
 			if not bc_valid_index_or_none(loc.*.type_index, bc.*.type_info_count) { return null; }
 		}
 	}
 	for i in 0..bc.*.global_debug_count {
-		var g : *ex_bytecode_global_debug_entry = from_cptr(((bc.*.global_debug as u64) + (i as u64) * (sizeof(ex_bytecode_global_debug_entry) as u64)) as cptr, ex_bytecode_global_debug_entry);
+		var g : *ex_bytecode_global_debug_entry = element_at(bc.*.global_debug, i);
 		if not bc_valid_index_or_none(g.*.type_index, bc.*.type_info_count) { return null; }
 	}
 	for i in 0..bc.*.type_info_count {
-		var t : *ex_type = from_cptr(((bc.*.type_info as u64) + (i as u64) * (sizeof(ex_type) as u64)) as cptr, ex_type);
+		var t : *ex_type = element_at(bc.*.type_info, i);
 		if not bc_valid_range(t.*.first_field_index, t.*.field_count, bc.*.type_field_count) { return null; }
 		if not bc_valid_range(t.*.first_attribute_index, t.*.attribute_count, bc.*.type_attribute_count) { return null; }
 		if not bc_valid_range(t.*.first_member_index, t.*.member_count, bc.*.type_member_count) { return null; }
@@ -1073,15 +1081,15 @@ export fn ex_bytecode_load(host : *ex_host, data : cptr, size : u64) : ?*ex_byte
 		if not bc_valid_index_or_none(t.*.element_type_index, bc.*.type_info_count) { return null; }
 	}
 	for i in 0..bc.*.type_field_count {
-		var tf : *ex_type_field_info = from_cptr(((bc.*.type_fields as u64) + (i as u64) * (sizeof(ex_type_field_info) as u64)) as cptr, ex_type_field_info);
+		var tf : *ex_type_field_info = element_at(bc.*.type_fields, i);
 		if not bc_valid_index_or_none(tf.*.type_index, bc.*.type_info_count) { return null; }
 		if not bc_valid_range(tf.*.first_attribute_index, tf.*.attribute_count, bc.*.type_attribute_count) { return null; }
 	}
 	for i in 0..bc.*.type_member_count {
-		var m : *u32 = from_cptr(((bc.*.type_member_indices as u64) + (i as u64) * 4) as cptr, u32);
+		var m : *u32 = element_at(bc.*.type_member_indices, i);
 		if not bc_valid_index_or_none(m.*, bc.*.type_info_count) { return null; }
 	}
-	ex_self_bytecode_relocate_const_data(bc, bc.*.const_data, true);
+	ex_self_bytecode_relocate_const_data(bc, cptr_of(bc.*.const_data), true);
 	return bc;
 }
 

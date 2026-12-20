@@ -254,10 +254,11 @@ Rules:
 - field order is declaration order and follows the target C ABI for size,
   alignment, padding, and field offsets
 - field types must be C-ABI-compatible Evox types, such as primitives,
-  pointers, `cptr`, `cstr`, other `extern struct` types, or static arrays of
+  pointers (including nullable pointers `?*T`, which are plain C pointers that
+  may be null), `cptr`, `cstr`, other `extern struct` types, or static arrays of
   compatible element types
 - slices, tagged unions, function values, ordinary script-only structs, and
-  nullable value types are not C-ABI-compatible fields
+  nullable value types other than `?*T` are not C-ABI-compatible fields
 - recursive containment by value is not allowed; use a pointer field for C
   self-referential structs
 - `sizeof`, `alignof`, field access, pointers, and passing by value or pointer
@@ -2722,9 +2723,10 @@ fn move_up(w : world.World, e : entity.Entity) : void {
 Rules:
 
 - if `x.foo(a, b)` is not resolved by other language features (enum, struct field, namespace), it's retried as `foo(x, a, b)`
-- the receiver is inserted unchanged; a pointer receiver requires a pointer
-  expression, such as `p.foo(a, b)` for a function whose first parameter is
-  `*T`
+- if the first parameter of `foo` is a pointer (`*T` or `*const T`) to the type
+  of `x`, and `x` is not itself a pointer, its address is passed:
+  `x.foo(a, b)` means `foo(&x, a, b)` (see [Receiver address](#receiver-address));
+  otherwise the receiver is inserted unchanged
 - method syntax dispatches on the receiver: the declaring namespace of the receiver's type is searched first, and only if it has no match does lookup fall back to the current module and unaliased imports; a local function never shadows a same-named function from the receiver type's unit
 - does not apply to primitive receiver types, e.g. `4.foo(a, b)` is invalid
 - alias-qualified calls (`entity.destroy(e)`) are always unambiguous
@@ -2742,6 +2744,34 @@ fn example(e : entity.Entity) : void {
 	entity.destroy(e); // calls entity.destroy - explicit namespace, always unambiguous
 }
 ```
+
+#### Receiver address
+
+```cpp
+struct Counter { value : i32; }
+fn add(c : *Counter, v : i32) : void { c.value += v; }
+fn get(c : *const Counter) : i32 { return c.value; }
+
+fn example(p : *Counter) : void {
+	var counter : Counter = Counter { 0 };
+	counter.add(1);         // add(&counter, 1)
+	p.add(1);               // already a pointer, passed as is
+	const frozen : Counter = counter;
+	_ = frozen.get();       // get(&frozen)
+	frozen.add(1);          // error: &frozen is *const Counter
+}
+```
+
+The implicit address follows the same rules as an explicit `&`:
+
+- the receiver must be a variable, field, element or dereference; a temporary,
+  such as the result of a call, is a compile-time error
+- the address of an immutable value is `*const T`, so it can only be passed to a
+  `*const T` parameter
+- it applies only to method syntax; `add(counter, 1)` is still an error
+- it does not apply to `?*T` parameters
+- for a template, the first parameter must be spelled as a pointer, such as
+  `*List($T)`
 
 Pointer-based mutable container operations use the same method-style syntax:
 

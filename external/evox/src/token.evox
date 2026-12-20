@@ -1,4 +1,4 @@
-// Port of external/evox/token.h
+// Tokens and source locations.
 
 import "capi_types"
 
@@ -128,6 +128,6 @@ extern struct SourceLocEntry {
 
 extern struct Token {
 	type : TokenType;
-	value : ex_string_view;
+	value : []const u8;
 	src_loc : u32;
 }

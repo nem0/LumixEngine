@@ -1,4 +1,4 @@
-// Port of ssa_lower.cpp: the runtime type reflection tables (SsaTypeInfoBuilder).
+// The runtime type reflection tables (SsaTypeInfoBuilder).
 
 import "std:mem" as mem
 import "capi_types"
@@ -31,12 +31,12 @@ fn new_type_info_builder(host : *ex_host, scratch : *ex_arena, mod : *SsaModule)
 	b.host = host;
 	b.scratch = scratch;
 	b.mod = mod;
-	list_init(&b.sources, scratch);
-	list_init(&b.types, scratch);
-	list_init(&b.fields, scratch);
-	list_init(&b.attributes, scratch);
-	list_init(&b.member_indices, scratch);
-	list_init(&b.enum_values, scratch);
+	b.sources.init(scratch);
+	b.types.init(scratch);
+	b.fields.init(scratch);
+	b.attributes.init(scratch);
+	b.member_indices.init(scratch);
+	b.enum_values.init(scratch);
 	return b;
 }
 
@@ -44,34 +44,34 @@ fn host_alloc(host : *ex_host, size : u64, alignment : u64) : cptr {
 	return host.arena.allocate(host.arena.user_data, size, alignment);
 }
 
-fn copy_to_arena(arena : *ex_arena, src : ex_string_view) : ex_string_view {
+fn copy_to_arena(arena : *ex_arena, src : []const u8) : []const u8 {
 	if src.length <= 0 { return empty_string(); }
 	const memory = arena.allocate(arena.user_data, src.length as u64, 1);
-	mem.memcpy(mem.bytes_from_ptr(memory, src.length), mem.bytes_from_ptr(src.begin as cptr, src.length));
-	return ex_string_view { memory as cstr, src.length };
+	mem.memcpy(mem.bytes_from_ptr(memory, src.length as i64), src as []const byte);
+	return make_string(memory, src.length);
 }
 
-fn copy_qualified_name(arena : *ex_arena, unit_path : ex_string_view, name : ex_string_view) : ex_string_view {
+fn copy_qualified_name(arena : *ex_arena, unit_path : []const u8, name : []const u8) : []const u8 {
 	if name.length <= 0 { return empty_string(); }
 	if unit_path.length <= 0 { return copy_to_arena(arena, name); }
 	const total = unit_path.length + 1 + name.length;
 	const memory = arena.allocate(arena.user_data, total as u64, 1);
-	const out = mem.bytes_from_ptr(memory, total) as []u8;
-	const path = string_bytes(unit_path);
-	const text = string_bytes(name);
+	const out = mem.bytes_from_ptr(memory, total as i64) as []u8;
+	const path = unit_path;
+	const text = name;
 	for i in 0..unit_path.length { out[i] = path[i]; }
 	out[unit_path.length] = 46;
 	for i in 0..name.length { out[unit_path.length + 1 + i] = text[i]; }
-	return ex_string_view { memory as cstr, total };
+	return make_string(memory, total);
 }
 
 fn struct_field_type_at(st : *StructResolvedType, index : i32) : ?*ResolvedType {
 	if index >= 0 and index < st.fields.size {
-		const field = list_at(&st.fields, index);
+		const field = st.fields.at(index);
 		if is_resolved(field.value_type) { return field.value_type; }
 	}
 	if index >= 0 and index < st.decl.fields.size {
-		const decl = list_at(&st.decl.fields, index);
+		const decl = st.decl.fields.at(index);
 		if const type_expr = decl.type_expr { return type_expr.resolved_type; }
 	}
 	return no_type();
@@ -79,33 +79,32 @@ fn struct_field_type_at(st : *StructResolvedType, index : i32) : ?*ResolvedType 
 
 fn to_ex_type_kind(kind : TypeKind) : ex_type_kind {
 	match kind {
-		case TypeKind.VOID: return ex_type_kind.EX_TYPE_VOID;
-		case TypeKind.BOOL: return ex_type_kind.EX_TYPE_BOOL;
-		case TypeKind.I8: return ex_type_kind.EX_TYPE_I8;
-		case TypeKind.I16: return ex_type_kind.EX_TYPE_I16;
-		case TypeKind.I32: return ex_type_kind.EX_TYPE_I32;
-		case TypeKind.I64, TypeKind.ISIZE: return ex_type_kind.EX_TYPE_I64;
-		case TypeKind.U8, TypeKind.BYTE: return ex_type_kind.EX_TYPE_U8;
-		case TypeKind.U16: return ex_type_kind.EX_TYPE_U16;
-		case TypeKind.U32: return ex_type_kind.EX_TYPE_U32;
-		case TypeKind.U64: return ex_type_kind.EX_TYPE_U64;
-		case TypeKind.F32: return ex_type_kind.EX_TYPE_F32;
-		case TypeKind.F64: return ex_type_kind.EX_TYPE_F64;
-		case TypeKind.CSTR, TypeKind.CPTR, TypeKind.POINTER: return ex_type_kind.EX_TYPE_CPTR;
-		case TypeKind.ANY: return ex_type_kind.EX_TYPE_ANY;
-		case TypeKind.UNTYPED_INT: return ex_type_kind.EX_TYPE_UNTYPED_INT;
-		case TypeKind.UNTYPED_FLOAT: return ex_type_kind.EX_TYPE_UNTYPED_FLOAT;
-		case TypeKind.ENUM: return ex_type_kind.EX_TYPE_ENUM;
-		case TypeKind.STRUCT: return ex_type_kind.EX_TYPE_STRUCT;
-		case TypeKind.FUNCTION: return ex_type_kind.EX_TYPE_FUNCTION;
-		case TypeKind.ARRAY: return ex_type_kind.EX_TYPE_ARRAY;
-		case TypeKind.SLICE: return ex_type_kind.EX_TYPE_SLICE;
-		case TypeKind.NULLABLE: return ex_type_kind.EX_TYPE_NULLABLE;
-		case TypeKind.UNION: return ex_type_kind.EX_TYPE_TAGGED_UNION;
-		case TypeKind.TUPLE: return ex_type_kind.EX_TYPE_TUPLE;
-		case: return ex_type_kind.EX_TYPE_INVALID;
+		case .VOID: return .EX_TYPE_VOID;
+		case .BOOL: return .EX_TYPE_BOOL;
+		case .I8: return .EX_TYPE_I8;
+		case .I16: return .EX_TYPE_I16;
+		case .I32: return .EX_TYPE_I32;
+		case .I64, .ISIZE: return .EX_TYPE_I64;
+		case .U8, .BYTE: return .EX_TYPE_U8;
+		case .U16: return .EX_TYPE_U16;
+		case .U32: return .EX_TYPE_U32;
+		case .U64: return .EX_TYPE_U64;
+		case .F32: return .EX_TYPE_F32;
+		case .F64: return .EX_TYPE_F64;
+		case .CSTR, .CPTR, .POINTER: return .EX_TYPE_CPTR;
+		case .ANY: return .EX_TYPE_ANY;
+		case .UNTYPED_INT: return .EX_TYPE_UNTYPED_INT;
+		case .UNTYPED_FLOAT: return .EX_TYPE_UNTYPED_FLOAT;
+		case .ENUM: return .EX_TYPE_ENUM;
+		case .STRUCT: return .EX_TYPE_STRUCT;
+		case .FUNCTION: return .EX_TYPE_FUNCTION;
+		case .ARRAY: return .EX_TYPE_ARRAY;
+		case .SLICE: return .EX_TYPE_SLICE;
+		case .NULLABLE: return .EX_TYPE_NULLABLE;
+		case .UNION: return .EX_TYPE_TAGGED_UNION;
+		case .TUPLE: return .EX_TYPE_TUPLE;
+		case: return .EX_TYPE_INVALID;
 	}
-	return ex_type_kind.EX_TYPE_INVALID;
 }
 
 fn has_value(attribute : *Attribute) : bool {
@@ -116,24 +115,24 @@ fn has_value(attribute : *Attribute) : bool {
 fn intern_attribute_types(b : *TypeInfoBuilder, optional : ?*List(Attribute), out : *List(u32)) : void {
 	var attributes = optional else return;
 	for i in 0..attributes.size {
-		const attribute = list_at(attributes, i);
+		const attribute = attributes.at(i);
 		if not has_value(attribute) { continue; }
-		_ = list_push(out, intern_type(b, attribute.resolved_type));
+		_ = out.push(intern_type(b, attribute.resolved_type));
 	}
 }
 
 fn add_attributes(b : *TypeInfoBuilder, optional : ?*List(Attribute), types : *List(u32), next : *i32) : void {
 	var attributes = optional else return;
 	for i in 0..attributes.size {
-		const attribute = list_at(attributes, i);
+		const attribute = attributes.at(i);
 		if not has_value(attribute) { continue; }
 		const size = type_byte_size(attribute.resolved_type);
 		const value = host_alloc(b.host, size as u64, 1);
 		var attribute_bytes = attribute.comptime_bytes else continue;
 		_ = store_bytes(from_cptr(value, u8), attribute_bytes as cptr, size);
-		const type_index = list_at(types, next.*).*;
+		const type_index = types.at(next.*).*;
 		next.* += 1;
-		_ = list_push(&b.attributes, ex_type_attribute_info { type_index, value });
+		_ = b.attributes.push(ex_type_attribute_info { type_index, value });
 	}
 }
 
@@ -144,16 +143,16 @@ fn intern_struct(b : *TypeInfoBuilder, st : *StructResolvedType, self_index : i3
 		owner_path = owner.path;
 	}
 	{
-		const entry = list_at(&b.types, self_index);
-		entry.name = copy_qualified_name(&b.host.arena, owner_path, decl.cached_name);
+		const entry = b.types.at(self_index);
+		entry.name = view_of(copy_qualified_name(&b.host.arena, owner_path, decl.cached_name));
 	}
 	var struct_attr_types : List(u32) = undefined;
-	list_init(&struct_attr_types, b.scratch);
+	struct_attr_types.init(b.scratch);
 	intern_attribute_types(b, decl.attributes, &struct_attr_types);
 	var field_attr_types : List(u32) = undefined;
-	list_init(&field_attr_types, b.scratch);
+	field_attr_types.init(b.scratch);
 	for i in 0..decl.fields.size {
-		const field = list_at(&decl.fields, i);
+		const field = decl.fields.at(i);
 		if struct_field_type_at(st, i) == null { continue; }
 		intern_attribute_types(b, field.attributes, &field_attr_types);
 	}
@@ -162,7 +161,7 @@ fn intern_struct(b : *TypeInfoBuilder, st : *StructResolvedType, self_index : i3
 	var next_attr : i32 = 0;
 	add_attributes(b, decl.attributes, &struct_attr_types, &next_attr);
 	{
-		const entry = list_at(&b.types, self_index);
+		const entry = b.types.at(self_index);
 		entry.first_attribute_index = struct_first_attr;
 		entry.attribute_count = (b.attributes.size as u32) - struct_first_attr;
 	}
@@ -171,15 +170,15 @@ fn intern_struct(b : *TypeInfoBuilder, st : *StructResolvedType, self_index : i3
 	var next_field_attr : i32 = 0;
 	for i in 0..decl.fields.size {
 		if struct_field_type_at(st, i) == null { continue; }
-		const decl_field = list_at(&decl.fields, i);
-		const layout = list_at(&st.fields, i);
+		const decl_field = decl.fields.at(i);
+		const layout = st.fields.at(i);
 		const first_attr = b.attributes.size as u32;
 		add_attributes(b, decl_field.attributes, &field_attr_types, &next_field_attr);
-		const name = copy_to_arena(&b.host.arena, decl_field.name.value);
-		_ = list_push(&b.fields, ex_type_field_info { name, EX_TYPE_INDEX_NONE_VALUE, layout.offset, first_attr, (b.attributes.size as u32) - first_attr });
+		const name = view_of(copy_to_arena(&b.host.arena, decl_field.name.value));
+		_ = b.fields.push(ex_type_field_info { name, EX_TYPE_INDEX_NONE_VALUE, layout.offset, first_attr, (b.attributes.size as u32) - first_attr });
 	}
 	{
-		const entry = list_at(&b.types, self_index);
+		const entry = b.types.at(self_index);
 		entry.first_field_index = struct_first_field;
 		entry.field_count = (b.fields.size as u32) - struct_first_field;
 	}
@@ -187,7 +186,7 @@ fn intern_struct(b : *TypeInfoBuilder, st : *StructResolvedType, self_index : i3
 	for i in 0..decl.fields.size {
 		const field_type = struct_field_type_at(st, i) else continue;
 		const type_index = intern_type(b, field_type);
-		const field = list_at(&b.fields, dst);
+		const field = b.fields.at(dst);
 		field.type_index = type_index;
 		dst += 1;
 	}
@@ -195,18 +194,18 @@ fn intern_struct(b : *TypeInfoBuilder, st : *StructResolvedType, self_index : i3
 
 fn set_element(b : *TypeInfoBuilder, self_index : i32, element : *ResolvedType, is_const : bool) : void {
 	const element_index = intern_type(b, element);
-	const entry = list_at(&b.types, self_index);
+	const entry = b.types.at(self_index);
 	entry.element_type_index = element_index;
 	entry.is_const = is_const;
 }
 
 fn intern_type(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
 	for i in 0..b.sources.size {
-		if types_equal(list_at(&b.sources, i).*, t) { return i as u32; }
+		if types_equal(b.sources.at(i).*, t) { return i as u32; }
 	}
 	const self_index = b.types.size;
-	_ = list_push(&b.sources, t);
-	const entry = list_push(&b.types, ex_type {
+	_ = b.sources.push(t);
+	const entry = b.types.push(ex_type {
 		null,
 		to_ex_type_kind(t.kind),
 		type_byte_size(t),
@@ -219,48 +218,48 @@ fn intern_type(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
 		b.member_indices.size as u32,
 		0,
 		b.enum_values.size as u32,
-		ex_type_kind.EX_TYPE_INVALID,
+		.EX_TYPE_INVALID,
 		EX_TYPE_INDEX_NONE_VALUE,
 		EX_TYPE_INDEX_NONE_VALUE,
 		false,
-		empty_string()
+		view_of("")
 	});
 
 	match t.kind {
-		case TypeKind.STRUCT: intern_struct(b, cast(t, StructResolvedType), self_index);
-		case TypeKind.UNION:
+		case .STRUCT: intern_struct(b, cast(t, StructResolvedType), self_index);
+		case .UNION:
 			const un = cast(t, UnionResolvedType);
 			const first_member = b.member_indices.size;
-			for i in 0..un.members.size { _ = list_push(&b.member_indices, EX_TYPE_INDEX_NONE_VALUE); }
+			for i in 0..un.members.size { _ = b.member_indices.push(EX_TYPE_INDEX_NONE_VALUE); }
 			entry.member_count = un.members.size as u32;
 			for i in 0..un.members.size {
-				const member = intern_type(b, list_at(&un.members, i).*);
-				const slot = list_at(&b.member_indices, first_member + i);
+				const member = intern_type(b, un.members.at(i).*);
+				const slot = b.member_indices.at(first_member + i);
 				slot.* = member;
 			}
-		case TypeKind.ENUM:
+		case .ENUM:
 			const en = cast(t, EnumResolvedType);
-			entry.enum_backing_kind = is_resolved(en.backing_type) ? to_ex_type_kind(en.backing_type.kind) : ex_type_kind.EX_TYPE_I32;
+			entry.enum_backing_kind = is_resolved(en.backing_type) ? to_ex_type_kind(en.backing_type.kind) : .EX_TYPE_I32;
 			var owner_path = empty_string();
 			if const owner = en.decl.cached_owner {
 				owner_path = owner.path;
 			}
-			entry.name = copy_qualified_name(&b.host.arena, owner_path, en.decl.cached_name);
+			entry.name = view_of(copy_qualified_name(&b.host.arena, owner_path, en.decl.cached_name));
 			const first_value = b.enum_values.size;
 			for i in 0..en.decl.members.size {
-				const member = list_at(&en.decl.members, i);
-				_ = list_push(&b.enum_values, ex_type_enum_value_info { copy_to_arena(&b.host.arena, member.name.value), enum_member_value(en, i) });
+				const member = en.decl.members.at(i);
+				_ = b.enum_values.push(ex_type_enum_value_info { view_of(copy_to_arena(&b.host.arena, member.name.value)), enum_member_value(en, i) });
 			}
 			entry.value_count = (b.enum_values.size - first_value) as u32;
-		case TypeKind.ARRAY:
+		case .ARRAY:
 			const array = cast(t, ArrayResolvedType);
 			set_element(b, self_index, array.element_type, false);
 			entry.array_length = (array.size >= 0 and array.size < 0xffffffff as i64) ? array.size as u32 : 0;
-		case TypeKind.SLICE:
+		case .SLICE:
 			const slice = cast(t, SliceResolvedType);
 			set_element(b, self_index, slice.element_type, slice.is_const);
-		case TypeKind.NULLABLE: set_element(b, self_index, cast(t, NullableResolvedType).inner, false);
-		case TypeKind.POINTER:
+		case .NULLABLE: set_element(b, self_index, cast(t, NullableResolvedType).inner, false);
+		case .POINTER:
 			const pointer = cast(t, PointerResolvedType);
 			set_element(b, self_index, pointer.inner, pointer.is_const);
 		case: {}
@@ -269,9 +268,9 @@ fn intern_type(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
 }
 
 fn commit_type_info(b : *TypeInfoBuilder) : void {
-	for i in 0..b.types.size { _ = list_push(&b.mod.type_info, list_at(&b.types, i).*); }
-	for i in 0..b.attributes.size { _ = list_push(&b.mod.type_attributes, list_at(&b.attributes, i).*); }
-	for i in 0..b.fields.size { _ = list_push(&b.mod.type_fields, list_at(&b.fields, i).*); }
-	for i in 0..b.member_indices.size { _ = list_push(&b.mod.type_member_indices, list_at(&b.member_indices, i).*); }
-	for i in 0..b.enum_values.size { _ = list_push(&b.mod.type_enum_values, list_at(&b.enum_values, i).*); }
+	for i in 0..b.types.size { _ = b.mod.type_info.push(b.types.at(i).*); }
+	for i in 0..b.attributes.size { _ = b.mod.type_attributes.push(b.attributes.at(i).*); }
+	for i in 0..b.fields.size { _ = b.mod.type_fields.push(b.fields.at(i).*); }
+	for i in 0..b.member_indices.size { _ = b.mod.type_member_indices.push(b.member_indices.at(i).*); }
+	for i in 0..b.enum_values.size { _ = b.mod.type_enum_values.push(b.enum_values.at(i).*); }
 }

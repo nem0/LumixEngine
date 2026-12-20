@@ -1,4 +1,4 @@
-// Port of ssa_lower.cpp: expressions.
+// SSA lowering: expressions.
 
 import "capi_types"
 import "bytecode"
@@ -26,15 +26,15 @@ fn load_or_addr(l : *Lowerer, addr : u32, t : *ResolvedType, as_rvalue : bool) :
 }
 
 fn emit_const_func(l : *Lowerer, index : u32, value_type : u32) : u32 {
-	return emit_op(l, SsaOp.CONST_FUNC, value_type, SSA_INVALID_VAL, SSA_INVALID_VAL, index);
+	return emit_op(l, .CONST_FUNC, value_type, SSA_INVALID_VAL, SSA_INVALID_VAL, index);
 }
 
 fn emit_global_ptr(l : *Lowerer, offset : u32) : u32 {
-	return emit_op(l, SsaOp.GLOBAL_PTR, SSA_TYPE_PTR, SSA_INVALID_VAL, SSA_INVALID_VAL, offset);
+	return emit_op(l, .GLOBAL_PTR, SSA_TYPE_PTR, SSA_INVALID_VAL, SSA_INVALID_VAL, offset);
 }
 
-fn emit_const_string(l : *Lowerer, value_type : u32, text : ex_string_view) : u32 {
-	var inst = ssa_inst(SsaOp.CONST_STRING, value_type);
+fn emit_const_string(l : *Lowerer, value_type : u32, text : []const u8) : u32 {
+	var inst = ssa_inst(.CONST_STRING, value_type);
 	inst.aux_u32 = intern_string(l, text);
 	inst.imm_u64 = text.length as u64;
 	return emit(l, inst);
@@ -51,18 +51,18 @@ fn emit_call(l : *Lowerer, op : SsaOp, value_type : u32, function_index_value : 
 
 fn emit_binary_call(l : *Lowerer, value_type : u32, function_index_value : u32, first : u32, second : u32) : u32 {
 	var args : List(u32) = undefined;
-	list_init(&args, l.scratch);
-	_ = list_push(&args, first);
-	_ = list_push(&args, second);
-	return emit_call(l, SsaOp.CALL_DIRECT, value_type, function_index_value, SSA_INVALID_VAL, &args);
+	args.init(l.scratch);
+	_ = args.push(first);
+	_ = args.push(second);
+	return emit_call(l, .CALL_DIRECT, value_type, function_index_value, SSA_INVALID_VAL, &args);
 }
 
 fn emit_slice_length(l : *Lowerer, slice : u32) : u32 {
-	return emit_unary(l, SsaOp.SLICE_LEN, SSA_TYPE_I64, slice);
+	return emit_unary(l, .SLICE_LEN, SSA_TYPE_I64, slice);
 }
 
 fn emit_slice_equal(l : *Lowerer, lhs : u32, rhs : u32, element : *ResolvedType) : u32 {
-	var inst = ssa_inst(SsaOp.SLICE_EQ, SSA_TYPE_BOOL);
+	var inst = ssa_inst(.SLICE_EQ, SSA_TYPE_BOOL);
 	inst.op0 = lhs;
 	inst.op1 = rhs;
 	inst.aux_u32 = type_byte_size(element);
@@ -71,7 +71,7 @@ fn emit_slice_equal(l : *Lowerer, lhs : u32, rhs : u32, element : *ResolvedType)
 }
 
 fn emit_bounds_check(l : *Lowerer, index : u32, length : u64) : void {
-	var inst = ssa_inst(SsaOp.BOUNDS_CHECK, SSA_TYPE_VOID);
+	var inst = ssa_inst(.BOUNDS_CHECK, SSA_TYPE_VOID);
 	inst.op0 = index;
 	inst.imm_u64 = length;
 	_ = emit(l, inst);
@@ -79,10 +79,10 @@ fn emit_bounds_check(l : *Lowerer, index : u32, length : u64) : void {
 
 fn represented_type(expr : *Expression) : ?*ResolvedType {
 	var represented = cast(expr.resolved_type, MetaType).inner;
-	if not is_resolved(represented) and expr.comptime_value.kind == ComptimeKind.TYPE { represented = expr.comptime_value.value_type; }
-	if not is_resolved(represented) and expr.kind == ExpressionKind.IDENTIFIER {
+	if not is_resolved(represented) and expr.comptime_value.kind == .TYPE { represented = expr.comptime_value.value_type; }
+	if not is_resolved(represented) and expr.kind == .IDENTIFIER {
 		const id = cast(expr, IdentifierExpression);
-		if const symbol = id.symbol { if symbol.comptime_value.kind == ComptimeKind.TYPE { represented = symbol.comptime_value.value_type; } }
+		if const symbol = id.symbol { if symbol.comptime_value.kind == .TYPE { represented = symbol.comptime_value.value_type; } }
 	}
 	return resolved_or_null(represented);
 }
@@ -90,8 +90,8 @@ fn represented_type(expr : *Expression) : ?*ResolvedType {
 fn lower_slice_expr(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	const sl = cast(expr, SliceExpression);
 	const base_type = sl.subject.resolved_type;
-	const is_array = base_type.kind == TypeKind.ARRAY;
-	const is_scalar = base_type.kind != TypeKind.SLICE and not is_array;
+	const is_array = base_type.kind == .ARRAY;
+	const is_scalar = base_type.kind != .SLICE and not is_array;
 	const src = lower_expr(l, sl.subject, not is_array and not is_scalar);
 	var elem_type = unresolved_type();
 	var src_len : u64 = 0;
@@ -110,7 +110,7 @@ fn lower_slice_expr(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	if const node = sl.begin { begin_value = emit_cast(l, lower_expr(l, node, true), SSA_TYPE_I64); }
 	if const node = sl.end { end_value = emit_cast(l, lower_expr(l, node, true), SSA_TYPE_I64); }
 	const result_type = lower_type(l, expr.resolved_type);
-	var inst = ssa_inst(SsaOp.SLICE_SUB, result_type);
+	var inst = ssa_inst(.SLICE_SUB, result_type);
 	inst.op0 = src;
 	inst.op1 = begin_value;
 	inst.op2 = end_value;
@@ -136,39 +136,39 @@ fn lower_bracket(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 			l.unpack_alloca = slot;
 		}
 		const tuple_type = cast(base_type, TupleResolvedType);
-		const element_ptr = emit_ptr_offset(l, l.unpack_alloca, list_get(&tuple_type.offsets, be.tuple_index as i32));
+		const element_ptr = emit_ptr_offset(l, l.unpack_alloca, tuple_type.offsets.get(be.tuple_index as i32));
 		return load_or_addr(l, element_ptr, expr.resolved_type, as_rvalue);
 	}
 	if be.struct_field_name.length > 0 {
 		const st = cast(base_type, StructResolvedType);
 		for i in 0..st.decl.fields.size {
-			const decl_field = list_at(&st.decl.fields, i);
-			if not strings_equal(decl_field.name.value, be.struct_field_name) { continue; }
-			const field = list_at(&st.fields, i);
+			const decl_field = st.decl.fields.at(i);
+			if not decl_field.name.value == be.struct_field_name { continue; }
+			const field = st.fields.at(i);
 			const base_ptr = lower_expr(l, be.subject, false);
 			return load_or_addr(l, emit_ptr_offset(l, base_ptr, field.offset), expr.resolved_type, as_rvalue);
 		}
 		panic("struct field not found");
 	}
-	if base_type.kind == TypeKind.TUPLE {
+	if base_type.kind == .TUPLE {
 		const tuple_type = cast(base_type, TupleResolvedType);
-		const offset = list_get(&tuple_type.offsets, be.tuple_index as i32);
+		const offset = tuple_type.offsets.get(be.tuple_index as i32);
 		const base_ptr = lower_expr(l, be.subject, false);
 		return load_or_addr(l, emit_ptr_offset(l, base_ptr, offset), expr.resolved_type, as_rvalue);
 	}
-	if base_type.kind == TypeKind.SLICE {
+	if base_type.kind == .SLICE {
 		const slice = lower_expr(l, be.subject, true);
-		const index = lower_expr(l, list_get(&be.args, 0), true);
-		const element_ptr = emit_op(l, SsaOp.SLICE_PTR, SSA_TYPE_PTR, slice, index, type_byte_size(expr.resolved_type));
+		const index = lower_expr(l, be.args.get(0), true);
+		const element_ptr = emit_op(l, .SLICE_PTR, SSA_TYPE_PTR, slice, index, type_byte_size(expr.resolved_type));
 		return load_or_addr(l, element_ptr, expr.resolved_type, as_rvalue);
 	}
 	// Fixed array[index]
 	const base_ptr = lower_expr(l, be.subject, false);
-	const index = lower_expr(l, list_get(&be.args, 0), true);
+	const index = lower_expr(l, be.args.get(0), true);
 	const array = cast(base_type, ArrayResolvedType);
 	emit_bounds_check(l, index, array.size as u64);
 	const wide_index = emit_cast(l, index, SSA_TYPE_U64);
-	const element_ptr = emit_op(l, SsaOp.INDEX_PTR, SSA_TYPE_PTR, base_ptr, wide_index, type_byte_size(expr.resolved_type));
+	const element_ptr = emit_op(l, .INDEX_PTR, SSA_TYPE_PTR, base_ptr, wide_index, type_byte_size(expr.resolved_type));
 	return load_or_addr(l, element_ptr, expr.resolved_type, as_rvalue);
 }
 
@@ -177,10 +177,10 @@ fn lower_member(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	if const function = me.resolved_fn { return as_result(l, emit_const_func(l, function.bytecode_index, SSA_TYPE_U32), SSA_TYPE_U32, as_rvalue); }
 	const symbol = me.resolved_symbol;
 	if const named = symbol {
-		if named.kind == SymbolKind.COMPTIME {
+		if named.kind == .COMPTIME {
 			return emit_comptime_bytes(l, bytes_of(named.comptime_value), type_byte_size(expr.resolved_type), expr.resolved_type, as_rvalue);
 		}
-		if named.slot.storage == StorageKind.GLOBAL {
+		if named.slot.storage == .GLOBAL {
 			return load_or_addr(l, emit_global_ptr(l, named.slot.offset), expr.resolved_type, as_rvalue);
 		}
 	}
@@ -189,19 +189,19 @@ fn lower_member(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 		const enum_tid = lower_type(l, expr.resolved_type);
 		return as_result(l, emit_const_int(l, enum_tid, me.enum_member_value), enum_tid, as_rvalue);
 	};
-	if is_kind(object.resolved_type, TypeKind.SLICE) {
+	if is_kind(object.resolved_type, .SLICE) {
 		const slice = lower_expr(l, object, true);
 		return as_result(l, emit_slice_length(l, slice), SSA_TYPE_I64, as_rvalue);
 	}
-	if is_kind(object.resolved_type, TypeKind.META) and is_kind(cast(object.resolved_type, MetaType).inner, TypeKind.ENUM) {
+	if is_kind(object.resolved_type, .META) and is_kind(cast(object.resolved_type, MetaType).inner, .ENUM) {
 		const tid = lower_type(l, expr.resolved_type);
 		return as_result(l, emit_const_int(l, tid, me.enum_member_value), tid, as_rvalue);
 	}
 	var base_type = object.resolved_type;
-	const ptr_base = base_type.kind == TypeKind.POINTER;
+	const ptr_base = base_type.kind == .POINTER;
 	if ptr_base { base_type = cast(base_type, PointerResolvedType).inner; }
 	const st = cast(base_type, StructResolvedType);
-	const field = list_at(&st.fields, me.struct_field_index);
+	const field = st.fields.at(me.struct_field_index);
 	const base_ptr = lower_expr(l, object, ptr_base);
 	const field_ptr = emit_ptr_offset(l, base_ptr, field.offset);
 	return load_or_addr(l, field_ptr, expr.resolved_type, as_rvalue);
@@ -217,7 +217,7 @@ fn lower_identifier(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	if const local = find_lower_local(l, ie.name) {
 		var base_ptr = local.alloca_val;
 		if local.is_ref { base_ptr = emit_load(l, local.alloca_val, SSA_TYPE_PTR, 0); }
-		if local.ast_type.kind == TypeKind.ANY and expr.resolved_type.kind != TypeKind.ANY {
+		if local.ast_type.kind == .ANY and expr.resolved_type.kind != .ANY {
 			const ptr = emit_load(l, base_ptr, SSA_TYPE_PTR, 0);
 			return load_or_addr(l, ptr, expr.resolved_type, as_rvalue);
 		}
@@ -226,7 +226,7 @@ fn lower_identifier(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	}
 	const symbol = ie.symbol;
 	if const named = ie.symbol {
-		if named.kind == SymbolKind.COMPTIME {
+		if named.kind == .COMPTIME {
 			if const constant = named.comptime_bytes {
 				const v = emit_comptime_bytes(l, constant, named.comptime_byte_size, named.resolved_type, as_rvalue);
 				if not as_rvalue { return v; }
@@ -237,7 +237,7 @@ fn lower_identifier(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	var global_slot = ie.slot;
 	if const named = symbol { global_slot = &named.slot; }
 	if const slot = global_slot {
-		if slot.storage == StorageKind.GLOBAL {
+		if slot.storage == .GLOBAL {
 			const base = emit_global_ptr(l, slot.offset);
 			const addr = emit_ptr_offset(l, base, payload_offset(slot.value_type, expr.resolved_type));
 			return load_or_addr(l, addr, expr.resolved_type, as_rvalue);
@@ -248,27 +248,27 @@ fn lower_identifier(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 
 fn lower_direct_call(l : *Lowerer, expr : *Expression, call : *CallExpression, target : *FunctionExpression, as_rvalue : bool) : u32 {
 	var args : List(u32) = undefined;
-	list_init(&args, l.scratch);
+	args.init(l.scratch);
 	var receiver : ?*Expression = null;
-	if call.callee.kind == ExpressionKind.MEMBER { receiver = cast(call.callee, MemberExpression).expression; }
+	if call.callee.kind == .MEMBER { receiver = cast(call.callee, MemberExpression).expression; }
 	var pi : i32 = 0;
 	if const object = receiver {
 		const t = object.resolved_type;
-		if is_kind(t, TypeKind.STRUCT) or is_kind(t, TypeKind.ENUM) or is_kind(t, TypeKind.POINTER) {
-			while list_at(&target.params, pi).*.is_comptime { pi += 1; }
-			const self_param = list_at(&target.params, pi);
+		if is_kind(t, .STRUCT) or is_kind(t, .ENUM) or is_kind(t, .POINTER) {
+			while target.params.at(pi).*.is_comptime { pi += 1; }
+			const self_param = target.params.at(pi);
 			pi += 1;
-			_ = list_push(&args, lower_implicit_conversion(l, object, self_param.resolved_type));
+			_ = args.push(lower_implicit_conversion(l, object, self_param.resolved_type));
 		}
 	}
 	for i in 0..call.args.size {
-		const param = list_at(&target.params, pi);
+		const param = target.params.at(pi);
 		pi += 1;
 		if param.is_comptime { continue; }
-		_ = list_push(&args, lower_implicit_conversion(l, list_get(&call.args, i), param.resolved_type));
+		_ = args.push(lower_implicit_conversion(l, call.args.get(i), param.resolved_type));
 	}
 	const result_type = lower_type(l, expr.resolved_type);
-	const result = emit_call(l, SsaOp.CALL_DIRECT, result_type, target.bytecode_index, SSA_INVALID_VAL, &args);
+	const result = emit_call(l, .CALL_DIRECT, result_type, target.bytecode_index, SSA_INVALID_VAL, &args);
 	if as_rvalue or result_type == SSA_TYPE_VOID { return result; }
 	return materialize_to_ptr(l, result, result_type);
 }
@@ -276,21 +276,21 @@ fn lower_direct_call(l : *Lowerer, expr : *Expression, call : *CallExpression, t
 fn lower_call(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	const call = cast(expr, CallExpression);
 	var target = call.resolved_fn;
-	if target == null and call.callee.kind == ExpressionKind.IDENTIFIER {
+	if target == null and call.callee.kind == .IDENTIFIER {
 		const id = cast(call.callee, IdentifierExpression);
 		if const symbol = id.symbol { target = as_function_expression(symbol); }
 	}
-	if target == null and call.callee.kind == ExpressionKind.MEMBER { target = cast(call.callee, MemberExpression).resolved_fn; }
+	if target == null and call.callee.kind == .MEMBER { target = cast(call.callee, MemberExpression).resolved_fn; }
 	if const direct = target { if direct.bytecode_index != NO_INDEX { return lower_direct_call(l, expr, call, direct, as_rvalue); } }
 
 	const fn_type = cast(call.callee.resolved_type, FunctionResolvedType);
 	const callee_value = lower_expr(l, call.callee, true);
 	var args : List(u32) = undefined;
-	list_init(&args, l.scratch);
+	args.init(l.scratch);
 	for i in 0..call.args.size {
-		const param = list_at(&fn_type.params, i);
+		const param = fn_type.params.at(i);
 		if param.is_comptime { continue; }
-		_ = list_push(&args, lower_implicit_conversion(l, list_get(&call.args, i), param.value_type));
+		_ = args.push(lower_implicit_conversion(l, call.args.get(i), param.value_type));
 	}
 	const result_type = lower_type(l, expr.resolved_type);
 	var op = SsaOp.CALL_INDIRECT;
@@ -298,11 +298,11 @@ fn lower_call(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	var callee = callee_value;
 	// A compile-time function value holds the callee's bytecode index: call it directly.
 	const folded = call.callee.comptime_value;
-	if folded.kind == ComptimeKind.VALUE {
+	if folded.kind == .VALUE {
 		var constant : u32 = 0;
 		read_bytes(bytes_of(folded), (&constant) as cptr, 4);
 		if constant != 0 {
-			op = SsaOp.CALL_DIRECT;
+			op = .CALL_DIRECT;
 			index = constant;
 			callee = SSA_INVALID_VAL;
 		}
@@ -318,12 +318,12 @@ fn lower_struct_literal(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u3
 	const tid = lower_type(l, t);
 	const slot = emit_temp(l, tid, t);
 	// Zero-init first in case of padding
-	_ = emit_op(l, SsaOp.MEMZERO, SSA_TYPE_VOID, slot, SSA_INVALID_VAL, type_byte_size(t));
+	_ = emit_op(l, .MEMZERO, SSA_TYPE_VOID, slot, SSA_INVALID_VAL, type_byte_size(t));
 	const st = cast(t, StructResolvedType);
 	for i in 0..sl.entries.size {
-		const entry = list_at(&sl.entries, i);
+		const entry = sl.entries.at(i);
 		const field_index = entry.resolved_field_index;
-		const layout = list_at(&st.fields, field_index);
+		const layout = st.fields.at(field_index);
 		const field_type = struct_field_type_at(st, field_index);
 		var v : u32 = SSA_INVALID_VAL;
 		if const target = field_type { v = lower_implicit_conversion(l, entry.value, target); }
@@ -337,7 +337,7 @@ fn lower_struct_literal(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u3
 fn lower_sequence_literal(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	const t = expr.resolved_type;
 	const tid = lower_type(l, t);
-	const is_tuple = expr.kind == ExpressionKind.TUPLE_LITERAL;
+	const is_tuple = expr.kind == .TUPLE_LITERAL;
 	var elements : ?*List(*Expression) = null;
 	if is_tuple {
 		const literal = cast(expr, TupleLiteralExpression);
@@ -351,15 +351,15 @@ fn lower_sequence_literal(l : *Lowerer, expr : *Expression, as_rvalue : bool) : 
 	if values.size == 0 { return as_result(l, emit_const_zero(l, tid), tid, as_rvalue); }
 	const slot = emit_temp(l, tid, t);
 	for i in 0..values.size {
-		const value = list_get(values, i);
+		const value = values.get(i);
 		if is_tuple {
 			const tuple_type = cast(t, TupleResolvedType);
-			const v = lower_implicit_conversion(l, value, list_get(&tuple_type.elements, i));
-			emit_store(l, slot, v, list_get(&tuple_type.offsets, i));
+			const v = lower_implicit_conversion(l, value, tuple_type.elements.get(i));
+			emit_store(l, slot, v, tuple_type.offsets.get(i));
 		}
 		else {
 			var elem_type = unresolved_type();
-			if t.kind == TypeKind.ARRAY { elem_type = cast(t, ArrayResolvedType).element_type; }
+			if t.kind == .ARRAY { elem_type = cast(t, ArrayResolvedType).element_type; }
 			var v : u32 = SSA_INVALID_VAL;
 			var elem_size : u32 = 0;
 			if is_resolved(elem_type) {
@@ -380,7 +380,7 @@ fn lower_cast(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	const to = expr.resolved_type;
 	const dst = lower_type(l, to);
 	const from = ce.expression.resolved_type;
-	if is_kind(from, TypeKind.CPTR) and is_kind(to, TypeKind.NULLABLE) {
+	if is_kind(from, .CPTR) and is_kind(to, .NULLABLE) {
 		if is_pointer_payload(cast(to, NullableResolvedType).inner) {
 			return as_result(l, inner, SSA_TYPE_PTR, as_rvalue);
 		}
@@ -388,7 +388,7 @@ fn lower_cast(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 		emit_store(l, slot, inner, 0);
 		return as_result(l, emit_load(l, slot, dst, 0), dst, as_rvalue);
 	}
-	if is_kind(from, TypeKind.SLICE) and is_kind(to, TypeKind.SLICE) {
+	if is_kind(from, .SLICE) and is_kind(to, .SLICE) {
 		const src_size = type_byte_size(cast(from, SliceResolvedType).element_type);
 		const dst_size = type_byte_size(cast(to, SliceResolvedType).element_type);
 		const base_ptr = emit_extract(l, inner, SSA_TYPE_PTR, 0);
@@ -396,22 +396,22 @@ fn lower_cast(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 		if src_size != dst_size {
 			if dst_size >= src_size {
 				const factor = src_size != 0 ? dst_size / src_size : 1;
-				length = emit_binary(l, SsaOp.DIV, SSA_TYPE_I64, length, emit_const_int(l, SSA_TYPE_I64, factor as u64));
+				length = emit_binary(l, .DIV, SSA_TYPE_I64, length, emit_const_int(l, SSA_TYPE_I64, factor as u64));
 			}
 			else {
 				const factor = dst_size != 0 ? src_size / dst_size : 1;
-				length = emit_binary(l, SsaOp.MUL, SSA_TYPE_I64, length, emit_const_int(l, SSA_TYPE_I64, factor as u64));
+				length = emit_binary(l, .MUL, SSA_TYPE_I64, length, emit_const_int(l, SSA_TYPE_I64, factor as u64));
 			}
 		}
-		const result = emit_binary(l, SsaOp.SLICE_MAKE, dst, base_ptr, length);
+		const result = emit_binary(l, .SLICE_MAKE, dst, base_ptr, length);
 		return as_result(l, result, dst, as_rvalue);
 	}
-	if is_kind(from, TypeKind.SLICE) and is_kind(to, TypeKind.CPTR) {
+	if is_kind(from, .SLICE) and is_kind(to, .CPTR) {
 		return as_result(l, emit_extract(l, inner, SSA_TYPE_PTR, 0), dst, as_rvalue);
 	}
-	if is_kind(from, TypeKind.FUNCTION) and is_kind(to, TypeKind.CPTR) {
+	if is_kind(from, .FUNCTION) and is_kind(to, .CPTR) {
 		const source = ssa_inst_at(l.fn_out, inner);
-		if source.op == SsaOp.CONST_FUNC {
+		if source.op == .CONST_FUNC {
 			const index = source.aux_u32;
 			return as_result(l, emit_const_func(l, index, SSA_TYPE_PTR), dst, as_rvalue);
 		}
@@ -422,26 +422,26 @@ fn lower_cast(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 fn lower_type_member(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	const member = cast(expr, TypeMemberExpression);
 	const tid = lower_type(l, expr.resolved_type);
-	if member.member == TypeMemberKind.NAME { return as_result(l, emit_const_string(l, tid, member.comptime_string), tid, as_rvalue); }
-	const is_min = member.member == TypeMemberKind.MIN;
+	if member.member == .NAME { return as_result(l, emit_const_string(l, tid, member.comptime_string), tid, as_rvalue); }
+	const is_min = member.member == .MIN;
 	const all : u64 = 0xffffffffffffffff;
 	var bits : u64 = 0;
 	const reflected = member.reflected_type else return SSA_INVALID_VAL;
 	match reflected.kind {
-		case TypeKind.I8: bits = is_min ? 0x80 : 0x7f;
-		case TypeKind.I16: bits = is_min ? 0x8000 : 0x7fff;
-		case TypeKind.I32: bits = is_min ? 0x80000000 : 0x7fffffff;
-		case TypeKind.I64, TypeKind.ISIZE:
+		case .I8: bits = is_min ? 0x80 : 0x7f;
+		case .I16: bits = is_min ? 0x8000 : 0x7fff;
+		case .I32: bits = is_min ? 0x80000000 : 0x7fffffff;
+		case .I64, .ISIZE:
 			const min_i64 : u64 = 0x8000000000000000;
 			bits = is_min ? min_i64 : 0x7fffffffffffffff;
-		case TypeKind.U8, TypeKind.BYTE: bits = is_min ? 0 : 255;
-		case TypeKind.U16: bits = is_min ? 0 : 65535;
-		case TypeKind.U32: bits = is_min ? 0 : 4294967295;
-		case TypeKind.U64: bits = is_min ? 0 : all;
-		case TypeKind.F32:
+		case .U8, .BYTE: bits = is_min ? 0 : 255;
+		case .U16: bits = is_min ? 0 : 65535;
+		case .U32: bits = is_min ? 0 : 4294967295;
+		case .U64: bits = is_min ? 0 : all;
+		case .F32:
 			bits = is_min ? 0xff7fffff : 0x7f7fffff;
 			return as_result(l, emit_const_float(l, tid, bits), tid, as_rvalue);
-		case TypeKind.F64:
+		case .F64:
 			const min_f64 : u64 = 0xffefffffffffffff;
 			bits = is_min ? min_f64 : 0x7fefffffffffffff;
 			return as_result(l, emit_const_float(l, tid, bits), tid, as_rvalue);
@@ -466,7 +466,7 @@ fn float_bits_f64(value : f64) : u64 {
 
 fn lower_short_circuit(l : *Lowerer, be : *BinaryExpression, as_rvalue : bool) : u32 {
 	const lhs = lower_expr(l, be.lhs, true);
-	const is_and = be.op == TokenType.AND;
+	const is_and = be.op == .AND;
 	const blocks = open_if(l, lhs, SSA_TYPE_BOOL, true);
 	var saved = enter_block(l, blocks.then_block);
 	var then_value : u32 = SSA_INVALID_VAL;
@@ -485,62 +485,61 @@ fn lower_short_circuit(l : *Lowerer, be : *BinaryExpression, as_rvalue : bool) :
 
 fn binary_ssa_op(op : TokenType) : SsaOp {
 	match op {
-		case TokenType.PLUS, TokenType.PLUS_EQUAL: return SsaOp.ADD;
-		case TokenType.MINUS, TokenType.MINUS_EQUAL: return SsaOp.SUB;
-		case TokenType.STAR, TokenType.STAR_EQUAL: return SsaOp.MUL;
-		case TokenType.SLASH, TokenType.SLASH_EQUAL: return SsaOp.DIV;
-		case TokenType.PERCENT: return SsaOp.MOD;
-		case TokenType.GT: return SsaOp.GT;
-		case TokenType.LT: return SsaOp.LT;
-		case TokenType.GT_EQUAL: return SsaOp.GE;
-		case TokenType.LT_EQUAL: return SsaOp.LE;
-		case TokenType.EQUAL_EQUAL: return SsaOp.EQ;
-		case TokenType.BANG_EQUAL: return SsaOp.NE;
-		case TokenType.AMPERSAND, TokenType.AMPERSAND_EQUAL: return SsaOp.BIT_AND;
-		case TokenType.PIPE, TokenType.PIPE_EQUAL: return SsaOp.BIT_OR;
-		case TokenType.CARET, TokenType.CARET_EQUAL: return SsaOp.BIT_XOR;
-		case TokenType.SHIFT_LEFT, TokenType.SHIFT_LEFT_EQUAL: return SsaOp.SHL;
-		case TokenType.SHIFT_RIGHT, TokenType.SHIFT_RIGHT_EQUAL: return SsaOp.SHR;
-		case: return SsaOp.NOP;
+		case .PLUS, .PLUS_EQUAL: return .ADD;
+		case .MINUS, .MINUS_EQUAL: return .SUB;
+		case .STAR, .STAR_EQUAL: return .MUL;
+		case .SLASH, .SLASH_EQUAL: return .DIV;
+		case .PERCENT: return .MOD;
+		case .GT: return .GT;
+		case .LT: return .LT;
+		case .GT_EQUAL: return .GE;
+		case .LT_EQUAL: return .LE;
+		case .EQUAL_EQUAL: return .EQ;
+		case .BANG_EQUAL: return .NE;
+		case .AMPERSAND, .AMPERSAND_EQUAL: return .BIT_AND;
+		case .PIPE, .PIPE_EQUAL: return .BIT_OR;
+		case .CARET, .CARET_EQUAL: return .BIT_XOR;
+		case .SHIFT_LEFT, .SHIFT_LEFT_EQUAL: return .SHL;
+		case .SHIFT_RIGHT, .SHIFT_RIGHT_EQUAL: return .SHR;
+		case: return .NOP;
 	}
-	return SsaOp.NOP;
 }
 
 fn lower_binary(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	const be = cast(expr, BinaryExpression);
 	// Short-circuit && and ||
-	if be.operator_fn == null and (be.op == TokenType.AND or be.op == TokenType.OR) { return lower_short_circuit(l, be, as_rvalue); }
+	if be.operator_fn == null and (be.op == .AND or be.op == .OR) { return lower_short_circuit(l, be, as_rvalue); }
 
 	const lhs = lower_expr(l, be.lhs, true);
-	if be.op == TokenType.IS {
+	if be.op == .IS {
 		const tag = emit_extract(l, lhs, SSA_TYPE_I32, 0);
 		const expected = emit_const_int(l, SSA_TYPE_I32, be.union_member_index as u64);
-		return as_result(l, emit_binary(l, SsaOp.EQ, SSA_TYPE_BOOL, tag, expected), SSA_TYPE_BOOL, as_rvalue);
+		return as_result(l, emit_binary(l, .EQ, SSA_TYPE_BOOL, tag, expected), SSA_TYPE_BOOL, as_rvalue);
 	}
 	var rhs = lower_expr(l, be.rhs, true);
 	if const operator_function = be.operator_fn {
 		const tid = lower_type(l, expr.resolved_type);
 		return as_result(l, emit_binary_call(l, tid, operator_function.bytecode_index, lhs, rhs), tid, as_rvalue);
 	}
-	const equality = be.op == TokenType.EQUAL_EQUAL or be.op == TokenType.BANG_EQUAL;
+	const equality = be.op == .EQUAL_EQUAL or be.op == .BANG_EQUAL;
 	const lhs_type = be.lhs.resolved_type;
-	const lhs_nullable = is_kind(lhs_type, TypeKind.NULLABLE);
+	const lhs_nullable = is_kind(lhs_type, .NULLABLE);
 	// Nullable == null / != null
-	if equality and (lhs_nullable or is_kind(be.rhs.resolved_type, TypeKind.NULLABLE)) {
+	if equality and (lhs_nullable or is_kind(be.rhs.resolved_type, .NULLABLE)) {
 		const nullable_value = lhs_nullable ? lhs : rhs;
 		const nullable_type = lhs_nullable ? lhs_type : be.rhs.resolved_type;
-		const compare = be.op == TokenType.EQUAL_EQUAL ? SsaOp.EQ : SsaOp.NE;
+		const compare = be.op == .EQUAL_EQUAL ? SsaOp.EQ : SsaOp.NE;
 		const test = emit_nullable_test(l, nullable_value, cast(nullable_type, NullableResolvedType).inner, compare);
 		return as_result(l, test, SSA_TYPE_BOOL, as_rvalue);
 	}
 	// Slice equality / inequality
-	if equality and is_kind(lhs_type, TypeKind.SLICE) {
+	if equality and is_kind(lhs_type, .SLICE) {
 		var r = emit_slice_equal(l, lhs, rhs, cast(lhs_type, SliceResolvedType).element_type);
-		if be.op == TokenType.BANG_EQUAL { r = emit_unary(l, SsaOp.NOT, SSA_TYPE_BOOL, r); }
+		if be.op == .BANG_EQUAL { r = emit_unary(l, .NOT, SSA_TYPE_BOOL, r); }
 		return as_result(l, r, SSA_TYPE_BOOL, as_rvalue);
 	}
 	const op = binary_ssa_op(be.op);
-	if op == SsaOp.SHL or op == SsaOp.SHR { rhs = emit_cast(l, rhs, SSA_TYPE_U64); }
+	if op == .SHL or op == .SHR { rhs = emit_cast(l, rhs, SSA_TYPE_U64); }
 	var result_type : u32 = SSA_TYPE_BOOL;
 	if not ssa_type_is_comparison(op) { result_type = lower_type(l, lhs_type); }
 	return as_result(l, emit_binary(l, op, result_type, lhs, rhs), result_type, as_rvalue);
@@ -578,7 +577,7 @@ fn lower_expr(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 fn lower_expr_inner(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	if l.block_terminated { return SSA_INVALID_VAL; }
 
-	if expr.comptime_value.kind == ComptimeKind.VALUE and is_resolved(expr.resolved_type) {
+	if expr.comptime_value.kind == .VALUE and is_resolved(expr.resolved_type) {
 		return emit_comptime_bytes(l, bytes_of(expr.comptime_value), type_byte_size(expr.resolved_type), expr.resolved_type, as_rvalue);
 	}
 	if as_rvalue and is_runtime_meta(expr.resolved_type) {
@@ -587,55 +586,55 @@ fn lower_expr_inner(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	}
 
 	match expr.kind {
-		case ExpressionKind.YIELD:
+		case .YIELD:
 			const tid = lower_type(l, expr.resolved_type);
 			var type_index : u32 = 0xffffffff;
 			if is_resolved(expr.resolved_type) { type_index = intern_type(l.type_info, expr.resolved_type); }
-			const v = emit_op(l, SsaOp.YIELD, tid, SSA_INVALID_VAL, SSA_INVALID_VAL, type_index);
+			const v = emit_op(l, .YIELD, tid, SSA_INVALID_VAL, SSA_INVALID_VAL, type_index);
 			return as_result(l, v, tid, as_rvalue);
-		case ExpressionKind.UNDEFINED, ExpressionKind.ZERO, ExpressionKind.NULL_LITERAL:
+		case .UNDEFINED, .ZERO, .NULL_LITERAL:
 			const zero_type = lower_type(l, expr.resolved_type);
 			return as_result(l, emit_const_zero(l, zero_type), zero_type, as_rvalue);
-		case ExpressionKind.ADDRESSOF:
+		case .ADDRESSOF:
 			const address = lower_expr(l, cast(expr, AddressOfExpression).subject, false);
 			return as_result(l, address, SSA_TYPE_PTR, as_rvalue);
-		case ExpressionKind.DEREFERENCE:
+		case .DEREFERENCE:
 			const deref = cast(expr, DereferenceExpression);
 			const pointer = lower_expr(l, deref.subject, true);
 			var storage = deref.subject.resolved_type;
-			if deref.subject.kind == ExpressionKind.IDENTIFIER { storage = identifier_storage_type(l, deref.subject); }
+			if deref.subject.kind == .IDENTIFIER { storage = identifier_storage_type(l, deref.subject); }
 			var pointee = no_type();
-			if is_kind(storage, TypeKind.POINTER) { pointee = cast(storage, PointerResolvedType).inner; }
+			if is_kind(storage, .POINTER) { pointee = cast(storage, PointerResolvedType).inner; }
 			const addr = emit_ptr_offset(l, pointer, payload_offset(pointee, expr.resolved_type));
 			return load_or_addr(l, addr, expr.resolved_type, as_rvalue);
-		case ExpressionKind.SLICE: return lower_slice_expr(l, expr, as_rvalue);
-		case ExpressionKind.BRACKET: return lower_bracket(l, expr, as_rvalue);
-		case ExpressionKind.MEMBER: return lower_member(l, expr, as_rvalue);
-		case ExpressionKind.FUNCTION:
+		case .SLICE: return lower_slice_expr(l, expr, as_rvalue);
+		case .BRACKET: return lower_bracket(l, expr, as_rvalue);
+		case .MEMBER: return lower_member(l, expr, as_rvalue);
+		case .FUNCTION:
 			const index = cast(expr, FunctionExpression).bytecode_index;
 			return as_result(l, emit_const_func(l, index, SSA_TYPE_U32), SSA_TYPE_U32, as_rvalue);
-		case ExpressionKind.IDENTIFIER: return lower_identifier(l, expr, as_rvalue);
-		case ExpressionKind.PANIC:
+		case .IDENTIFIER: return lower_identifier(l, expr, as_rvalue);
+		case .PANIC:
 			const message = cast(expr, PanicExpression).message;
 			const text = lower_implicit_conversion(l, message, message.resolved_type);
-			_ = emit_unary(l, SsaOp.PANIC, SSA_TYPE_VOID, text);
+			_ = emit_unary(l, .PANIC, SSA_TYPE_VOID, text);
 			emit_unreachable(l);
 			return SSA_INVALID_VAL;
-		case ExpressionKind.CALL: return lower_call(l, expr, as_rvalue);
-		case ExpressionKind.TUPLE_LITERAL, ExpressionKind.ARRAY_LITERAL: return lower_sequence_literal(l, expr, as_rvalue);
-		case ExpressionKind.STRUCT_LITERAL: return lower_struct_literal(l, expr, as_rvalue);
-		case ExpressionKind.CAST: return lower_cast(l, expr, as_rvalue);
-		case ExpressionKind.SIZEOF:
-			const size_type = expr.resolved_type.kind == TypeKind.UNTYPED_INT ? SSA_TYPE_I32 : lower_type(l, expr.resolved_type);
+		case .CALL: return lower_call(l, expr, as_rvalue);
+		case .TUPLE_LITERAL, .ARRAY_LITERAL: return lower_sequence_literal(l, expr, as_rvalue);
+		case .STRUCT_LITERAL: return lower_struct_literal(l, expr, as_rvalue);
+		case .CAST: return lower_cast(l, expr, as_rvalue);
+		case .SIZEOF:
+			const size_type = expr.resolved_type.kind == .UNTYPED_INT ? SSA_TYPE_I32 : lower_type(l, expr.resolved_type);
 			return as_result(l, emit_const_int(l, size_type, cast(expr, SizeofExpression).value), size_type, as_rvalue);
-		case ExpressionKind.BOOL_LITERAL:
+		case .BOOL_LITERAL:
 			return as_result(l, emit_const_bool(l, cast(expr, BoolLiteralExpression).value), SSA_TYPE_BOOL, as_rvalue);
-		case ExpressionKind.STRING_LITERAL:
+		case .STRING_LITERAL:
 			const string_type = lower_type(l, expr.resolved_type);
 			const literal = cast(expr, StringLiteralExpression).value;
 			return as_result(l, emit_const_string(l, string_type, literal), string_type, as_rvalue);
-		case ExpressionKind.TYPE_MEMBER: return lower_type_member(l, expr, as_rvalue);
-		case ExpressionKind.INT_LITERAL:
+		case .TYPE_MEMBER: return lower_type_member(l, expr, as_rvalue);
+		case .INT_LITERAL:
 			const int_type = lower_type(l, expr.resolved_type);
 			const int_value = cast(expr, IntLiteralExpression).value;
 			var v : u32 = SSA_INVALID_VAL;
@@ -643,29 +642,28 @@ fn lower_expr_inner(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 			else if int_type == SSA_TYPE_F64 { v = emit_const_float(l, int_type, float_bits_f64(int_value as f64)); }
 			else { v = emit_const_int(l, int_type, int_value); }
 			return as_result(l, v, int_type, as_rvalue);
-		case ExpressionKind.FLOAT_LITERAL:
+		case .FLOAT_LITERAL:
 			const float_type = lower_type(l, expr.resolved_type);
 			const float_value = cast(expr, FloatLiteralExpression).value;
 			var bits : u64 = 0;
 			if float_type == SSA_TYPE_F32 { bits = float_bits_f32(float_value); }
 			else { bits = float_bits_f64(float_value); }
 			return as_result(l, emit_const_float(l, float_type, bits), float_type, as_rvalue);
-		case ExpressionKind.UNARY:
+		case .UNARY:
 			const u = cast(expr, UnaryExpression);
 			const operand = lower_expr(l, u.expression, true);
 			const unary_type = lower_type(l, expr.resolved_type);
 			if const operator_function = u.operator_fn {
 				var args : List(u32) = undefined;
-				list_init(&args, l.scratch);
-				_ = list_push(&args, operand);
-				const r = emit_call(l, SsaOp.CALL_DIRECT, unary_type, operator_function.bytecode_index, SSA_INVALID_VAL, &args);
+				args.init(l.scratch);
+				_ = args.push(operand);
+				const r = emit_call(l, .CALL_DIRECT, unary_type, operator_function.bytecode_index, SSA_INVALID_VAL, &args);
 				return as_result(l, r, unary_type, as_rvalue);
 			}
-			const op = u.op == TokenType.TILDE ? SsaOp.BIT_NOT : (u.op == TokenType.MINUS ? SsaOp.NEG : SsaOp.NOT);
+			const op = u.op == .TILDE ? SsaOp.BIT_NOT : (u.op == .MINUS ? SsaOp.NEG : SsaOp.NOT);
 			return as_result(l, emit_unary(l, op, unary_type, operand), unary_type, as_rvalue);
-		case ExpressionKind.BINARY: return lower_binary(l, expr, as_rvalue);
-		case ExpressionKind.TERNARY: return lower_ternary(l, expr, as_rvalue);
+		case .BINARY: return lower_binary(l, expr, as_rvalue);
+		case .TERNARY: return lower_ternary(l, expr, as_rvalue);
 		case: panic("lower_expr: unexpected expression");
 	}
-	return SSA_INVALID_VAL;
 }

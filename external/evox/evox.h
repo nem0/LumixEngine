@@ -2,7 +2,7 @@
 
 // C-friendly Evox API.
 //
-// This header exposes a compact C ABI around the C++ Evox
+// This header exposes a compact C ABI around the Evox
 // implementation so C code can parse, typecheck, compile, and execute scripts
 // without including any internal engine headers.
 //

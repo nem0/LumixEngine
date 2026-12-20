@@ -1,4 +1,4 @@
-// Port of external/evox/arena.h (virtual-memory-backed bump arena)
+// Virtual-memory-backed bump arena.
 
 import "capi_types"
 import "platform"
@@ -65,7 +65,7 @@ export fn ex_default_arena_restore(user_data : cptr, ptr : cptr) : void {
 }
 
 export fn ex_default_arena_create(out : *ex_arena) : void {
-	var raw : cptr = malloc(sizeof(ex_default_arena) as u64);
+	var raw : cptr = malloc(sizeof(ex_default_arena));
 	var arena : *ex_default_arena = from_cptr(raw, ex_default_arena);
 	arena.*.page_size = ex_platform_page_size();
 	arena.*.reserve_size = DEFAULT_ARENA_RESERVE_SIZE;
@@ -78,8 +78,8 @@ export fn ex_default_arena_create(out : *ex_arena) : void {
 	out.* = arena.*.arena;
 }
 
-export fn ex_default_arena_destroy(arena : *ex_arena) : void {
-	if (arena as cptr) == null { return; }
+export fn ex_default_arena_destroy(maybe_arena : ?*ex_arena) : void {
+	const arena = maybe_arena else return;
 	var raw : cptr = arena.*.user_data;
 	if raw != null {
 		var impl : *ex_default_arena = from_cptr(raw, ex_default_arena);

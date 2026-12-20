@@ -29,6 +29,45 @@ TEST(ExternStructSliceFieldCompiles) {
 	return true;
 }
 
+TEST(ExternStructNullablePointerField) {
+	const char* source = R"(
+		extern struct Node {
+			next : ?*Node;
+			value : i32;
+		}
+		fn main() : i32 {
+			var tail : Node = Node { null, 2 };
+			var head : Node = Node { &tail, 40 };
+			var result : i32 = sizeof(Node) as i32;   // two 8-byte fields: layout of a C pointer
+			if const second = head.next { result += second.value + head.value; }
+			if tail.next == null { result += 1000; }
+			return result;
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(1058, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(ExternStructRejectsNullableValueFields) {
+	EXPECT_COMPILE_FAIL(R"(
+		extern struct Bad {
+			value : ?i32;
+		}
+	)");
+
+	EXPECT_COMPILE_FAIL(R"(
+		extern struct Bad {
+			value : ?cptr;
+		}
+	)");
+	return true;
+}
+
 TEST(ExternStructRejectsNonCAbiFields) {
 	EXPECT_COMPILE_FAIL(R"(
 		struct ScriptOnlySlice { items : []i32; }

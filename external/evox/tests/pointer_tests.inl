@@ -346,23 +346,6 @@ TEST(UFCSPointerReceiverRuntime) {
 	return true;
 }
 
-TEST(UFCSPointerReceiverRequiresExplicitAddress) {
-	const char* source = R"(
-		struct Counter { value : i32; }
-
-		fn increment(counter : *Counter) : void {
-			counter.value += 1;
-		}
-
-		fn main() : void {
-			var counter = Counter { 0 };
-			counter.increment();
-		}
-	)";
-	EXPECT_COMPILE_FAIL(source);
-	return true;
-}
-
 TEST(NullablePointerRequiresNullCheck) {
 	const char* source = R"(
 		fn read(pointer : ?*i32) : i32 {

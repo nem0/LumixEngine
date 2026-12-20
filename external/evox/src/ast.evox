@@ -1,8 +1,9 @@
-// Port of expressions.h, statements.h, resolved_types.h and the Symbol/Unit part of compiler.h.
+// AST nodes, resolved types, symbols and units.
 
 import "capi_types"
 import "token"
 import "list"
+import "vec"
 import "base"
 
 def NO_INDEX = 0xffffffff;
@@ -42,38 +43,38 @@ enum TypeKind : i32 {
 	POINTER
 }
 
-extern struct ResolvedType {
+struct ResolvedType {
 	kind : TypeKind;
 }
 
 // The type of a node or symbol before it is checked. Fields of type *ResolvedType start as this
 // object, so they are never null; `?*ResolvedType` expresses a type that may be missing.
-var g_unresolved_type : ResolvedType = ResolvedType { TypeKind.INVALID };
+var g_unresolved_type = ResolvedType { .INVALID };
 fn unresolved_type() : *ResolvedType { return &g_unresolved_type; }
-fn is_resolved(t : *ResolvedType) : bool { return t.kind != TypeKind.INVALID; }
+fn is_resolved(t : *ResolvedType) : bool { return t.kind != .INVALID; }
 fn or_unresolved(t : ?*ResolvedType) : *ResolvedType {
 	if const found = t { return found; }
 	return unresolved_type();
 }
 fn resolved_or_null(t : *ResolvedType) : ?*ResolvedType {
-	if t.kind == TypeKind.INVALID { return null; }
+	if t.kind == .INVALID { return null; }
 	return t;
 }
 
-extern struct MetaType {
+struct MetaType {
 	base : ResolvedType;
 	inner : *ResolvedType;
 	// Runtime `type` values occupy one u32 slot.
 	runtime : bool;
 }
 
-extern struct EnumResolvedType {
+struct EnumResolvedType {
 	base : ResolvedType;
 	decl : *EnumExpression;
 	backing_type : *ResolvedType;
 }
 
-extern struct ResolvedStructField {
+struct ResolvedStructField {
 	value_type : *ResolvedType;
 	offset : u32;
 }
@@ -86,8 +87,8 @@ struct StructResolvedType {
 	alignment : u32;
 }
 
-extern struct FunctionResolvedParam {
-	name : ex_string_view;
+struct FunctionResolvedParam {
+	name : []const u8;
 	value_type : *ResolvedType;
 	is_comptime : bool;
 }
@@ -101,13 +102,13 @@ struct FunctionResolvedType {
 	is_extern : bool;
 }
 
-extern struct PointerResolvedType {
+struct PointerResolvedType {
 	base : ResolvedType;
 	inner : *ResolvedType;
 	is_const : bool;
 }
 
-extern struct ArrayResolvedType {
+struct ArrayResolvedType {
 	base : ResolvedType;
 	element_type : *ResolvedType;
 	size : i64;
@@ -121,13 +122,13 @@ struct TupleResolvedType {
 	alignment : u32;
 }
 
-extern struct SliceResolvedType {
+struct SliceResolvedType {
 	base : ResolvedType;
 	element_type : *ResolvedType;
 	is_const : bool;
 }
 
-extern struct NullableResolvedType {
+struct NullableResolvedType {
 	base : ResolvedType;
 	inner : *ResolvedType;
 }
@@ -226,7 +227,7 @@ enum StorageKind : u8 {
 	GLOBAL
 }
 
-extern struct StorageSlot {
+struct StorageSlot {
 	offset : u32;
 	value_type : *ResolvedType;
 	storage : StorageKind;
@@ -256,7 +257,7 @@ struct YieldExpression {
 
 struct IdentifierExpression {
 	base : Expression;
-	name : ex_string_view;
+	name : []const u8;
 	symbol : ?*Symbol;
 	declaration_token : ?*Token;
 	resolved_fn : ?*FunctionExpression;
@@ -266,7 +267,7 @@ struct IdentifierExpression {
 
 struct GenericIdentifierExpression {
 	base : Expression;
-	name : ex_string_view;
+	name : []const u8;
 }
 struct IntLiteralExpression {
 	base : Expression;
@@ -282,7 +283,7 @@ struct BoolLiteralExpression {
 }
 struct StringLiteralExpression {
 	base : Expression;
-	value : ex_string_view;
+	value : []const u8;
 }
 struct NullLiteralExpression {
 	base : Expression;
@@ -421,22 +422,22 @@ struct TypeMemberExpression {
 	base : Expression;
 	expression : *Expression;
 	member : TypeMemberKind;
-	comptime_string : ex_string_view;
+	comptime_string : []const u8;
 	reflected_type : ?*ResolvedType;
 }
 
 struct BracketExpression {
 	base : Expression;
-	subject : *Expression; // `base` in C++
+	subject : *Expression;
 	args : List(*Expression);
-	struct_field_name : ex_string_view;
+	struct_field_name : []const u8;
 	tuple_index : i64;
 	is_unpack_element : bool;
 }
 
 struct SliceExpression {
 	base : Expression;
-	subject : *Expression; // `base` in C++
+	subject : *Expression;
 	begin : ?*Expression;
 	end : ?*Expression;
 }
@@ -503,7 +504,7 @@ struct StructExpression {
 	attributes : ?*List(Attribute);
 	is_extern : bool;
 	operators : List(StructOperator);
-	cached_name : ex_string_view;
+	cached_name : []const u8;
 	cached_owner : ?*Unit;
 }
 
@@ -516,7 +517,7 @@ struct EnumExpression {
 	base : Expression;
 	backing_type_expr : ?*Expression;
 	members : List(EnumMember);
-	cached_name : ex_string_view;
+	cached_name : []const u8;
 	cached_owner : ?*Unit;
 	cached_values : List(u64);
 }
@@ -548,7 +549,7 @@ enum StatementKind : i32 {
 	LABEL
 }
 
-extern struct Statement {
+struct Statement {
 	kind : StatementKind;
 	token : Token;
 }
@@ -568,7 +569,7 @@ struct ReturnStatement {
 
 struct VarDeclStatement {
 	base : Statement;
-	name : ex_string_view;
+	name : []const u8;
 	name_token : Token;
 	type_expr : ?*Expression;
 	resolved_type : *ResolvedType;
@@ -627,8 +628,8 @@ struct WhileStatement {
 
 struct ForStatement {
 	base : Statement;
-	key_var : ex_string_view;
-	value_var : ex_string_view;
+	key_var : []const u8;
+	value_var : []const u8;
 	key_token : Token;
 	value_token : Token;
 	begin : *Expression;
@@ -650,11 +651,11 @@ struct ForStatement {
 
 struct BreakStatement {
 	base : Statement;
-	label : ex_string_view;
+	label : []const u8;
 }
 struct ContinueStatement {
 	base : Statement;
-	label : ex_string_view;
+	label : []const u8;
 }
 struct DeferStatement {
 	base : Statement;
@@ -665,7 +666,7 @@ struct YieldStatement {
 }
 struct LabelStatement {
 	base : Statement;
-	name : ex_string_view;
+	name : []const u8;
 	statement : *Statement;
 }
 
@@ -688,7 +689,7 @@ enum SymbolKind : i32 {
 struct Symbol {
 	kind : SymbolKind;
 	check_state : CheckState;
-	name : ex_string_view;
+	name : []const u8;
 	token : Token;
 	type_expr : ?*Expression;
 	resolved_type : *ResolvedType;
@@ -700,8 +701,8 @@ struct Symbol {
 }
 
 struct Import {
-	path : ex_string_view;
-	alias : ex_string_view; // empty when imported without `as`
+	path : []const u8;
+	alias : []const u8; // empty when imported without `as`
 	unit : ?*Unit;
 }
 
@@ -714,7 +715,7 @@ enum ImportState : i32 {
 struct Unit {
 	import_state : ImportState;
 	module : *Module;
-	path : ex_string_view;
+	path : []const u8;
 	arena : *ex_arena;
 	symbols : List(Symbol);
 	symbol_table : cptr;
@@ -735,33 +736,32 @@ struct Module {
 
 // ---------------------------------------------------------------- operator names
 
-fn operator_symbol_name(op : TokenType) : ex_string_view {
+fn operator_symbol_name(op : TokenType) : []const u8 {
 	match op {
-		case TokenType.PLUS: return string_of("+");
-		case TokenType.MINUS: return string_of("-");
-		case TokenType.STAR: return string_of("*");
-		case TokenType.SLASH: return string_of("/");
-		case TokenType.PERCENT: return string_of("%");
-		case TokenType.EQUAL_EQUAL: return string_of("==");
-		case TokenType.BANG_EQUAL: return string_of("!=");
-		case TokenType.LT: return string_of("<");
-		case TokenType.LT_EQUAL: return string_of("<=");
-		case TokenType.GT: return string_of(">");
-		case TokenType.GT_EQUAL: return string_of(">=");
-		case TokenType.AMPERSAND: return string_of("&");
-		case TokenType.PIPE: return string_of("|");
-		case TokenType.CARET: return string_of("^");
-		case TokenType.TILDE: return string_of("~");
-		case TokenType.SHIFT_LEFT: return string_of("<<");
-		case TokenType.SHIFT_RIGHT: return string_of(">>");
+		case .PLUS: return "+";
+		case .MINUS: return "-";
+		case .STAR: return "*";
+		case .SLASH: return "/";
+		case .PERCENT: return "%";
+		case .EQUAL_EQUAL: return "==";
+		case .BANG_EQUAL: return "!=";
+		case .LT: return "<";
+		case .LT_EQUAL: return "<=";
+		case .GT: return ">";
+		case .GT_EQUAL: return ">=";
+		case .AMPERSAND: return "&";
+		case .PIPE: return "|";
+		case .CARET: return "^";
+		case .TILDE: return "~";
+		case .SHIFT_LEFT: return "<<";
+		case .SHIFT_RIGHT: return ">>";
 		case: return empty_string();
 	}
-	return empty_string();
 }
 
-fn is_operator_symbol(name : ex_string_view) : bool {
+fn is_operator_symbol(name : []const u8) : bool {
 	if name.length == 0 { return false; }
-	const c = string_bytes(name)[0];
+	const c = name[0];
 	// operator names are not identifiers, so they cannot collide with user symbols
 	return not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95);
 }

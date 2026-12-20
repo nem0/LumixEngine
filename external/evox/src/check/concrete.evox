@@ -1,8 +1,7 @@
-// Port of compiler.cpp: untyped numeric literals and pinning them to concrete types.
+// Untyped numeric literals and pinning them to concrete types.
 
 import "capi_types"
 import "token"
-import "list"
 import "base"
 import "ast"
 import "types"
@@ -19,12 +18,12 @@ import "check/stmt"
 
 // The common numeric type two operands must share, or null if incompatible.
 fn unify_numeric(c : *Checker, a : *ResolvedType, b : *ResolvedType) : ?*ResolvedType {
-	const ui_a = a.kind == TypeKind.UNTYPED_INT;
-	const ui_b = b.kind == TypeKind.UNTYPED_INT;
-	const uf_a = a.kind == TypeKind.UNTYPED_FLOAT;
-	const uf_b = b.kind == TypeKind.UNTYPED_FLOAT;
+	const ui_a = a.kind == .UNTYPED_INT;
+	const ui_b = b.kind == .UNTYPED_INT;
+	const uf_a = a.kind == .UNTYPED_FLOAT;
+	const uf_b = b.kind == .UNTYPED_FLOAT;
 	// Two untyped operands: float wins over int.
-	if (ui_a or uf_a) and (ui_b or uf_b) { return primitive(c, (uf_a or uf_b) ? TypeKind.UNTYPED_FLOAT : TypeKind.UNTYPED_INT); }
+	if (ui_a or uf_a) and (ui_b or uf_b) { return primitive(c, (uf_a or uf_b) ? .UNTYPED_FLOAT : .UNTYPED_INT); }
 	if ui_a { return is_numeric_type(b) ? resolved_or_null(b) : null; }
 	if ui_b { return is_numeric_type(a) ? resolved_or_null(a) : null; }
 	if uf_a { return is_float_type(b) ? resolved_or_null(b) : null; }
@@ -34,39 +33,37 @@ fn unify_numeric(c : *Checker, a : *ResolvedType, b : *ResolvedType) : ?*Resolve
 
 fn int_literal_fits_type(value : u64, kind : TypeKind) : bool {
 	match kind {
-		case TypeKind.I8: return value <= 127;
-		case TypeKind.U8: return value <= 255;
-		case TypeKind.I16: return value <= 32767;
-		case TypeKind.U16: return value <= 65535;
-		case TypeKind.I32: return value <= 2147483647;
-		case TypeKind.U32: return value <= 4294967295;
-		case TypeKind.I64, TypeKind.ISIZE: return value <= 9223372036854775807;
-		case TypeKind.U64: return true;
-		case TypeKind.F32:
+		case .I8: return value <= 127;
+		case .U8: return value <= 255;
+		case .I16: return value <= 32767;
+		case .U16: return value <= 65535;
+		case .I32: return value <= 2147483647;
+		case .U32: return value <= 4294967295;
+		case .I64, .ISIZE: return value <= 9223372036854775807;
+		case .U64: return true;
+		case .F32:
 			// Value must be exactly representable as f32.
 			if value > (1 << 24) as u64 { return false; }
 			const as_f32 = value as f32;
 			return as_f32 as u64 == value;
-		case TypeKind.F64:
+		case .F64:
 			const as_f64 = value as f64;
 			return as_f64 as u64 == value;
 		case: return false;
 	}
-	return false;
 }
 
 fn negated_int_literal_fits_type(value : u64, kind : TypeKind) : bool {
 	match kind {
-		case TypeKind.I8: return value <= 128;
-		case TypeKind.I16: return value <= 32768;
-		case TypeKind.I32: return value <= 2147483648;
-		case TypeKind.I64, TypeKind.ISIZE:
+		case .I8: return value <= 128;
+		case .I16: return value <= 32768;
+		case .I32: return value <= 2147483648;
+		case .I64, .ISIZE:
 			const limit : u64 = 0x8000000000000000;
 			return value <= limit;
-		case TypeKind.F32, TypeKind.F64: return int_literal_fits_type(value, kind);
+		case .F32, .F64: return int_literal_fits_type(value, kind);
 		case: return false;
 	}
-	return false;
 }
 
 // A negative value is a magnitude against a different set of bounds.
@@ -76,27 +73,26 @@ fn signed_value_fits_type(value : i64, kind : TypeKind) : bool {
 
 fn float_fits_type(value : f64, kind : TypeKind) : bool {
 	def FLT_MAX = 340282346638528859811704183484516925440.0;
-	return kind != TypeKind.F32 or (value <= FLT_MAX and value >= -FLT_MAX);
+	return kind != .F32 or (value <= FLT_MAX and value >= -FLT_MAX);
 }
 
 // The raw storage of an untyped integer cannot distinguish -1 from U64_MAX: only a literal
 // that large, or an alias for one, is an unsigned value.
 fn untyped_int_is_unsigned(expr : *Expression) : bool {
 	match expr.kind {
-		case ExpressionKind.INT_LITERAL, ExpressionKind.SIZEOF: return true;
-		case ExpressionKind.IDENTIFIER:
+		case .INT_LITERAL, .SIZEOF: return true;
+		case .IDENTIFIER:
 			const id = cast(expr, IdentifierExpression);
 			var symbol = id.symbol else return true;
 			const expression = symbol.expression else return true;
-			if expression.kind == ExpressionKind.TYPE_MEMBER {
+			if expression.kind == .TYPE_MEMBER {
 				const member = cast(expression, TypeMemberExpression);
 				const reflected = member.reflected_type else return false;
-				return member.member == TypeMemberKind.MAX and is_unsigned_kind(reflected.kind);
+				return member.member == .MAX and is_unsigned_kind(reflected.kind);
 			}
 			return untyped_int_is_unsigned(expression);
 		case: return false;
 	}
-	return false;
 }
 
 fn get_comptime_bytes(expr : *IdentifierExpression) : ?*u8 {
@@ -107,31 +103,31 @@ fn get_comptime_bytes(expr : *IdentifierExpression) : ?*u8 {
 
 fn bound_member_of(id : *IdentifierExpression) : ?*TypeMemberExpression {
 	var symbol = id.symbol else return null;
-	const expression = expression_of_kind(symbol, ExpressionKind.TYPE_MEMBER) else return null;
+	const expression = expression_of_kind(symbol, .TYPE_MEMBER) else return null;
 	return cast(expression, TypeMemberExpression);
 }
 
 fn can_make_identifier_concrete(c : *Checker, id : *IdentifierExpression, concrete : *ResolvedType) : bool {
 	if const member = bound_member_of(id) {
-		if member.member == TypeMemberKind.MIN or member.member == TypeMemberKind.MAX {
+		if member.member == .MIN or member.member == .MAX {
 			const reflected = member.reflected_type else return false;
 			const source = reflected.kind;
-			if member.member == TypeMemberKind.MIN and kind_in(source, TypeKind.I8, TypeKind.ISIZE) {
-				return concrete.kind == source or concrete.kind == TypeKind.I64 or concrete.kind == TypeKind.ISIZE;
+			if member.member == .MIN and kind_in(source, .I8, .ISIZE) {
+				return concrete.kind == source or concrete.kind == .I64 or concrete.kind == .ISIZE;
 			}
-			if member.member == TypeMemberKind.MAX and is_unsigned_kind(source) {
-				return concrete.kind == source or concrete.kind == TypeKind.U64;
+			if member.member == .MAX and is_unsigned_kind(source) {
+				return concrete.kind == source or concrete.kind == .U64;
 			}
 		}
 	}
 	const own = id.base.resolved_type.kind;
-	if own == TypeKind.UNTYPED_INT {
+	if own == .UNTYPED_INT {
 		var int_bytes = get_comptime_bytes(id) else return false;
 		const value = comptime_to_i64(int_bytes, own);
 		if untyped_int_is_unsigned(cast(id, Expression)) { return int_literal_fits_type(value as u64, concrete.kind); }
 		return signed_value_fits_type(value, concrete.kind);
 	}
-	if own == TypeKind.UNTYPED_FLOAT {
+	if own == .UNTYPED_FLOAT {
 		var float_bytes = get_comptime_bytes(id) else return false;
 		return is_float_type(concrete) and float_fits_type(comptime_to_f64(float_bytes, own), concrete.kind);
 	}
@@ -142,57 +138,56 @@ fn can_make_identifier_concrete(c : *Checker, id : *IdentifierExpression, concre
 fn can_make_concrete(c : *Checker, expr : *Expression, concrete : *ResolvedType) : bool {
 	if not is_numeric_type(concrete) { return false; }
 	match expr.kind {
-		case ExpressionKind.IDENTIFIER: return can_make_identifier_concrete(c, cast(expr, IdentifierExpression), concrete);
-		case ExpressionKind.INT_LITERAL: return int_literal_fits_type(cast(expr, IntLiteralExpression).value, concrete.kind);
-		case ExpressionKind.SIZEOF: return int_literal_fits_type(cast(expr, SizeofExpression).value, concrete.kind);
-		case ExpressionKind.FLOAT_LITERAL: return is_float_type(concrete) and float_fits_type(cast(expr, FloatLiteralExpression).value, concrete.kind);
-		case ExpressionKind.UNARY:
+		case .IDENTIFIER: return can_make_identifier_concrete(c, cast(expr, IdentifierExpression), concrete);
+		case .INT_LITERAL: return int_literal_fits_type(cast(expr, IntLiteralExpression).value, concrete.kind);
+		case .SIZEOF: return int_literal_fits_type(cast(expr, SizeofExpression).value, concrete.kind);
+		case .FLOAT_LITERAL: return is_float_type(concrete) and float_fits_type(cast(expr, FloatLiteralExpression).value, concrete.kind);
+		case .UNARY:
 			const un = cast(expr, UnaryExpression);
-			if un.op == TokenType.TILDE and expr.comptime_value.kind == ComptimeKind.VALUE and is_kind(expr.comptime_value.value_type, TypeKind.UNTYPED_INT) {
+			if un.op == .TILDE and expr.comptime_value.kind == .VALUE and is_kind(expr.comptime_value.value_type, .UNTYPED_INT) {
 				// the folded constant -a - 1 decides, not the operand
-				return signed_value_fits_type(comptime_to_i64(bytes_of(expr.comptime_value), TypeKind.UNTYPED_INT), concrete.kind);
+				return signed_value_fits_type(comptime_to_i64(bytes_of(expr.comptime_value), .UNTYPED_INT), concrete.kind);
 			}
-			if un.op == TokenType.MINUS and un.expression.resolved_type.kind == TypeKind.UNTYPED_INT {
+			if un.op == .MINUS and un.expression.resolved_type.kind == .UNTYPED_INT {
 				var value : u64 = 0;
-				if un.expression.kind == ExpressionKind.INT_LITERAL { value = cast(un.expression, IntLiteralExpression).value; }
-				else if un.expression.kind == ExpressionKind.IDENTIFIER {
+				if un.expression.kind == .INT_LITERAL { value = cast(un.expression, IntLiteralExpression).value; }
+				else if un.expression.kind == .IDENTIFIER {
 					var operand_bytes = get_comptime_bytes(cast(un.expression, IdentifierExpression)) else return false;
-					value = comptime_to_u64(operand_bytes, TypeKind.UNTYPED_INT);
+					value = comptime_to_u64(operand_bytes, .UNTYPED_INT);
 				}
 				else { return can_make_concrete(c, un.expression, concrete); }
 				return negated_int_literal_fits_type(value, concrete.kind);
 			}
 			return can_make_concrete(c, un.expression, concrete);
-		case ExpressionKind.BINARY:
+		case .BINARY:
 			const bin = cast(expr, BinaryExpression);
-			const is_shift = bin.op == TokenType.SHIFT_LEFT or bin.op == TokenType.SHIFT_RIGHT;
+			const is_shift = bin.op == .SHIFT_LEFT or bin.op == .SHIFT_RIGHT;
 			return can_make_concrete(c, bin.lhs, concrete) and (is_shift or can_make_concrete(c, bin.rhs, concrete));
-		case ExpressionKind.TERNARY:
+		case .TERNARY:
 			const tern = cast(expr, TernaryExpression);
 			return can_make_concrete(c, tern.true_expr, concrete) and can_make_concrete(c, tern.false_expr, concrete);
 		case: return true;
 	}
-	return true;
 }
 
 fn has_numeric_type_bound(expr : *Expression) : bool {
-	if expr.kind == ExpressionKind.IDENTIFIER {
+	if expr.kind == .IDENTIFIER {
 		var member = bound_member_of(cast(expr, IdentifierExpression)) else { return false; };
-		return member.member == TypeMemberKind.MIN or member.member == TypeMemberKind.MAX;
+		return member.member == .MIN or member.member == .MAX;
 	}
-	if expr.kind == ExpressionKind.BINARY {
+	if expr.kind == .BINARY {
 		const binary = cast(expr, BinaryExpression);
 		return has_numeric_type_bound(binary.lhs) or has_numeric_type_bound(binary.rhs);
 	}
-	return expr.kind == ExpressionKind.UNARY and has_numeric_type_bound(cast(expr, UnaryExpression).expression);
+	return expr.kind == .UNARY and has_numeric_type_bound(cast(expr, UnaryExpression).expression);
 }
 
 // The single union member an untyped literal can become, or null. Sets ok to false if ambiguous.
 fn literal_union_member(c : *Checker, expr : *Expression, un : *UnionResolvedType, ok : *bool) : ?*ResolvedType {
 	var member : ?*ResolvedType = null;
 	for i in 0..un.members.size {
-		const candidate = list_get(&un.members, i);
-		const compatible = expr.resolved_type.kind == TypeKind.UNTYPED_INT ? is_integer_type(candidate) : is_float_type(candidate);
+		const candidate = un.members.get(i);
+		const compatible = expr.resolved_type.kind == .UNTYPED_INT ? is_integer_type(candidate) : is_float_type(candidate);
 		if not compatible { continue; }
 		if const first = member {
 			error_format(c, expr.token, `Cannot infer union member type for numeric literal, multiple candidates found: {first} and {candidate}`);
@@ -214,20 +209,20 @@ fn make_concrete(c : *Checker, expr : *Expression, target : ?*ResolvedType, chec
 	var concrete = unresolved_type();
 	if const wanted = target { concrete = unwrap_nullable(wanted); }
 	// Erasure is not a numeric concretization context.
-	if concrete.kind == TypeKind.ANY { concrete = unresolved_type(); }
+	if concrete.kind == .ANY { concrete = unresolved_type(); }
 	// no hint, use default type
 	if not is_resolved(concrete) {
-		if untyped_kind == TypeKind.UNTYPED_FLOAT { concrete = primitive(c, TypeKind.F64); }
+		if untyped_kind == .UNTYPED_FLOAT { concrete = primitive(c, .F64); }
 		else {
-			concrete = primitive(c, TypeKind.U64);
-			if has_numeric_type_bound(expr) { concrete = primitive(c, TypeKind.I64); }
-			else if can_make_concrete(c, expr, primitive(c, TypeKind.I32)) { concrete = primitive(c, TypeKind.I32); }
-			else if can_make_concrete(c, expr, primitive(c, TypeKind.I64)) { concrete = primitive(c, TypeKind.I64); }
+			concrete = primitive(c, .U64);
+			if has_numeric_type_bound(expr) { concrete = primitive(c, .I64); }
+			else if can_make_concrete(c, expr, primitive(c, .I32)) { concrete = primitive(c, .I32); }
+			else if can_make_concrete(c, expr, primitive(c, .I64)) { concrete = primitive(c, .I64); }
 		}
 	}
 
 	// union, e.g. var a : union { i32, bool } = 42;
-	if concrete.kind == TypeKind.UNION {
+	if concrete.kind == .UNION {
 		var ok = true;
 		const member = literal_union_member(c, expr, cast(concrete, UnionResolvedType), &ok);
 		if not ok { return no_type(); }
@@ -237,7 +232,7 @@ fn make_concrete(c : *Checker, expr : *Expression, target : ?*ResolvedType, chec
 		}
 	}
 
-	const compatible = untyped_kind == TypeKind.UNTYPED_INT ? is_numeric_type(concrete) : is_float_type(concrete);
+	const compatible = untyped_kind == .UNTYPED_INT ? is_numeric_type(concrete) : is_float_type(concrete);
 	if not compatible {
 		error_format(c, expr.token, `Untyped numeric expression does not match target type {concrete}`);
 		return no_type();
@@ -250,23 +245,23 @@ fn make_concrete(c : *Checker, expr : *Expression, target : ?*ResolvedType, chec
 
 	expr.resolved_type = concrete;
 	const folded = expr.comptime_value;
-	if folded.kind == ComptimeKind.VALUE and is_resolved(folded.value_type) and not folded.value_type == concrete {
+	if folded.kind == .VALUE and is_resolved(folded.value_type) and not folded.value_type == concrete {
 		const coerced = coerce_comptime_value(c, folded, concrete);
 		if not failed(coerced) {
-			expr.comptime_value = coerced.kind == ComptimeKind.VALUE ? persist(c.module.arena, coerced) : coerced;
+			expr.comptime_value = coerced.kind == .VALUE ? persist(c.module.arena, coerced) : coerced;
 		}
 	}
 	match expr.kind {
-		case ExpressionKind.UNARY:
+		case .UNARY:
 			const un = cast(expr, UnaryExpression);
 			_ = make_concrete(c, un.expression, concrete, false);
-		case ExpressionKind.BINARY:
+		case .BINARY:
 			const bin = cast(expr, BinaryExpression);
-			const is_shift = bin.op == TokenType.SHIFT_LEFT or bin.op == TokenType.SHIFT_RIGHT;
+			const is_shift = bin.op == .SHIFT_LEFT or bin.op == .SHIFT_RIGHT;
 			_ = make_concrete(c, bin.lhs, concrete, false);
 			// the count of a shift is independent of the shifted type
-			_ = make_concrete(c, bin.rhs, is_shift ? primitive(c, TypeKind.U64) : concrete, false);
-		case ExpressionKind.TERNARY:
+			_ = make_concrete(c, bin.rhs, is_shift ? primitive(c, .U64) : concrete, false);
+		case .TERNARY:
 			const tern = cast(expr, TernaryExpression);
 			_ = make_concrete(c, tern.true_expr, concrete, false);
 			_ = make_concrete(c, tern.false_expr, concrete, false);

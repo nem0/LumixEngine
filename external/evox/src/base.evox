@@ -1,8 +1,8 @@
-// Helpers shared by the front end ported from the C++ sources.
+// Helpers shared by the front end.
 //
-// Conventions of this port: a pointer that may be missing is `?*T`; a *ResolvedType field starts
-// as unresolved_type() instead.
-// C++ inheritance is a `base` first member plus cast(); ExpArray<T> is List(T) from "list".
+// Conventions: a pointer that may be missing is `?*T`; a *ResolvedType field starts
+// as unresolved_type() instead. A derived node has a `base` first member and is
+// accessed through cast().
 
 import "std:mem" as mem
 import "capi_types"
@@ -17,35 +17,54 @@ fn from_cptr(p : cptr, T : comptime type) : *T {
 // Downcast or upcast between a node and its `base`.
 fn cast(p : *$F, T : comptime type) : *T { return from_cptr(p as cptr, T); }
 
+// Size in bytes of `count` values of type T.
+fn array_bytes(T : comptime type, count : $N) : u64 { return (count as u64) * sizeof(T); }
+
+// The address `bytes` bytes after `base`.
+fn offset_ptr(base : cptr, bytes : $N) : cptr { return ((base as u64) + (bytes as u64)) as cptr; }
+
+// Address of element `index` of the array of T at an untyped `base`, as a raw pointer and as a typed one.
+fn raw_element_ptr(base : cptr, index : $N, T : comptime type) : cptr { return ((base as u64) + array_bytes(T, index)) as cptr; }
+fn raw_element_at(base : cptr, index : $N, T : comptime type) : *T { return from_cptr(raw_element_ptr(base, index, T), T); }
+
+// The address of a nullable pointer as a raw pointer; null stays null.
+fn cptr_of(p : ?*$T) : cptr {
+	const pointer = p else return null;
+	return pointer as cptr;
+}
+
+// Element `index` of the array at `base`.
+fn element_at(base : ?*$T, index : $N) : *T {
+	const first = base else panic("array pointer is null");
+	return from_cptr(raw_element_ptr(first as cptr, index, T), T);
+}
+
 // Zero-filled arena allocation of one T.
 fn alloc_zeroed(arena : *ex_arena, T : comptime type) : *T {
 	const size = sizeof(T) as u64;
-	const memory = arena.allocate(arena.user_data, size, alignof(T) as u64);
+	const memory = arena.allocate(arena.user_data, size, alignof(T));
 	mem.memset(mem.bytes_from_ptr(memory, size as i64), 0);
 	return from_cptr(memory, T);
 }
 
-fn empty_string() : ex_string_view {
-	return ex_string_view { "", 0 };
+fn empty_string() : []const u8 {
+	return "";
 }
 
-fn string_of(s : cstr) : ex_string_view {
-	return ex_string_view { s, mem.cstr_bytes(s).length as i64 };
+fn string_of(s : cstr) : []const u8 {
+	return mem.cstr_bytes(s) as []const u8;
 }
 
-fn string_bytes(s : ex_string_view) : []u8 {
-	return mem.bytes_from_ptr(s.begin as cptr, s.length) as []u8;
+// A string over `length` bytes at `begin`.
+fn make_string(begin : cptr, length : $N) : []const u8 {
+	return mem.bytes_from_ptr(begin, length as i64) as []const u8;
 }
 
-extern fn memcmp(a : cptr, b : cptr, n : u64) : i32;
-
-fn strings_equal(a : ex_string_view, b : ex_string_view) : bool {
-	if a.length != b.length { return false; }
-	if a.length == 0 { return true; }
-	if a.begin == b.begin { return true; }
-	return memcmp(a.begin as cptr, b.begin as cptr, a.length as u64) == 0;
+// Conversions to and from the C ABI string type (only needed at the C API boundary).
+fn string_from_view(s : ex_string_view) : []const u8 {
+	return mem.bytes_from_ptr(s.begin as cptr, s.length) as []const u8;
 }
 
-fn string_is(a : ex_string_view, b : cstr) : bool {
-	return strings_equal(a, string_of(b));
+fn view_of(s : []const u8) : ex_string_view {
+	return ex_string_view { ((s as []byte) as cptr) as cstr, s.length as i64 };
 }

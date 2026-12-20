@@ -1,8 +1,9 @@
-// Port of external/evox/tokenizer.h
+// Tokenizer.
 
 import "std:mem" as mem
 import "capi_types"
 import "token"
+import "base"
 
 enum TokMode : u8 {
 	NORMAL = 0,
@@ -11,7 +12,7 @@ enum TokMode : u8 {
 }
 
 extern struct Tokenizer {
-	src : []u8;
+	src : []const u8;
 	pos : i64;
 	start : i64;
 	line : i32;
@@ -30,7 +31,7 @@ fn tok_is_ident_start(c : u8) : bool { return tok_is_letter(c) or c == 95; }
 fn tok_is_ident_char(c : u8) : bool { return tok_is_ident_start(c) or tok_is_digit(c); }
 fn tok_is_ws(c : u8) : bool { return c == 32 or c == 9 or c == 10 or c == 13 or c == 12 or c == 11; }
 
-export fn ex_tok_init(t : *Tokenizer, src : []u8, unit_index : u32) : void {
+export fn ex_tok_init(t : *Tokenizer, src : []const u8, unit_index : u32) : void {
 	t.*.src = src;
 	t.*.pos = 0;
 	t.*.start = 0;
@@ -39,7 +40,7 @@ export fn ex_tok_init(t : *Tokenizer, src : []u8, unit_index : u32) : void {
 	t.*.start_line = 1;
 	t.*.start_column = 1;
 	t.*.unit_index = unit_index;
-	t.*.mode = TokMode.NORMAL;
+	t.*.mode = .NORMAL;
 	t.*.interpolation_has_token = false;
 }
 
@@ -72,17 +73,15 @@ fn tok_match(t : *Tokenizer, expected : u8) : bool {
 }
 
 fn tok_make_range(t : *Tokenizer, kind : TokenType, beg : i64, end_pos : i64) : Token {
-	var len : i64 = end_pos - beg;
-	var ptr : cptr = null;
+	var value : []const u8 = "";
 	if beg >= 0 and beg <= (t.*.src.length as i64) {
-		var sl : []u8 = t.*.src[beg:end_pos];
-		ptr = (sl as []byte) as cptr;
+		value = t.*.src[beg:end_pos];
 	}
 	var packed_loc : u32 = EX_INVALID_SOURCE_LOC;
 	if t.*.start_line > 0 and t.*.start_column > 0 {
 		packed_loc = ((t.*.start_line as u32) << 12) | ((t.*.start_column as u32) & 0xfff);
 	}
-	return Token { kind, ex_string_view { ptr as cstr, len }, packed_loc };
+	return Token { kind, value, packed_loc };
 }
 
 fn tok_make(t : *Tokenizer, kind : TokenType) : Token {
@@ -128,24 +127,24 @@ fn tok_number_digits(t : *Tokenizer, hex : bool) : bool {
 fn tok_number(t : *Tokenizer) : Token {
 	if t.*.src[t.*.start] == 48 and (tok_peek(t) == 120 or tok_peek(t) == 88) {
 		_ = tok_advance(t);
-		if not tok_is_hex(tok_peek(t)) { return tok_make(t, TokenType.ERROR); }
-		if not tok_number_digits(t, true) { return tok_make(t, TokenType.ERROR); }
-		return tok_make(t, TokenType.NUMBER);
+		if not tok_is_hex(tok_peek(t)) { return tok_make(t, .ERROR); }
+		if not tok_number_digits(t, true) { return tok_make(t, .ERROR); }
+		return tok_make(t, .NUMBER);
 	}
-	if not tok_number_digits(t, false) { return tok_make(t, TokenType.ERROR); }
+	if not tok_number_digits(t, false) { return tok_make(t, .ERROR); }
 	if tok_peek(t) == 46 and tok_is_digit(tok_peek_next(t)) {
 		_ = tok_advance(t);
-		if not tok_number_digits(t, false) { return tok_make(t, TokenType.ERROR); }
+		if not tok_number_digits(t, false) { return tok_make(t, .ERROR); }
 	}
 	if tok_peek(t) == 101 or tok_peek(t) == 69 {
 		_ = tok_advance(t);
 		if tok_peek(t) == 43 or tok_peek(t) == 45 {
 			_ = tok_advance(t);
 		}
-		if not tok_is_digit(tok_peek(t)) { return tok_make(t, TokenType.ERROR); }
+		if not tok_is_digit(tok_peek(t)) { return tok_make(t, .ERROR); }
 		while tok_is_digit(tok_peek(t)) { _ = tok_advance(t); }
 	}
-	return tok_make(t, TokenType.NUMBER);
+	return tok_make(t, .NUMBER);
 }
 
 fn tok_string(t : *Tokenizer) : Token {
@@ -154,23 +153,23 @@ fn tok_string(t : *Tokenizer) : Token {
 	while t.*.pos < n and tok_peek(t) != 34 {
 		_ = tok_advance(t);
 	}
-	if t.*.pos >= n { return tok_make(t, TokenType.ERROR); }
+	if t.*.pos >= n { return tok_make(t, .ERROR); }
 	var val_end : i64 = t.*.pos;
 	_ = tok_advance(t);
-	return tok_make_range(t, TokenType.STRING, val_beg, val_end);
+	return tok_make_range(t, .STRING, val_beg, val_end);
 }
 
 fn tok_rune(t : *Tokenizer) : Token {
 	var n : i64 = t.*.src.length as i64;
 	var val_beg : i64 = t.*.pos;
 	while t.*.pos < n and tok_peek(t) != 39 {
-		if tok_peek(t) == 10 { return tok_make(t, TokenType.ERROR); }
+		if tok_peek(t) == 10 { return tok_make(t, .ERROR); }
 		_ = tok_advance(t);
 	}
-	if t.*.pos >= n { return tok_make(t, TokenType.ERROR); }
+	if t.*.pos >= n { return tok_make(t, .ERROR); }
 	var val_end : i64 = t.*.pos;
 	_ = tok_advance(t);
-	return tok_make_range(t, TokenType.RUNE, val_beg, val_end);
+	return tok_make_range(t, .RUNE, val_beg, val_end);
 }
 
 fn tok_interpolated(t : *Tokenizer, continuation : bool) : Token {
@@ -180,9 +179,9 @@ fn tok_interpolated(t : *Tokenizer, continuation : bool) : Token {
 		if tok_peek(t) == 96 {
 			var val_end : i64 = t.*.pos;
 			_ = tok_advance(t);
-			var seg : Token = tok_make_range(t, TokenType.INTERPOLATED_STRING_SEGMENT, val_beg, val_end);
+			var seg : Token = tok_make_range(t, .INTERPOLATED_STRING_SEGMENT, val_beg, val_end);
 			if not continuation { return seg; }
-			t.*.mode = TokMode.NORMAL;
+			t.*.mode = .NORMAL;
 			if seg.value.length == 0 { return ex_tok_next(t); }
 			return seg;
 		}
@@ -192,103 +191,99 @@ fn tok_interpolated(t : *Tokenizer, continuation : bool) : Token {
 				_ = tok_advance(t);
 				continue;
 			}
-			if t.*.mode == TokMode.INSIDE_INTERPOLATION { return tok_make(t, TokenType.ERROR); }
-			var seg2 : Token = tok_make_range(t, TokenType.INTERPOLATED_STRING_SEGMENT, val_beg, t.*.pos);
+			if t.*.mode == .INSIDE_INTERPOLATION { return tok_make(t, .ERROR); }
+			var seg2 : Token = tok_make_range(t, .INTERPOLATED_STRING_SEGMENT, val_beg, t.*.pos);
 			if seg2.value.length > 0 {
-				t.*.mode = TokMode.INSIDE_STRING;
+				t.*.mode = .INSIDE_STRING;
 				return seg2;
 			}
 			_ = tok_advance(t);
-			t.*.mode = TokMode.INSIDE_INTERPOLATION;
+			t.*.mode = .INSIDE_INTERPOLATION;
 			t.*.interpolation_has_token = false;
 			return ex_tok_next(t);
 		}
 		_ = tok_advance(t);
 	}
-	return tok_make(t, TokenType.ERROR);
+	return tok_make(t, .ERROR);
 }
 
-fn tok_eq_cstr(t : *Tokenizer, s : cstr) : bool {
+fn tok_eq(t : *Tokenizer, s : []const u8) : bool {
 	var len : i64 = t.*.pos - t.*.start;
-	var kw : []const u8 = mem.cstr_bytes(s);
-	if len != (kw.length as i64) { return false; }
-	for i in 0..len {
-		if t.*.src[t.*.start + i] != kw[i] { return false; }
-	}
-	return true;
+	if len != (s.length as i64) { return false; }
+	return t.*.src[t.*.start:t.*.pos] == s;
 }
 
 fn tok_keyword_or_ident(t : *Tokenizer) : TokenType {
-	if tok_eq_cstr(t, "fn") { return TokenType.FN; }
-	if tok_eq_cstr(t, "var") { return TokenType.VAR; }
-	if tok_eq_cstr(t, "const") { return TokenType.CONST; }
-	if tok_eq_cstr(t, "def") { return TokenType.DEF; }
-	if tok_eq_cstr(t, "comptime") { return TokenType.COMPTIME; }
-	if tok_eq_cstr(t, "return") { return TokenType.RETURN; }
-	if tok_eq_cstr(t, "if") { return TokenType.IF; }
-	if tok_eq_cstr(t, "else") { return TokenType.ELSE; }
-	if tok_eq_cstr(t, "while") { return TokenType.WHILE; }
-	if tok_eq_cstr(t, "for") { return TokenType.FOR; }
-	if tok_eq_cstr(t, "in") { return TokenType.IN_KW; }
-	if tok_eq_cstr(t, "match") { return TokenType.MATCH; }
-	if tok_eq_cstr(t, "case") { return TokenType.CASE; }
-	if tok_eq_cstr(t, "break") { return TokenType.BREAK; }
-	if tok_eq_cstr(t, "continue") { return TokenType.CONTINUE; }
-	if tok_eq_cstr(t, "struct") { return TokenType.STRUCT; }
-	if tok_eq_cstr(t, "enum") { return TokenType.ENUM; }
-	if tok_eq_cstr(t, "union") { return TokenType.UNION; }
-	if tok_eq_cstr(t, "tuple") { return TokenType.TUPLE; }
-	if tok_eq_cstr(t, "extern") { return TokenType.EXTERN; }
-	if tok_eq_cstr(t, "export") { return TokenType.EXPORT; }
-	if tok_eq_cstr(t, "import") { return TokenType.IMPORT; }
-	if tok_eq_cstr(t, "operator") { return TokenType.OPERATOR; }
-	if tok_eq_cstr(t, "defer") { return TokenType.DEFER; }
-	if tok_eq_cstr(t, "yield") { return TokenType.YIELD; }
-	if tok_eq_cstr(t, "unroll") { return TokenType.UNROLL; }
-	if tok_eq_cstr(t, "as") { return TokenType.AS; }
-	if tok_eq_cstr(t, "is") { return TokenType.IS; }
-	if tok_eq_cstr(t, "true") { return TokenType.TRUE; }
-	if tok_eq_cstr(t, "false") { return TokenType.FALSE; }
-	if tok_eq_cstr(t, "null") { return TokenType.NULL_KW; }
-	if tok_eq_cstr(t, "undefined") { return TokenType.UNDEFINED; }
-	if tok_eq_cstr(t, "zero") { return TokenType.ZERO; }
-	if tok_eq_cstr(t, "and") { return TokenType.AND; }
-	if tok_eq_cstr(t, "or") { return TokenType.OR; }
-	if tok_eq_cstr(t, "not") { return TokenType.NOT; }
-	if tok_eq_cstr(t, "void") { return TokenType.VOID; }
-	if tok_eq_cstr(t, "bool") { return TokenType.BOOL; }
-	if tok_eq_cstr(t, "i8") { return TokenType.I8; }
-	if tok_eq_cstr(t, "i16") { return TokenType.I16; }
-	if tok_eq_cstr(t, "i32") { return TokenType.I32; }
-	if tok_eq_cstr(t, "i64") { return TokenType.I64; }
-	if tok_eq_cstr(t, "u8") { return TokenType.U8; }
-	if tok_eq_cstr(t, "u16") { return TokenType.U16; }
-	if tok_eq_cstr(t, "u32") { return TokenType.U32; }
-	if tok_eq_cstr(t, "u64") { return TokenType.U64; }
-	if tok_eq_cstr(t, "isize") { return TokenType.ISIZE; }
-	if tok_eq_cstr(t, "f32") { return TokenType.F32; }
-	if tok_eq_cstr(t, "f64") { return TokenType.F64; }
-	if tok_eq_cstr(t, "cptr") { return TokenType.CPTR; }
-	if tok_eq_cstr(t, "cstr") { return TokenType.CSTR; }
-	if tok_eq_cstr(t, "byte") { return TokenType.BYTE; }
-	if tok_eq_cstr(t, "any") { return TokenType.ANY; }
-	if tok_eq_cstr(t, "sizeof") { return TokenType.SIZEOF; }
-	if tok_eq_cstr(t, "alignof") { return TokenType.ALIGNOF; }
-	if tok_eq_cstr(t, "type") { return TokenType.TYPE_KW; }
-	if tok_eq_cstr(t, "typeof") { return TokenType.TYPEOF; }
-	return TokenType.IDENTIFIER;
+	if tok_eq(t, "fn") { return .FN; }
+	if tok_eq(t, "var") { return .VAR; }
+	if tok_eq(t, "const") { return .CONST; }
+	if tok_eq(t, "def") { return .DEF; }
+	if tok_eq(t, "comptime") { return .COMPTIME; }
+	if tok_eq(t, "return") { return .RETURN; }
+	if tok_eq(t, "if") { return .IF; }
+	if tok_eq(t, "else") { return .ELSE; }
+	if tok_eq(t, "while") { return .WHILE; }
+	if tok_eq(t, "for") { return .FOR; }
+	if tok_eq(t, "in") { return .IN_KW; }
+	if tok_eq(t, "match") { return .MATCH; }
+	if tok_eq(t, "case") { return .CASE; }
+	if tok_eq(t, "break") { return .BREAK; }
+	if tok_eq(t, "continue") { return .CONTINUE; }
+	if tok_eq(t, "struct") { return .STRUCT; }
+	if tok_eq(t, "enum") { return .ENUM; }
+	if tok_eq(t, "union") { return .UNION; }
+	if tok_eq(t, "tuple") { return .TUPLE; }
+	if tok_eq(t, "extern") { return .EXTERN; }
+	if tok_eq(t, "export") { return .EXPORT; }
+	if tok_eq(t, "import") { return .IMPORT; }
+	if tok_eq(t, "operator") { return .OPERATOR; }
+	if tok_eq(t, "defer") { return .DEFER; }
+	if tok_eq(t, "yield") { return .YIELD; }
+	if tok_eq(t, "unroll") { return .UNROLL; }
+	if tok_eq(t, "as") { return .AS; }
+	if tok_eq(t, "is") { return .IS; }
+	if tok_eq(t, "true") { return .TRUE; }
+	if tok_eq(t, "false") { return .FALSE; }
+	if tok_eq(t, "null") { return .NULL_KW; }
+	if tok_eq(t, "undefined") { return .UNDEFINED; }
+	if tok_eq(t, "zero") { return .ZERO; }
+	if tok_eq(t, "and") { return .AND; }
+	if tok_eq(t, "or") { return .OR; }
+	if tok_eq(t, "not") { return .NOT; }
+	if tok_eq(t, "void") { return .VOID; }
+	if tok_eq(t, "bool") { return .BOOL; }
+	if tok_eq(t, "i8") { return .I8; }
+	if tok_eq(t, "i16") { return .I16; }
+	if tok_eq(t, "i32") { return .I32; }
+	if tok_eq(t, "i64") { return .I64; }
+	if tok_eq(t, "u8") { return .U8; }
+	if tok_eq(t, "u16") { return .U16; }
+	if tok_eq(t, "u32") { return .U32; }
+	if tok_eq(t, "u64") { return .U64; }
+	if tok_eq(t, "isize") { return .ISIZE; }
+	if tok_eq(t, "f32") { return .F32; }
+	if tok_eq(t, "f64") { return .F64; }
+	if tok_eq(t, "cptr") { return .CPTR; }
+	if tok_eq(t, "cstr") { return .CSTR; }
+	if tok_eq(t, "byte") { return .BYTE; }
+	if tok_eq(t, "any") { return .ANY; }
+	if tok_eq(t, "sizeof") { return .SIZEOF; }
+	if tok_eq(t, "alignof") { return .ALIGNOF; }
+	if tok_eq(t, "type") { return .TYPE_KW; }
+	if tok_eq(t, "typeof") { return .TYPEOF; }
+	return .IDENTIFIER;
 }
 
 export fn ex_tok_next(t : *Tokenizer) : Token {
-	if t.*.mode == TokMode.INSIDE_STRING {
+	if t.*.mode == .INSIDE_STRING {
 		t.*.start = t.*.pos;
 		t.*.start_line = t.*.line;
 		t.*.start_column = t.*.column;
 		if tok_peek(t) == 123 and tok_peek_next(t) != 123 {
 			_ = tok_advance(t);
-			t.*.mode = TokMode.INSIDE_INTERPOLATION;
+			t.*.mode = .INSIDE_INTERPOLATION;
 			t.*.interpolation_has_token = false;
-			return tok_make(t, TokenType.COMMA);
+			return tok_make(t, .COMMA);
 		}
 		return tok_interpolated(t, true);
 	}
@@ -298,10 +293,10 @@ export fn ex_tok_next(t : *Tokenizer) : Token {
 	t.*.start_line = t.*.line;
 	t.*.start_column = t.*.column;
 	if t.*.pos >= (t.*.src.length as i64) {
-		return tok_make(t, TokenType.END_OF_FILE);
+		return tok_make(t, .END_OF_FILE);
 	}
 	var c : u8 = tok_advance(t);
-	if t.*.mode == TokMode.INSIDE_INTERPOLATION and c != 125 {
+	if t.*.mode == .INSIDE_INTERPOLATION and c != 125 {
 		t.*.interpolation_has_token = true;
 	}
 	if tok_is_digit(c) { return tok_number(t); }
@@ -313,88 +308,87 @@ export fn ex_tok_next(t : *Tokenizer) : Token {
 		case 34: return tok_string(t);
 		case 96: return tok_interpolated(t, false);
 		case 39: return tok_rune(t);
-		case 40: return tok_make(t, TokenType.LEFT_PAREN);
-		case 41: return tok_make(t, TokenType.RIGHT_PAREN);
+		case 40: return tok_make(t, .LEFT_PAREN);
+		case 41: return tok_make(t, .RIGHT_PAREN);
 		case 123:
-			if t.*.mode == TokMode.INSIDE_INTERPOLATION { return tok_make(t, TokenType.ERROR); }
-			return tok_make(t, TokenType.LEFT_BRACE);
+			if t.*.mode == .INSIDE_INTERPOLATION { return tok_make(t, .ERROR); }
+			return tok_make(t, .LEFT_BRACE);
 		case 125:
-			if t.*.mode == TokMode.INSIDE_INTERPOLATION {
-				if not t.*.interpolation_has_token { return tok_make(t, TokenType.ERROR); }
-				t.*.mode = TokMode.INSIDE_STRING;
+			if t.*.mode == .INSIDE_INTERPOLATION {
+				if not t.*.interpolation_has_token { return tok_make(t, .ERROR); }
+				t.*.mode = .INSIDE_STRING;
 				if tok_peek(t) == 96 { return ex_tok_next(t); }
 				if tok_peek(t) == 123 and tok_peek_next(t) != 123 {
 					_ = tok_advance(t);
-					t.*.mode = TokMode.INSIDE_INTERPOLATION;
+					t.*.mode = .INSIDE_INTERPOLATION;
 					t.*.interpolation_has_token = false;
 				}
-				return tok_make(t, TokenType.COMMA);
+				return tok_make(t, .COMMA);
 			}
-			return tok_make(t, TokenType.RIGHT_BRACE);
-		case 91: return tok_make(t, TokenType.LEFT_BRACKET);
-		case 93: return tok_make(t, TokenType.RIGHT_BRACKET);
-		case 59: return tok_make(t, TokenType.SEMICOLON);
-		case 44: return tok_make(t, TokenType.COMMA);
-		case 63: return tok_make(t, TokenType.QUESTION);
-		case 36: return tok_make(t, TokenType.DOLLAR);
-		case 35: return tok_make(t, TokenType.HASH);
-		case 126: return tok_make(t, TokenType.TILDE);
-		case 37: return tok_make(t, TokenType.PERCENT);
+			return tok_make(t, .RIGHT_BRACE);
+		case 91: return tok_make(t, .LEFT_BRACKET);
+		case 93: return tok_make(t, .RIGHT_BRACKET);
+		case 59: return tok_make(t, .SEMICOLON);
+		case 44: return tok_make(t, .COMMA);
+		case 63: return tok_make(t, .QUESTION);
+		case 36: return tok_make(t, .DOLLAR);
+		case 35: return tok_make(t, .HASH);
+		case 126: return tok_make(t, .TILDE);
+		case 37: return tok_make(t, .PERCENT);
 		case 58:
-			if tok_match(t, 58) { return tok_make(t, TokenType.DOUBLE_COLON); }
-			return tok_make(t, TokenType.COLON);
+			if tok_match(t, 58) { return tok_make(t, .DOUBLE_COLON); }
+			return tok_make(t, .COLON);
 		case 46:
 			if tok_match(t, 46) {
-				if tok_match(t, 46) { return tok_make(t, TokenType.ELLIPSIS); }
-				if tok_match(t, 61) { return tok_make(t, TokenType.RANGE_INCLUSIVE); }
-				return tok_make(t, TokenType.RANGE);
+				if tok_match(t, 46) { return tok_make(t, .ELLIPSIS); }
+				if tok_match(t, 61) { return tok_make(t, .RANGE_INCLUSIVE); }
+				return tok_make(t, .RANGE);
 			}
-			return tok_make(t, TokenType.DOT);
+			return tok_make(t, .DOT);
 		case 43:
-			if tok_match(t, 61) { return tok_make(t, TokenType.PLUS_EQUAL); }
-			if tok_match(t, 43) { return tok_make(t, TokenType.PLUS_PLUS); }
-			return tok_make(t, TokenType.PLUS);
+			if tok_match(t, 61) { return tok_make(t, .PLUS_EQUAL); }
+			if tok_match(t, 43) { return tok_make(t, .PLUS_PLUS); }
+			return tok_make(t, .PLUS);
 		case 45:
-			if tok_match(t, 61) { return tok_make(t, TokenType.MINUS_EQUAL); }
-			if tok_match(t, 45) { return tok_make(t, TokenType.MINUS_MINUS); }
-			return tok_make(t, TokenType.MINUS);
+			if tok_match(t, 61) { return tok_make(t, .MINUS_EQUAL); }
+			if tok_match(t, 45) { return tok_make(t, .MINUS_MINUS); }
+			return tok_make(t, .MINUS);
 		case 42:
-			if tok_match(t, 61) { return tok_make(t, TokenType.STAR_EQUAL); }
-			return tok_make(t, TokenType.STAR);
+			if tok_match(t, 61) { return tok_make(t, .STAR_EQUAL); }
+			return tok_make(t, .STAR);
 		case 47:
-			if tok_match(t, 61) { return tok_make(t, TokenType.SLASH_EQUAL); }
-			return tok_make(t, TokenType.SLASH);
+			if tok_match(t, 61) { return tok_make(t, .SLASH_EQUAL); }
+			return tok_make(t, .SLASH);
 		case 61:
-			if tok_match(t, 61) { return tok_make(t, TokenType.EQUAL_EQUAL); }
-			return tok_make(t, TokenType.EQUAL);
+			if tok_match(t, 61) { return tok_make(t, .EQUAL_EQUAL); }
+			return tok_make(t, .EQUAL);
 		case 33:
-			if tok_match(t, 61) { return tok_make(t, TokenType.BANG_EQUAL); }
-			return tok_make(t, TokenType.ERROR);
+			if tok_match(t, 61) { return tok_make(t, .BANG_EQUAL); }
+			return tok_make(t, .ERROR);
 		case 60:
-			if tok_match(t, 61) { return tok_make(t, TokenType.LT_EQUAL); }
+			if tok_match(t, 61) { return tok_make(t, .LT_EQUAL); }
 			if tok_match(t, 60) {
-				if tok_match(t, 61) { return tok_make(t, TokenType.SHIFT_LEFT_EQUAL); }
-				return tok_make(t, TokenType.SHIFT_LEFT);
+				if tok_match(t, 61) { return tok_make(t, .SHIFT_LEFT_EQUAL); }
+				return tok_make(t, .SHIFT_LEFT);
 			}
-			return tok_make(t, TokenType.LT);
+			return tok_make(t, .LT);
 		case 62:
-			if tok_match(t, 61) { return tok_make(t, TokenType.GT_EQUAL); }
+			if tok_match(t, 61) { return tok_make(t, .GT_EQUAL); }
 			if tok_match(t, 62) {
-				if tok_match(t, 61) { return tok_make(t, TokenType.SHIFT_RIGHT_EQUAL); }
-				return tok_make(t, TokenType.SHIFT_RIGHT);
+				if tok_match(t, 61) { return tok_make(t, .SHIFT_RIGHT_EQUAL); }
+				return tok_make(t, .SHIFT_RIGHT);
 			}
-			return tok_make(t, TokenType.GT);
+			return tok_make(t, .GT);
 		case 38:
-			if tok_match(t, 61) { return tok_make(t, TokenType.AMPERSAND_EQUAL); }
-			return tok_make(t, TokenType.AMPERSAND);
+			if tok_match(t, 61) { return tok_make(t, .AMPERSAND_EQUAL); }
+			return tok_make(t, .AMPERSAND);
 		case 124:
-			if tok_match(t, 61) { return tok_make(t, TokenType.PIPE_EQUAL); }
-			return tok_make(t, TokenType.PIPE);
+			if tok_match(t, 61) { return tok_make(t, .PIPE_EQUAL); }
+			return tok_make(t, .PIPE);
 		case 94:
-			if tok_match(t, 61) { return tok_make(t, TokenType.CARET_EQUAL); }
-			return tok_make(t, TokenType.CARET);
+			if tok_match(t, 61) { return tok_make(t, .CARET_EQUAL); }
+			return tok_make(t, .CARET);
 		case:
-			return tok_make(t, TokenType.ERROR);
+			return tok_make(t, .ERROR);
 	}
-	return tok_make(t, TokenType.ERROR);
 }

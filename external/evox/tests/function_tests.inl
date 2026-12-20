@@ -794,3 +794,156 @@ TEST(DeepRecursionFailsCleanly) {
 	CAPI_END(module);
 	return true;
 }
+
+// A value receiver with an address is passed as a pointer: local, field, element, through a pointer.
+TEST(UFCSAutoAddressModifiesReceiver) {
+	const char* source = R"(
+		struct Counter { value : i32; }
+		fn add(c : *Counter, v : i32) : void { c.value += v; }
+		fn get(c : *const Counter) : i32 { return c.value; }
+		struct Holder { counter : Counter; }
+		fn main() : i32 {
+			var local : Counter = Counter { 1 };
+			local.add(2);
+			var holder : Holder = Holder { Counter { 10 } };
+			holder.counter.add(20);
+			var array : [2]Counter = zero;
+			array[1].add(100);
+			const pointer : *Holder = &holder;
+			pointer.counter.add(1000);
+			pointer.*.counter.add(10000);
+			return local.get() + holder.counter.get() + array[1].get();
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(11133, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+// Template arguments are inferred from the address of the receiver.
+TEST(UFCSAutoAddressGenericReceiver) {
+	const char* source = R"(
+		fn Box(T : comptime type) : type { return struct { item : T; }; }
+		fn set(b : *Box($T), v : T) : void { b.item = v; }
+		fn get(b : *const Box($T)) : T { return b.item; }
+		struct Holder { box : Box(i32); }
+		fn main() : i32 {
+			var holder : Holder = zero;
+			holder.box.set(42);
+			return holder.box.get();
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(42, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+// A const value can be passed to a pointer-to-const parameter.
+TEST(UFCSAutoAddressConstReceiverToConstPointer) {
+	const char* source = R"(
+		struct Counter { value : i32; }
+		fn add(c : *Counter, v : i32) : void { c.value += v; }
+		fn get(c : *const Counter) : i32 { return c.value; }
+		fn main() : i32 {
+			const counter : Counter = Counter { 7 };
+			return counter.get();
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(7, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+// A by-value first parameter still receives the value.
+TEST(UFCSByValueReceiverIsNotAddressed) {
+	const char* source = R"(
+		struct Counter { value : i32; }
+		fn bumped(c : Counter) : i32 { return c.value + 1; }
+		fn main() : i32 {
+			var counter : Counter = Counter { 1 };
+			return counter.bumped();
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(2, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+// Constness carries over to the address.
+TEST(UFCSAutoAddressConstReceiverToMutablePointer) {
+	const char* source = R"(
+		struct Counter { value : i32; }
+		fn add(c : *Counter, v : i32) : void { c.value += v; }
+		fn get(c : *const Counter) : i32 { return c.value; }
+		fn main() : i32 {
+			const counter : Counter = Counter { 7 };
+			counter.add(1);
+			return 0;
+		}
+	)";
+	EXPECT_COMPILE_FAIL(source);
+	return true;
+}
+
+// Constness carries over for templates too.
+TEST(UFCSAutoAddressConstReceiverGeneric) {
+	const char* source = R"(
+		fn Box(T : comptime type) : type { return struct { item : T; }; }
+		fn set(b : *Box($T), v : T) : void { b.item = v; }
+		fn main() : i32 {
+			const box : Box(i32) = zero;
+			box.set(1);
+			return 0;
+		}
+	)";
+	EXPECT_COMPILE_FAIL(source);
+	return true;
+}
+
+// A temporary has no address.
+TEST(UFCSAutoAddressTemporaryReceiver) {
+	const char* source = R"(
+		struct Counter { value : i32; }
+		fn add(c : *Counter, v : i32) : void { c.value += v; }
+		fn get(c : *const Counter) : i32 { return c.value; }
+		fn make() : Counter { return Counter { 1 }; }
+		fn main() : i32 {
+			make().add(1);
+			return 0;
+		}
+	)";
+	EXPECT_COMPILE_FAIL(source);
+	return true;
+}
+
+// Only method syntax takes the address.
+TEST(AutoAddressDoesNotApplyToPlainCalls) {
+	const char* source = R"(
+		struct Counter { value : i32; }
+		fn add(c : *Counter, v : i32) : void { c.value += v; }
+		fn get(c : *const Counter) : i32 { return c.value; }
+		fn main() : i32 {
+			var counter : Counter = Counter { 1 };
+			add(counter, 1);
+			return 0;
+		}
+	)";
+	EXPECT_COMPILE_FAIL(source);
+	return true;
+}

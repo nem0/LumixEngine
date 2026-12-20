@@ -1,5 +1,4 @@
-// Port of external/evox/platform.cpp (Windows backend)
-// Exports the EVOX_API surface defined in external/evox/platform.h.
+// Platform layer (Windows backend).
 
 extern struct WinSystemInfo {
 	oem_id : u32;

@@ -1,4 +1,4 @@
-// Port of external/evox/aot_coff.c — Windows x64 COFF (.obj) Emitter for AOT DLLs / Standalone EXEs.
+// Windows x64 COFF (.obj) emitter for AOT DLLs and standalone EXEs.
 
 import "std:mem" as mem
 import "capi_types"
@@ -38,7 +38,7 @@ fn coff_reserve(b : *CoffBuf, extra : u32) : void {
 fn coff_b_wr_u8(b : *CoffBuf, v : u8) : void {
 	coff_reserve(b, 1);
 	if not b.*.oom {
-		var dst : *u8 = from_cptr(((b.*.data as u64) + (b.*.size as u64)) as cptr, u8);
+		var dst : *u8 = from_cptr(offset_ptr(b.*.data, b.*.size), u8);
 		dst.* = v;
 		b.*.size += 1;
 	}
@@ -52,7 +52,7 @@ fn coff_b_wr_u16(b : *CoffBuf, v : u16) : void {
 fn coff_b_wr_u32(b : *CoffBuf, v : u32) : void {
 	coff_reserve(b, 4);
 	if not b.*.oom {
-		var dst : *u32 = from_cptr(((b.*.data as u64) + (b.*.size as u64)) as cptr, u32);
+		var dst : *u32 = from_cptr(offset_ptr(b.*.data, b.*.size), u32);
 		dst.* = v;
 		b.*.size += 4;
 	}
@@ -61,7 +61,7 @@ fn coff_b_wr_u32(b : *CoffBuf, v : u32) : void {
 fn coff_b_wr_u64(b : *CoffBuf, v : u64) : void {
 	coff_reserve(b, 8);
 	if not b.*.oom {
-		var dst : *u64 = from_cptr(((b.*.data as u64) + (b.*.size as u64)) as cptr, u64);
+		var dst : *u64 = from_cptr(offset_ptr(b.*.data, b.*.size), u64);
 		dst.* = v;
 		b.*.size += 8;
 	}
@@ -71,7 +71,7 @@ fn coff_b_wr_bytes(b : *CoffBuf, p : cptr, n : u32) : void {
 	if n == 0 or b.*.oom { return; }
 	coff_reserve(b, n);
 	if not b.*.oom {
-		var dst : cptr = ((b.*.data as u64) + (b.*.size as u64)) as cptr;
+		var dst : cptr = offset_ptr(b.*.data, b.*.size);
 		mem.memcpy(mem.bytes_from_ptr(dst, n as i64), mem.bytes_from_ptr(p, n as i64));
 		b.*.size += n;
 	}
@@ -81,7 +81,7 @@ fn coff_b_wr_zeros(b : *CoffBuf, n : u32) : void {
 	if n == 0 or b.*.oom { return; }
 	coff_reserve(b, n);
 	if not b.*.oom {
-		var dst : cptr = ((b.*.data as u64) + (b.*.size as u64)) as cptr;
+		var dst : cptr = offset_ptr(b.*.data, b.*.size);
 		mem.memset(mem.bytes_from_ptr(dst, n as i64), 0);
 		b.*.size += n;
 	}
@@ -145,8 +145,9 @@ fn coff_u32_to_dec(dst : []u8, pos : i64, val : u32) : i64 {
 	return p;
 }
 
-export fn ex_jit_emit_coff_obj(bc : *ex_bytecode, out_path : cstr, symbol_name : cstr) : bool {
-	if (bc as cptr) == null or (out_path as cptr) == null { return false; }
+export fn ex_jit_emit_coff_obj(maybe_bc : ?*ex_bytecode, out_path : cstr, symbol_name : cstr) : bool {
+	const bc = maybe_bc else return false;
+	if (out_path as cptr) == null { return false; }
 	var sym_name : cstr = symbol_name;
 	if (sym_name as cptr) == null or mem.cstr_bytes(sym_name).length == 0 {
 		sym_name = "ex_aot_image";
@@ -164,8 +165,8 @@ export fn ex_jit_emit_coff_obj(bc : *ex_bytecode, out_path : cstr, symbol_name :
 	var fn_count : u32 = bc.*.function_count;
 	var bc_hash : u64 = ex_jit_bytecode_hash(bc);
 
-	var bc_blob : CoffBuf = CoffBuf { null, 0, 0, false };
-	if ex_bytecode_save(bc, coff_bc_write_cb as cptr, (&bc_blob) as cptr) != ex_result.EX_RESULT_OK or bc_blob.oom {
+	var bc_blob = CoffBuf { null, 0, 0, false };
+	if ex_bytecode_save(bc, coff_bc_write_cb as cptr, (&bc_blob) as cptr) != .EX_RESULT_OK or bc_blob.oom {
 		free(bc_blob.data);
 		free(code_data);
 		free(entry_offs);
@@ -176,7 +177,7 @@ export fn ex_jit_emit_coff_obj(bc : *ex_bytecode, out_path : cstr, symbol_name :
 	var entries_off : u64 = 64;
 	var fast_off : u64 = 64 + (fn_count as u64) * 4;
 	var bc_off : u64 = (64 + (fn_count as u64) * 8 + 7) & (~7 as u64);
-	var rdata : CoffBuf = CoffBuf { null, 0, 0, false };
+	var rdata = CoffBuf { null, 0, 0, false };
 	coff_b_wr_u32(&rdata, EX_AOT_ABI_VERSION as u32);
 	coff_b_wr_u32(&rdata, fn_count);
 	coff_b_wr_u64(&rdata, bc_hash);
@@ -194,8 +195,8 @@ export fn ex_jit_emit_coff_obj(bc : *ex_bytecode, out_path : cstr, symbol_name :
 	coff_b_wr_bytes(&rdata, bc_blob.data, bc_blob.size);
 	free(bc_blob.data);
 
-	var syms : CoffBuf = CoffBuf { null, 0, 0, false };
-	var strtab : CoffBuf = CoffBuf { null, 0, 0, false };
+	var syms = CoffBuf { null, 0, 0, false };
+	var strtab = CoffBuf { null, 0, 0, false };
 	coff_b_wr_u32(&strtab, 0);
 
 	coff_emit_sym(&syms, &strtab, ".text", 0, 1, 0x00, 3);
@@ -205,11 +206,11 @@ export fn ex_jit_emit_coff_obj(bc : *ex_bytecode, out_path : cstr, symbol_name :
 
 	if fn_count > 1 {
 		for i in 1..fn_count {
-			var eoff_ptr : *u32 = from_cptr(((entry_offs as u64) + (i as u64) * 4) as cptr, u32);
+			var eoff_ptr : *u32 = raw_element_at(entry_offs, i, u32);
 			var eoff : u32 = eoff_ptr.*;
 			if eoff == (EX_AOT_NO_FUNC as u32) { continue; }
 			var sname : [128]u8 = zero;
-			var f : *ex_function_bc = from_cptr(((bc.*.functions as u64) + (i as u64) * (sizeof(ex_function_bc) as u64)) as cptr, ex_function_bc);
+			var f : *ex_function_bc = element_at(bc.*.functions, i);
 			if (f.*.name.begin as cptr) != null and f.*.name.length > 0 {
 				sname[0] = 101; sname[1] = 118; sname[2] = 111; sname[3] = 120; sname[4] = 95; // "evox_"
 				var pos : i64 = 5;
@@ -242,7 +243,7 @@ export fn ex_jit_emit_coff_obj(bc : *ex_bytecode, out_path : cstr, symbol_name :
 	var reloc_off : u32 = rdata_off + rdata.size;
 	var sym_off : u32 = reloc_off + 4 * 10;
 
-	var obj : CoffBuf = CoffBuf { null, 0, 0, false };
+	var obj = CoffBuf { null, 0, 0, false };
 	// COFF File Header (20 bytes)
 	coff_b_wr_u16(&obj, IMAGE_FILE_MACHINE_AMD64 as u16);
 	coff_b_wr_u16(&obj, 2);

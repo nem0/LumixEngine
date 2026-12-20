@@ -1,0 +1,68 @@
+// Flat growable arena-backed array for index-addressed tables (no pointer stability across growth).
+
+import "std:mem" as mem
+import "std:math" as math
+import "capi_types"
+import "base"
+
+fn Vec(T : comptime type) : type {
+	return struct {
+		data : cptr;
+		arena : *ex_arena;
+		size : i32;
+		cap : i32;
+	};
+}
+
+fn init(v : *Vec($T), arena : *ex_arena) : void {
+	v.data = null;
+	v.arena = arena;
+	v.size = 0;
+	v.cap = 0;
+}
+
+// Rounds up to a power of two; `v` must be in 1..(1 << 30).
+fn next_pow2(v : i32) : i32 {
+	if v > (1 << 30) { panic("vec is too large"); }
+	return 1 << (32 - math.leading_zeros((v - 1) as u32) as u32);
+}
+
+fn reserve(v : *Vec($T), needed : i32) : void {
+	if needed <= v.cap { return; }
+	const cap = math.max(next_pow2(needed), 16);
+	const data = v.arena.allocate(v.arena.user_data, array_bytes(T, cap), alignof(T));
+	if v.size > 0 {
+		const bytes = (v.size as i64) * (sizeof(T) as i64);
+		mem.memcpy(mem.bytes_from_ptr(data, bytes), mem.bytes_from_ptr(v.data, bytes));
+	}
+	v.data = data;
+	v.cap = cap;
+}
+
+fn init_cap(v : *Vec($T), arena : *ex_arena, cap : i32) : void {
+	v.data = null;
+	v.arena = arena;
+	v.size = 0;
+	v.cap = 0;
+	if cap > 0 { v.reserve(cap); }
+}
+
+fn at(v : *const Vec($T), index : i32) : *T {
+	if (index as u32) >= (v.size as u32) { panic("vec index out of bounds"); }
+	const address = (v.data as u64) + array_bytes(T, index);
+	return from_cptr(address as cptr, T);
+}
+
+fn push(v : *Vec($T), value : T) : *T {
+	const index = v.size;
+	if index == v.cap { v.reserve(index + 1); }
+	v.size = index + 1;
+	const address = (v.data as u64) + array_bytes(T, index);
+	const slot = from_cptr(address as cptr, T);
+	slot.* = value;
+	return slot;
+}
+
+fn truncate(v : *Vec($T), new_size : i32) : void {
+	if new_size < v.size { v.size = new_size; }
+}
