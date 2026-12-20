@@ -71,8 +71,8 @@ extern struct ex_jit_state {
 fn jit_alloc(host_ptr : cptr, size : u64, align : u64) : cptr {
 	if host_ptr != null {
 		var h : *ex_host = from_cptr(host_ptr, ex_host);
-		if h.*.allocator.allocate != null {
-			return h.*.allocator.allocate(h.*.allocator.user_data, size, align);
+		if h.allocator.allocate != null {
+			return h.allocator.allocate(h.allocator.user_data, size, align);
 		}
 	}
 	return ex_platform_allocate(size, align);
@@ -82,8 +82,8 @@ fn jit_free(host_ptr : cptr, ptr : cptr) : void {
 	if ptr == null { return; }
 	if host_ptr != null {
 		var h : *ex_host = from_cptr(host_ptr, ex_host);
-		if h.*.allocator.deallocate != null {
-			h.*.allocator.deallocate(h.*.allocator.user_data, ptr);
+		if h.allocator.deallocate != null {
+			h.allocator.deallocate(h.allocator.user_data, ptr);
 			return;
 		}
 	}
@@ -91,50 +91,50 @@ fn jit_free(host_ptr : cptr, ptr : cptr) : void {
 }
 
 export fn ex_jit_on_unwind(task : *ex_task, func_idx : u32, bc_off : u32, frame : cptr) : void {
-	if task.*.call_depth < task.*.call_stack_capacity {
-		var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
-		var f : *ex_function_bc = element_at(bc.*.functions, func_idx);
-		var slot : *runtime_call_frame = raw_element_at(task.*.call_stack, task.*.call_depth, runtime_call_frame);
-		slot.*.function = f as cptr;
-		slot.*.ip = offset_ptr(f.*.code, bc_off);
-		slot.*.frame = frame;
-		slot.*.stack_top = offset_ptr(frame, f.*.frame_size);
+	if task.call_depth < task.call_stack_capacity {
+		var bc : *ex_bytecode = from_cptr(task.bytecode, ex_bytecode);
+		var f : *ex_function_bc = element_at(bc.functions, func_idx);
+		var slot : *runtime_call_frame = raw_element_at(task.call_stack, task.call_depth, runtime_call_frame);
+		slot.function = f as cptr;
+		slot.ip = offset_ptr(f.code, bc_off);
+		slot.frame = frame;
+		slot.stack_top = offset_ptr(frame, f.frame_size);
 	}
 }
 
 export fn ex_jit_on_trap(task : *ex_task, func_idx : u32, bc_off : u32, frame : cptr) : void {
-	if task.*.jit_trap_from_vm {
+	if task.jit_trap_from_vm {
 		ex_jit_on_unwind(task, func_idx, bc_off, frame);
 		return;
 	}
-	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
-	var f : *ex_function_bc = element_at(bc.*.functions, func_idx);
-	task.*.suspended_frame.function = f as cptr;
-	task.*.suspended_frame.ip = offset_ptr(f.*.code, bc_off);
-	task.*.suspended_frame.frame = frame;
-	task.*.suspended_frame.stack_top = offset_ptr(frame, f.*.frame_size);
-	task.*.jit_trap_depth = task.*.call_depth;
-	if task.*.call_depth > task.*.call_stack_capacity {
+	var bc : *ex_bytecode = from_cptr(task.bytecode, ex_bytecode);
+	var f : *ex_function_bc = element_at(bc.functions, func_idx);
+	task.suspended_frame.function = f as cptr;
+	task.suspended_frame.ip = offset_ptr(f.code, bc_off);
+	task.suspended_frame.frame = frame;
+	task.suspended_frame.stack_top = offset_ptr(frame, f.frame_size);
+	task.jit_trap_depth = task.call_depth;
+	if task.call_depth > task.call_stack_capacity {
 		var ncap : u32 = 64;
-		if task.*.call_stack_capacity != 0 { ncap = task.*.call_stack_capacity; }
-		while ncap < task.*.call_depth { ncap = ncap * 2; }
-		var rt : *ex_runtime = from_cptr(task.*.runtime, ex_runtime);
+		if task.call_stack_capacity != 0 { ncap = task.call_stack_capacity; }
+		while ncap < task.call_depth { ncap = ncap * 2; }
+		var rt : *ex_runtime = from_cptr(task.runtime, ex_runtime);
 		var stride : u64 = sizeof(runtime_call_frame);
-		var grown : cptr = jit_alloc(rt.*.host, (ncap as u64) * stride, 8);
+		var grown : cptr = jit_alloc(rt.host, (ncap as u64) * stride, 8);
 		if grown != null {
-			var old_cap : u32 = task.*.call_stack_capacity;
-			if task.*.call_stack != null and old_cap > 0 {
-				mem.memcpy(mem.bytes_from_ptr(grown, ((old_cap as u64) * stride) as i64), mem.bytes_from_ptr(task.*.call_stack, ((old_cap as u64) * stride) as i64));
-				jit_free(rt.*.host, task.*.call_stack);
+			var old_cap : u32 = task.call_stack_capacity;
+			if task.call_stack != null and old_cap > 0 {
+				mem.memcpy(mem.bytes_from_ptr(grown, ((old_cap as u64) * stride) as i64), mem.bytes_from_ptr(task.call_stack, ((old_cap as u64) * stride) as i64));
+				jit_free(rt.host, task.call_stack);
 			}
 			if ncap > old_cap {
 				var tail : cptr = ((grown as u64) + (old_cap as u64) * stride) as cptr;
 				mem.memset(mem.bytes_from_ptr(tail, (((ncap - old_cap) as u64) * stride) as i64), 0);
 			}
-			task.*.call_stack = grown;
-			task.*.call_stack_capacity = ncap;
+			task.call_stack = grown;
+			task.call_stack_capacity = ncap;
 		} else {
-			task.*.jit_trap_depth = task.*.call_stack_capacity;
+			task.jit_trap_depth = task.call_stack_capacity;
 		}
 	}
 }
@@ -144,8 +144,8 @@ export fn ex_jit_on_panic(task : *ex_task, func_idx : u32, bc_off : u32, frame :
 	var base : u64 = (frame as u64) + (msg_off as u64);
 	var p0 : *u64 = from_cptr(base as cptr, u64);
 	var p1 : *i64 = from_cptr((base + 8) as cptr, i64);
-	task.*.pause_event.message.begin = (p0.* as cptr) as cstr;
-	if p1.* > 0 { task.*.pause_event.message.length = p1.*; } else { task.*.pause_event.message.length = 0; }
+	task.pause_event.message.begin = (p0.* as cptr) as cstr;
+	if p1.* > 0 { task.pause_event.message.length = p1.*; } else { task.pause_event.message.length = 0; }
 }
 
 export fn jit_cb_memmove(dst : cptr, src : cptr, n : u64) : cptr {
@@ -184,50 +184,50 @@ export fn jit_math_ceil(x : f64) : f64 { return math.ceil_f64(x); }
 export fn jit_math_round(x : f64) : f64 { return math.round_f64(x); }
 export fn jit_math_fabs(x : f64) : f64 { return math.abs_f64(x); }
 
-export fn ex_jit_init_helpers(h : *ex_jit_helpers) : void {
-	h.*.memmove_fn = jit_cb_memmove as cptr;
-	h.*.memset_fn = jit_cb_memset as cptr;
-	h.*.call_native = ex_jit_call_native as cptr;
-	h.*.call_indirect_fallback = ex_jit_call_indirect_fallback as cptr;
-	h.*.on_trap = ex_jit_on_trap as cptr;
-	h.*.on_unwind = ex_jit_on_unwind as cptr;
-	h.*.on_panic = ex_jit_on_panic as cptr;
-	h.*.slice_eq = ex_jit_slice_equal as cptr;
-	h.*.math_f32[EX_JIT_MATH_SIN] = jit_math_sinf as cptr;
-	h.*.math_f32[EX_JIT_MATH_COS] = jit_math_cosf as cptr;
-	h.*.math_f32[EX_JIT_MATH_TAN] = jit_math_tanf as cptr;
-	h.*.math_f32[EX_JIT_MATH_ASIN] = jit_math_asinf as cptr;
-	h.*.math_f32[EX_JIT_MATH_ACOS] = jit_math_acosf as cptr;
-	h.*.math_f32[EX_JIT_MATH_ATAN] = jit_math_atanf as cptr;
-	h.*.math_f32[EX_JIT_MATH_EXP] = jit_math_expf as cptr;
-	h.*.math_f32[EX_JIT_MATH_LOG] = jit_math_logf as cptr;
-	h.*.math_f32[EX_JIT_MATH_FLOOR] = jit_math_floorf as cptr;
-	h.*.math_f32[EX_JIT_MATH_CEIL] = jit_math_ceilf as cptr;
-	h.*.math_f32[EX_JIT_MATH_ROUND] = jit_math_roundf as cptr;
-	h.*.math_f32[EX_JIT_MATH_ABS] = jit_math_fabsf as cptr;
-	h.*.math_f64[EX_JIT_MATH_SIN] = jit_math_sin as cptr;
-	h.*.math_f64[EX_JIT_MATH_COS] = jit_math_cos as cptr;
-	h.*.math_f64[EX_JIT_MATH_TAN] = jit_math_tan as cptr;
-	h.*.math_f64[EX_JIT_MATH_ASIN] = jit_math_asin as cptr;
-	h.*.math_f64[EX_JIT_MATH_ACOS] = jit_math_acos as cptr;
-	h.*.math_f64[EX_JIT_MATH_ATAN] = jit_math_atan as cptr;
-	h.*.math_f64[EX_JIT_MATH_EXP] = jit_math_exp as cptr;
-	h.*.math_f64[EX_JIT_MATH_LOG] = jit_math_log as cptr;
-	h.*.math_f64[EX_JIT_MATH_FLOOR] = jit_math_floor as cptr;
-	h.*.math_f64[EX_JIT_MATH_CEIL] = jit_math_ceil as cptr;
-	h.*.math_f64[EX_JIT_MATH_ROUND] = jit_math_round as cptr;
-	h.*.math_f64[EX_JIT_MATH_ABS] = jit_math_fabs as cptr;
+fn jit_init_helpers(h : *ex_jit_helpers) : void {
+	h.memmove_fn = jit_cb_memmove as cptr;
+	h.memset_fn = jit_cb_memset as cptr;
+	h.call_native = ex_jit_call_native as cptr;
+	h.call_indirect_fallback = ex_jit_call_indirect_fallback as cptr;
+	h.on_trap = ex_jit_on_trap as cptr;
+	h.on_unwind = ex_jit_on_unwind as cptr;
+	h.on_panic = ex_jit_on_panic as cptr;
+	h.slice_eq = ex_jit_slice_equal as cptr;
+	h.math_f32[EX_JIT_MATH_SIN] = jit_math_sinf as cptr;
+	h.math_f32[EX_JIT_MATH_COS] = jit_math_cosf as cptr;
+	h.math_f32[EX_JIT_MATH_TAN] = jit_math_tanf as cptr;
+	h.math_f32[EX_JIT_MATH_ASIN] = jit_math_asinf as cptr;
+	h.math_f32[EX_JIT_MATH_ACOS] = jit_math_acosf as cptr;
+	h.math_f32[EX_JIT_MATH_ATAN] = jit_math_atanf as cptr;
+	h.math_f32[EX_JIT_MATH_EXP] = jit_math_expf as cptr;
+	h.math_f32[EX_JIT_MATH_LOG] = jit_math_logf as cptr;
+	h.math_f32[EX_JIT_MATH_FLOOR] = jit_math_floorf as cptr;
+	h.math_f32[EX_JIT_MATH_CEIL] = jit_math_ceilf as cptr;
+	h.math_f32[EX_JIT_MATH_ROUND] = jit_math_roundf as cptr;
+	h.math_f32[EX_JIT_MATH_ABS] = jit_math_fabsf as cptr;
+	h.math_f64[EX_JIT_MATH_SIN] = jit_math_sin as cptr;
+	h.math_f64[EX_JIT_MATH_COS] = jit_math_cos as cptr;
+	h.math_f64[EX_JIT_MATH_TAN] = jit_math_tan as cptr;
+	h.math_f64[EX_JIT_MATH_ASIN] = jit_math_asin as cptr;
+	h.math_f64[EX_JIT_MATH_ACOS] = jit_math_acos as cptr;
+	h.math_f64[EX_JIT_MATH_ATAN] = jit_math_atan as cptr;
+	h.math_f64[EX_JIT_MATH_EXP] = jit_math_exp as cptr;
+	h.math_f64[EX_JIT_MATH_LOG] = jit_math_log as cptr;
+	h.math_f64[EX_JIT_MATH_FLOOR] = jit_math_floor as cptr;
+	h.math_f64[EX_JIT_MATH_CEIL] = jit_math_ceil as cptr;
+	h.math_f64[EX_JIT_MATH_ROUND] = jit_math_round as cptr;
+	h.math_f64[EX_JIT_MATH_ABS] = jit_math_fabs as cptr;
 }
 
 export fn ex_jit_destroy(jit : cptr, host : cptr) : void {
 	if jit == null { return; }
 	var j : *ex_jit_state = from_cptr(jit, ex_jit_state);
-	if j.*.owns_code and j.*.code_buf != null {
-		ex_platform_free_exec(j.*.code_buf, j.*.code_size);
+	if j.owns_code and j.code_buf != null {
+		ex_platform_free_exec(j.code_buf, j.code_size);
 	}
-	jit_free(host, j.*.entries);
-	jit_free(host, j.*.fast_entries);
-	jit_free(host, j.*.frame_sizes);
+	jit_free(host, j.entries);
+	jit_free(host, j.fast_entries);
+	jit_free(host, j.frame_sizes);
 	jit_free(host, jit);
 }
 
@@ -250,23 +250,23 @@ fn fnv1a_u32(h_in : u64, v : u32) : u64 {
 export fn ex_jit_bytecode_hash(maybe_bc : ?*ex_bytecode) : u64 {
 	const bc = maybe_bc else return 0;
 	var h : u64 = 14695981039346656037;
-	h = fnv1a_u32(h, bc.*.function_count);
-	h = fnv1a_u32(h, bc.*.global_size);
-	h = fnv1a_u32(h, bc.*.const_data_size);
-	h = fnv1a_u32(h, bc.*.string_count);
-	if bc.*.function_count > 0 and bc.*.functions != null {
-		var fns_base : u64 = cptr_of(bc.*.functions) as u64;
+	h = fnv1a_u32(h, bc.function_count);
+	h = fnv1a_u32(h, bc.global_size);
+	h = fnv1a_u32(h, bc.const_data_size);
+	h = fnv1a_u32(h, bc.string_count);
+	if bc.function_count > 0 and bc.functions != null {
+		var fns_base : u64 = cptr_of(bc.functions) as u64;
 		var fn_stride : u64 = sizeof(ex_function_bc);
-		for i in 0..bc.*.function_count {
+		for i in 0..bc.function_count {
 			var fn_ptr : *ex_function_bc = from_cptr((fns_base + (i as u64) * fn_stride) as cptr, ex_function_bc);
-			h = fnv1a_u32(h, fn_ptr.*.kind as u32);
-			h = fnv1a_u32(h, fn_ptr.*.param_size);
-			h = fnv1a_u32(h, fn_ptr.*.return_size);
-			h = fnv1a_u32(h, fn_ptr.*.frame_size);
-			h = fnv1a_u32(h, fn_ptr.*.fast_entry_offset);
-			h = fnv1a_u32(h, fn_ptr.*.code_size);
-			if fn_ptr.*.code_size > 0 and fn_ptr.*.code != null {
-				h = fnv1a_bytes(h, fn_ptr.*.code, fn_ptr.*.code_size as i64);
+			h = fnv1a_u32(h, fn_ptr.kind as u32);
+			h = fnv1a_u32(h, fn_ptr.param_size);
+			h = fnv1a_u32(h, fn_ptr.return_size);
+			h = fnv1a_u32(h, fn_ptr.frame_size);
+			h = fnv1a_u32(h, fn_ptr.fast_entry_offset);
+			h = fnv1a_u32(h, fn_ptr.code_size);
+			if fn_ptr.code_size > 0 and fn_ptr.code != null {
+				h = fnv1a_bytes(h, fn_ptr.code, fn_ptr.code_size as i64);
 			}
 		}
 	}
@@ -276,51 +276,51 @@ export fn ex_jit_bytecode_hash(maybe_bc : ?*ex_bytecode) : u64 {
 export fn ex_jit_attach_aot(maybe_rt : ?*ex_runtime, maybe_mod : ?*ex_aot_module) : cptr {
 	const rt = maybe_rt else return null;
 	const mod = maybe_mod else return null;
-	if rt.*.bytecode == null { return null; }
-	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
-	if mod.*.abi_version != EX_AOT_ABI_VERSION { return null; }
-	if mod.*.function_count != bc.*.function_count { return null; }
-	if mod.*.bytecode_hash != ex_jit_bytecode_hash(bc) { return null; }
-	if mod.*.code_base == null or mod.*.code_size == 0 or mod.*.trampoline_offset >= mod.*.code_size { return null; }
-	if mod.*.entry_offsets == null or mod.*.fast_entry_offsets == null { return null; }
+	if rt.bytecode == null { return null; }
+	var bc : *ex_bytecode = from_cptr(rt.bytecode, ex_bytecode);
+	if mod.abi_version != EX_AOT_ABI_VERSION { return null; }
+	if mod.function_count != bc.function_count { return null; }
+	if mod.bytecode_hash != ex_jit_bytecode_hash(bc) { return null; }
+	if mod.code_base == null or mod.code_size == 0 or mod.trampoline_offset >= mod.code_size { return null; }
+	if mod.entry_offsets == null or mod.fast_entry_offsets == null { return null; }
 
-	var fn_count : u32 = bc.*.function_count;
-	var jit_raw : cptr = jit_alloc(rt.*.host, sizeof(ex_jit_state), 8);
+	var fn_count : u32 = bc.function_count;
+	var jit_raw : cptr = jit_alloc(rt.host, sizeof(ex_jit_state), 8);
 	if jit_raw == null { return null; }
 	mem.memset(mem.bytes_from_ptr(jit_raw, sizeof(ex_jit_state) as i64), 0);
 	var jit : *ex_jit_state = from_cptr(jit_raw, ex_jit_state);
-	jit.*.code_buf = mod.*.code_base;
-	jit.*.code_size = mod.*.code_size as u64;
-	jit.*.owns_code = false;
-	jit.*.trampoline = offset_ptr(mod.*.code_base, mod.*.trampoline_offset);
-	jit.*.function_count = fn_count;
-	ex_jit_init_helpers(&jit.*.helpers);
-	jit.*.entries = jit_alloc(rt.*.host, (fn_count as u64) * 8, 8);
-	jit.*.fast_entries = jit_alloc(rt.*.host, (fn_count as u64) * 8, 8);
-	jit.*.frame_sizes = jit_alloc(rt.*.host, (fn_count as u64) * 4, 4);
-	if jit.*.entries == null or jit.*.fast_entries == null or jit.*.frame_sizes == null {
-		ex_jit_destroy(jit_raw, rt.*.host);
+	jit.code_buf = mod.code_base;
+	jit.code_size = mod.code_size as u64;
+	jit.owns_code = false;
+	jit.trampoline = offset_ptr(mod.code_base, mod.trampoline_offset);
+	jit.function_count = fn_count;
+	jit_init_helpers(&jit.helpers);
+	jit.entries = jit_alloc(rt.host, (fn_count as u64) * 8, 8);
+	jit.fast_entries = jit_alloc(rt.host, (fn_count as u64) * 8, 8);
+	jit.frame_sizes = jit_alloc(rt.host, (fn_count as u64) * 4, 4);
+	if jit.entries == null or jit.fast_entries == null or jit.frame_sizes == null {
+		ex_jit_destroy(jit_raw, rt.host);
 		return null;
 	}
-	mem.memset(mem.bytes_from_ptr(jit.*.entries, (fn_count as i64) * 8), 0);
-	mem.memset(mem.bytes_from_ptr(jit.*.fast_entries, (fn_count as i64) * 8), 0);
+	mem.memset(mem.bytes_from_ptr(jit.entries, (fn_count as i64) * 8), 0);
+	mem.memset(mem.bytes_from_ptr(jit.fast_entries, (fn_count as i64) * 8), 0);
 
-	var entry_offs : []u32 = mem.bytes_from_ptr(mod.*.entry_offsets, (fn_count as i64) * 4) as []u32;
-	var fast_offs : []u32 = mem.bytes_from_ptr(mod.*.fast_entry_offsets, (fn_count as i64) * 4) as []u32;
-	var entries : []u64 = mem.bytes_from_ptr(jit.*.entries, (fn_count as i64) * 8) as []u64;
-	var fast_entries : []u64 = mem.bytes_from_ptr(jit.*.fast_entries, (fn_count as i64) * 8) as []u64;
-	var frame_sizes : []u32 = mem.bytes_from_ptr(jit.*.frame_sizes, (fn_count as i64) * 4) as []u32;
+	var entry_offs : []u32 = mem.bytes_from_ptr(mod.entry_offsets, (fn_count as i64) * 4) as []u32;
+	var fast_offs : []u32 = mem.bytes_from_ptr(mod.fast_entry_offsets, (fn_count as i64) * 4) as []u32;
+	var entries : []u64 = mem.bytes_from_ptr(jit.entries, (fn_count as i64) * 8) as []u64;
+	var fast_entries : []u64 = mem.bytes_from_ptr(jit.fast_entries, (fn_count as i64) * 8) as []u64;
+	var frame_sizes : []u32 = mem.bytes_from_ptr(jit.frame_sizes, (fn_count as i64) * 4) as []u32;
 	var compiled : u32 = 0;
-	var fns_base : u64 = cptr_of(bc.*.functions) as u64;
+	var fns_base : u64 = cptr_of(bc.functions) as u64;
 	var fn_stride : u64 = sizeof(ex_function_bc);
-	var code_base : u64 = mod.*.code_base as u64;
+	var code_base : u64 = mod.code_base as u64;
 
 	for i in 0..fn_count {
 		var f : *ex_function_bc = from_cptr((fns_base + (i as u64) * fn_stride) as cptr, ex_function_bc);
-		frame_sizes[i] = f.*.frame_size;
+		frame_sizes[i] = f.frame_size;
 		if i > 0 and entry_offs[i] != EX_AOT_NO_FUNC {
-			if entry_offs[i] >= mod.*.code_size or fast_offs[i] >= mod.*.code_size {
-				ex_jit_destroy(jit_raw, rt.*.host);
+			if entry_offs[i] >= mod.code_size or fast_offs[i] >= mod.code_size {
+				ex_jit_destroy(jit_raw, rt.host);
 				return null;
 			}
 			entries[i] = code_base + (entry_offs[i] as u64);
@@ -328,7 +328,7 @@ export fn ex_jit_attach_aot(maybe_rt : ?*ex_runtime, maybe_mod : ?*ex_aot_module
 			compiled += 1;
 		}
 	}
-	jit.*.compiled_count = compiled;
+	jit.compiled_count = compiled;
 	return jit_raw;
 }
 
@@ -337,7 +337,7 @@ export fn ex_runtime_attach_aot(maybe_rt : ?*ex_runtime, maybe_mod : ?*ex_aot_mo
 	const mod = maybe_mod else return false;
 	var aot : cptr = ex_jit_attach_aot(rt, mod);
 	if aot == null { return false; }
-	if rt.*.jit != null { ex_jit_destroy(rt.*.jit, rt.*.host); }
-	rt.*.jit = aot;
+	if rt.jit != null { ex_jit_destroy(rt.jit, rt.host); }
+	rt.jit = aot;
 	return true;
 }

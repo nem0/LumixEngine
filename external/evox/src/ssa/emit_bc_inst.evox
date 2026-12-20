@@ -18,76 +18,76 @@ fn operand_kind(e : *BcEmitter, value : u32) : SsaTypeKind {
 	return kind_of_type(e, ssa_inst_at(e.fn_current, value).value_type);
 }
 
-fn division_op(op : SsaOp, k : SsaTypeKind) : ex_op {
+fn division_op(op : SsaOp, k : SsaTypeKind) : Op {
 	if op == .DIV {
 		match k {
-			case .I8: return .EX_OP_DIV_I8;
-			case .U8: return .EX_OP_DIV_U8;
-			case .I16: return .EX_OP_DIV_I16;
-			case .U16: return .EX_OP_DIV_U16;
-			case .I32: return .EX_OP_DIV_I32;
-			case .U32: return .EX_OP_DIV_U32;
-			case .I64: return .EX_OP_DIV_I64;
-			case .U64: return .EX_OP_DIV_U64;
-			case .F32: return .EX_OP_DIV_F32;
-			case .F64: return .EX_OP_DIV_F64;
-			case: return .EX_OP_DIV_I32;
+			case .I8: return .DIV_I8;
+			case .U8: return .DIV_U8;
+			case .I16: return .DIV_I16;
+			case .U16: return .DIV_U16;
+			case .I32: return .DIV_I32;
+			case .U32: return .DIV_U32;
+			case .I64: return .DIV_I64;
+			case .U64: return .DIV_U64;
+			case .F32: return .DIV_F32;
+			case .F64: return .DIV_F64;
+			case: return .DIV_I32;
 		}
 	}
 	match k {
-		case .I8: return .EX_OP_MOD_I8;
-		case .U8: return .EX_OP_MOD_U8;
-		case .I16: return .EX_OP_MOD_I16;
-		case .U16: return .EX_OP_MOD_U16;
-		case .I32: return .EX_OP_MOD_I32;
-		case .U32: return .EX_OP_MOD_U32;
-		case .I64: return .EX_OP_MOD_I64;
-		case .U64: return .EX_OP_MOD_U64;
-		case: return .EX_OP_MOD_I32;
+		case .I8: return .MOD_I8;
+		case .U8: return .MOD_U8;
+		case .I16: return .MOD_I16;
+		case .U16: return .MOD_U16;
+		case .I32: return .MOD_I32;
+		case .U32: return .MOD_U32;
+		case .I64: return .MOD_I64;
+		case .U64: return .MOD_U64;
+		case: return .MOD_I32;
 	}
 }
 
-fn arithmetic_op_code(op : SsaOp, k : SsaTypeKind, size : u32) : ex_op {
-	if k == .F32 { return op == .ADD ? .EX_OP_ADD_F32 : (op == .SUB ? .EX_OP_SUB_F32 : .EX_OP_MUL_F32); }
-	if k == .F64 { return op == .ADD ? .EX_OP_ADD_F64 : (op == .SUB ? .EX_OP_SUB_F64 : .EX_OP_MUL_F64); }
-	if size == 8 { return op == .ADD ? .EX_OP_ADD_I64 : (op == .SUB ? .EX_OP_SUB_I64 : .EX_OP_MUL_I64); }
-	return op == .ADD ? .EX_OP_ADD_I32 : (op == .SUB ? .EX_OP_SUB_I32 : .EX_OP_MUL_I32);
+fn arithmetic_op_code(op : SsaOp, k : SsaTypeKind, size : u32) : Op {
+	if k == .F32 { return op == .ADD ? .ADD_F32 : (op == .SUB ? .SUB_F32 : .MUL_F32); }
+	if k == .F64 { return op == .ADD ? .ADD_F64 : (op == .SUB ? .SUB_F64 : .MUL_F64); }
+	if size == 8 { return op == .ADD ? .ADD_I64 : (op == .SUB ? .SUB_I64 : .MUL_I64); }
+	return op == .ADD ? .ADD_I32 : (op == .SUB ? .SUB_I32 : .MUL_I32);
 }
 
-fn bitwise_op_code(op : SsaOp, size : u32) : ex_op {
+fn bitwise_op_code(op : SsaOp, size : u32) : Op {
 	const wide = size == 8;
-	if op == .BIT_AND { return wide ? .EX_OP_BAND_64 : .EX_OP_BAND_32; }
-	if op == .BIT_OR { return wide ? .EX_OP_BOR_64 : .EX_OP_BOR_32; }
-	return wide ? .EX_OP_BXOR_64 : .EX_OP_BXOR_32;
+	if op == .BIT_AND { return wide ? .BAND_64 : .BAND_32; }
+	if op == .BIT_OR { return wide ? .BOR_64 : .BOR_32; }
+	return wide ? .BXOR_64 : .BXOR_32;
 }
 
-fn shift_right_op(k : SsaTypeKind) : ex_op {
+fn shift_right_op(k : SsaTypeKind) : Op {
 	match k {
-		case .I8: return .EX_OP_SHR_I8;
-		case .U8: return .EX_OP_SHR_U8;
-		case .I16: return .EX_OP_SHR_I16;
-		case .U16: return .EX_OP_SHR_U16;
-		case .I32: return .EX_OP_SHR_I32;
-		case .U32: return .EX_OP_SHR_U32;
-		case .I64: return .EX_OP_SHR_I64;
-		case .U64: return .EX_OP_SHR_U64;
-		case: return .EX_OP_SHR_I32;
+		case .I8: return .SHR_I8;
+		case .U8: return .SHR_U8;
+		case .I16: return .SHR_I16;
+		case .U16: return .SHR_U16;
+		case .I32: return .SHR_I32;
+		case .U32: return .SHR_U32;
+		case .I64: return .SHR_I64;
+		case .U64: return .SHR_U64;
+		case: return .SHR_I32;
 	}
 }
 
-fn compare_op_code(op : SsaOp) : ex_op {
+fn compare_op_code(op : SsaOp) : Op {
 	match op {
-		case .EQ: return .EX_OP_EQ;
-		case .NE: return .EX_OP_NE;
-		case .LT: return .EX_OP_LT;
-		case .LE: return .EX_OP_LE;
-		case .GT: return .EX_OP_GT;
-		case: return .EX_OP_GE;
+		case .EQ: return .EQ;
+		case .NE: return .NE;
+		case .LT: return .LT;
+		case .LE: return .LE;
+		case .GT: return .GT;
+		case: return .GE;
 	}
 }
 
 // `op dst, lhs, rhs` with spilled operands going through scratch.
-fn emit_three_reg(e : *BcEmitter, op : ex_op, inst : *SsaInst, dst : u32, size : u32) : void {
+fn emit_three_reg(e : *BcEmitter, op : Op, inst : *SsaInst, dst : u32, size : u32) : void {
 	const lr = load_reg(e, inst.op0, 0);
 	const rr = load_reg(e, inst.op1, 1);
 	const dr = dst_reg(e, dst, 0);
@@ -95,7 +95,7 @@ fn emit_three_reg(e : *BcEmitter, op : ex_op, inst : *SsaInst, dst : u32, size :
 	flush_dst(e, dst, size, 0);
 }
 
-fn emit_two_reg(e : *BcEmitter, op : ex_op, inst : *SsaInst, dst : u32, size : u32) : void {
+fn emit_two_reg(e : *BcEmitter, op : Op, inst : *SsaInst, dst : u32, size : u32) : void {
 	const lr = load_reg(e, inst.op0, 0);
 	const dr = dst_reg(e, dst, 0);
 	abc(e, op, dr, lr, 0);
@@ -108,20 +108,20 @@ fn emit_load(e : *BcEmitter, inst : *SsaInst, dst : u32, size : u32) : void {
 	if base.op == .ALLOCA {
 		const src_off = get_u32(&e.alloca_slot, inst.op0) + inst.aux_u32;
 		if fits_in_reg(dst) and scalar and src_off <= 65535 and not fits_in_reg(src_off) {
-			var op = ex_op.EX_OP_LOAD_F64;
-			if size == 1 { op = .EX_OP_LOAD_F8; }
-			else if size == 2 { op = .EX_OP_LOAD_F16; }
-			else if size == 4 { op = .EX_OP_LOAD_F32; }
+			var op = Op.LOAD_F64;
+			if size == 1 { op = .LOAD_F8; }
+			else if size == 2 { op = .LOAD_F16; }
+			else if size == 4 { op = .LOAD_F32; }
 			ad(e, op, reg_of_off(dst), src_off as u16);
 		}
 		else { emit_copy(e, dst, src_off, size); }
 		return;
 	}
 	if fits_in_reg(dst) and fits_in_reg(slot_of(e, inst.op0)) and scalar and inst.aux_u32 <= 255 and (size == 4 or size == 8) {
-		abc(e, size == 4 ? .EX_OP_LOAD_PTR_32 : .EX_OP_LOAD_PTR_64, reg_of_off(dst), reg_of(e, inst.op0), inst.aux_u32 as u8);
+		abc(e, size == 4 ? .LOAD_PTR_32 : .LOAD_PTR_64, reg_of_off(dst), reg_of(e, inst.op0), inst.aux_u32 as u8);
 		return;
 	}
-	abc(e, .EX_OP_LOAD_PTR, 0, 0, 0);
+	abc(e, .LOAD_PTR, 0, 0, 0);
 	push_word(e, dst);
 	push_word(e, slot_of(e, inst.op0));
 	push_word(e, inst.aux_u32);
@@ -137,10 +137,10 @@ fn emit_store_inst(e : *BcEmitter, inst : *SsaInst) : void {
 	if base.op == .ALLOCA {
 		const dst_off = get_u32(&e.alloca_slot, inst.op0) + inst.aux_u32;
 		if fits_in_reg(value_slot) and scalar and dst_off <= 65535 and not fits_in_reg(dst_off) {
-			var op = ex_op.EX_OP_STORE_F64;
-			if size == 1 { op = .EX_OP_STORE_F8; }
-			else if size == 2 { op = .EX_OP_STORE_F16; }
-			else if size == 4 { op = .EX_OP_STORE_F32; }
+			var op = Op.STORE_F64;
+			if size == 1 { op = .STORE_F8; }
+			else if size == 2 { op = .STORE_F16; }
+			else if size == 4 { op = .STORE_F32; }
 			ad(e, op, reg_of(e, inst.op1), dst_off as u16);
 		}
 		else { emit_copy(e, dst_off, value_slot, size); }
@@ -150,10 +150,10 @@ fn emit_store_inst(e : *BcEmitter, inst : *SsaInst) : void {
 		return;
 	}
 	if fits_in_reg(slot_of(e, inst.op0)) and fits_in_reg(value_slot) and scalar and inst.aux_u32 <= 255 and (size == 4 or size == 8) {
-		abc(e, size == 4 ? .EX_OP_STORE_PTR_32 : .EX_OP_STORE_PTR_64, reg_of(e, inst.op0), reg_of(e, inst.op1), inst.aux_u32 as u8);
+		abc(e, size == 4 ? .STORE_PTR_32 : .STORE_PTR_64, reg_of(e, inst.op0), reg_of(e, inst.op1), inst.aux_u32 as u8);
 		return;
 	}
-	abc(e, .EX_OP_STORE_PTR, 0, 0, 0);
+	abc(e, .STORE_PTR, 0, 0, 0);
 	push_word(e, slot_of(e, inst.op0));
 	push_word(e, inst.aux_u32);
 	push_word(e, value_slot);
@@ -161,7 +161,7 @@ fn emit_store_inst(e : *BcEmitter, inst : *SsaInst) : void {
 }
 
 fn store_through(e : *BcEmitter, pointer_slot : u32, source : u32, size : u32) : void {
-	abc(e, .EX_OP_STORE_PTR, 0, 0, 0);
+	abc(e, .STORE_PTR, 0, 0, 0);
 	push_word(e, pointer_slot);
 	push_word(e, 0);
 	push_word(e, source);
@@ -176,7 +176,7 @@ fn emit_slice_sub(e : *BcEmitter, inst : *SsaInst, dst : u32) : void {
 	var src_slice = scratch_slot(e, 0);
 	if (inst.flags & (SSA_SLICE_SOURCE_IS_ARRAY | SSA_SLICE_SOURCE_IS_SCALAR)) != 0 {
 		if ssa_inst_at(e.fn_current, inst.op0).op == .ALLOCA {
-			abc(e, .EX_OP_FRAME_PTR, reg_of_off(src_slice), 0, 0);
+			abc(e, .FRAME_PTR, reg_of_off(src_slice), 0, 0);
 			push_word(e, get_u32(&e.alloca_slot, inst.op0));
 		}
 		else { emit_copy(e, src_slice, slot_of(e, inst.op0), 8); }
@@ -189,7 +189,7 @@ fn emit_slice_sub(e : *BcEmitter, inst : *SsaInst, dst : u32) : void {
 	else { emit_load_const(e, begin_slot, SSA_TYPE_I64, 0); }
 	if inst.op2 != SSA_INVALID_VAL { end_slot = slot_of(e, inst.op2); }
 	else { emit_copy(e, end_slot, src_slice + 8, 8); }
-	abc(e, .EX_OP_SLICE, 0, 0, 0);
+	abc(e, .SLICE, 0, 0, 0);
 	push_word(e, dst);
 	push_word(e, src_slice);
 	push_word(e, begin_slot);
@@ -218,10 +218,10 @@ fn emit_call_direct(e : *BcEmitter, id : u32, inst : *SsaInst, dst : u32, size :
 	}
 	grow_frame(e, arg_off > base + size ? arg_off : base + size);
 	if not callee.is_extern and fits_in_reg(base) and inst.aux_u32 < 65536 {
-		ad(e, .EX_OP_CALL_DIRECT_S, (base >> 3) as u8, inst.aux_u32 as u16);
+		ad(e, .CALL_DIRECT_S, (base >> 3) as u8, inst.aux_u32 as u16);
 	}
 	else {
-		abc(e, callee.is_extern ? .EX_OP_CALL_NATIVE : .EX_OP_CALL_DIRECT, 0, 0, 0);
+		abc(e, callee.is_extern ? .CALL_NATIVE : .CALL_DIRECT, 0, 0, 0);
 		push_word(e, inst.aux_u32);
 		push_word(e, base);
 	}
@@ -241,7 +241,7 @@ fn emit_call_indirect(e : *BcEmitter, inst : *SsaInst, dst : u32, size : u32) : 
 		total_arg_size += arg_size;
 	}
 	grow_frame(e, arg_off > base + size ? arg_off : base + size);
-	abc(e, .EX_OP_CALL_INDIRECT, 0, 0, 0);
+	abc(e, .CALL_INDIRECT, 0, 0, 0);
 	push_word(e, base);
 	push_word(e, total_arg_size);
 	push_word(e, size);
@@ -307,7 +307,7 @@ fn emit_if_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 	const region = open_active(e, .IF, id, SSA_INVALID_BLOCK);
 	var jump_else : JumpPatch = undefined;
 	if fusable_condition(e, inst, false) { jump_else = emit_cmp_jump_for_inst(e, ssa_inst_at(e.fn_current, inst.op0), false); }
-	else { jump_else = emit_cond_jump_placeholder(e, .EX_OP_JZ, load_reg(e, inst.op0, 0)); }
+	else { jump_else = emit_cond_jump_placeholder(e, .JZ, load_reg(e, inst.op0, 0)); }
 	emit_block(e, inst.block0);
 	if inst.block1 != SSA_INVALID_BLOCK {
 		const jump_end = emit_jump_placeholder(e);
@@ -338,7 +338,7 @@ fn fusable_condition(e : *BcEmitter, inst : *SsaInst, jump_if_true : bool) : boo
 	if not e.do_optimize or inst.op0 == SSA_INVALID_VAL { return false; }
 	const ci = ssa_inst_at(e.fn_current, inst.op0);
 	if not is_comparison(ci.op) or ci.block != inst.block { return false; }
-	var jump = ex_op.EX_OP_JZ;
+	var jump = Op.JZ;
 	return cmp_jump_op(ci.op, operand_kind(e, ci.op0), jump_if_true, &jump);
 }
 
@@ -353,7 +353,7 @@ fn emit_conditional_exit(e : *BcEmitter, inst : *SsaInst) : bool {
 	if fusable_condition(e, inst, true) {
 		_ = target.break_patches.push(emit_cmp_jump_for_inst(e, ssa_inst_at(e.fn_current, inst.op0), true));
 	} else {
-		_ = target.break_patches.push(emit_cond_jump_placeholder(e, .EX_OP_JNZ, load_reg(e, inst.op0, 0)));
+		_ = target.break_patches.push(emit_cond_jump_placeholder(e, .JNZ, load_reg(e, inst.op0, 0)));
 	}
 	return true;
 }
@@ -425,17 +425,17 @@ fn emit_loop_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 	const condition = guard_inst.op0;
 	const ci = ssa_inst_at(e.fn_current, condition);
 	var fused_cmp = false;
-	var back_jump = ex_op.EX_OP_JZ;
+	var back_jump = Op.JZ;
 	if is_comparison(ci.op) and ci.block == inst.block0 {
 		const tk = operand_kind(e, ci.op0);
-		var exit_jump = ex_op.EX_OP_JZ;
+		var exit_jump = Op.JZ;
 		fused_cmp = cmp_jump_op(ci.op, tk, true, &exit_jump) and cmp_jump_op(ci.op, tk, false, &back_jump);
 	}
 
 	for k in 0..guard { emit_at(e, body, k); }
 	e.cur_loc = e.fn_current.locs.at(guard_id as i32).*;
 	if fused_cmp { _ = region.break_patches.push(emit_cmp_jump_for_inst(e, ci, true)); }
-	else { _ = region.break_patches.push(emit_cond_jump_placeholder(e, .EX_OP_JNZ, reg_of(e, condition))); }
+	else { _ = region.break_patches.push(emit_cond_jump_placeholder(e, .JNZ, reg_of(e, condition))); }
 
 	const body_start = code_size(e);
 	region.invert_loop = true;
@@ -453,24 +453,24 @@ fn emit_loop_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 	e.cur_loc = e.fn_current.locs.at(guard_id as i32).*;
 	var back : JumpPatch = undefined;
 	var fused_inc = false;
-	if fused_cmp and (back_jump == .EX_OP_JLT_I32 or back_jump == .EX_OP_JLT_I64) and region.continue_patches.size == 0
+	if fused_cmp and (back_jump == .JLT_I32 or back_jump == .JLT_I64) and region.continue_patches.size == 0
 		and code_size(e) == before_prefix and code_size(e) >= body_start + 4 {
-		const is_i64 = back_jump == .EX_OP_JLT_I64;
+		const is_i64 = back_jump == .JLT_I64;
 		var imm : u8 = 0;
 		// only when the bound is in a register (not a skipped s8 immediate)
 		if not is_skipped(e, ci.op1) and (is_i64 or not i32_s8_imm(e.fn_current, ci.op1, &imm)) {
 			const previous = e.code.at(e.code.size - 1).*;
-			const increment = is_i64 ? ex_op.EX_OP_INC_I64 : ex_op.EX_OP_INC_I32;
-			if previous == ex_insn_abc(increment as u8, reg_of(e, ci.op0), 0, 0) {
+			const increment = is_i64 ? Op.INC_I64 : Op.INC_I32;
+			if previous == insn_abc(increment as u8, reg_of(e, ci.op0), 0, 0) {
 				e.code.size -= 1;
-				back = emit_cmp_jump_placeholder(e, is_i64 ? .EX_OP_INC_JLT_I64 : .EX_OP_INC_JLT_I32, reg_of(e, ci.op0), reg_of(e, ci.op1));
+				back = emit_cmp_jump_placeholder(e, is_i64 ? .INC_JLT_I64 : .INC_JLT_I32, reg_of(e, ci.op0), reg_of(e, ci.op1));
 				fused_inc = true;
 			}
 		}
 	}
 	if not fused_inc {
 		if fused_cmp { back = emit_cmp_jump_for_inst(e, ci, false); }
-		else { back = emit_cond_jump_placeholder(e, .EX_OP_JZ, reg_of(e, condition)); }
+		else { back = emit_cond_jump_placeholder(e, .JZ, reg_of(e, condition)); }
 	}
 	patch_jump(e, back, body_start);
 	close_active(e, region);
@@ -500,15 +500,15 @@ fn emit_arithmetic(e : *BcEmitter, inst : *SsaInst, dst : u32, size : u32, tk : 
 			if is32 { imm = ((ri.imm_u64 as u32) as i32) as i64; }
 			if inst.op == .SUB { imm = ((0 as u64) - (imm as u64)) as i64; }
 			if fits_in_reg(dst) and dr == lr and imm == 1 {
-				abc(e, is64 ? .EX_OP_INC_I64 : .EX_OP_INC_I32, dr, 0, 0);
+				abc(e, is64 ? .INC_I64 : .INC_I32, dr, 0, 0);
 				return;
 			}
 			if fits_in_reg(dst) and dr == lr and imm == -1 {
-				abc(e, is64 ? .EX_OP_DEC_I64 : .EX_OP_DEC_I32, dr, 0, 0);
+				abc(e, is64 ? .DEC_I64 : .DEC_I32, dr, 0, 0);
 				return;
 			}
 			if imm >= -128 and imm <= 127 {
-				abc(e, is64 ? .EX_OP_ADD_I64_S8 : .EX_OP_ADD_I32_S8, dr, lr, (imm as i8) as u8);
+				abc(e, is64 ? .ADD_I64_S8 : .ADD_I32_S8, dr, lr, (imm as i8) as u8);
 				flush_dst(e, dst, size, 0);
 				return;
 			}
@@ -524,23 +524,23 @@ fn emit_indexed_fallback_pointer(e : *BcEmitter, fused : *IndexedFusion) : u32 {
 	const base_off = get_u32(&e.alloca_slot, fused.base_alloca);
 	const index_kind = ssa_type_to_ex_kind(operand_kind(e, fused.index_val));
 	if fused.length != 0 {
-		abc(e, .EX_OP_BOUNDS_CHECK, reg_of(e, fused.index_val), kind_byte(index_kind), 0);
+		abc(e, .BOUNDS_CHECK, reg_of(e, fused.index_val), kind_byte(index_kind), 0);
 		push_word64(e, fused.length);
 	}
 	const pointer = scratch_slot(e, 0);
 	const stride = scratch_slot(e, 8);
 	const wide = scratch_slot(e, 16);
-	abc(e, .EX_OP_FRAME_PTR, reg_of_off(pointer), 0, 0);
+	abc(e, .FRAME_PTR, reg_of_off(pointer), 0, 0);
 	push_word(e, base_off);
 	var index_reg = reg_of(e, fused.index_val);
 	if value_size(e, fused.index_val) != 8 {
-		abc(e, .EX_OP_CAST, reg_of_off(wide), index_reg, 0);
+		abc(e, .CAST, reg_of_off(wide), index_reg, 0);
 		push_word(e, kind_word(index_kind) | (kind_word(.EX_TYPE_U64) << 8));
 		index_reg = reg_of_off(wide);
 	}
 	emit_load_const(e, stride, SSA_TYPE_U64, fused.elem_size as u64);
-	abc(e, .EX_OP_MUL_I64, reg_of_off(stride), index_reg, reg_of_off(stride));
-	abc(e, .EX_OP_ADD_I64, reg_of_off(pointer), reg_of_off(pointer), reg_of_off(stride));
+	abc(e, .MUL_I64, reg_of_off(stride), index_reg, reg_of_off(stride));
+	abc(e, .ADD_I64, reg_of_off(pointer), reg_of_off(pointer), reg_of_off(stride));
 	return pointer;
 }
 
@@ -551,7 +551,7 @@ fn indexed_operand(e : *BcEmitter, fused : *IndexedFusion, base_off : u32) : u32
 fn emit_indexed_load(e : *BcEmitter, fused : *IndexedFusion, dst : u32, size : u32) : void {
 	const base_off = get_u32(&e.alloca_slot, fused.base_alloca);
 	if base_off <= 65535 {
-		const op = value_size(e, fused.index_val) == 4 ? ex_op.EX_OP_LOAD_INDEXED_32 : ex_op.EX_OP_LOAD_INDEXED_64;
+		const op = value_size(e, fused.index_val) == 4 ? Op.LOAD_INDEXED_32 : Op.LOAD_INDEXED_64;
 		const ir = load_reg(e, fused.index_val, 0);
 		const dr = dst_reg(e, dst, 1);
 		abc(e, op, dr, ir, fused.elem_size as u8);
@@ -560,7 +560,7 @@ fn emit_indexed_load(e : *BcEmitter, fused : *IndexedFusion, dst : u32, size : u
 		return;
 	}
 	const pointer = emit_indexed_fallback_pointer(e, fused);
-	abc(e, .EX_OP_LOAD_PTR, 0, 0, 0);
+	abc(e, .LOAD_PTR, 0, 0, 0);
 	push_word(e, dst);
 	push_word(e, pointer);
 	push_word(e, 0);
@@ -571,7 +571,7 @@ fn emit_indexed_store(e : *BcEmitter, fused : *IndexedFusion, inst : *SsaInst) :
 	const size = value_size(e, inst.op1);
 	const base_off = get_u32(&e.alloca_slot, fused.base_alloca);
 	if base_off <= 65535 {
-		const op = value_size(e, fused.index_val) == 4 ? ex_op.EX_OP_STORE_INDEXED_32 : ex_op.EX_OP_STORE_INDEXED_64;
+		const op = value_size(e, fused.index_val) == 4 ? Op.STORE_INDEXED_32 : Op.STORE_INDEXED_64;
 		const vr = load_reg(e, inst.op1, 0);
 		const ir = load_reg(e, fused.index_val, 1);
 		abc(e, op, vr, ir, fused.elem_size as u8);
@@ -579,7 +579,7 @@ fn emit_indexed_store(e : *BcEmitter, fused : *IndexedFusion, inst : *SsaInst) :
 		return;
 	}
 	const pointer = emit_indexed_fallback_pointer(e, fused);
-	abc(e, .EX_OP_STORE_PTR, 0, 0, 0);
+	abc(e, .STORE_PTR, 0, 0, 0);
 	push_word(e, pointer);
 	push_word(e, slot_of(e, inst.op1));
 	push_word(e, 0);
@@ -596,7 +596,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 		case .CONST_INT, .CONST_FLOAT: emit_load_const(e, dst, inst.value_type, inst.imm_u64);
 		case .CONST_BOOL:
 			const bool_reg = dst_reg(e, dst, 0);
-			ad(e, .EX_OP_LOAD_I16, bool_reg, inst.imm_u64 != 0 ? 1 : 0);
+			ad(e, .LOAD_I16, bool_reg, inst.imm_u64 != 0 ? 1 : 0);
 			flush_dst(e, dst, size, 0);
 		case .CONST_ZERO: emit_zero_fill(e, dst, size);
 		case .CONST_FUNC: emit_load_const(e, dst, SSA_TYPE_U32, inst.aux_u32 as u64);
@@ -604,20 +604,20 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			if size < 16 {
 				// cstr literal: STRING_SLICE writes 16 bytes, so build it in scratch
 				const temporary = scratch_slot(e, 0);
-				abc(e, .EX_OP_STRING_SLICE, 0, 0, 0);
+				abc(e, .STRING_SLICE, 0, 0, 0);
 				push_word(e, temporary);
 				push_word(e, inst.aux_u32);
 				emit_copy(e, dst, temporary, size);
 				return;
 			}
-			abc(e, .EX_OP_STRING_SLICE, 0, 0, 0);
+			abc(e, .STRING_SLICE, 0, 0, 0);
 			push_word(e, dst);
 			push_word(e, inst.aux_u32);
 		case .CONST_BYTES:
 			const bytes_ptr = scratch_slot(e, 0);
-			abc(e, .EX_OP_CONST_PTR, reg_of_off(bytes_ptr), 0, 0);
+			abc(e, .CONST_PTR, reg_of_off(bytes_ptr), 0, 0);
 			push_word(e, inst.aux_u32);
-			abc(e, .EX_OP_LOAD_PTR, 0, 0, 0);
+			abc(e, .LOAD_PTR, 0, 0, 0);
 			push_word(e, dst);
 			push_word(e, bytes_ptr);
 			push_word(e, 0);
@@ -625,39 +625,39 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 		case .ALLOCA:
 			if e.alloca_needs_ptr.at(id as i32).* {
 				const address_reg = dst_reg(e, dst, 0);
-				abc(e, .EX_OP_FRAME_PTR, address_reg, 0, 0);
+				abc(e, .FRAME_PTR, address_reg, 0, 0);
 				push_word(e, get_u32(&e.alloca_slot, id));
 				flush_dst(e, dst, 8, 0);
 			}
 		case .GLOBAL_PTR, .CONST_PTR:
 			const pointer_reg = dst_reg(e, dst, 0);
-			abc(e, inst.op == .GLOBAL_PTR ? .EX_OP_GLOBAL_PTR : .EX_OP_CONST_PTR, pointer_reg, 0, 0);
+			abc(e, inst.op == .GLOBAL_PTR ? .GLOBAL_PTR : .CONST_PTR, pointer_reg, 0, 0);
 			push_word(e, inst.aux_u32);
 			flush_dst(e, dst, 8, 0);
 		case .PTR_OFFSET:
 			const source_reg = load_reg(e, inst.op0, 0);
 			const offset_reg = dst_reg(e, dst, 1);
 			if inst.aux_u32 == 0 {
-				if offset_reg != source_reg { abc(e, .EX_OP_MOV_64, offset_reg, source_reg, 0); }
+				if offset_reg != source_reg { abc(e, .MOV_64, offset_reg, source_reg, 0); }
 			}
-			else if inst.aux_u32 <= 127 { abc(e, .EX_OP_ADD_I64_S8, offset_reg, source_reg, inst.aux_u32 as u8); }
+			else if inst.aux_u32 <= 127 { abc(e, .ADD_I64_S8, offset_reg, source_reg, inst.aux_u32 as u8); }
 			else {
 				const amount = scratch_slot(e, 16);
 				emit_load_const(e, amount, SSA_TYPE_U64, inst.aux_u32 as u64);
-				abc(e, .EX_OP_ADD_I64, offset_reg, source_reg, reg_of_off(amount));
+				abc(e, .ADD_I64, offset_reg, source_reg, reg_of_off(amount));
 			}
 			flush_dst(e, dst, 8, 1);
 		case .INDEX_PTR:
 			const base_reg = load_reg(e, inst.op0, 0);
 			const index_reg = load_reg(e, inst.op1, 1);
 			const element_reg = dst_reg(e, dst, 3);
-			if inst.aux_u32 == 1 { abc(e, .EX_OP_ADD_I64, element_reg, base_reg, index_reg); }
+			if inst.aux_u32 == 1 { abc(e, .ADD_I64, element_reg, base_reg, index_reg); }
 			else {
 				const stride = scratch_slot(e, 16);
 				const stride_reg = reg_of_off(stride);
 				emit_load_const(e, stride, SSA_TYPE_U64, inst.aux_u32 as u64);
-				abc(e, .EX_OP_MUL_I64, stride_reg, index_reg, stride_reg);
-				abc(e, .EX_OP_ADD_I64, element_reg, base_reg, stride_reg);
+				abc(e, .MUL_I64, stride_reg, index_reg, stride_reg);
+				abc(e, .ADD_I64, element_reg, base_reg, stride_reg);
 			}
 			flush_dst(e, dst, 8, 3);
 		case .LOAD: {
@@ -673,7 +673,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 		case .MEMCPY:
 			const window = e.call_window_base;
 			grow_frame(e, window + inst.aux_u32);
-			abc(e, .EX_OP_LOAD_PTR, 0, 0, 0);
+			abc(e, .LOAD_PTR, 0, 0, 0);
 			push_word(e, window);
 			push_word(e, slot_of(e, inst.op1));
 			push_word(e, 0);
@@ -692,7 +692,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 		case .EXTRACT:
 			const member_off = slot_of(e, inst.op0) + inst.aux_u32;
 			if size == 8 and fits_in_reg(dst) and member_off <= 65535 and not fits_in_reg(member_off) {
-				ad(e, .EX_OP_LOAD_F64, reg_of_off(dst), member_off as u16);
+				ad(e, .LOAD_F64, reg_of_off(dst), member_off as u16);
 			}
 			else { emit_copy(e, dst, member_off, size); }
 		case .INSERT:
@@ -702,20 +702,20 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 		case .DIV, .MOD: emit_three_reg(e, division_op(inst.op, kind), inst, dst, size);
 		case .BIT_AND, .BIT_OR, .BIT_XOR: emit_three_reg(e, bitwise_op_code(inst.op, size), inst, dst, size);
 		case .SHL:
-			var shift = ex_op.EX_OP_SHL_64;
-			if size == 1 { shift = .EX_OP_SHL_8; }
-			else if size == 2 { shift = .EX_OP_SHL_16; }
-			else if size == 4 { shift = .EX_OP_SHL_32; }
+			var shift = Op.SHL_64;
+			if size == 1 { shift = .SHL_8; }
+			else if size == 2 { shift = .SHL_16; }
+			else if size == 4 { shift = .SHL_32; }
 			emit_three_reg(e, shift, inst, dst, size);
 		case .SHR: emit_three_reg(e, shift_right_op(kind), inst, dst, size);
 		case .NEG:
-			var negate = size == 8 ? ex_op.EX_OP_NEG_I64 : ex_op.EX_OP_NEG_I32;
-			if kind == .F32 { negate = .EX_OP_NEG_F32; }
-			else if kind == .F64 { negate = .EX_OP_NEG_F64; }
+			var negate = size == 8 ? Op.NEG_I64 : Op.NEG_I32;
+			if kind == .F32 { negate = .NEG_F32; }
+			else if kind == .F64 { negate = .NEG_F64; }
 			emit_two_reg(e, negate, inst, dst, size);
-		case .SQRT: emit_two_reg(e, kind == .F32 ? .EX_OP_SQRT_F32 : .EX_OP_SQRT_F64, inst, dst, size);
-		case .NOT: emit_two_reg(e, .EX_OP_NOT, inst, dst, size);
-		case .BIT_NOT: emit_two_reg(e, size == 8 ? .EX_OP_BNOT_64 : .EX_OP_BNOT_32, inst, dst, size);
+		case .SQRT: emit_two_reg(e, kind == .F32 ? .SQRT_F32 : .SQRT_F64, inst, dst, size);
+		case .NOT: emit_two_reg(e, .NOT, inst, dst, size);
+		case .BIT_NOT: emit_two_reg(e, size == 8 ? .BNOT_64 : .BNOT_32, inst, dst, size);
 		case .EQ, .NE, .LT, .LE, .GT, .GE:
 			const compared = ssa_type_to_ex_kind(operand_kind(e, inst.op0));
 			const lr = load_reg(e, inst.op0, 0);
@@ -734,11 +734,11 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			const to_kind = kind == .PTR ? ex_type_kind.EX_TYPE_U64 : ssa_type_to_ex_kind(kind);
 			const cast_source = load_reg(e, inst.op0, 0);
 			const cast_dest = dst_reg(e, dst, 0);
-			abc(e, .EX_OP_CAST, cast_dest, cast_source, 0);
+			abc(e, .CAST, cast_dest, cast_source, 0);
 			push_word(e, kind_word(from_kind) | (kind_word(to_kind) << 8));
 			flush_dst(e, dst, size, 0);
 		case .SELECT:
-			const jump_false = emit_cond_jump_placeholder(e, .EX_OP_JZ, load_reg(e, inst.op0, 0));
+			const jump_false = emit_cond_jump_placeholder(e, .JZ, load_reg(e, inst.op0, 0));
 			emit_copy(e, dst, slot_of(e, inst.op1), size);
 			const jump_done = emit_jump_placeholder(e);
 			patch_jump(e, jump_false, code_size(e));
@@ -746,7 +746,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			patch_jump(e, jump_done, code_size(e));
 		case .BOUNDS_CHECK:
 			const checked_kind = ssa_type_to_ex_kind(operand_kind(e, inst.op0));
-			abc(e, .EX_OP_BOUNDS_CHECK, load_reg(e, inst.op0, 0), kind_byte(checked_kind), 0);
+			abc(e, .BOUNDS_CHECK, load_reg(e, inst.op0, 0), kind_byte(checked_kind), 0);
 			push_word64(e, inst.imm_u64);
 		case .SLICE_MAKE:
 			emit_copy(e, dst, slot_of(e, inst.op0), 8);
@@ -756,19 +756,19 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			const element_kind = ssa_type_to_ex_kind(operand_kind(e, inst.op1));
 			const at_reg = load_reg(e, inst.op1, 0);
 			const ref_reg = dst_reg(e, dst, 1);
-			abc(e, .EX_OP_SLICE_REF, ref_reg, at_reg, kind_byte(element_kind));
+			abc(e, .SLICE_REF, ref_reg, at_reg, kind_byte(element_kind));
 			push_word(e, slot_of(e, inst.op0));
 			push_word(e, inst.aux_u32);
 			flush_dst(e, dst, 8, 1);
 		case .SLICE_LEN:
 			const length_off = slot_of(e, inst.op0) + 8;
 			if fits_in_reg(dst) and length_off <= 65535 and not fits_in_reg(length_off) {
-				ad(e, .EX_OP_LOAD_F64, reg_of_off(dst), length_off as u16);
+				ad(e, .LOAD_F64, reg_of_off(dst), length_off as u16);
 			}
 			else { emit_copy(e, dst, length_off, 8); }
 		case .SLICE_EQ:
 			const equal_reg = dst_reg(e, dst, 0);
-			abc(e, .EX_OP_SLICE_EQ, equal_reg, inst.flags, 0);
+			abc(e, .SLICE_EQ, equal_reg, inst.flags, 0);
 			push_word(e, slot_of(e, inst.op0));
 			push_word(e, slot_of(e, inst.op1));
 			push_word(e, inst.aux_u32);
@@ -776,12 +776,12 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 		case .CALL_DIRECT: emit_call_direct(e, id, inst, dst, size);
 		case .CALL_INDIRECT: emit_call_indirect(e, inst, dst, size);
 		case .YIELD:
-			abc(e, .EX_OP_YIELD, 0, 0, 0);
+			abc(e, .YIELD, 0, 0, 0);
 			push_word(e, size > 0 ? dst : 0xffffffff);
 			push_word(e, inst.aux_u32);
 			push_word(e, size);
 		case .PANIC:
-			abc(e, .EX_OP_PANIC, 0, 0, 0);
+			abc(e, .PANIC, 0, 0, 0);
 			push_word(e, slot_of(e, inst.op0));
 		case .IF: if not emit_conditional_exit(e, inst) { emit_if_inst(e, id, inst); }
 		case .LOOP: emit_loop_inst(e, id, inst);
@@ -802,9 +802,9 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			if target.invert_loop { _ = target.continue_patches.push(back); }
 			else { patch_jump(e, back, target.loop_header_offset); }
 		case .RETURN:
-			if inst.op0 == SSA_INVALID_VAL or slot_of(e, inst.op0) == 0 { abc(e, .EX_OP_RETURN_BASE, 0, 0, 0); }
+			if inst.op0 == SSA_INVALID_VAL or slot_of(e, inst.op0) == 0 { abc(e, .RETURN_BASE, 0, 0, 0); }
 			else {
-				abc(e, .EX_OP_RETURN, 0, 0, 0);
+				abc(e, .RETURN, 0, 0, 0);
 				push_word(e, slot_of(e, inst.op0));
 				push_word(e, type_size(e, e.fn_current.return_type));
 			}

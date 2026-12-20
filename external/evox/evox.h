@@ -759,6 +759,8 @@ EVOX_API void* ex_platform_alloc_exec(size_t size);
 EVOX_API bool ex_platform_protect_exec(void* address, size_t size);
 EVOX_API void ex_platform_free_exec(void* address, size_t size);
 
+// The control block lives at the start of the reserved region, so creating an arena needs no heap
+// allocation; allocations start after it.
 typedef struct ex_default_arena {
 	ex_arena arena;
 	void* base;
@@ -767,6 +769,8 @@ typedef struct ex_default_arena {
 	size_t cursor;
 	size_t page_size;
 } ex_default_arena;
+
+#define EX_DEFAULT_ARENA_HEADER_SIZE 64
 
 static inline uintptr ex_default_arena_align_up_uintptr(uintptr value, size_t align) {
 	return (value + (uintptr)(align - 1)) & ~(uintptr)(align - 1);
@@ -814,24 +818,38 @@ static inline void ex_default_arena_restore(void* userdata, void* ptr) {
 	ex_default_arena* arena = (ex_default_arena*)userdata;
 	if (!arena) return;
 
-	size_t new_cursor = 0;
+	size_t new_cursor = EX_DEFAULT_ARENA_HEADER_SIZE;
 	if (ptr) {
 		uintptr base_addr = (uintptr)arena->base;
 		uintptr ptr_addr = (uintptr)ptr;
-		if (ptr_addr < base_addr || ptr_addr > base_addr + (uintptr)arena->reserve_size) return;
+		if (ptr_addr < base_addr + EX_DEFAULT_ARENA_HEADER_SIZE || ptr_addr > base_addr + (uintptr)arena->reserve_size) return;
 		new_cursor = (size_t)(ptr_addr - base_addr);
 	}
 
 	arena->cursor = new_cursor;
 }
 
+// On failure `out` is zeroed (`out->allocate` is NULL).
 static inline void ex_default_arena_create(ex_arena* out) {
-	ex_default_arena* arena = (ex_default_arena*)malloc(sizeof(ex_default_arena));
-	arena->page_size = ex_platform_page_size();
-	arena->reserve_size = 1024ull * 1024ull * 1024ull;
-	arena->committed_size = 0;
-	arena->cursor = 0;
-	arena->base = ex_platform_reserve(arena->reserve_size);
+	out->allocate = NULL;
+	out->restore = NULL;
+	out->user_data = NULL;
+	const size_t reserve_size = 1024ull * 1024ull * 1024ull;
+	void* base = ex_platform_reserve(reserve_size);
+	if (!base) return;
+	const size_t page_size = ex_platform_page_size();
+	const size_t committed = (size_t)ex_default_arena_align_up_uintptr(EX_DEFAULT_ARENA_HEADER_SIZE, page_size);
+	if (!ex_platform_commit(base, committed)) {
+		ex_platform_release(base, reserve_size);
+		return;
+	}
+	EX_ASSERT(sizeof(ex_default_arena) <= EX_DEFAULT_ARENA_HEADER_SIZE);
+	ex_default_arena* arena = (ex_default_arena*)base;
+	arena->page_size = page_size;
+	arena->reserve_size = reserve_size;
+	arena->committed_size = committed;
+	arena->cursor = EX_DEFAULT_ARENA_HEADER_SIZE;
+	arena->base = base;
 	arena->arena.allocate = &ex_default_arena_allocate;
 	arena->arena.restore = &ex_default_arena_restore;
 	arena->arena.user_data = arena;
@@ -841,10 +859,13 @@ static inline void ex_default_arena_create(ex_arena* out) {
 static inline void ex_default_arena_destroy(ex_arena* arena) {
 	if (!arena) return;
 	ex_default_arena* impl = (ex_default_arena*)arena->user_data;
-	if (impl) {
-		if (impl->base) ex_platform_release(impl->base, impl->reserve_size);
-		free(impl);
-	}
+	if (!impl) return;
+	// The control block is inside the region it describes: read the size before releasing it.
+	const size_t reserve_size = impl->reserve_size;
+	ex_platform_release(impl, reserve_size);
+	arena->user_data = NULL;
+	arena->allocate = NULL;
+	arena->restore = NULL;
 }
 
 #ifdef __cplusplus

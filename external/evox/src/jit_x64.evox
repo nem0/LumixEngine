@@ -70,8 +70,6 @@ def PIN_BAD = 16;
 
 // Trap / Unwind / Panic / Math helpers live in jit_loader.evox.
 
-// --- Struct field offset helpers (UB-free) ---
-
 fn off_task_runtime() : i32 { var t : ex_task = zero; return (((&t.runtime) as cptr as u64) - ((&t) as cptr as u64)) as i32; }
 fn off_task_bytecode() : i32 { var t : ex_task = zero; return (((&t.bytecode) as cptr as u64) - ((&t) as cptr as u64)) as i32; }
 fn off_task_globals() : i32 { var t : ex_task = zero; return (((&t.globals) as cptr as u64) - ((&t) as cptr as u64)) as i32; }
@@ -93,8 +91,6 @@ fn off_h_on_panic() : u32 { var h : ex_jit_helpers = zero; return (((&h.on_panic
 fn off_h_slice_eq() : u32 { var h : ex_jit_helpers = zero; return (((&h.slice_eq) as cptr as u64) - ((&h) as cptr as u64)) as u32; }
 fn off_h_math_f32() : u32 { var h : ex_jit_helpers = zero; return (((&h.math_f32[0]) as cptr as u64) - ((&h) as cptr as u64)) as u32; }
 fn off_h_math_f64() : u32 { var h : ex_jit_helpers = zero; return (((&h.math_f64[0]) as cptr as u64) - ((&h) as cptr as u64)) as u32; }
-
-// --- Unaligned bytecode readers ---
 
 fn j_rd_u32(addr : u64) : u32 {
 	var p : *u32 = from_cptr(addr as cptr, u32);
@@ -131,8 +127,6 @@ fn j_grow_buf(old_ptr : cptr, old_bytes : u64, new_bytes : u64) : cptr {
 	return np;
 }
 
-// --- Machine code buffer ---
-
 extern struct JitCodeBuf {
 	data : cptr;
 	size : u32;
@@ -141,34 +135,34 @@ extern struct JitCodeBuf {
 }
 
 fn jb_reserve(b : *JitCodeBuf, extra : u32) : void {
-	if b.*.oom or b.*.size + extra <= b.*.cap { return; }
+	if b.oom or b.size + extra <= b.cap { return; }
 	var ncap : u32 = 4096;
-	if b.*.cap != 0 { ncap = b.*.cap * 2; }
-	while ncap < b.*.size + extra { ncap = ncap * 2; }
-	var nd : cptr = j_grow_buf(b.*.data, b.*.size as u64, ncap as u64);
+	if b.cap != 0 { ncap = b.cap * 2; }
+	while ncap < b.size + extra { ncap = ncap * 2; }
+	var nd : cptr = j_grow_buf(b.data, b.size as u64, ncap as u64);
 	if nd == null {
-		b.*.oom = true;
+		b.oom = true;
 		return;
 	}
-	b.*.data = nd;
-	b.*.cap = ncap;
+	b.data = nd;
+	b.cap = ncap;
 }
 
 fn jb_u8(b : *JitCodeBuf, v : u8) : void {
 	jb_reserve(b, 1);
-	if not b.*.oom {
-		var dst : *u8 = from_cptr(offset_ptr(b.*.data, b.*.size), u8);
+	if not b.oom {
+		var dst : *u8 = from_cptr(offset_ptr(b.data, b.size), u8);
 		dst.* = v;
-		b.*.size += 1;
+		b.size += 1;
 	}
 }
 
 fn jb_u32(b : *JitCodeBuf, v : u32) : void {
 	jb_reserve(b, 4);
-	if not b.*.oom {
-		var dst : *u32 = from_cptr(offset_ptr(b.*.data, b.*.size), u32);
+	if not b.oom {
+		var dst : *u32 = from_cptr(offset_ptr(b.data, b.size), u32);
 		dst.* = v;
-		b.*.size += 4;
+		b.size += 4;
 	}
 }
 
@@ -178,10 +172,10 @@ fn jb_i32(b : *JitCodeBuf, v : i32) : void {
 
 fn jb_u64(b : *JitCodeBuf, v : u64) : void {
 	jb_reserve(b, 8);
-	if not b.*.oom {
-		var dst : *u64 = from_cptr(offset_ptr(b.*.data, b.*.size), u64);
+	if not b.oom {
+		var dst : *u64 = from_cptr(offset_ptr(b.data, b.size), u64);
 		dst.* = v;
-		b.*.size += 8;
+		b.size += 8;
 	}
 }
 
@@ -324,15 +318,15 @@ fn emit_setcc_zext32(b : *JitCodeBuf, cc : i32, reg : i32) : void {
 	jb_u8(b, 0x0F); jb_u8(b, 0xB6); jb_modrm_rr(b, reg, reg);
 }
 
-fn emit_jmp_rel32(b : *JitCodeBuf) : u32 { jb_u8(b, 0xE9); var p : u32 = b.*.size; jb_i32(b, 0); return p; }
-fn emit_jcc_rel32(b : *JitCodeBuf, cc : i32) : u32 { jb_u8(b, 0x0F); jb_u8(b, (0x80 | cc) as u8); var p : u32 = b.*.size; jb_i32(b, 0); return p; }
-fn emit_call_rel32(b : *JitCodeBuf) : u32 { jb_u8(b, 0xE8); var p : u32 = b.*.size; jb_i32(b, 0); return p; }
+fn emit_jmp_rel32(b : *JitCodeBuf) : u32 { jb_u8(b, 0xE9); var p : u32 = b.size; jb_i32(b, 0); return p; }
+fn emit_jcc_rel32(b : *JitCodeBuf, cc : i32) : u32 { jb_u8(b, 0x0F); jb_u8(b, (0x80 | cc) as u8); var p : u32 = b.size; jb_i32(b, 0); return p; }
+fn emit_call_rel32(b : *JitCodeBuf) : u32 { jb_u8(b, 0xE8); var p : u32 = b.size; jb_i32(b, 0); return p; }
 fn emit_call_reg(b : *JitCodeBuf, r : i32) : void { jb_rex(b, false, 0, 0, r); jb_u8(b, 0xFF); jb_modrm_rr(b, 2, r); }
 
 fn patch_rel32(b : *JitCodeBuf, pos : u32, tgt : u32) : void {
-	if b.*.oom { return; }
+	if b.oom { return; }
 	var rel : i32 = ((tgt as i64) - ((pos + 4) as i64)) as i32;
-	var dst : *i32 = from_cptr(offset_ptr(b.*.data, pos), i32);
+	var dst : *i32 = from_cptr(offset_ptr(b.data, pos), i32);
 	dst.* = rel;
 }
 
@@ -372,8 +366,6 @@ fn emit_mov_rx(b : *JitCodeBuf, is64 : bool, r : i32, xmm : i32) : void {
 	jb_u8(b, 0x66); jb_rex(b, is64, xmm, 0, r); jb_u8(b, 0x0F); jb_u8(b, 0x7E); jb_modrm_rr(b, xmm, r);
 }
 
-// --- Patch lists ---
-
 extern struct JitJumpPatch { patch_pos : u32; bc_target : u32; }
 extern struct JitCallPatch { patch_pos : u32; callee_idx : u32; }
 extern struct JitTrapSite { patch_pos : u32; trap_kind : u32; bc_off : u32; aux : u32; }
@@ -383,60 +375,58 @@ extern struct JitCallList { data : cptr; count : u32; cap : u32; oom : bool; }
 extern struct JitTrapList { data : cptr; count : u32; cap : u32; oom : bool; }
 
 fn jpl_push(l : *JitJumpList, pos : u32, tgt : u32) : void {
-	if l.*.oom { return; }
-	if l.*.count == l.*.cap {
+	if l.oom { return; }
+	if l.count == l.cap {
 		var ncap : u32 = 64;
-		if l.*.cap != 0 { ncap = l.*.cap * 2; }
-		var nd : cptr = j_grow_buf(l.*.data, array_bytes(JitJumpPatch, l.*.count), array_bytes(JitJumpPatch, ncap));
-		if nd == null { l.*.oom = true; return; }
-		l.*.data = nd;
-		l.*.cap = ncap;
+		if l.cap != 0 { ncap = l.cap * 2; }
+		var nd : cptr = j_grow_buf(l.data, array_bytes(JitJumpPatch, l.count), array_bytes(JitJumpPatch, ncap));
+		if nd == null { l.oom = true; return; }
+		l.data = nd;
+		l.cap = ncap;
 	}
-	var p : *JitJumpPatch = raw_element_at(l.*.data, l.*.count, JitJumpPatch);
-	p.*.patch_pos = pos;
-	p.*.bc_target = tgt;
-	l.*.count += 1;
+	var p : *JitJumpPatch = raw_element_at(l.data, l.count, JitJumpPatch);
+	p.patch_pos = pos;
+	p.bc_target = tgt;
+	l.count += 1;
 }
 
 fn jcl_push(l : *JitCallList, pos : u32, idx : u32) : void {
-	if l.*.oom { return; }
-	if l.*.count == l.*.cap {
+	if l.oom { return; }
+	if l.count == l.cap {
 		var ncap : u32 = 64;
-		if l.*.cap != 0 { ncap = l.*.cap * 2; }
-		var nd : cptr = j_grow_buf(l.*.data, array_bytes(JitCallPatch, l.*.count), array_bytes(JitCallPatch, ncap));
-		if nd == null { l.*.oom = true; return; }
-		l.*.data = nd;
-		l.*.cap = ncap;
+		if l.cap != 0 { ncap = l.cap * 2; }
+		var nd : cptr = j_grow_buf(l.data, array_bytes(JitCallPatch, l.count), array_bytes(JitCallPatch, ncap));
+		if nd == null { l.oom = true; return; }
+		l.data = nd;
+		l.cap = ncap;
 	}
-	var p : *JitCallPatch = raw_element_at(l.*.data, l.*.count, JitCallPatch);
-	p.*.patch_pos = pos;
-	p.*.callee_idx = idx;
-	l.*.count += 1;
+	var p : *JitCallPatch = raw_element_at(l.data, l.count, JitCallPatch);
+	p.patch_pos = pos;
+	p.callee_idx = idx;
+	l.count += 1;
 }
 
 fn jtl_push_aux(l : *JitTrapList, pos : u32, kind : u32, bc_off : u32, aux : u32) : void {
-	if l.*.oom { return; }
-	if l.*.count == l.*.cap {
+	if l.oom { return; }
+	if l.count == l.cap {
 		var ncap : u32 = 32;
-		if l.*.cap != 0 { ncap = l.*.cap * 2; }
-		var nd : cptr = j_grow_buf(l.*.data, array_bytes(JitTrapSite, l.*.count), array_bytes(JitTrapSite, ncap));
-		if nd == null { l.*.oom = true; return; }
-		l.*.data = nd;
-		l.*.cap = ncap;
+		if l.cap != 0 { ncap = l.cap * 2; }
+		var nd : cptr = j_grow_buf(l.data, array_bytes(JitTrapSite, l.count), array_bytes(JitTrapSite, ncap));
+		if nd == null { l.oom = true; return; }
+		l.data = nd;
+		l.cap = ncap;
 	}
-	var p : *JitTrapSite = raw_element_at(l.*.data, l.*.count, JitTrapSite);
-	p.*.patch_pos = pos;
-	p.*.trap_kind = kind;
-	p.*.bc_off = bc_off;
-	p.*.aux = aux;
-	l.*.count += 1;
+	var p : *JitTrapSite = raw_element_at(l.data, l.count, JitTrapSite);
+	p.patch_pos = pos;
+	p.trap_kind = kind;
+	p.bc_off = bc_off;
+	p.aux = aux;
+	l.count += 1;
 }
 
 fn jtl_push(l : *JitTrapList, pos : u32, kind : u32, bc_off : u32) : void {
 	jtl_push_aux(l, pos, kind, bc_off, 0);
 }
-
-// --- Trampoline, C-call alignment, helper calls, mem copy ---
 
 fn emit_trampoline(b : *JitCodeBuf) : void {
 	emit_push(b, R_RBP);
@@ -526,13 +516,11 @@ fn emit_mem_copy(b : *JitCodeBuf, dst_base : i32, dst_disp : i32, src_base : i32
 	}
 }
 
-// --- Trap / Unwind / Panic / Math C callbacks ---
-
 fn j_host_alloc(host_ptr : cptr, size : u64, align : u64) : cptr {
 	if host_ptr != null {
 		var h : *ex_host = from_cptr(host_ptr, ex_host);
-		if h.*.allocator.allocate != null {
-			return h.*.allocator.allocate(h.*.allocator.user_data, size, align);
+		if h.allocator.allocate != null {
+			return h.allocator.allocate(h.allocator.user_data, size, align);
 		}
 	}
 	return ex_platform_allocate(size, align);
@@ -542,9 +530,9 @@ fn j_host_free(host_ptr : cptr, ptr : cptr) : void {
 	if ptr == null { return; }
 	if host_ptr != null {
 		var h : *ex_host = from_cptr(host_ptr, ex_host);
-		if h.*.allocator.allocate != null {
-			if h.*.allocator.deallocate != null {
-				h.*.allocator.deallocate(h.*.allocator.user_data, ptr);
+		if h.allocator.allocate != null {
+			if h.allocator.deallocate != null {
+				h.allocator.deallocate(h.allocator.user_data, ptr);
 			}
 			return;
 		}
@@ -552,11 +540,9 @@ fn j_host_free(host_ptr : cptr, ptr : cptr) : void {
 	ex_platform_deallocate(ptr);
 }
 
-// --- Direct calls ---
-
 fn emit_direct_call(b : *JitCodeBuf, calls : *JitCallList, traps : *JitTrapList, bc : *ex_bytecode, callee_idx : u32, arg_base : u32, next_off : u32) : void {
-	var callee : *ex_function_bc = element_at(bc.*.functions, callee_idx);
-	emit_lea_disp(b, R_RAX, R_RBX, (arg_base + callee.*.frame_size) as i32);
+	var callee : *ex_function_bc = element_at(bc.functions, callee_idx);
+	emit_lea_disp(b, R_RAX, R_RBX, (arg_base + callee.frame_size) as i32);
 	emit_alu_rr(b, true, 0x39, R_RAX, R_R13);
 	jtl_push(traps, emit_jcc_rel32(b, CC_A), TRAP_STACK, next_off);
 
@@ -572,8 +558,6 @@ fn emit_direct_call(b : *JitCodeBuf, calls : *JitCallList, traps : *JitTrapList,
 	emit_test_rr(b, false, R_RAX, R_RAX);
 	jtl_push(traps, emit_jcc_rel32(b, CC_NE), TRAP_UNWIND, next_off);
 }
-
-// --- Register pinning ---
 
 fn jit_pin_xmm_reg(idx : i32) : i32 {
 	if idx < 10 { return 6 + idx; }
@@ -611,45 +595,36 @@ fn pin_mark_range_bad(km : []u8, off : u32, size : u32) : void {
 	}
 }
 
-fn jit_sv_eq_lit(sv : ex_string_view, lit : []const u8) : bool {
-	if (sv.begin as cptr) == null or sv.length != (lit.length as i64) { return false; }
-	var bs : []u8 = mem.bytes_from_ptr(sv.begin as cptr, sv.length) as []u8;
-	for i in 0..sv.length {
-		if bs[i] != lit[i] { return false; }
-	}
-	return true;
-}
-
 fn jit_match_builtin_math(maybe_bc : ?*ex_bytecode, callee_idx : u32, out_is64 : *bool) : i32 {
 	const bc = maybe_bc else return -1;
-	if callee_idx == 0 or callee_idx >= bc.*.function_count { return -1; }
-	var f : *ex_function_bc = element_at(bc.*.functions, callee_idx);
-	if f.*.kind != .EX_FUNCTION_NATIVE or not f.*.is_builtin_native { return -1; }
-	var n : ex_string_view = f.*.name;
-	if jit_sv_eq_lit(n, "sin") { out_is64.* = false; return EX_JIT_MATH_SIN; }
-	if jit_sv_eq_lit(n, "cos") { out_is64.* = false; return EX_JIT_MATH_COS; }
-	if jit_sv_eq_lit(n, "tan") { out_is64.* = false; return EX_JIT_MATH_TAN; }
-	if jit_sv_eq_lit(n, "asin") { out_is64.* = false; return EX_JIT_MATH_ASIN; }
-	if jit_sv_eq_lit(n, "acos") { out_is64.* = false; return EX_JIT_MATH_ACOS; }
-	if jit_sv_eq_lit(n, "atan") { out_is64.* = false; return EX_JIT_MATH_ATAN; }
-	if jit_sv_eq_lit(n, "exp") { out_is64.* = false; return EX_JIT_MATH_EXP; }
-	if jit_sv_eq_lit(n, "log") { out_is64.* = false; return EX_JIT_MATH_LOG; }
-	if jit_sv_eq_lit(n, "floor") { out_is64.* = false; return EX_JIT_MATH_FLOOR; }
-	if jit_sv_eq_lit(n, "ceil") { out_is64.* = false; return EX_JIT_MATH_CEIL; }
-	if jit_sv_eq_lit(n, "round") { out_is64.* = false; return EX_JIT_MATH_ROUND; }
-	if jit_sv_eq_lit(n, "abs") { out_is64.* = false; return EX_JIT_MATH_ABS; }
-	if jit_sv_eq_lit(n, "sin_f64") { out_is64.* = true; return EX_JIT_MATH_SIN; }
-	if jit_sv_eq_lit(n, "cos_f64") { out_is64.* = true; return EX_JIT_MATH_COS; }
-	if jit_sv_eq_lit(n, "tan_f64") { out_is64.* = true; return EX_JIT_MATH_TAN; }
-	if jit_sv_eq_lit(n, "asin_f64") { out_is64.* = true; return EX_JIT_MATH_ASIN; }
-	if jit_sv_eq_lit(n, "acos_f64") { out_is64.* = true; return EX_JIT_MATH_ACOS; }
-	if jit_sv_eq_lit(n, "atan_f64") { out_is64.* = true; return EX_JIT_MATH_ATAN; }
-	if jit_sv_eq_lit(n, "exp_f64") { out_is64.* = true; return EX_JIT_MATH_EXP; }
-	if jit_sv_eq_lit(n, "log_f64") { out_is64.* = true; return EX_JIT_MATH_LOG; }
-	if jit_sv_eq_lit(n, "floor_f64") { out_is64.* = true; return EX_JIT_MATH_FLOOR; }
-	if jit_sv_eq_lit(n, "ceil_f64") { out_is64.* = true; return EX_JIT_MATH_CEIL; }
-	if jit_sv_eq_lit(n, "round_f64") { out_is64.* = true; return EX_JIT_MATH_ROUND; }
-	if jit_sv_eq_lit(n, "abs_f64") { out_is64.* = true; return EX_JIT_MATH_ABS; }
+	if callee_idx == 0 or callee_idx >= bc.function_count { return -1; }
+	var f : *ex_function_bc = element_at(bc.functions, callee_idx);
+	if f.kind != .EX_FUNCTION_NATIVE or not f.is_builtin_native { return -1; }
+	var n : ex_string_view = f.name;
+	if sv_eq_lit(n, "sin") { out_is64.* = false; return EX_JIT_MATH_SIN; }
+	if sv_eq_lit(n, "cos") { out_is64.* = false; return EX_JIT_MATH_COS; }
+	if sv_eq_lit(n, "tan") { out_is64.* = false; return EX_JIT_MATH_TAN; }
+	if sv_eq_lit(n, "asin") { out_is64.* = false; return EX_JIT_MATH_ASIN; }
+	if sv_eq_lit(n, "acos") { out_is64.* = false; return EX_JIT_MATH_ACOS; }
+	if sv_eq_lit(n, "atan") { out_is64.* = false; return EX_JIT_MATH_ATAN; }
+	if sv_eq_lit(n, "exp") { out_is64.* = false; return EX_JIT_MATH_EXP; }
+	if sv_eq_lit(n, "log") { out_is64.* = false; return EX_JIT_MATH_LOG; }
+	if sv_eq_lit(n, "floor") { out_is64.* = false; return EX_JIT_MATH_FLOOR; }
+	if sv_eq_lit(n, "ceil") { out_is64.* = false; return EX_JIT_MATH_CEIL; }
+	if sv_eq_lit(n, "round") { out_is64.* = false; return EX_JIT_MATH_ROUND; }
+	if sv_eq_lit(n, "abs") { out_is64.* = false; return EX_JIT_MATH_ABS; }
+	if sv_eq_lit(n, "sin_f64") { out_is64.* = true; return EX_JIT_MATH_SIN; }
+	if sv_eq_lit(n, "cos_f64") { out_is64.* = true; return EX_JIT_MATH_COS; }
+	if sv_eq_lit(n, "tan_f64") { out_is64.* = true; return EX_JIT_MATH_TAN; }
+	if sv_eq_lit(n, "asin_f64") { out_is64.* = true; return EX_JIT_MATH_ASIN; }
+	if sv_eq_lit(n, "acos_f64") { out_is64.* = true; return EX_JIT_MATH_ACOS; }
+	if sv_eq_lit(n, "atan_f64") { out_is64.* = true; return EX_JIT_MATH_ATAN; }
+	if sv_eq_lit(n, "exp_f64") { out_is64.* = true; return EX_JIT_MATH_EXP; }
+	if sv_eq_lit(n, "log_f64") { out_is64.* = true; return EX_JIT_MATH_LOG; }
+	if sv_eq_lit(n, "floor_f64") { out_is64.* = true; return EX_JIT_MATH_FLOOR; }
+	if sv_eq_lit(n, "ceil_f64") { out_is64.* = true; return EX_JIT_MATH_CEIL; }
+	if sv_eq_lit(n, "round_f64") { out_is64.* = true; return EX_JIT_MATH_ROUND; }
+	if sv_eq_lit(n, "abs_f64") { out_is64.* = true; return EX_JIT_MATH_ABS; }
 	return -1;
 }
 
@@ -674,47 +649,47 @@ fn jit_is_inline_cast(kinds : u32) : bool {
 
 fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMap) : void {
 	for i in 0..256 {
-		pm.*.kind[i] = 0;
-		pm.*.hw[i] = -1;
-		pm.*.is_const32[i] = 0;
-		pm.*.const32[i] = 0;
+		pm.kind[i] = 0;
+		pm.hw[i] = -1;
+		pm.is_const32[i] = 0;
+		pm.const32[i] = 0;
 	}
-	pm.*.xmm_used = 0;
-	pm.*.gpr_used = 0;
+	pm.xmm_used = 0;
+	pm.gpr_used = 0;
 
-	var word_count : u32 = fn_bc.*.code_size / 4;
+	var word_count : u32 = fn_bc.code_size / 4;
 	var in_loop_ptr : cptr = j_calloc((word_count as u64) + 1, 1);
 	if in_loop_ptr == null { return; }
 	var in_loop : []u8 = mem.bytes_from_ptr(in_loop_ptr, ((word_count as u64) + 1) as i64) as []u8;
-	var code_base : u64 = fn_bc.*.code as u64;
+	var code_base : u64 = fn_bc.code as u64;
 
 	var off : u32 = 0;
-	while off < fn_bc.*.code_size {
+	while off < fn_bc.code_size {
 		var insn : u32 = j_rd_u32(code_base + (off as u64));
-		var op : ex_op = ex_dec_op(insn);
-		var next_off : u32 = off + (1 + ex_op_extra_words(op)) * 4;
-		if next_off > fn_bc.*.code_size { free(in_loop_ptr); return; }
-		if op == .EX_OP_CALL_NATIVE {
+		var op : Op = dec_op(insn);
+		var next_off : u32 = off + (1 + op_extra_words(op)) * 4;
+		if next_off > fn_bc.code_size { free(in_loop_ptr); return; }
+		if op == .CALL_NATIVE {
 			var callee_idx : u32 = j_rd_u32(code_base + (off as u64) + 4);
 			var is64_m : bool = false;
 			if jit_match_builtin_math(bc, callee_idx, &is64_m) < 0 { free(in_loop_ptr); return; }
-		} else if op == .EX_OP_CALL_DIRECT or op == .EX_OP_CALL_DIRECT_S or op == .EX_OP_CALL_INDIRECT or op == .EX_OP_FRAME_PTR or op == .EX_OP_MEMZERO or op == .EX_OP_SLICE_EQ {
+		} else if op == .CALL_DIRECT or op == .CALL_DIRECT_S or op == .CALL_INDIRECT or op == .FRAME_PTR or op == .MEMZERO or op == .SLICE_EQ {
 			free(in_loop_ptr);
 			return;
 		}
-		if op == .EX_OP_COPY {
+		if op == .COPY {
 			var sz : u32 = j_rd_u32(code_base + (off as u64) + 12);
 			if sz != 0 and sz != 1 and sz != 2 and sz != 4 and sz != 8 and sz != 16 { free(in_loop_ptr); return; }
 		}
-		if op == .EX_OP_LOAD_PTR or op == .EX_OP_STORE_PTR {
+		if op == .LOAD_PTR or op == .STORE_PTR {
 			var sz2 : u32 = j_rd_u32(code_base + (off as u64) + 16);
 			if sz2 != 0 and sz2 != 1 and sz2 != 2 and sz2 != 4 and sz2 != 8 and sz2 != 16 { free(in_loop_ptr); return; }
 		}
 		var tgt : i64 = -1;
 		var opv : u8 = op as u8;
-		if op == .EX_OP_JUMP {
-			tgt = (next_off as i64) + (ex_dec_s24(insn) as i64) * 4;
-		} else if (opv >= (ex_op.EX_OP_JE_I32 as u8) and opv <= (ex_op.EX_OP_INC_JLT_I64 as u8)) or op == .EX_OP_JZ or op == .EX_OP_JNZ {
+		if op == .JUMP {
+			tgt = (next_off as i64) + (dec_s24(insn) as i64) * 4;
+		} else if (opv >= (Op.JE_I32 as u8) and opv <= (Op.INC_JLT_I64 as u8)) or op == .JZ or op == .JNZ {
 			tgt = (next_off as i64) + (j_rd_i32(code_base + (off as u64) + 4) as i64);
 		}
 		if tgt >= 0 and (tgt as u32) < off and ((tgt as u32) & 3) == 0 {
@@ -737,78 +712,78 @@ fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMa
 	var def_cnt : []u8 = mem.bytes_from_ptr((&def_cnt_arr[0]) as cptr, 256) as []u8;
 
 	off = 0;
-	while off < fn_bc.*.code_size {
+	while off < fn_bc.code_size {
 		var insn : u32 = j_rd_u32(code_base + (off as u64));
-		var op : ex_op = ex_dec_op(insn);
+		var op : Op = dec_op(insn);
 		var imm : u64 = code_base + (off as u64) + 4;
-		var next_off : u32 = off + (1 + ex_op_extra_words(op)) * 4;
-		var a : u32 = ex_dec_a(insn) as u32;
-		var b : u32 = ex_dec_b(insn) as u32;
-		var c : u32 = ex_dec_c(insn) as u32;
+		var next_off : u32 = off + (1 + op_extra_words(op)) * 4;
+		var a : u32 = dec_a(insn) as u32;
+		var b : u32 = dec_b(insn) as u32;
+		var c : u32 = dec_c(insn) as u32;
 		var w : u32 = 1;
 		if in_loop[off / 4] != 0 { w = 16; }
-		if off < fn_bc.*.fast_entry_offset {
+		if off < fn_bc.fast_entry_offset {
 			km[a] = km[a] | (PIN_BAD as u8);
 			def_cnt[a] = 2;
 		}
 		var opv : u8 = op as u8;
-		if op == .EX_OP_LOAD_I16 or op == .EX_OP_LOAD_CONST_32 {
+		if op == .LOAD_I16 or op == .LOAD_CONST_32 {
 			if in_loop[off / 4] == 0 and def_cnt[a] == 0 {
 				def_cnt[a] = 1;
-				if op == .EX_OP_LOAD_I16 { def_val[a] = ex_dec_s16(insn) as i32; }
+				if op == .LOAD_I16 { def_val[a] = dec_s16(insn) as i32; }
 				else { def_val[a] = j_rd_i32(imm); }
 			} else {
 				def_cnt[a] = 2;
 			}
-		} else if op == .EX_OP_COPY {
+		} else if op == .COPY {
 			pin_mark_range_bad(def_cnt, j_rd_u32(imm), j_rd_u32(imm + 8));
-		} else if op == .EX_OP_LOAD_PTR {
+		} else if op == .LOAD_PTR {
 			pin_mark_range_bad(def_cnt, j_rd_u32(imm), j_rd_u32(imm + 12));
-		} else if op == .EX_OP_SLICE or op == .EX_OP_STRING_SLICE {
+		} else if op == .SLICE or op == .STRING_SLICE {
 			pin_mark_range_bad(def_cnt, j_rd_u32(imm), 16);
-		} else if opv >= (ex_op.EX_OP_STORE_F8 as u8) and opv <= (ex_op.EX_OP_STORE_F64 as u8) {
-			pin_mark_range_bad(def_cnt, ex_dec_u16(insn) as u32, 8);
-		} else if op == .EX_OP_STORE_INDEXED_32 or op == .EX_OP_STORE_INDEXED_64 {
+		} else if opv >= (Op.STORE_F8 as u8) and opv <= (Op.STORE_F64 as u8) {
+			pin_mark_range_bad(def_cnt, dec_u16(insn) as u32, 8);
+		} else if op == .STORE_INDEXED_32 or op == .STORE_INDEXED_64 {
 			var aux : u32 = j_rd_u32(imm);
 			var len : u32 = aux >> 16;
 			var span : u32 = 2048;
 			if len != 0 { span = len * c; }
 			pin_mark_range_bad(def_cnt, aux & 0xffff, span);
-		} else if not (op == .EX_OP_JUMP or op == .EX_OP_RETURN_BASE or op == .EX_OP_RETURN or op == .EX_OP_PANIC or op == .EX_OP_JZ or op == .EX_OP_JNZ or op == .EX_OP_BOUNDS_CHECK or op == .EX_OP_STORE_PTR_32 or op == .EX_OP_STORE_PTR_64 or op == .EX_OP_STORE_PTR or (opv >= (ex_op.EX_OP_JE_I32 as u8) and opv <= (ex_op.EX_OP_JGE_I32_S8 as u8))) {
+		} else if not (op == .JUMP or op == .RETURN_BASE or op == .RETURN or op == .PANIC or op == .JZ or op == .JNZ or op == .BOUNDS_CHECK or op == .STORE_PTR_32 or op == .STORE_PTR_64 or op == .STORE_PTR or (opv >= (Op.JE_I32 as u8) and opv <= (Op.JGE_I32_S8 as u8))) {
 			def_cnt[a] = 2;
 		}
 
-		if op == .EX_OP_LOAD_I16 { km[a] = km[a] | (PIN_I32 as u8); wt[a] += w; }
-		else if op == .EX_OP_LOAD_I16_64 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; }
-		else if op == .EX_OP_LOAD_CONST_32 { szm[a] = szm[a] | 1; wt[a] += w; }
-		else if op == .EX_OP_LOAD_CONST_64 { szm[a] = szm[a] | 2; wt[a] += w; }
-		else if op == .EX_OP_MOV_32 { szm[a] = szm[a] | 1; szm[b] = szm[b] | 1; wt[a] += w; wt[b] += w; }
-		else if op == .EX_OP_MOV_64 { szm[a] = szm[a] | 2; szm[b] = szm[b] | 2; wt[a] += w; wt[b] += w; }
-		else if op == .EX_OP_COPY {
+		if op == .LOAD_I16 { km[a] = km[a] | (PIN_I32 as u8); wt[a] += w; }
+		else if op == .LOAD_I16_64 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; }
+		else if op == .LOAD_CONST_32 { szm[a] = szm[a] | 1; wt[a] += w; }
+		else if op == .LOAD_CONST_64 { szm[a] = szm[a] | 2; wt[a] += w; }
+		else if op == .MOV_32 { szm[a] = szm[a] | 1; szm[b] = szm[b] | 1; wt[a] += w; wt[b] += w; }
+		else if op == .MOV_64 { szm[a] = szm[a] | 2; szm[b] = szm[b] | 2; wt[a] += w; wt[b] += w; }
+		else if op == .COPY {
 			pin_mark_range_bad(km, j_rd_u32(imm), j_rd_u32(imm + 8));
 			pin_mark_range_bad(km, j_rd_u32(imm + 4), j_rd_u32(imm + 8));
-		} else if op == .EX_OP_STRING_SLICE or op == .EX_OP_PANIC {
+		} else if op == .STRING_SLICE or op == .PANIC {
 			pin_mark_range_bad(km, j_rd_u32(imm), 16);
-		} else if op == .EX_OP_LOAD_F8 or op == .EX_OP_LOAD_F16 or op == .EX_OP_STORE_F8 or op == .EX_OP_STORE_F16 {
+		} else if op == .LOAD_F8 or op == .LOAD_F16 or op == .STORE_F8 or op == .STORE_F16 {
 			km[a] = km[a] | (PIN_BAD as u8);
-			pin_mark_range_bad(km, ex_dec_u16(insn) as u32, 8);
-		} else if op == .EX_OP_LOAD_F32 or op == .EX_OP_STORE_F32 {
-			szm[a] = szm[a] | 1; wt[a] += w; pin_mark_range_bad(km, ex_dec_u16(insn) as u32, 4);
-		} else if op == .EX_OP_LOAD_F64 or op == .EX_OP_STORE_F64 {
-			szm[a] = szm[a] | 2; wt[a] += w; pin_mark_range_bad(km, ex_dec_u16(insn) as u32, 8);
-		} else if op == .EX_OP_GLOBAL_PTR or op == .EX_OP_CONST_PTR {
+			pin_mark_range_bad(km, dec_u16(insn) as u32, 8);
+		} else if op == .LOAD_F32 or op == .STORE_F32 {
+			szm[a] = szm[a] | 1; wt[a] += w; pin_mark_range_bad(km, dec_u16(insn) as u32, 4);
+		} else if op == .LOAD_F64 or op == .STORE_F64 {
+			szm[a] = szm[a] | 2; wt[a] += w; pin_mark_range_bad(km, dec_u16(insn) as u32, 8);
+		} else if op == .GLOBAL_PTR or op == .CONST_PTR {
 			km[a] = km[a] | (PIN_BAD as u8);
-		} else if op == .EX_OP_LOAD_PTR_32 { km[b] = km[b] | (PIN_I64 as u8); wt[b] += w; szm[a] = szm[a] | 1; wt[a] += w; }
-		else if op == .EX_OP_LOAD_PTR_64 { km[b] = km[b] | (PIN_I64 as u8); wt[b] += w; szm[a] = szm[a] | 2; wt[a] += w; }
-		else if op == .EX_OP_STORE_PTR_32 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; szm[b] = szm[b] | 1; wt[b] += w; }
-		else if op == .EX_OP_STORE_PTR_64 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; szm[b] = szm[b] | 2; wt[b] += w; }
-		else if op == .EX_OP_LOAD_PTR {
+		} else if op == .LOAD_PTR_32 { km[b] = km[b] | (PIN_I64 as u8); wt[b] += w; szm[a] = szm[a] | 1; wt[a] += w; }
+		else if op == .LOAD_PTR_64 { km[b] = km[b] | (PIN_I64 as u8); wt[b] += w; szm[a] = szm[a] | 2; wt[a] += w; }
+		else if op == .STORE_PTR_32 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; szm[b] = szm[b] | 1; wt[b] += w; }
+		else if op == .STORE_PTR_64 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; szm[b] = szm[b] | 2; wt[b] += w; }
+		else if op == .LOAD_PTR {
 			pin_mark_range_bad(km, j_rd_u32(imm), j_rd_u32(imm + 12));
 			pin_mark_range_bad(km, j_rd_u32(imm + 4), 8);
-		} else if op == .EX_OP_STORE_PTR {
+		} else if op == .STORE_PTR {
 			pin_mark_range_bad(km, j_rd_u32(imm), 8);
 			pin_mark_range_bad(km, j_rd_u32(imm + 8), j_rd_u32(imm + 12));
-		} else if op == .EX_OP_LOAD_INDEXED_32 or op == .EX_OP_STORE_INDEXED_32 {
+		} else if op == .LOAD_INDEXED_32 or op == .STORE_INDEXED_32 {
 			var aux : u32 = j_rd_u32(imm);
 			var len : u32 = aux >> 16;
 			var span : u32 = 2048;
@@ -818,7 +793,7 @@ fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMa
 			if c == 4 { km[a] = km[a] | (PIN_I32 as u8); wt[a] += w; }
 			else if c == 8 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; }
 			else { km[a] = km[a] | (PIN_BAD as u8); }
-		} else if op == .EX_OP_LOAD_INDEXED_64 or op == .EX_OP_STORE_INDEXED_64 {
+		} else if op == .LOAD_INDEXED_64 or op == .STORE_INDEXED_64 {
 			var aux : u32 = j_rd_u32(imm);
 			var len : u32 = aux >> 16;
 			var span : u32 = 2048;
@@ -826,57 +801,57 @@ fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMa
 			pin_mark_range_bad(km, aux & 0xffff, span);
 			km[a] = km[a] | (PIN_BAD as u8);
 			km[b] = km[b] | (PIN_BAD as u8);
-		} else if op == .EX_OP_SLICE {
+		} else if op == .SLICE {
 			pin_mark_range_bad(km, j_rd_u32(imm), 16);
 			pin_mark_range_bad(km, j_rd_u32(imm + 4), 16);
 			pin_mark_range_bad(km, j_rd_u32(imm + 8), 8);
 			pin_mark_range_bad(km, j_rd_u32(imm + 12), 8);
-		} else if op == .EX_OP_SLICE_REF {
+		} else if op == .SLICE_REF {
 			pin_mark_range_bad(km, j_rd_u32(imm), 16);
 			km[a] = km[a] | (PIN_I64 as u8); wt[a] += w;
 			var ik : ex_type_kind = (c as i32) as ex_type_kind;
 			if ik == .EX_TYPE_I32 or ik == .EX_TYPE_U32 or ik == .EX_TYPE_ENUM { km[b] = km[b] | (PIN_I32 as u8); wt[b] += w; }
 			else if ik == .EX_TYPE_I64 or ik == .EX_TYPE_U64 { km[b] = km[b] | (PIN_I64 as u8); wt[b] += w; }
 			else { km[b] = km[b] | (PIN_BAD as u8); }
-		} else if op == .EX_OP_ADD_I32 or op == .EX_OP_SUB_I32 or op == .EX_OP_MUL_I32 or op == .EX_OP_DIV_I32 or op == .EX_OP_MOD_I32 or op == .EX_OP_DIV_U32 or op == .EX_OP_MOD_U32 or op == .EX_OP_BAND_32 or op == .EX_OP_BOR_32 or op == .EX_OP_BXOR_32 {
+		} else if op == .ADD_I32 or op == .SUB_I32 or op == .MUL_I32 or op == .DIV_I32 or op == .MOD_I32 or op == .DIV_U32 or op == .MOD_U32 or op == .BAND_32 or op == .BOR_32 or op == .BXOR_32 {
 			km[a] = km[a] | (PIN_I32 as u8); km[b] = km[b] | (PIN_I32 as u8); km[c] = km[c] | (PIN_I32 as u8);
 			wt[a] += w; wt[b] += w; wt[c] += w;
-		} else if op == .EX_OP_ADD_I64 or op == .EX_OP_SUB_I64 or op == .EX_OP_MUL_I64 or op == .EX_OP_DIV_I64 or op == .EX_OP_MOD_I64 or op == .EX_OP_DIV_U64 or op == .EX_OP_MOD_U64 or op == .EX_OP_BAND_64 or op == .EX_OP_BOR_64 or op == .EX_OP_BXOR_64 {
+		} else if op == .ADD_I64 or op == .SUB_I64 or op == .MUL_I64 or op == .DIV_I64 or op == .MOD_I64 or op == .DIV_U64 or op == .MOD_U64 or op == .BAND_64 or op == .BOR_64 or op == .BXOR_64 {
 			km[a] = km[a] | (PIN_I64 as u8); km[b] = km[b] | (PIN_I64 as u8); km[c] = km[c] | (PIN_I64 as u8);
 			wt[a] += w; wt[b] += w; wt[c] += w;
-		} else if op == .EX_OP_ADD_I32_S8 { km[a] = km[a] | (PIN_I32 as u8); km[b] = km[b] | (PIN_I32 as u8); wt[a] += w; wt[b] += w; }
-		else if op == .EX_OP_ADD_I64_S8 { km[a] = km[a] | (PIN_I64 as u8); km[b] = km[b] | (PIN_I64 as u8); wt[a] += w; wt[b] += w; }
-		else if op == .EX_OP_INC_I32 or op == .EX_OP_DEC_I32 { km[a] = km[a] | (PIN_I32 as u8); wt[a] += w; }
-		else if op == .EX_OP_INC_I64 or op == .EX_OP_DEC_I64 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; }
-		else if op == .EX_OP_ADD_F32 or op == .EX_OP_SUB_F32 or op == .EX_OP_MUL_F32 or op == .EX_OP_DIV_F32 {
+		} else if op == .ADD_I32_S8 { km[a] = km[a] | (PIN_I32 as u8); km[b] = km[b] | (PIN_I32 as u8); wt[a] += w; wt[b] += w; }
+		else if op == .ADD_I64_S8 { km[a] = km[a] | (PIN_I64 as u8); km[b] = km[b] | (PIN_I64 as u8); wt[a] += w; wt[b] += w; }
+		else if op == .INC_I32 or op == .DEC_I32 { km[a] = km[a] | (PIN_I32 as u8); wt[a] += w; }
+		else if op == .INC_I64 or op == .DEC_I64 { km[a] = km[a] | (PIN_I64 as u8); wt[a] += w; }
+		else if op == .ADD_F32 or op == .SUB_F32 or op == .MUL_F32 or op == .DIV_F32 {
 			km[a] = km[a] | (PIN_F32 as u8); km[b] = km[b] | (PIN_F32 as u8); km[c] = km[c] | (PIN_F32 as u8);
 			wt[a] += w; wt[b] += w; wt[c] += w;
-		} else if op == .EX_OP_ADD_F64 or op == .EX_OP_SUB_F64 or op == .EX_OP_MUL_F64 or op == .EX_OP_DIV_F64 {
+		} else if op == .ADD_F64 or op == .SUB_F64 or op == .MUL_F64 or op == .DIV_F64 {
 			km[a] = km[a] | (PIN_F64 as u8); km[b] = km[b] | (PIN_F64 as u8); km[c] = km[c] | (PIN_F64 as u8);
 			wt[a] += w; wt[b] += w; wt[c] += w;
-		} else if op == .EX_OP_MADD_F32 or op == .EX_OP_MSUB_F32 or op == .EX_OP_NMADD_F32 {
+		} else if op == .MADD_F32 or op == .MSUB_F32 or op == .NMADD_F32 {
 			var d : u32 = j_rd_u32(imm);
 			km[a] = km[a] | (PIN_F32 as u8); km[b] = km[b] | (PIN_F32 as u8); km[c] = km[c] | (PIN_F32 as u8); km[d] = km[d] | (PIN_F32 as u8);
 			wt[a] += w; wt[b] += w; wt[c] += w; wt[d] += w;
-		} else if op == .EX_OP_MADD_F64 or op == .EX_OP_MSUB_F64 or op == .EX_OP_NMADD_F64 {
+		} else if op == .MADD_F64 or op == .MSUB_F64 or op == .NMADD_F64 {
 			var d : u32 = j_rd_u32(imm);
 			km[a] = km[a] | (PIN_F64 as u8); km[b] = km[b] | (PIN_F64 as u8); km[c] = km[c] | (PIN_F64 as u8); km[d] = km[d] | (PIN_F64 as u8);
 			wt[a] += w; wt[b] += w; wt[c] += w; wt[d] += w;
-		} else if op == .EX_OP_SQRT_F32 { km[a] = km[a] | (PIN_F32 as u8); km[b] = km[b] | (PIN_F32 as u8); wt[a] += w; wt[b] += w; }
-		else if op == .EX_OP_SQRT_F64 { km[a] = km[a] | (PIN_F64 as u8); km[b] = km[b] | (PIN_F64 as u8); wt[a] += w; wt[b] += w; }
-		else if (opv >= (ex_op.EX_OP_JE_I32 as u8) and opv <= (ex_op.EX_OP_JGE_I32 as u8)) or op == .EX_OP_INC_JLT_I32 {
+		} else if op == .SQRT_F32 { km[a] = km[a] | (PIN_F32 as u8); km[b] = km[b] | (PIN_F32 as u8); wt[a] += w; wt[b] += w; }
+		else if op == .SQRT_F64 { km[a] = km[a] | (PIN_F64 as u8); km[b] = km[b] | (PIN_F64 as u8); wt[a] += w; wt[b] += w; }
+		else if (opv >= (Op.JE_I32 as u8) and opv <= (Op.JGE_I32 as u8)) or op == .INC_JLT_I32 {
 			km[a] = km[a] | (PIN_I32 as u8); km[b] = km[b] | (PIN_I32 as u8); wt[a] += w; wt[b] += w;
-		} else if (opv >= (ex_op.EX_OP_JE_I64 as u8) and opv <= (ex_op.EX_OP_JGE_I64 as u8)) or op == .EX_OP_INC_JLT_I64 {
+		} else if (opv >= (Op.JE_I64 as u8) and opv <= (Op.JGE_I64 as u8)) or op == .INC_JLT_I64 {
 			km[a] = km[a] | (PIN_I64 as u8); km[b] = km[b] | (PIN_I64 as u8); wt[a] += w; wt[b] += w;
-		} else if opv >= (ex_op.EX_OP_JE_I32_S8 as u8) and opv <= (ex_op.EX_OP_JGE_I32_S8 as u8) {
+		} else if opv >= (Op.JE_I32_S8 as u8) and opv <= (Op.JGE_I32_S8 as u8) {
 			km[a] = km[a] | (PIN_I32 as u8); wt[a] += w;
-		} else if opv >= (ex_op.EX_OP_JLT_F64 as u8) and opv <= (ex_op.EX_OP_JGE_F64 as u8) {
+		} else if opv >= (Op.JLT_F64 as u8) and opv <= (Op.JGE_F64 as u8) {
 			km[a] = km[a] | (PIN_F64 as u8); km[b] = km[b] | (PIN_F64 as u8); wt[a] += w; wt[b] += w;
-		} else if op == .EX_OP_JUMP or op == .EX_OP_RETURN_BASE {
+		} else if op == .JUMP or op == .RETURN_BASE {
 			// nothing
-		} else if op == .EX_OP_RETURN {
+		} else if op == .RETURN {
 			pin_mark_range_bad(km, j_rd_u32(imm), j_rd_u32(imm + 4));
-		} else if op == .EX_OP_CALL_NATIVE {
+		} else if op == .CALL_NATIVE {
 			var callee_idx : u32 = j_rd_u32(imm);
 			var arg_base : u32 = j_rd_u32(imm + 4);
 			var is64_m : bool = false;
@@ -884,7 +859,7 @@ fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMa
 			var asz : u32 = 4;
 			if is64_m { asz = 8; }
 			pin_mark_range_bad(km, arg_base, asz);
-		} else if op == .EX_OP_CAST {
+		} else if op == .CAST {
 			var kinds : u32 = j_rd_u32(imm);
 			if jit_is_inline_cast(kinds) {
 				var src_k : ex_type_kind = ((kinds & 0xff) as i32) as ex_type_kind;
@@ -898,13 +873,13 @@ fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMa
 			}
 		} else {
 			km[a] = km[a] | (PIN_BAD as u8);
-			if op != .EX_OP_JZ and op != .EX_OP_JNZ and op != .EX_OP_BOUNDS_CHECK {
+			if op != .JZ and op != .JNZ and op != .BOUNDS_CHECK {
 				km[b] = km[b] | (PIN_BAD as u8);
 			}
-			if (opv >= (ex_op.EX_OP_SHL_8 as u8) and opv <= (ex_op.EX_OP_SHR_U64 as u8)) or (opv >= (ex_op.EX_OP_EQ as u8) and opv <= (ex_op.EX_OP_GE as u8)) or (opv >= (ex_op.EX_OP_DIV_I8 as u8) and opv <= (ex_op.EX_OP_MOD_U64 as u8)) {
+			if (opv >= (Op.SHL_8 as u8) and opv <= (Op.SHR_U64 as u8)) or (opv >= (Op.EQ as u8) and opv <= (Op.GE as u8)) or (opv >= (Op.DIV_I8 as u8) and opv <= (Op.MOD_U64 as u8)) {
 				km[c] = km[c] | (PIN_BAD as u8);
 			}
-			if op == .EX_OP_NMSUB_F32 or op == .EX_OP_NMSUB_F64 {
+			if op == .NMSUB_F32 or op == .NMSUB_F64 {
 				km[c] = km[c] | (PIN_BAD as u8);
 				var d : u32 = j_rd_u32(imm);
 				km[d] = km[d] | (PIN_BAD as u8);
@@ -915,31 +890,31 @@ fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMa
 
 	for pass in 0..2 {
 		off = 0;
-		while off < fn_bc.*.code_size {
+		while off < fn_bc.code_size {
 			var insn : u32 = j_rd_u32(code_base + (off as u64));
-			var op : ex_op = ex_dec_op(insn);
-			if op == .EX_OP_MOV_32 or op == .EX_OP_MOV_64 {
-				var a : u32 = ex_dec_a(insn) as u32;
-				var b : u32 = ex_dec_b(insn) as u32;
+			var op : Op = dec_op(insn);
+			if op == .MOV_32 or op == .MOV_64 {
+				var a : u32 = dec_a(insn) as u32;
+				var b : u32 = dec_b(insn) as u32;
 				if (km[a] & (PIN_BAD as u8)) == 0 and km[a] == 0 and (km[b] & (PIN_BAD as u8)) == 0 and km[b] != 0 { km[a] = km[b]; }
 				if (km[b] & (PIN_BAD as u8)) == 0 and km[b] == 0 and (km[a] & (PIN_BAD as u8)) == 0 and km[a] != 0 { km[b] = km[a]; }
 			}
-			off += (1 + ex_op_extra_words(op)) * 4;
+			off += (1 + op_extra_words(op)) * 4;
 		}
 	}
 
 	for r in 0..256 {
 		var ro : u32 = (r as u32) << 3;
-		var in_param : bool = ro < fn_bc.*.param_size;
-		var in_ret : bool = ro < fn_bc.*.return_size;
+		var in_param : bool = ro < fn_bc.param_size;
+		var in_ret : bool = ro < fn_bc.return_size;
 		if (in_param or in_ret) and def_cnt[r] != 0 { km[r] = km[r] | (PIN_BAD as u8); }
 		if in_ret and not in_param { km[r] = km[r] | (PIN_BAD as u8); }
 		if (km[r] == (PIN_F32 as u8) or km[r] == (PIN_I32 as u8)) and (szm[r] & 2) != 0 { km[r] = km[r] | (PIN_BAD as u8); }
 		if (km[r] == (PIN_F64 as u8) or km[r] == (PIN_I64 as u8)) and (szm[r] & 1) != 0 { km[r] = km[r] | (PIN_BAD as u8); }
 	}
 	def_cnt[0] = 2;
-	pin_mark_range_bad(def_cnt, 0, fn_bc.*.param_size);
-	pin_mark_range_bad(def_cnt, 0, fn_bc.*.return_size);
+	pin_mark_range_bad(def_cnt, 0, fn_bc.param_size);
+	pin_mark_range_bad(def_cnt, 0, fn_bc.return_size);
 
 	var xmm_used : i32 = 0;
 	var gpr_used : i32 = 0;
@@ -947,38 +922,38 @@ fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMa
 		var best : i32 = -1;
 		var best_w : u32 = 0;
 		for r in 0..256 {
-			if ((r as u32) << 3) >= fn_bc.*.frame_size { break; }
-			if pm.*.hw[r] < 0 and wt[r] > best_w and (km[r] == (PIN_F32 as u8) or km[r] == (PIN_F64 as u8)) {
+			if ((r as u32) << 3) >= fn_bc.frame_size { break; }
+			if pm.hw[r] < 0 and wt[r] > best_w and (km[r] == (PIN_F32 as u8) or km[r] == (PIN_F64 as u8)) {
 				best = r as i32;
 				best_w = wt[r];
 			}
 		}
 		if best < 0 { break; }
-		pm.*.kind[best] = km[best];
-		pm.*.hw[best] = jit_pin_xmm_reg(xmm_used) as i8;
+		pm.kind[best] = km[best];
+		pm.hw[best] = jit_pin_xmm_reg(xmm_used) as i8;
 		xmm_used += 1;
 	}
 	for iter in 0..PIN_GPR_COUNT {
 		var best : i32 = -1;
 		var best_w : u32 = 0;
 		for r in 0..256 {
-			if ((r as u32) << 3) >= fn_bc.*.frame_size { break; }
-			if pm.*.hw[r] < 0 and wt[r] > best_w and (km[r] == (PIN_I32 as u8) or km[r] == (PIN_I64 as u8)) {
+			if ((r as u32) << 3) >= fn_bc.frame_size { break; }
+			if pm.hw[r] < 0 and wt[r] > best_w and (km[r] == (PIN_I32 as u8) or km[r] == (PIN_I64 as u8)) {
 				best = r as i32;
 				best_w = wt[r];
 			}
 		}
 		if best < 0 { break; }
-		pm.*.kind[best] = km[best];
-		pm.*.hw[best] = jit_pin_gpr_reg(gpr_used) as i8;
+		pm.kind[best] = km[best];
+		pm.hw[best] = jit_pin_gpr_reg(gpr_used) as i8;
 		gpr_used += 1;
 	}
-	pm.*.xmm_used = xmm_used as u8;
-	pm.*.gpr_used = gpr_used as u8;
+	pm.xmm_used = xmm_used as u8;
+	pm.gpr_used = gpr_used as u8;
 	for r in 1..256 {
 		if def_cnt[r] == 1 {
-			pm.*.is_const32[r] = 1;
-			pm.*.const32[r] = def_val[r];
+			pm.is_const32[r] = 1;
+			pm.const32[r] = def_val[r];
 		}
 	}
 	free(in_loop_ptr);
@@ -987,7 +962,7 @@ fn jit_compute_pinmap(bc : *ex_bytecode, fn_bc : *ex_function_bc, pm : *JitPinMa
 fn pin_rd_xmm(pm : *JitPinMap, b : *JitCodeBuf, r : u32, is64 : bool, scratch : i32) : i32 {
 	var k : u8 = PIN_F32 as u8;
 	if is64 { k = PIN_F64 as u8; }
-	if pm.*.kind[r] == k { return pm.*.hw[r] as i32; }
+	if pm.kind[r] == k { return pm.hw[r] as i32; }
 	emit_fp_rm(b, is64, scratch, R_RBX, (r << 3) as i32);
 	return scratch;
 }
@@ -995,8 +970,8 @@ fn pin_rd_xmm(pm : *JitPinMap, b : *JitCodeBuf, r : u32, is64 : bool, scratch : 
 fn pin_wr_xmm(pm : *JitPinMap, b : *JitCodeBuf, r : u32, is64 : bool, src_xmm : i32) : void {
 	var k : u8 = PIN_F32 as u8;
 	if is64 { k = PIN_F64 as u8; }
-	if pm.*.kind[r] == k {
-		if (pm.*.hw[r] as i32) != src_xmm { emit_fp_mov(b, is64, pm.*.hw[r] as i32, src_xmm); }
+	if pm.kind[r] == k {
+		if (pm.hw[r] as i32) != src_xmm { emit_fp_mov(b, is64, pm.hw[r] as i32, src_xmm); }
 	} else {
 		emit_fp_mr(b, is64, R_RBX, (r << 3) as i32, src_xmm);
 	}
@@ -1005,7 +980,7 @@ fn pin_wr_xmm(pm : *JitPinMap, b : *JitCodeBuf, r : u32, is64 : bool, src_xmm : 
 fn pin_rd_gpr(pm : *JitPinMap, b : *JitCodeBuf, r : u32, is64 : bool, scratch : i32) : i32 {
 	var k : u8 = PIN_I32 as u8;
 	if is64 { k = PIN_I64 as u8; }
-	if pm.*.kind[r] == k { return pm.*.hw[r] as i32; }
+	if pm.kind[r] == k { return pm.hw[r] as i32; }
 	emit_mov_rm(b, is64, scratch, R_RBX, (r << 3) as i32);
 	return scratch;
 }
@@ -1013,8 +988,8 @@ fn pin_rd_gpr(pm : *JitPinMap, b : *JitCodeBuf, r : u32, is64 : bool, scratch : 
 fn pin_wr_gpr(pm : *JitPinMap, b : *JitCodeBuf, r : u32, is64 : bool, src_gpr : i32) : void {
 	var k : u8 = PIN_I32 as u8;
 	if is64 { k = PIN_I64 as u8; }
-	if pm.*.kind[r] == k {
-		if (pm.*.hw[r] as i32) != src_gpr { emit_mov_rr(b, is64, pm.*.hw[r] as i32, src_gpr); }
+	if pm.kind[r] == k {
+		if (pm.hw[r] as i32) != src_gpr { emit_mov_rr(b, is64, pm.hw[r] as i32, src_gpr); }
 	} else {
 		emit_mov_mr(b, is64, R_RBX, (r << 3) as i32, src_gpr);
 	}
@@ -1022,35 +997,33 @@ fn pin_wr_gpr(pm : *JitPinMap, b : *JitCodeBuf, r : u32, is64 : bool, src_gpr : 
 
 fn emit_spill_pinned(pm : *JitPinMap, b : *JitCodeBuf) : void {
 	for r in 1..256 {
-		if pm.*.hw[r] < 0 { continue; }
+		if pm.hw[r] < 0 { continue; }
 		var disp : i32 = ((r as u32) << 3) as i32;
-		var k : u8 = pm.*.kind[r];
-		if k == (PIN_I32 as u8) { emit_mov_mr(b, false, R_RBX, disp, pm.*.hw[r] as i32); }
-		else if k == (PIN_I64 as u8) { emit_mov_mr(b, true, R_RBX, disp, pm.*.hw[r] as i32); }
-		else if k == (PIN_F32 as u8) { emit_fp_mr(b, false, R_RBX, disp, pm.*.hw[r] as i32); }
-		else if k == (PIN_F64 as u8) { emit_fp_mr(b, true, R_RBX, disp, pm.*.hw[r] as i32); }
+		var k : u8 = pm.kind[r];
+		if k == (PIN_I32 as u8) { emit_mov_mr(b, false, R_RBX, disp, pm.hw[r] as i32); }
+		else if k == (PIN_I64 as u8) { emit_mov_mr(b, true, R_RBX, disp, pm.hw[r] as i32); }
+		else if k == (PIN_F32 as u8) { emit_fp_mr(b, false, R_RBX, disp, pm.hw[r] as i32); }
+		else if k == (PIN_F64 as u8) { emit_fp_mr(b, true, R_RBX, disp, pm.hw[r] as i32); }
 	}
 }
-
-// --- Deduplicated per-opcode codegen helpers ---
 
 fn emit_mov_slot(pm : *JitPinMap, b : *JitCodeBuf, is64 : bool, reg_a : u32, reg_b : u32) : void {
 	if reg_a == reg_b { return; }
 	var fk : u8 = PIN_F32 as u8;
 	var ik : u8 = PIN_I32 as u8;
 	if is64 { fk = PIN_F64 as u8; ik = PIN_I64 as u8; }
-	var ka : u8 = pm.*.kind[reg_a];
-	var kb : u8 = pm.*.kind[reg_b];
+	var ka : u8 = pm.kind[reg_a];
+	var kb : u8 = pm.kind[reg_b];
 	var ra : i32 = (reg_a << 3) as i32;
 	var rb : i32 = (reg_b << 3) as i32;
-	if ka == fk and kb == fk { emit_fp_mov(b, is64, pm.*.hw[reg_a] as i32, pm.*.hw[reg_b] as i32); }
-	else if ka == fk and kb == ik { emit_mov_xr(b, is64, pm.*.hw[reg_a] as i32, pm.*.hw[reg_b] as i32); }
-	else if ka == fk { emit_fp_rm(b, is64, pm.*.hw[reg_a] as i32, R_RBX, rb); }
-	else if ka == ik and kb == fk { emit_mov_rx(b, is64, pm.*.hw[reg_a] as i32, pm.*.hw[reg_b] as i32); }
-	else if ka == ik and kb == ik { emit_mov_rr(b, is64, pm.*.hw[reg_a] as i32, pm.*.hw[reg_b] as i32); }
-	else if ka == ik { emit_mov_rm(b, is64, pm.*.hw[reg_a] as i32, R_RBX, rb); }
-	else if kb == fk { emit_fp_mr(b, is64, R_RBX, ra, pm.*.hw[reg_b] as i32); }
-	else if kb == ik { emit_mov_mr(b, is64, R_RBX, ra, pm.*.hw[reg_b] as i32); }
+	if ka == fk and kb == fk { emit_fp_mov(b, is64, pm.hw[reg_a] as i32, pm.hw[reg_b] as i32); }
+	else if ka == fk and kb == ik { emit_mov_xr(b, is64, pm.hw[reg_a] as i32, pm.hw[reg_b] as i32); }
+	else if ka == fk { emit_fp_rm(b, is64, pm.hw[reg_a] as i32, R_RBX, rb); }
+	else if ka == ik and kb == fk { emit_mov_rx(b, is64, pm.hw[reg_a] as i32, pm.hw[reg_b] as i32); }
+	else if ka == ik and kb == ik { emit_mov_rr(b, is64, pm.hw[reg_a] as i32, pm.hw[reg_b] as i32); }
+	else if ka == ik { emit_mov_rm(b, is64, pm.hw[reg_a] as i32, R_RBX, rb); }
+	else if kb == fk { emit_fp_mr(b, is64, R_RBX, ra, pm.hw[reg_b] as i32); }
+	else if kb == ik { emit_mov_mr(b, is64, R_RBX, ra, pm.hw[reg_b] as i32); }
 	else { emit_mov_rm(b, is64, R_RAX, R_RBX, rb); emit_mov_mr(b, is64, R_RBX, ra, R_RAX); }
 }
 
@@ -1060,12 +1033,12 @@ fn emit_frame_scalar(pm : *JitPinMap, b : *JitCodeBuf, is64 : bool, is_store : b
 	if is64 { fk = PIN_F64 as u8; ik = PIN_I64 as u8; }
 	var ra : i32 = (reg_a << 3) as i32;
 	if not is_store {
-		if pm.*.kind[reg_a] == fk { emit_fp_rm(b, is64, pm.*.hw[reg_a] as i32, R_RBX, foff); }
-		else if pm.*.kind[reg_a] == ik { emit_mov_rm(b, is64, pm.*.hw[reg_a] as i32, R_RBX, foff); }
+		if pm.kind[reg_a] == fk { emit_fp_rm(b, is64, pm.hw[reg_a] as i32, R_RBX, foff); }
+		else if pm.kind[reg_a] == ik { emit_mov_rm(b, is64, pm.hw[reg_a] as i32, R_RBX, foff); }
 		else { emit_mov_rm(b, is64, R_RAX, R_RBX, foff); emit_mov_mr(b, is64, R_RBX, ra, R_RAX); }
 	} else {
-		if pm.*.kind[reg_a] == fk { emit_fp_mr(b, is64, R_RBX, foff, pm.*.hw[reg_a] as i32); }
-		else if pm.*.kind[reg_a] == ik { emit_mov_mr(b, is64, R_RBX, foff, pm.*.hw[reg_a] as i32); }
+		if pm.kind[reg_a] == fk { emit_fp_mr(b, is64, R_RBX, foff, pm.hw[reg_a] as i32); }
+		else if pm.kind[reg_a] == ik { emit_mov_mr(b, is64, R_RBX, foff, pm.hw[reg_a] as i32); }
 		else { emit_mov_rm(b, is64, R_RAX, R_RBX, ra); emit_mov_mr(b, is64, R_RBX, foff, R_RAX); }
 	}
 }
@@ -1081,12 +1054,12 @@ fn emit_ptr_scalar(pm : *JitPinMap, b : *JitCodeBuf, traps : *JitTrapList, is64 
 		jtl_push(traps, emit_jcc_rel32(b, CC_E), TRAP_RUNTIME, next_off);
 	}
 	if not is_store {
-		if pm.*.kind[val_reg] == fk { emit_fp_rm(b, is64, pm.*.hw[val_reg] as i32, p, disp); }
-		else if pm.*.kind[val_reg] == ik { emit_mov_rm(b, is64, pm.*.hw[val_reg] as i32, p, disp); }
+		if pm.kind[val_reg] == fk { emit_fp_rm(b, is64, pm.hw[val_reg] as i32, p, disp); }
+		else if pm.kind[val_reg] == ik { emit_mov_rm(b, is64, pm.hw[val_reg] as i32, p, disp); }
 		else { emit_mov_rm(b, is64, R_RAX, p, disp); emit_mov_mr(b, is64, R_RBX, voff, R_RAX); }
 	} else {
-		if pm.*.kind[val_reg] == fk { emit_fp_mr(b, is64, p, disp, pm.*.hw[val_reg] as i32); }
-		else if pm.*.kind[val_reg] == ik { emit_mov_mr(b, is64, p, disp, pm.*.hw[val_reg] as i32); }
+		if pm.kind[val_reg] == fk { emit_fp_mr(b, is64, p, disp, pm.hw[val_reg] as i32); }
+		else if pm.kind[val_reg] == ik { emit_mov_mr(b, is64, p, disp, pm.hw[val_reg] as i32); }
 		else { emit_mov_rm(b, is64, R_RAX, R_RBX, voff); emit_mov_mr(b, is64, p, disp, R_RAX); }
 	}
 }
@@ -1114,7 +1087,7 @@ fn emit_indexed_mem(pm : *JitPinMap, b : *JitCodeBuf, traps : *JitTrapList, is64
 			var ik : u8 = PIN_I32 as u8;
 			if w64 { ik = PIN_I64 as u8; }
 			var dst : i32 = R_RAX;
-			if pin_ok and pm.*.kind[reg_a] == ik { dst = pm.*.hw[reg_a] as i32; }
+			if pin_ok and pm.kind[reg_a] == ik { dst = pm.hw[reg_a] as i32; }
 			jb_rex(b, w64, dst, R_RCX, R_RBX); jb_u8(b, 0x8B);
 			jb_modrm_sib_disp(b, dst, R_RBX, R_RCX, scale, base_off);
 			if dst == R_RAX { emit_mov_mr(b, w64, R_RBX, ra, R_RAX); }
@@ -1145,21 +1118,21 @@ fn emit_indexed_mem(pm : *JitPinMap, b : *JitCodeBuf, traps : *JitTrapList, is64
 	}
 }
 
-fn emit_gpr_binop(pm : *JitPinMap, b : *JitCodeBuf, is64 : bool, op : ex_op, reg_a : u32, reg_b : u32, reg_c : u32) : void {
+fn emit_gpr_binop(pm : *JitPinMap, b : *JitCodeBuf, is64 : bool, op : Op, reg_a : u32, reg_b : u32, reg_c : u32) : void {
 	var db : i32 = pin_rd_gpr(pm, b, reg_b, is64, R_RAX);
 	var dc : i32 = pin_rd_gpr(pm, b, reg_c, is64, R_RCX);
 	var ik : u8 = PIN_I32 as u8;
 	if is64 { ik = PIN_I64 as u8; }
 	var da : i32 = R_RAX;
-	if pm.*.kind[reg_a] == ik { da = pm.*.hw[reg_a] as i32; }
+	if pm.kind[reg_a] == ik { da = pm.hw[reg_a] as i32; }
 	var dst : i32 = da;
 	if da == dc and da != db { dst = R_RDX; }
 	if dst != db { emit_mov_rr(b, is64, dst, db); }
-	if op == .EX_OP_ADD_I32 or op == .EX_OP_ADD_I64 { emit_alu_rr(b, is64, 0x01, dst, dc); }
-	else if op == .EX_OP_SUB_I32 or op == .EX_OP_SUB_I64 { emit_alu_rr(b, is64, 0x29, dst, dc); }
-	else if op == .EX_OP_MUL_I32 or op == .EX_OP_MUL_I64 { emit_imul_rr(b, is64, dst, dc); }
-	else if op == .EX_OP_BAND_32 or op == .EX_OP_BAND_64 { emit_alu_rr(b, is64, 0x21, dst, dc); }
-	else if op == .EX_OP_BOR_32 or op == .EX_OP_BOR_64 { emit_alu_rr(b, is64, 0x09, dst, dc); }
+	if op == .ADD_I32 or op == .ADD_I64 { emit_alu_rr(b, is64, 0x01, dst, dc); }
+	else if op == .SUB_I32 or op == .SUB_I64 { emit_alu_rr(b, is64, 0x29, dst, dc); }
+	else if op == .MUL_I32 or op == .MUL_I64 { emit_imul_rr(b, is64, dst, dc); }
+	else if op == .BAND_32 or op == .BAND_64 { emit_alu_rr(b, is64, 0x21, dst, dc); }
+	else if op == .BOR_32 or op == .BOR_64 { emit_alu_rr(b, is64, 0x09, dst, dc); }
 	else { emit_alu_rr(b, is64, 0x31, dst, dc); }
 	pin_wr_gpr(pm, b, reg_a, is64, dst);
 }
@@ -1175,12 +1148,12 @@ fn emit_fp_binop(pm : *JitPinMap, b : *JitCodeBuf, traps : *JitTrapList, is64 : 
 		emit_sse_rr(b, pfx_p, 0x2E, dc, 2);
 		var jp_ok : u32 = emit_jcc_rel32(b, CC_P);
 		jtl_push(traps, emit_jcc_rel32(b, CC_E), TRAP_DIV0, next_off);
-		patch_rel32(b, jp_ok, b.*.size);
+		patch_rel32(b, jp_ok, b.size);
 	}
 	var fk : u8 = PIN_F32 as u8;
 	if is64 { fk = PIN_F64 as u8; }
 	var da : i32 = 0;
-	if pm.*.kind[reg_a] == fk { da = pm.*.hw[reg_a] as i32; }
+	if pm.kind[reg_a] == fk { da = pm.hw[reg_a] as i32; }
 	var dst : i32 = da;
 	if da == dc and da != db { dst = 2; }
 	if dst != db { emit_fp_mov(b, is64, dst, db); }
@@ -1188,10 +1161,10 @@ fn emit_fp_binop(pm : *JitPinMap, b : *JitCodeBuf, traps : *JitTrapList, is64 : 
 	pin_wr_xmm(pm, b, reg_a, is64, dst);
 }
 
-fn emit_fp_fma(pm : *JitPinMap, b : *JitCodeBuf, is64 : bool, op : ex_op, reg_a : u32, reg_b : u32, reg_c : u32, reg_d : u32) : void {
+fn emit_fp_fma(pm : *JitPinMap, b : *JitCodeBuf, is64 : bool, op : Op, reg_a : u32, reg_b : u32, reg_c : u32, reg_d : u32) : void {
 	var pfx : u8 = 0xF3;
 	if is64 { pfx = 0xF2; }
-	if op == .EX_OP_NMSUB_F32 or op == .EX_OP_NMSUB_F64 {
+	if op == .NMSUB_F32 or op == .NMSUB_F64 {
 		emit_fp_rm(b, is64, 0, R_RBX, (reg_b << 3) as i32);
 		emit_sse_rm(b, pfx, 0x59, 0, R_RBX, (reg_c << 3) as i32);
 		emit_mov_rx(b, is64, R_RAX, 0);
@@ -1207,23 +1180,23 @@ fn emit_fp_fma(pm : *JitPinMap, b : *JitCodeBuf, is64 : bool, op : ex_op, reg_a 
 	var dd : i32 = pin_rd_xmm(pm, b, reg_d, is64, 2);
 	if db != 0 { emit_fp_mov(b, is64, 0, db); }
 	emit_sse_rr(b, pfx, 0x59, 0, dc);
-	if op == .EX_OP_NMADD_F32 or op == .EX_OP_NMADD_F64 {
+	if op == .NMADD_F32 or op == .NMADD_F64 {
 		if dd != 2 { emit_fp_mov(b, is64, 2, dd); }
 		emit_sse_rr(b, pfx, 0x5C, 2, 0);
 		pin_wr_xmm(pm, b, reg_a, is64, 2);
 	} else {
 		var add_op : u8 = 0x5C;
-		if op == .EX_OP_MADD_F32 or op == .EX_OP_MADD_F64 { add_op = 0x58; }
+		if op == .MADD_F32 or op == .MADD_F64 { add_op = 0x58; }
 		emit_sse_rr(b, pfx, add_op, 0, dd);
 		pin_wr_xmm(pm, b, reg_a, is64, 0);
 	}
 }
 
 fn emit_int_divmod(pm : *JitPinMap, b : *JitCodeBuf, traps : *JitTrapList, is64 : bool, is_signed : bool, is_mod : bool, reg_a : u32, reg_b : u32, reg_c : u32, next_off : u32) : void {
-	if not is64 and pm.*.is_const32[reg_c] != 0 {
-		var ud : u32 = pm.*.const32[reg_c] as u32;
+	if not is64 and pm.is_const32[reg_c] != 0 {
+		var ud : u32 = pm.const32[reg_c] as u32;
 		var is_pow2 : bool = false;
-		if is_signed { is_pow2 = pm.*.const32[reg_c] > 1 and (ud & (ud - 1)) == 0; }
+		if is_signed { is_pow2 = pm.const32[reg_c] > 1 and (ud & (ud - 1)) == 0; }
 		else { is_pow2 = ud > 1 and (ud & (ud - 1)) == 0; }
 		if is_pow2 and (not is_signed or not is_mod) {
 			var k : u8 = 0;
@@ -1261,13 +1234,13 @@ fn emit_int_divmod(pm : *JitPinMap, b : *JitCodeBuf, traps : *JitTrapList, is64 
 		var j2 : u32 = emit_jcc_rel32(b, CC_NE);
 		if is_mod { emit_mov_ri32(b, R_RDX, 0); }
 		var j_done : u32 = emit_jmp_rel32(b);
-		patch_rel32(b, j1, b.*.size);
-		patch_rel32(b, j2, b.*.size);
+		patch_rel32(b, j1, b.size);
+		patch_rel32(b, j2, b.size);
 		if is64 { jb_u8(b, 0x48); }
 		jb_u8(b, 0x99);
 		if is64 { jb_u8(b, 0x48); }
 		jb_u8(b, 0xF7); jb_modrm_rr(b, 7, R_RCX);
-		patch_rel32(b, j_done, b.*.size);
+		patch_rel32(b, j_done, b.size);
 	} else {
 		emit_mov_ri32(b, R_RDX, 0);
 		if is64 { jb_u8(b, 0x48); }
@@ -1287,7 +1260,7 @@ fn emit_int_shift(b : *JitCodeBuf, is64 : bool, ext : i32, ra : i32, rb : i32, r
 	var j_over : u32 = emit_jcc_rel32(b, CC_AE);
 	jb_rex(b, is64, 0, 0, R_RAX); jb_u8(b, 0xD3); jb_modrm_rr(b, ext, R_RAX);
 	var j_done : u32 = emit_jmp_rel32(b);
-	patch_rel32(b, j_over, b.*.size);
+	patch_rel32(b, j_over, b.size);
 	if ext == 7 {
 		var sh : u8 = 31;
 		if is64 { sh = 63; }
@@ -1295,7 +1268,7 @@ fn emit_int_shift(b : *JitCodeBuf, is64 : bool, ext : i32, ra : i32, rb : i32, r
 	} else {
 		emit_mov_ri32(b, R_RAX, 0);
 	}
-	patch_rel32(b, j_done, b.*.size);
+	patch_rel32(b, j_done, b.size);
 	emit_mov_mr(b, is64, R_RBX, ra, R_RAX);
 }
 
@@ -1342,10 +1315,10 @@ fn emit_small_shift(b : *JitCodeBuf, kind : ex_type_kind, ext : i32, ra : i32, r
 	var j_over : u32 = emit_jcc_rel32(b, CC_AE);
 	jb_u8(b, 0xD3); jb_modrm_rr(b, ext, R_RAX);
 	var j_done : u32 = emit_jmp_rel32(b);
-	patch_rel32(b, j_over, b.*.size);
+	patch_rel32(b, j_over, b.size);
 	if ext == 7 { emit_shift_ri(b, false, 7, R_RAX, 31); }
 	else { emit_mov_ri32(b, R_RAX, 0); }
-	patch_rel32(b, j_done, b.*.size);
+	patch_rel32(b, j_done, b.size);
 	emit_store_small(b, kind, ra, R_RAX);
 }
 
@@ -1363,14 +1336,14 @@ fn emit_cast_u64_to_fp(b : *JitCodeBuf, d64 : bool, ra : i32, rb : i32) : void {
 	var j_high : u32 = emit_jcc_rel32(b, CC_S);
 	emit_cvtsi2sd_rax(b, 0, R_RAX);
 	var j_done : u32 = emit_jmp_rel32(b);
-	patch_rel32(b, j_high, b.*.size);
+	patch_rel32(b, j_high, b.size);
 	emit_mov_rr(b, true, R_RCX, R_RAX);
 	emit_shift_ri(b, true, 5, R_RCX, 1);
 	emit_alu_ri(b, false, 4, R_RAX, 1);
 	emit_alu_rr(b, true, 0x09, R_RCX, R_RAX);
 	emit_cvtsi2sd_rax(b, 0, R_RCX);
 	emit_sse_rr(b, 0xF2, 0x58, 0, 0);
-	patch_rel32(b, j_done, b.*.size);
+	patch_rel32(b, j_done, b.size);
 	if not d64 { emit_sse_rr(b, 0xF2, 0x5A, 0, 0); }
 	emit_fp_mr(b, d64, R_RBX, ra, 0);
 }
@@ -1384,12 +1357,12 @@ fn emit_cast_fp_to_u64(b : *JitCodeBuf, s64 : bool, ra : i32, rb : i32) : void {
 	var j_big : u32 = emit_jcc_rel32(b, CC_AE);
 	emit_cvttsd2si(b, R_RAX, 0);
 	var j_done : u32 = emit_jmp_rel32(b);
-	patch_rel32(b, j_big, b.*.size);
+	patch_rel32(b, j_big, b.size);
 	emit_sse_rr(b, 0xF2, 0x5C, 0, 1);
 	emit_cvttsd2si(b, R_RAX, 0);
 	emit_mov_ri64(b, R_RCX, 0x8000000000000000);
 	emit_alu_rr(b, true, 0x31, R_RAX, R_RCX);
-	patch_rel32(b, j_done, b.*.size);
+	patch_rel32(b, j_done, b.size);
 	emit_mov_mr(b, true, R_RBX, ra, R_RAX);
 }
 
@@ -1437,20 +1410,18 @@ fn pin_emit_param_loads(pm : *JitPinMap, b : *JitCodeBuf, param_size : u32) : vo
 	for r in 0..256 {
 		var ro : u32 = (r as u32) << 3;
 		if ro >= param_size { break; }
-		if pm.*.hw[r] < 0 { continue; }
-		var k : u8 = pm.*.kind[r];
-		if k == (PIN_F64 as u8) { emit_fp_rm(b, true, pm.*.hw[r] as i32, R_RBX, ro as i32); }
-		else if k == (PIN_F32 as u8) { emit_fp_rm(b, false, pm.*.hw[r] as i32, R_RBX, ro as i32); }
-		else if k == (PIN_I64 as u8) { emit_mov_rm(b, true, pm.*.hw[r] as i32, R_RBX, ro as i32); }
-		else if k == (PIN_I32 as u8) { emit_mov_rm(b, false, pm.*.hw[r] as i32, R_RBX, ro as i32); }
+		if pm.hw[r] < 0 { continue; }
+		var k : u8 = pm.kind[r];
+		if k == (PIN_F64 as u8) { emit_fp_rm(b, true, pm.hw[r] as i32, R_RBX, ro as i32); }
+		else if k == (PIN_F32 as u8) { emit_fp_rm(b, false, pm.hw[r] as i32, R_RBX, ro as i32); }
+		else if k == (PIN_I64 as u8) { emit_mov_rm(b, true, pm.hw[r] as i32, R_RBX, ro as i32); }
+		else if k == (PIN_I32 as u8) { emit_mov_rm(b, false, pm.hw[r] as i32, R_RBX, ro as i32); }
 	}
 }
 
-// --- Per-function JIT codegen ---
-
 fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode, func_idx : u32, allow_indirect : bool, out_entry_off : *u32, out_fast_off : *u32) : bool {
-	var fn_bc : *ex_function_bc = element_at(bc.*.functions, func_idx);
-	var word_count : u32 = fn_bc.*.code_size / 4;
+	var fn_bc : *ex_function_bc = element_at(bc.functions, func_idx);
+	var word_count : u32 = fn_bc.code_size / 4;
 
 	var bc_to_native_ptr : cptr = malloc(((word_count as u64) + 1) * 4);
 	if bc_to_native_ptr == null { return false; }
@@ -1463,73 +1434,73 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 	var jumps = JitJumpList { null, 0, 0, false };
 	var traps = JitTrapList { null, 0, 0, false };
 
-	while (b.*.size & 15) != 0 { jb_u8(b, 0x90); }
-	out_entry_off.* = b.*.size;
-	out_fast_off.* = b.*.size;
-	pin_emit_param_loads(&pm, b, fn_bc.*.param_size);
+	while (b.size & 15) != 0 { jb_u8(b, 0x90); }
+	out_entry_off.* = b.size;
+	out_fast_off.* = b.size;
+	pin_emit_param_loads(&pm, b, fn_bc.param_size);
 
-	var code_base : u64 = fn_bc.*.code as u64;
+	var code_base : u64 = fn_bc.code as u64;
 	var is_target_ptr : cptr = j_calloc((word_count as u64) + 1, 1);
 	if is_target_ptr == null { free(bc_to_native_ptr); return false; }
 	var is_target : []u8 = mem.bytes_from_ptr(is_target_ptr, ((word_count as u64) + 1) as i64) as []u8;
 	var scan_off : u32 = 0;
-	while scan_off < fn_bc.*.code_size {
+	while scan_off < fn_bc.code_size {
 		var s_insn : u32 = j_rd_u32(code_base + (scan_off as u64));
-		var s_op : ex_op = ex_dec_op(s_insn);
-		var s_next : u32 = scan_off + (1 + ex_op_extra_words(s_op)) * 4;
-		if s_next > fn_bc.*.code_size { break; }
+		var s_op : Op = dec_op(s_insn);
+		var s_next : u32 = scan_off + (1 + op_extra_words(s_op)) * 4;
+		if s_next > fn_bc.code_size { break; }
 		var s_tgt : i64 = -1;
 		var s_opv : u8 = s_op as u8;
-		if s_op == .EX_OP_JUMP {
-			s_tgt = (s_next as i64) + (ex_dec_s24(s_insn) as i64) * 4;
-		} else if (s_opv >= (ex_op.EX_OP_JE_I32 as u8) and s_opv <= (ex_op.EX_OP_INC_JLT_I64 as u8)) or s_op == .EX_OP_JZ or s_op == .EX_OP_JNZ {
+		if s_op == .JUMP {
+			s_tgt = (s_next as i64) + (dec_s24(s_insn) as i64) * 4;
+		} else if (s_opv >= (Op.JE_I32 as u8) and s_opv <= (Op.INC_JLT_I64 as u8)) or s_op == .JZ or s_op == .JNZ {
 			s_tgt = (s_next as i64) + (j_rd_i32(code_base + (scan_off as u64) + 4) as i64);
 		}
-		if s_tgt >= 0 and (s_tgt as u32) <= fn_bc.*.code_size and ((s_tgt as u32) & 3) == 0 {
+		if s_tgt >= 0 and (s_tgt as u32) <= fn_bc.code_size and ((s_tgt as u32) & 3) == 0 {
 			is_target[(s_tgt as u32) / 4] = 1;
 		}
 		scan_off = s_next;
 	}
-	if fn_bc.*.fast_entry_offset > 0 and fn_bc.*.fast_entry_offset <= fn_bc.*.code_size {
-		is_target[fn_bc.*.fast_entry_offset / 4] = 1;
+	if fn_bc.fast_entry_offset > 0 and fn_bc.fast_entry_offset <= fn_bc.code_size {
+		is_target[fn_bc.fast_entry_offset / 4] = 1;
 	}
 
 	var non_null_mask : u64 = 0;
 	var ok : bool = true;
 	var off : u32 = 0;
-	while off < fn_bc.*.code_size and ok and not b.*.oom {
-		if fn_bc.*.fast_entry_offset > 0 and off == fn_bc.*.fast_entry_offset {
-			out_fast_off.* = b.*.size;
-			pin_emit_param_loads(&pm, b, fn_bc.*.param_size);
+	while off < fn_bc.code_size and ok and not b.oom {
+		if fn_bc.fast_entry_offset > 0 and off == fn_bc.fast_entry_offset {
+			out_fast_off.* = b.size;
+			pin_emit_param_loads(&pm, b, fn_bc.param_size);
 		}
-		bc_to_native[off / 4] = b.*.size;
+		bc_to_native[off / 4] = b.size;
 		if is_target[off / 4] != 0 { non_null_mask = 0; }
 
 		var insn : u32 = j_rd_u32(code_base + (off as u64));
-		var op : ex_op = ex_dec_op(insn);
-		var next_off : u32 = off + (1 + ex_op_extra_words(op)) * 4;
-		if next_off > fn_bc.*.code_size { ok = false; break; }
+		var op : Op = dec_op(insn);
+		var next_off : u32 = off + (1 + op_extra_words(op)) * 4;
+		if next_off > fn_bc.code_size { ok = false; break; }
 		var imm : u64 = code_base + (off as u64) + 4;
-		var reg_a : u32 = ex_dec_a(insn) as u32;
-		var reg_b : u32 = ex_dec_b(insn) as u32;
-		var reg_c : u32 = ex_dec_c(insn) as u32;
+		var reg_a : u32 = dec_a(insn) as u32;
+		var reg_b : u32 = dec_b(insn) as u32;
+		var reg_c : u32 = dec_c(insn) as u32;
 		var ra : i32 = (reg_a << 3) as i32;
 		var rb : i32 = (reg_b << 3) as i32;
 		var rc_off : i32 = (reg_c << 3) as i32;
 		var opv : u8 = op as u8;
 
-		if op == .EX_OP_LOAD_I16 {
+		if op == .LOAD_I16 {
 			var dst : i32 = R_RAX;
 			if pm.kind[reg_a] == (PIN_I32 as u8) { dst = pm.hw[reg_a] as i32; }
-			emit_mov_ri32(b, dst, (ex_dec_s16(insn) as i32) as u32);
+			emit_mov_ri32(b, dst, (dec_s16(insn) as i32) as u32);
 			if dst == R_RAX { emit_mov_mr(b, false, R_RBX, ra, R_RAX); }
-		} else if op == .EX_OP_LOAD_I16_64 {
+		} else if op == .LOAD_I16_64 {
 			var dst : i32 = R_RAX;
 			if pm.kind[reg_a] == (PIN_I64 as u8) { dst = pm.hw[reg_a] as i32; }
-			emit_mov_ri64(b, dst, (ex_dec_s16(insn) as i64) as u64);
+			emit_mov_ri64(b, dst, (dec_s16(insn) as i64) as u64);
 			if dst == R_RAX { emit_mov_mr(b, true, R_RBX, ra, R_RAX); }
-		} else if op == .EX_OP_LOAD_CONST_32 or op == .EX_OP_LOAD_CONST_64 {
-			var is64 : bool = (op == .EX_OP_LOAD_CONST_64);
+		} else if op == .LOAD_CONST_32 or op == .LOAD_CONST_64 {
+			var is64 : bool = (op == .LOAD_CONST_64);
 			var fk : u8 = PIN_F32 as u8;
 			var ik : u8 = PIN_I32 as u8;
 			if is64 { fk = PIN_F64 as u8; ik = PIN_I64 as u8; }
@@ -1539,9 +1510,9 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			else { emit_mov_ri32(b, tmp, j_rd_u32(imm)); }
 			if pm.kind[reg_a] == fk { emit_mov_xr(b, is64, pm.hw[reg_a] as i32, tmp); }
 			else if pm.kind[reg_a] != ik { emit_mov_mr(b, is64, R_RBX, ra, tmp); }
-		} else if op == .EX_OP_MOV_32 { emit_mov_slot(&pm, b, false, reg_a, reg_b); }
-		else if op == .EX_OP_MOV_64 { emit_mov_slot(&pm, b, true, reg_a, reg_b); }
-		else if op == .EX_OP_STRING_SLICE {
+		} else if op == .MOV_32 { emit_mov_slot(&pm, b, false, reg_a, reg_b); }
+		else if op == .MOV_64 { emit_mov_slot(&pm, b, true, reg_a, reg_b); }
+		else if op == .STRING_SLICE {
 			var dst_off : u32 = j_rd_u32(imm);
 			var idx : u32 = j_rd_u32(imm + 4);
 			emit_mov_rm(b, true, R_RAX, R_R12, off_task_bytecode());
@@ -1550,9 +1521,9 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			emit_mov_mr(b, true, R_RBX, dst_off as i32, R_RCX);
 			emit_mov_rm(b, true, R_RCX, R_RAX, (idx * 16 + 8) as i32);
 			emit_mov_mr(b, true, R_RBX, (dst_off + 8) as i32, R_RCX);
-		} else if op == .EX_OP_COPY {
+		} else if op == .COPY {
 			emit_mem_copy(b, R_RBX, j_rd_u32(imm) as i32, R_RBX, j_rd_u32(imm + 4) as i32, j_rd_u32(imm + 8));
-		} else if op == .EX_OP_MEMZERO {
+		} else if op == .MEMZERO {
 			var dst_off : u32 = j_rd_u32(imm);
 			var size : u32 = j_rd_u32(imm + 4);
 			if size > 0 {
@@ -1563,49 +1534,49 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 				emit_helper_call(b, off_h_memset());
 				emit_c_align_leave(b);
 			}
-		} else if op == .EX_OP_LOAD_F8 { emit_movzx_rm8(b, R_RAX, R_RBX, ex_dec_u16(insn) as i32); emit_mov_mr(b, false, R_RBX, ra, R_RAX); }
-		else if op == .EX_OP_LOAD_F16 { emit_movzx_rm16(b, R_RAX, R_RBX, ex_dec_u16(insn) as i32); emit_mov_mr(b, false, R_RBX, ra, R_RAX); }
-		else if op == .EX_OP_STORE_F8 { emit_movzx_rm8(b, R_RAX, R_RBX, ra); emit_mov_mr8(b, R_RBX, ex_dec_u16(insn) as i32, R_RAX); }
-		else if op == .EX_OP_STORE_F16 { emit_movzx_rm16(b, R_RAX, R_RBX, ra); emit_mov_mr16(b, R_RBX, ex_dec_u16(insn) as i32, R_RAX); }
-		else if op == .EX_OP_LOAD_F32 { emit_frame_scalar(&pm, b, false, false, reg_a, ex_dec_u16(insn) as i32); }
-		else if op == .EX_OP_LOAD_F64 { emit_frame_scalar(&pm, b, true, false, reg_a, ex_dec_u16(insn) as i32); }
-		else if op == .EX_OP_STORE_F32 { emit_frame_scalar(&pm, b, false, true, reg_a, ex_dec_u16(insn) as i32); }
-		else if op == .EX_OP_STORE_F64 { emit_frame_scalar(&pm, b, true, true, reg_a, ex_dec_u16(insn) as i32); }
-		else if op == .EX_OP_FRAME_PTR {
+		} else if op == .LOAD_F8 { emit_movzx_rm8(b, R_RAX, R_RBX, dec_u16(insn) as i32); emit_mov_mr(b, false, R_RBX, ra, R_RAX); }
+		else if op == .LOAD_F16 { emit_movzx_rm16(b, R_RAX, R_RBX, dec_u16(insn) as i32); emit_mov_mr(b, false, R_RBX, ra, R_RAX); }
+		else if op == .STORE_F8 { emit_movzx_rm8(b, R_RAX, R_RBX, ra); emit_mov_mr8(b, R_RBX, dec_u16(insn) as i32, R_RAX); }
+		else if op == .STORE_F16 { emit_movzx_rm16(b, R_RAX, R_RBX, ra); emit_mov_mr16(b, R_RBX, dec_u16(insn) as i32, R_RAX); }
+		else if op == .LOAD_F32 { emit_frame_scalar(&pm, b, false, false, reg_a, dec_u16(insn) as i32); }
+		else if op == .LOAD_F64 { emit_frame_scalar(&pm, b, true, false, reg_a, dec_u16(insn) as i32); }
+		else if op == .STORE_F32 { emit_frame_scalar(&pm, b, false, true, reg_a, dec_u16(insn) as i32); }
+		else if op == .STORE_F64 { emit_frame_scalar(&pm, b, true, true, reg_a, dec_u16(insn) as i32); }
+		else if op == .FRAME_PTR {
 			emit_lea_disp(b, R_RAX, R_RBX, j_rd_u32(imm) as i32);
 			emit_mov_mr(b, true, R_RBX, ra, R_RAX);
 			if reg_a < 64 { non_null_mask = non_null_mask | ((1 as u64) << (reg_a as u64)); }
-		} else if op == .EX_OP_GLOBAL_PTR {
+		} else if op == .GLOBAL_PTR {
 			var g_off : u32 = j_rd_u32(imm);
 			emit_mov_rm(b, true, R_RAX, R_R12, off_task_globals());
 			if g_off != 0 { emit_lea_disp(b, R_RAX, R_RAX, g_off as i32); }
 			emit_mov_mr(b, true, R_RBX, ra, R_RAX);
-		} else if op == .EX_OP_CONST_PTR {
+		} else if op == .CONST_PTR {
 			var c_off : u32 = j_rd_u32(imm);
 			emit_mov_rm(b, true, R_RAX, R_R12, off_task_bytecode());
 			emit_mov_rm(b, true, R_RAX, R_RAX, off_bc_const_data());
 			if c_off != 0 { emit_lea_disp(b, R_RAX, R_RAX, c_off as i32); }
 			emit_mov_mr(b, true, R_RBX, ra, R_RAX);
-		} else if op == .EX_OP_LOAD_PTR_32 {
+		} else if op == .LOAD_PTR_32 {
 			var skip_nn : bool = reg_b < 64 and (non_null_mask & ((1 as u64) << (reg_b as u64))) != 0;
 			emit_ptr_scalar(&pm, b, &traps, false, false, reg_b, reg_a, reg_c as i32, next_off, skip_nn);
 			if reg_b < 64 { non_null_mask = non_null_mask | ((1 as u64) << (reg_b as u64)); }
 			if reg_a < 64 { non_null_mask = non_null_mask & ~((1 as u64) << (reg_a as u64)); }
-		} else if op == .EX_OP_LOAD_PTR_64 {
+		} else if op == .LOAD_PTR_64 {
 			var skip_nn : bool = reg_b < 64 and (non_null_mask & ((1 as u64) << (reg_b as u64))) != 0;
 			emit_ptr_scalar(&pm, b, &traps, true, false, reg_b, reg_a, reg_c as i32, next_off, skip_nn);
 			if reg_b < 64 { non_null_mask = non_null_mask | ((1 as u64) << (reg_b as u64)); }
 			if reg_a < 64 { non_null_mask = non_null_mask & ~((1 as u64) << (reg_a as u64)); }
-		} else if op == .EX_OP_STORE_PTR_32 {
+		} else if op == .STORE_PTR_32 {
 			var skip_nn : bool = reg_a < 64 and (non_null_mask & ((1 as u64) << (reg_a as u64))) != 0;
 			emit_ptr_scalar(&pm, b, &traps, false, true, reg_a, reg_b, reg_c as i32, next_off, skip_nn);
 			if reg_a < 64 { non_null_mask = non_null_mask | ((1 as u64) << (reg_a as u64)); }
-		} else if op == .EX_OP_STORE_PTR_64 {
+		} else if op == .STORE_PTR_64 {
 			var skip_nn : bool = reg_a < 64 and (non_null_mask & ((1 as u64) << (reg_a as u64))) != 0;
 			emit_ptr_scalar(&pm, b, &traps, true, true, reg_a, reg_b, reg_c as i32, next_off, skip_nn);
 			if reg_a < 64 { non_null_mask = non_null_mask | ((1 as u64) << (reg_a as u64)); }
-		} else if op == .EX_OP_LOAD_PTR or op == .EX_OP_STORE_PTR {
-			var is_store : bool = (op == .EX_OP_STORE_PTR);
+		} else if op == .LOAD_PTR or op == .STORE_PTR {
+			var is_store : bool = (op == .STORE_PTR);
 			var ptr_off : u32 = j_rd_u32(imm + 4);
 			var offset : u32 = j_rd_u32(imm + 8);
 			var val_off : u32 = j_rd_u32(imm);
@@ -1620,7 +1591,7 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			jtl_push(&traps, emit_jcc_rel32(b, CC_E), TRAP_RUNTIME, next_off);
 			if is_store { emit_mem_copy(b, R_RCX, offset as i32, R_RBX, val_off as i32, size); }
 			else { emit_mem_copy(b, R_RBX, val_off as i32, R_RCX, offset as i32, size); }
-		} else if op == .EX_OP_SLICE {
+		} else if op == .SLICE {
 			var dst_off : u32 = j_rd_u32(imm);
 			var src_off : u32 = j_rd_u32(imm + 4);
 			var begin_off : u32 = j_rd_u32(imm + 8);
@@ -1641,10 +1612,10 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			var j_null : u32 = emit_jcc_rel32(b, CC_E);
 			if elem_size != 1 { emit_imul_rri64(b, R_RAX, R_RAX, elem_size as i32); }
 			emit_alu_rr(b, true, 0x01, R_RDX, R_RAX);
-			patch_rel32(b, j_null, b.*.size);
+			patch_rel32(b, j_null, b.size);
 			emit_mov_mr(b, true, R_RBX, dst_off as i32, R_RDX);
 			emit_mov_mr(b, true, R_RBX, (dst_off + 8) as i32, R_RCX);
-		} else if op == .EX_OP_SLICE_REF {
+		} else if op == .SLICE_REF {
 			var slice_off : u32 = j_rd_u32(imm);
 			var elem_size : u32 = j_rd_u32(imm + 4);
 			var ik : ex_type_kind = (reg_c as i32) as ex_type_kind;
@@ -1683,7 +1654,7 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			}
 			if dst == R_RAX { emit_mov_mr(b, true, R_RBX, ra, R_RAX); }
 			if reg_a < 64 { non_null_mask = non_null_mask | ((1 as u64) << (reg_a as u64)); }
-		} else if op == .EX_OP_SLICE_EQ {
+		} else if op == .SLICE_EQ {
 			var lhs_off : u32 = j_rd_u32(imm);
 			var rhs_off : u32 = j_rd_u32(imm + 4);
 			var elem_size : u32 = j_rd_u32(imm + 8);
@@ -1695,36 +1666,36 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			emit_helper_call(b, off_h_slice_eq());
 			emit_c_align_leave(b);
 			emit_mov_mr(b, false, R_RBX, ra, R_RAX);
-		} else if op == .EX_OP_PANIC {
+		} else if op == .PANIC {
 			jtl_push_aux(&traps, emit_jmp_rel32(b), TRAP_PANIC, next_off, j_rd_u32(imm));
-		} else if op == .EX_OP_LOAD_INDEXED_32 or op == .EX_OP_STORE_INDEXED_32 or op == .EX_OP_LOAD_INDEXED_64 or op == .EX_OP_STORE_INDEXED_64 {
+		} else if op == .LOAD_INDEXED_32 or op == .STORE_INDEXED_32 or op == .LOAD_INDEXED_64 or op == .STORE_INDEXED_64 {
 			if reg_c != 1 and reg_c != 2 and reg_c != 4 and reg_c != 8 { ok = false; break; }
 			var aux : u32 = j_rd_u32(imm);
-			emit_indexed_mem(&pm, b, &traps, op == .EX_OP_LOAD_INDEXED_64 or op == .EX_OP_STORE_INDEXED_64, op == .EX_OP_LOAD_INDEXED_32 or op == .EX_OP_LOAD_INDEXED_64, reg_a, reg_b, reg_c, (aux & 0xffff) as i32, aux >> 16, next_off);
-		} else if op == .EX_OP_BOUNDS_CHECK {
+			emit_indexed_mem(&pm, b, &traps, op == .LOAD_INDEXED_64 or op == .STORE_INDEXED_64, op == .LOAD_INDEXED_32 or op == .LOAD_INDEXED_64, reg_a, reg_b, reg_c, (aux & 0xffff) as i32, aux >> 16, next_off);
+		} else if op == .BOUNDS_CHECK {
 			var kind : ex_type_kind = (reg_b as i32) as ex_type_kind;
 			if not jit_type_is_numeric_scalar(kind, false) or kind == .EX_TYPE_F32 or kind == .EX_TYPE_F64 { ok = false; break; }
 			emit_load_int64(b, R_RAX, kind, ra);
 			emit_mov_ri64(b, R_RCX, j_rd_u64(imm));
 			emit_alu_rr(b, true, 0x39, R_RAX, R_RCX);
 			jtl_push(&traps, emit_jcc_rel32(b, CC_AE), TRAP_OOB, next_off);
-		} else if op == .EX_OP_ADD_I32 or op == .EX_OP_SUB_I32 or op == .EX_OP_MUL_I32 or op == .EX_OP_BAND_32 or op == .EX_OP_BOR_32 or op == .EX_OP_BXOR_32 {
+		} else if op == .ADD_I32 or op == .SUB_I32 or op == .MUL_I32 or op == .BAND_32 or op == .BOR_32 or op == .BXOR_32 {
 			emit_gpr_binop(&pm, b, false, op, reg_a, reg_b, reg_c);
-		} else if op == .EX_OP_ADD_I64 or op == .EX_OP_SUB_I64 or op == .EX_OP_MUL_I64 or op == .EX_OP_BAND_64 or op == .EX_OP_BOR_64 or op == .EX_OP_BXOR_64 {
+		} else if op == .ADD_I64 or op == .SUB_I64 or op == .MUL_I64 or op == .BAND_64 or op == .BOR_64 or op == .BXOR_64 {
 			emit_gpr_binop(&pm, b, true, op, reg_a, reg_b, reg_c);
-		} else if op == .EX_OP_ADD_I32_S8 or op == .EX_OP_ADD_I64_S8 {
-			var is64 : bool = (op == .EX_OP_ADD_I64_S8);
+		} else if op == .ADD_I32_S8 or op == .ADD_I64_S8 {
+			var is64 : bool = (op == .ADD_I64_S8);
 			var db : i32 = pin_rd_gpr(&pm, b, reg_b, is64, R_RAX);
 			var ik : u8 = PIN_I32 as u8;
 			if is64 { ik = PIN_I64 as u8; }
 			var dst : i32 = R_RAX;
 			if pm.kind[reg_a] == ik { dst = pm.hw[reg_a] as i32; }
 			if dst != db { emit_mov_rr(b, is64, dst, db); }
-			emit_alu_ri(b, is64, 0, dst, ex_dec_s8c(insn) as i32);
+			emit_alu_ri(b, is64, 0, dst, dec_s8c(insn) as i32);
 			pin_wr_gpr(&pm, b, reg_a, is64, dst);
-		} else if op == .EX_OP_INC_I32 or op == .EX_OP_DEC_I32 or op == .EX_OP_INC_I64 or op == .EX_OP_DEC_I64 {
-			var is64 : bool = (op == .EX_OP_INC_I64 or op == .EX_OP_DEC_I64);
-			var is_dec : bool = (op == .EX_OP_DEC_I32 or op == .EX_OP_DEC_I64);
+		} else if op == .INC_I32 or op == .DEC_I32 or op == .INC_I64 or op == .DEC_I64 {
+			var is64 : bool = (op == .INC_I64 or op == .DEC_I64);
+			var is_dec : bool = (op == .DEC_I32 or op == .DEC_I64);
 			var ik : u8 = PIN_I32 as u8;
 			if is64 { ik = PIN_I64 as u8; }
 			if pm.kind[reg_a] == ik {
@@ -1736,52 +1707,52 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 				if is_dec { ext2 = 1; }
 				jb_rex(b, is64, 0, 0, R_RBX); jb_u8(b, 0xFF); jb_modrm_disp(b, ext2, R_RBX, ra);
 			}
-		} else if op == .EX_OP_ADD_F32 { emit_fp_binop(&pm, b, &traps, false, 0x58, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_SUB_F32 { emit_fp_binop(&pm, b, &traps, false, 0x5C, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_MUL_F32 { emit_fp_binop(&pm, b, &traps, false, 0x59, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_DIV_F32 { emit_fp_binop(&pm, b, &traps, false, 0x5E, true, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_ADD_F64 { emit_fp_binop(&pm, b, &traps, true, 0x58, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_SUB_F64 { emit_fp_binop(&pm, b, &traps, true, 0x5C, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_MUL_F64 { emit_fp_binop(&pm, b, &traps, true, 0x59, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_DIV_F64 { emit_fp_binop(&pm, b, &traps, true, 0x5E, true, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_MADD_F32 or op == .EX_OP_MSUB_F32 or op == .EX_OP_NMADD_F32 or op == .EX_OP_NMSUB_F32 {
+		} else if op == .ADD_F32 { emit_fp_binop(&pm, b, &traps, false, 0x58, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .SUB_F32 { emit_fp_binop(&pm, b, &traps, false, 0x5C, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .MUL_F32 { emit_fp_binop(&pm, b, &traps, false, 0x59, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .DIV_F32 { emit_fp_binop(&pm, b, &traps, false, 0x5E, true, reg_a, reg_b, reg_c, next_off); }
+		else if op == .ADD_F64 { emit_fp_binop(&pm, b, &traps, true, 0x58, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .SUB_F64 { emit_fp_binop(&pm, b, &traps, true, 0x5C, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .MUL_F64 { emit_fp_binop(&pm, b, &traps, true, 0x59, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .DIV_F64 { emit_fp_binop(&pm, b, &traps, true, 0x5E, true, reg_a, reg_b, reg_c, next_off); }
+		else if op == .MADD_F32 or op == .MSUB_F32 or op == .NMADD_F32 or op == .NMSUB_F32 {
 			emit_fp_fma(&pm, b, false, op, reg_a, reg_b, reg_c, j_rd_u32(imm));
-		} else if op == .EX_OP_MADD_F64 or op == .EX_OP_MSUB_F64 or op == .EX_OP_NMADD_F64 or op == .EX_OP_NMSUB_F64 {
+		} else if op == .MADD_F64 or op == .MSUB_F64 or op == .NMADD_F64 or op == .NMSUB_F64 {
 			emit_fp_fma(&pm, b, true, op, reg_a, reg_b, reg_c, j_rd_u32(imm));
-		} else if op == .EX_OP_DIV_I32 { emit_int_divmod(&pm, b, &traps, false, true, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_MOD_I32 { emit_int_divmod(&pm, b, &traps, false, true, true, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_DIV_U32 { emit_int_divmod(&pm, b, &traps, false, false, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_MOD_U32 { emit_int_divmod(&pm, b, &traps, false, false, true, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_DIV_I64 { emit_int_divmod(&pm, b, &traps, true, true, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_MOD_I64 { emit_int_divmod(&pm, b, &traps, true, true, true, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_DIV_U64 { emit_int_divmod(&pm, b, &traps, true, false, false, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_MOD_U64 { emit_int_divmod(&pm, b, &traps, true, false, true, reg_a, reg_b, reg_c, next_off); }
-		else if op == .EX_OP_DIV_I8 { emit_small_divmod(b, &traps, .EX_TYPE_I8, false, ra, rb, rc_off, next_off); }
-		else if op == .EX_OP_DIV_U8 { emit_small_divmod(b, &traps, .EX_TYPE_U8, false, ra, rb, rc_off, next_off); }
-		else if op == .EX_OP_DIV_I16 { emit_small_divmod(b, &traps, .EX_TYPE_I16, false, ra, rb, rc_off, next_off); }
-		else if op == .EX_OP_DIV_U16 { emit_small_divmod(b, &traps, .EX_TYPE_U16, false, ra, rb, rc_off, next_off); }
-		else if op == .EX_OP_MOD_I8 { emit_small_divmod(b, &traps, .EX_TYPE_I8, true, ra, rb, rc_off, next_off); }
-		else if op == .EX_OP_MOD_U8 { emit_small_divmod(b, &traps, .EX_TYPE_U8, true, ra, rb, rc_off, next_off); }
-		else if op == .EX_OP_MOD_I16 { emit_small_divmod(b, &traps, .EX_TYPE_I16, true, ra, rb, rc_off, next_off); }
-		else if op == .EX_OP_MOD_U16 { emit_small_divmod(b, &traps, .EX_TYPE_U16, true, ra, rb, rc_off, next_off); }
-		else if op == .EX_OP_NEG_I32 or op == .EX_OP_NEG_I64 or op == .EX_OP_BNOT_32 or op == .EX_OP_BNOT_64 {
-			var is64 : bool = (op == .EX_OP_NEG_I64 or op == .EX_OP_BNOT_64);
+		} else if op == .DIV_I32 { emit_int_divmod(&pm, b, &traps, false, true, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .MOD_I32 { emit_int_divmod(&pm, b, &traps, false, true, true, reg_a, reg_b, reg_c, next_off); }
+		else if op == .DIV_U32 { emit_int_divmod(&pm, b, &traps, false, false, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .MOD_U32 { emit_int_divmod(&pm, b, &traps, false, false, true, reg_a, reg_b, reg_c, next_off); }
+		else if op == .DIV_I64 { emit_int_divmod(&pm, b, &traps, true, true, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .MOD_I64 { emit_int_divmod(&pm, b, &traps, true, true, true, reg_a, reg_b, reg_c, next_off); }
+		else if op == .DIV_U64 { emit_int_divmod(&pm, b, &traps, true, false, false, reg_a, reg_b, reg_c, next_off); }
+		else if op == .MOD_U64 { emit_int_divmod(&pm, b, &traps, true, false, true, reg_a, reg_b, reg_c, next_off); }
+		else if op == .DIV_I8 { emit_small_divmod(b, &traps, .EX_TYPE_I8, false, ra, rb, rc_off, next_off); }
+		else if op == .DIV_U8 { emit_small_divmod(b, &traps, .EX_TYPE_U8, false, ra, rb, rc_off, next_off); }
+		else if op == .DIV_I16 { emit_small_divmod(b, &traps, .EX_TYPE_I16, false, ra, rb, rc_off, next_off); }
+		else if op == .DIV_U16 { emit_small_divmod(b, &traps, .EX_TYPE_U16, false, ra, rb, rc_off, next_off); }
+		else if op == .MOD_I8 { emit_small_divmod(b, &traps, .EX_TYPE_I8, true, ra, rb, rc_off, next_off); }
+		else if op == .MOD_U8 { emit_small_divmod(b, &traps, .EX_TYPE_U8, true, ra, rb, rc_off, next_off); }
+		else if op == .MOD_I16 { emit_small_divmod(b, &traps, .EX_TYPE_I16, true, ra, rb, rc_off, next_off); }
+		else if op == .MOD_U16 { emit_small_divmod(b, &traps, .EX_TYPE_U16, true, ra, rb, rc_off, next_off); }
+		else if op == .NEG_I32 or op == .NEG_I64 or op == .BNOT_32 or op == .BNOT_64 {
+			var is64 : bool = (op == .NEG_I64 or op == .BNOT_64);
 			var ext : i32 = 2;
-			if op == .EX_OP_NEG_I32 or op == .EX_OP_NEG_I64 { ext = 3; }
+			if op == .NEG_I32 or op == .NEG_I64 { ext = 3; }
 			emit_mov_rm(b, is64, R_RAX, R_RBX, rb);
 			jb_rex(b, is64, 0, 0, R_RAX); jb_u8(b, 0xF7); jb_modrm_rr(b, ext, R_RAX);
 			emit_mov_mr(b, is64, R_RBX, ra, R_RAX);
-		} else if op == .EX_OP_NEG_F32 {
+		} else if op == .NEG_F32 {
 			emit_mov_rm(b, false, R_RAX, R_RBX, rb);
 			emit_alu_ri(b, false, 6, R_RAX, -2147483648);
 			emit_mov_mr(b, false, R_RBX, ra, R_RAX);
-		} else if op == .EX_OP_NEG_F64 {
+		} else if op == .NEG_F64 {
 			emit_mov_rm(b, true, R_RAX, R_RBX, rb);
 			emit_mov_ri64(b, R_RCX, 0x8000000000000000);
 			emit_alu_rr(b, true, 0x31, R_RAX, R_RCX);
 			emit_mov_mr(b, true, R_RBX, ra, R_RAX);
-		} else if op == .EX_OP_SQRT_F32 or op == .EX_OP_SQRT_F64 {
-			var is64 : bool = (op == .EX_OP_SQRT_F64);
+		} else if op == .SQRT_F32 or op == .SQRT_F64 {
+			var is64 : bool = (op == .SQRT_F64);
 			var db : i32 = pin_rd_xmm(&pm, b, reg_b, is64, 0);
 			var fk : u8 = PIN_F32 as u8;
 			if is64 { fk = PIN_F64 as u8; }
@@ -1791,24 +1762,24 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			if is64 { pfx = 0xF2; }
 			emit_sse_rr(b, pfx, 0x51, da, db);
 			pin_wr_xmm(&pm, b, reg_a, is64, da);
-		} else if op == .EX_OP_NOT {
+		} else if op == .NOT {
 			emit_movzx_rm8(b, R_RAX, R_RBX, rb);
 			emit_test_rr(b, false, R_RAX, R_RAX);
 			emit_setcc_zext32(b, CC_E, R_RAX);
 			emit_mov_mr(b, false, R_RBX, ra, R_RAX);
-		} else if op == .EX_OP_SHL_32 { emit_int_shift(b, false, 4, ra, rb, rc_off); }
-		else if op == .EX_OP_SHR_U32 { emit_int_shift(b, false, 5, ra, rb, rc_off); }
-		else if op == .EX_OP_SHR_I32 { emit_int_shift(b, false, 7, ra, rb, rc_off); }
-		else if op == .EX_OP_SHL_64 { emit_int_shift(b, true, 4, ra, rb, rc_off); }
-		else if op == .EX_OP_SHR_U64 { emit_int_shift(b, true, 5, ra, rb, rc_off); }
-		else if op == .EX_OP_SHR_I64 { emit_int_shift(b, true, 7, ra, rb, rc_off); }
-		else if op == .EX_OP_SHL_8 { emit_small_shift(b, .EX_TYPE_U8, 4, ra, rb, rc_off); }
-		else if op == .EX_OP_SHL_16 { emit_small_shift(b, .EX_TYPE_U16, 4, ra, rb, rc_off); }
-		else if op == .EX_OP_SHR_U8 { emit_small_shift(b, .EX_TYPE_U8, 5, ra, rb, rc_off); }
-		else if op == .EX_OP_SHR_U16 { emit_small_shift(b, .EX_TYPE_U16, 5, ra, rb, rc_off); }
-		else if op == .EX_OP_SHR_I8 { emit_small_shift(b, .EX_TYPE_I8, 7, ra, rb, rc_off); }
-		else if op == .EX_OP_SHR_I16 { emit_small_shift(b, .EX_TYPE_I16, 7, ra, rb, rc_off); }
-		else if opv >= (ex_op.EX_OP_EQ as u8) and opv <= (ex_op.EX_OP_GE as u8) {
+		} else if op == .SHL_32 { emit_int_shift(b, false, 4, ra, rb, rc_off); }
+		else if op == .SHR_U32 { emit_int_shift(b, false, 5, ra, rb, rc_off); }
+		else if op == .SHR_I32 { emit_int_shift(b, false, 7, ra, rb, rc_off); }
+		else if op == .SHL_64 { emit_int_shift(b, true, 4, ra, rb, rc_off); }
+		else if op == .SHR_U64 { emit_int_shift(b, true, 5, ra, rb, rc_off); }
+		else if op == .SHR_I64 { emit_int_shift(b, true, 7, ra, rb, rc_off); }
+		else if op == .SHL_8 { emit_small_shift(b, .EX_TYPE_U8, 4, ra, rb, rc_off); }
+		else if op == .SHL_16 { emit_small_shift(b, .EX_TYPE_U16, 4, ra, rb, rc_off); }
+		else if op == .SHR_U8 { emit_small_shift(b, .EX_TYPE_U8, 5, ra, rb, rc_off); }
+		else if op == .SHR_U16 { emit_small_shift(b, .EX_TYPE_U16, 5, ra, rb, rc_off); }
+		else if op == .SHR_I8 { emit_small_shift(b, .EX_TYPE_I8, 7, ra, rb, rc_off); }
+		else if op == .SHR_I16 { emit_small_shift(b, .EX_TYPE_I16, 7, ra, rb, rc_off); }
+		else if opv >= (Op.EQ as u8) and opv <= (Op.GE as u8) {
 			var kind : ex_type_kind = (j_rd_u32(imm) as i32) as ex_type_kind;
 			if not jit_type_is_numeric_scalar(kind, true) { ok = false; break; }
 			if kind == .EX_TYPE_F32 or kind == .EX_TYPE_F64 {
@@ -1817,11 +1788,11 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 				if is64 { pfx = 0x66; }
 				emit_fp_rm(b, is64, 0, R_RBX, rb);
 				emit_fp_rm(b, is64, 1, R_RBX, rc_off);
-				var swap : bool = (op == .EX_OP_LT or op == .EX_OP_LE);
+				var swap : bool = (op == .LT or op == .LE);
 				if swap { emit_sse_rr(b, pfx, 0x2E, 1, 0); }
 				else { emit_sse_rr(b, pfx, 0x2E, 0, 1); }
-				if op == .EX_OP_EQ or op == .EX_OP_NE {
-					if op == .EX_OP_EQ {
+				if op == .EQ or op == .NE {
+					if op == .EQ {
 						emit_setcc_zext32(b, CC_E, R_RAX);
 						emit_setcc_zext32(b, CC_NP, R_RCX);
 						emit_alu_rr(b, false, 0x21, R_RAX, R_RCX);
@@ -1832,7 +1803,7 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 					}
 				} else {
 					var cc : i32 = CC_AE;
-					if op == .EX_OP_GT or op == .EX_OP_LT { cc = CC_A; }
+					if op == .GT or op == .LT { cc = CC_A; }
 					emit_setcc_zext32(b, cc, R_RAX);
 				}
 			} else {
@@ -1848,16 +1819,16 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 					emit_load_int64(b, R_RCX, kind, rc_off);
 					emit_alu_rr(b, true, 0x39, R_RAX, R_RCX);
 				}
-				var cidx : u32 = (opv - (ex_op.EX_OP_EQ as u8)) as u32;
+				var cidx : u32 = (opv - (Op.EQ as u8)) as u32;
 				var cc : i32 = jit_unsigned_cc(cidx);
 				if is_signed { cc = jit_signed_cc(cidx); }
 				emit_setcc_zext32(b, cc, R_RAX);
 			}
 			emit_mov_mr(b, false, R_RBX, ra, R_RAX);
-		} else if (opv >= (ex_op.EX_OP_JE_I32 as u8) and opv <= (ex_op.EX_OP_JGE_I32 as u8)) or (opv >= (ex_op.EX_OP_JE_I64 as u8) and opv <= (ex_op.EX_OP_JGE_I64 as u8)) {
-			var is64 : bool = (opv >= (ex_op.EX_OP_JE_I64 as u8));
-			var base_op : u8 = ex_op.EX_OP_JE_I32 as u8;
-			if is64 { base_op = ex_op.EX_OP_JE_I64 as u8; }
+		} else if (opv >= (Op.JE_I32 as u8) and opv <= (Op.JGE_I32 as u8)) or (opv >= (Op.JE_I64 as u8) and opv <= (Op.JGE_I64 as u8)) {
+			var is64 : bool = (opv >= (Op.JE_I64 as u8));
+			var base_op : u8 = Op.JE_I32 as u8;
+			if is64 { base_op = Op.JE_I64 as u8; }
 			var cc : i32 = jit_signed_cc((opv - base_op) as u32);
 			var target : u32 = ((next_off as i64) + (j_rd_i32(imm) as i64)) as u32;
 			var da : i32 = pin_rd_gpr(&pm, b, reg_a, is64, R_RAX);
@@ -1866,23 +1837,23 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			if pm.kind[reg_b] == ik { emit_alu_rr(b, is64, 0x39, da, pm.hw[reg_b] as i32); }
 			else { emit_alu_rm(b, is64, 0x3B, da, R_RBX, rb); }
 			jpl_push(&jumps, emit_jcc_rel32(b, cc), target);
-		} else if opv >= (ex_op.EX_OP_JLT_F64 as u8) and opv <= (ex_op.EX_OP_JGE_F64 as u8) {
+		} else if opv >= (Op.JLT_F64 as u8) and opv <= (Op.JGE_F64 as u8) {
 			var target : u32 = ((next_off as i64) + (j_rd_i32(imm) as i64)) as u32;
 			var da : i32 = pin_rd_xmm(&pm, b, reg_a, true, 0);
 			var db : i32 = pin_rd_xmm(&pm, b, reg_b, true, 1);
-			if op == .EX_OP_JLT_F64 or op == .EX_OP_JLE_F64 { emit_sse_rr(b, 0x66, 0x2E, da, db); }
+			if op == .JLT_F64 or op == .JLE_F64 { emit_sse_rr(b, 0x66, 0x2E, da, db); }
 			else { emit_sse_rr(b, 0x66, 0x2E, db, da); }
 			var cc : i32 = CC_BE;
-			if op == .EX_OP_JLT_F64 or op == .EX_OP_JGT_F64 { cc = CC_B; }
+			if op == .JLT_F64 or op == .JGT_F64 { cc = CC_B; }
 			jpl_push(&jumps, emit_jcc_rel32(b, cc), target);
-		} else if opv >= (ex_op.EX_OP_JE_I32_S8 as u8) and opv <= (ex_op.EX_OP_JGE_I32_S8 as u8) {
+		} else if opv >= (Op.JE_I32_S8 as u8) and opv <= (Op.JGE_I32_S8 as u8) {
 			var target : u32 = ((next_off as i64) + (j_rd_i32(imm) as i64)) as u32;
 			var da : i32 = pin_rd_gpr(&pm, b, reg_a, false, R_RAX);
 			var s8v : i8 = (reg_b & 0xff) as u8 as i8;
 			emit_alu_ri(b, false, 7, da, s8v as i32);
-			jpl_push(&jumps, emit_jcc_rel32(b, jit_signed_cc((opv - (ex_op.EX_OP_JE_I32_S8 as u8)) as u32)), target);
-		} else if op == .EX_OP_INC_JLT_I32 or op == .EX_OP_INC_JLT_I64 {
-			var is64 : bool = (op == .EX_OP_INC_JLT_I64);
+			jpl_push(&jumps, emit_jcc_rel32(b, jit_signed_cc((opv - (Op.JE_I32_S8 as u8)) as u32)), target);
+		} else if op == .INC_JLT_I32 or op == .INC_JLT_I64 {
+			var is64 : bool = (op == .INC_JLT_I64);
 			var target : u32 = ((next_off as i64) + (j_rd_i32(imm) as i64)) as u32;
 			var da : i32 = pin_rd_gpr(&pm, b, reg_a, is64, R_RAX);
 			emit_alu_ri(b, is64, 0, da, 1);
@@ -1892,15 +1863,15 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			if pm.kind[reg_b] == ik { emit_alu_rr(b, is64, 0x39, da, pm.hw[reg_b] as i32); }
 			else { emit_alu_rm(b, is64, 0x3B, da, R_RBX, rb); }
 			jpl_push(&jumps, emit_jcc_rel32(b, CC_L), target);
-		} else if op == .EX_OP_JUMP {
-			jpl_push(&jumps, emit_jmp_rel32(b), ((next_off as i64) + (ex_dec_s24(insn) as i64) * 4) as u32);
-		} else if op == .EX_OP_JZ or op == .EX_OP_JNZ {
+		} else if op == .JUMP {
+			jpl_push(&jumps, emit_jmp_rel32(b), ((next_off as i64) + (dec_s24(insn) as i64) * 4) as u32);
+		} else if op == .JZ or op == .JNZ {
 			emit_movzx_rm8(b, R_RAX, R_RBX, ra);
 			emit_test_rr(b, false, R_RAX, R_RAX);
 			var cc : i32 = CC_NE;
-			if op == .EX_OP_JZ { cc = CC_E; }
+			if op == .JZ { cc = CC_E; }
 			jpl_push(&jumps, emit_jcc_rel32(b, cc), ((next_off as i64) + (j_rd_i32(imm) as i64)) as u32);
-		} else if op == .EX_OP_CAST {
+		} else if op == .CAST {
 			var kinds : u32 = j_rd_u32(imm);
 			var src : ex_type_kind = ((kinds & 0xff) as i32) as ex_type_kind;
 			var dst : ex_type_kind = (((kinds >> 8) & 0xff) as i32) as ex_type_kind;
@@ -1997,19 +1968,19 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 				else if dst == .EX_TYPE_I16 or dst == .EX_TYPE_U16 { emit_mov_mr16(b, R_RBX, ra, R_RAX); }
 				else { emit_mov_mr8(b, R_RBX, ra, R_RAX); }
 			}
-		} else if op == .EX_OP_CALL_DIRECT_S or op == .EX_OP_CALL_DIRECT {
+		} else if op == .CALL_DIRECT_S or op == .CALL_DIRECT {
 			var callee_idx : u32 = j_rd_u32(imm);
 			var arg_base : u32 = j_rd_u32(imm + 4);
-			if op == .EX_OP_CALL_DIRECT_S {
-				callee_idx = ex_dec_u16(insn) as u32;
+			if op == .CALL_DIRECT_S {
+				callee_idx = dec_u16(insn) as u32;
 				arg_base = ra as u32;
 			}
-			if callee_idx == 0 or callee_idx >= bc.*.function_count { ok = false; break; }
+			if callee_idx == 0 or callee_idx >= bc.function_count { ok = false; break; }
 			emit_direct_call(b, calls, &traps, bc, callee_idx, arg_base, next_off);
-		} else if op == .EX_OP_CALL_NATIVE {
+		} else if op == .CALL_NATIVE {
 			var callee_idx : u32 = j_rd_u32(imm);
 			var arg_base : u32 = j_rd_u32(imm + 4);
-			if callee_idx == 0 or callee_idx >= bc.*.function_count { ok = false; break; }
+			if callee_idx == 0 or callee_idx >= bc.function_count { ok = false; break; }
 			var math_is64 : bool = false;
 			var math_id : i32 = jit_match_builtin_math(bc, callee_idx, &math_is64);
 			if math_id == EX_JIT_MATH_ABS {
@@ -2066,7 +2037,7 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 				emit_test_rr(b, false, R_RAX, R_RAX);
 				jtl_push(&traps, emit_jcc_rel32(b, CC_NE), TRAP_NATIVE_FAIL, next_off);
 			}
-		} else if op == .EX_OP_CALL_INDIRECT {
+		} else if op == .CALL_INDIRECT {
 			if not allow_indirect { ok = false; break; }
 			var dst : u32 = j_rd_u32(imm);
 			var arg_size : u32 = j_rd_u32(imm + 4);
@@ -2088,7 +2059,7 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 					emit_c_align_leave(b);
 				}
 			}
-			emit_alu_ri(b, false, 7, R_R9, bc.*.function_count as i32);
+			emit_alu_ri(b, false, 7, R_R9, bc.function_count as i32);
 			jtl_push(&traps, emit_jcc_rel32(b, CC_AE), TRAP_INVALID_CALL, next_off);
 			emit_mov_rm(b, true, R_RAX, R_R12, off_task_runtime());
 			emit_mov_rm(b, true, R_RAX, R_RAX, off_rt_jit());
@@ -2114,7 +2085,7 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			jtl_push(&traps, emit_jcc_rel32(b, CC_NE), TRAP_UNWIND, next_off);
 			var j_done : u32 = emit_jmp_rel32(b);
 
-			patch_rel32(b, j_fallback, b.*.size);
+			patch_rel32(b, j_fallback, b.size);
 			emit_c_align_enter(b);
 			emit_mov_rr(b, false, R_RAX, R_R9);
 			emit_shift_ri(b, true, 4, R_RAX, 32);
@@ -2131,58 +2102,58 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 			emit_c_align_leave(b);
 			emit_test_rr(b, false, R_RAX, R_RAX);
 			jtl_push(&traps, emit_jcc_rel32(b, CC_NE), TRAP_NATIVE_FAIL, next_off);
-			patch_rel32(b, j_done, b.*.size);
-		} else if op == .EX_OP_RETURN {
+			patch_rel32(b, j_done, b.size);
+		} else if op == .RETURN {
 			var src : u32 = j_rd_u32(imm);
 			var size : u32 = j_rd_u32(imm + 4);
 			if size > 0 and src != 0 { emit_mem_copy(b, R_RBX, 0, R_RBX, src as i32, size); }
 			emit_mov_ri32(b, R_RAX, ex_call_result.EX_CALL_RESULT_OK as u32);
 			emit_ret(b);
-		} else if op == .EX_OP_RETURN_BASE {
+		} else if op == .RETURN_BASE {
 			emit_mov_ri32(b, R_RAX, ex_call_result.EX_CALL_RESULT_OK as u32);
 			emit_ret(b);
 		} else {
 			ok = false;
 			break;
 		}
-		if op == .EX_OP_COPY or op == .EX_OP_MEMZERO or op == .EX_OP_LOAD_PTR or op == .EX_OP_STORE_PTR or op == .EX_OP_SLICE or op == .EX_OP_CALL_DIRECT or op == .EX_OP_CALL_DIRECT_S or op == .EX_OP_CALL_NATIVE or op == .EX_OP_CALL_INDIRECT or op == .EX_OP_STORE_F8 or op == .EX_OP_STORE_F16 or op == .EX_OP_STORE_F32 or op == .EX_OP_STORE_F64 or op == .EX_OP_STORE_INDEXED_32 or op == .EX_OP_STORE_INDEXED_64 {
+		if op == .COPY or op == .MEMZERO or op == .LOAD_PTR or op == .STORE_PTR or op == .SLICE or op == .CALL_DIRECT or op == .CALL_DIRECT_S or op == .CALL_NATIVE or op == .CALL_INDIRECT or op == .STORE_F8 or op == .STORE_F16 or op == .STORE_F32 or op == .STORE_F64 or op == .STORE_INDEXED_32 or op == .STORE_INDEXED_64 {
 			non_null_mask = 0;
-		} else if op != .EX_OP_LOAD_PTR_32 and op != .EX_OP_LOAD_PTR_64 and op != .EX_OP_STORE_PTR_32 and op != .EX_OP_STORE_PTR_64 and op != .EX_OP_SLICE_REF and op != .EX_OP_FRAME_PTR {
+		} else if op != .LOAD_PTR_32 and op != .LOAD_PTR_64 and op != .STORE_PTR_32 and op != .STORE_PTR_64 and op != .SLICE_REF and op != .FRAME_PTR {
 			if reg_a < 64 { non_null_mask = non_null_mask & ~((1 as u64) << (reg_a as u64)); }
 		}
 		off = next_off;
 	}
 
-	ok = ok and not b.*.oom and not jumps.oom and not traps.oom;
+	ok = ok and not b.oom and not jumps.oom and not traps.oom;
 	if ok and jumps.count > 0 {
 		for i in 0..jumps.count {
 			var jp : *JitJumpPatch = raw_element_at(jumps.data, i, JitJumpPatch);
-			var target_bc : u32 = jp.*.bc_target;
-			if target_bc >= fn_bc.*.code_size or (target_bc & 3) != 0 or bc_to_native[target_bc / 4] == 0xffffffff {
+			var target_bc : u32 = jp.bc_target;
+			if target_bc >= fn_bc.code_size or (target_bc & 3) != 0 or bc_to_native[target_bc / 4] == 0xffffffff {
 				ok = false;
 				break;
 			}
-			patch_rel32(b, jp.*.patch_pos, bc_to_native[target_bc / 4]);
+			patch_rel32(b, jp.patch_pos, bc_to_native[target_bc / 4]);
 		}
 	}
 
 	if ok and traps.count > 0 {
 		for i in 0..traps.count {
 			var ts : *JitTrapSite = raw_element_at(traps.data, i, JitTrapSite);
-			var kind : u32 = ts.*.trap_kind;
+			var kind : u32 = ts.trap_kind;
 			var preserve_rax : bool = (kind == TRAP_UNWIND or kind == TRAP_NATIVE_FAIL);
-			patch_rel32(b, ts.*.patch_pos, b.*.size);
+			patch_rel32(b, ts.patch_pos, b.size);
 			if kind != TRAP_UNWIND { emit_spill_pinned(&pm, b); }
 			emit_mov_mr(b, false, R_R12, off_task_call_depth(), R_R14);
 			emit_c_align_enter(b);
 			if preserve_rax { emit_mov_mr(b, false, R_RSP, 40, R_RAX); }
 			if kind == TRAP_PANIC {
-				emit_mov_ri32(b, R_RAX, ts.*.aux);
+				emit_mov_ri32(b, R_RAX, ts.aux);
 				emit_mov_mr(b, false, R_RSP, 32, R_RAX);
 			}
 			emit_mov_rr(b, true, ARG0_REG, R_R12);
 			emit_mov_ri32(b, ARG1_REG, func_idx);
-			emit_mov_ri32(b, ARG2_REG, ts.*.bc_off);
+			emit_mov_ri32(b, ARG2_REG, ts.bc_off);
 			emit_mov_rr(b, true, ARG3_REG, R_RBX);
 			var h_off : u32 = off_h_on_trap();
 			if kind == TRAP_UNWIND { h_off = off_h_on_unwind(); }
@@ -2202,12 +2173,10 @@ fn jit_compile_function(b : *JitCodeBuf, calls : *JitCallList, bc : *ex_bytecode
 	return ok;
 }
 
-// --- Public JIT compilation entry points ---
-
 export fn ex_jit_compile_pic(maybe_bc : ?*ex_bytecode, allow_empty : bool, out_code : *cptr, out_code_size : *u32, out_entry_offs : *cptr, out_fast_offs : *cptr, out_compiled : *u32) : bool {
 	const bc = maybe_bc else return false;
-	if (not allow_empty and bc.*.function_count <= 1) { return false; }
-	var fn_count : u32 = bc.*.function_count;
+	if (not allow_empty and bc.function_count <= 1) { return false; }
+	var fn_count : u32 = bc.function_count;
 	var alloc_cnt : u32 = fn_count;
 	if alloc_cnt == 0 { alloc_cnt = 1; }
 
@@ -2218,17 +2187,17 @@ export fn ex_jit_compile_pic(maybe_bc : ?*ex_bytecode, allow_empty : bool, out_c
 
 	if fn_count > 1 {
 		for i in 1..fn_count {
-			var f : *ex_function_bc = element_at(bc.*.functions, i);
-			if f.*.kind != .EX_FUNCTION_SCRIPT or f.*.code == null or f.*.code_size == 0 or (f.*.code_size & 3) != 0 { continue; }
-			if f.*.fast_entry_offset > f.*.code_size or (f.*.fast_entry_offset & 3) != 0 { continue; }
+			var f : *ex_function_bc = element_at(bc.functions, i);
+			if f.kind != .EX_FUNCTION_SCRIPT or f.code == null or f.code_size == 0 or (f.code_size & 3) != 0 { continue; }
+			if f.fast_entry_offset > f.code_size or (f.fast_entry_offset & 3) != 0 { continue; }
 			can_jit[i] = 1;
 			var off : u32 = 0;
-			var fbase : u64 = f.*.code as u64;
-			while off < f.*.code_size and not module_has_yield {
-				var op : ex_op = ex_dec_op(j_rd_u32(fbase + (off as u64)));
-				if op == .EX_OP_YIELD { module_has_yield = true; }
-				var step : u32 = (1 + ex_op_extra_words(op)) * 4;
-				if off + step > f.*.code_size { break; }
+			var fbase : u64 = f.code as u64;
+			while off < f.code_size and not module_has_yield {
+				var op : Op = dec_op(j_rd_u32(fbase + (off as u64)));
+				if op == .YIELD { module_has_yield = true; }
+				var step : u32 = (1 + op_extra_words(op)) * 4;
+				if off + step > f.code_size { break; }
 				off += step;
 			}
 		}
@@ -2256,17 +2225,17 @@ export fn ex_jit_compile_pic(maybe_bc : ?*ex_bytecode, allow_empty : bool, out_c
 			if fn_count > 1 {
 				for i in 1..fn_count {
 					if can_jit[i] == 0 { continue; }
-					var f : *ex_function_bc = element_at(bc.*.functions, i);
+					var f : *ex_function_bc = element_at(bc.functions, i);
 					var off : u32 = 0;
-					var fbase : u64 = f.*.code as u64;
-					while off < f.*.code_size {
+					var fbase : u64 = f.code as u64;
+					while off < f.code_size {
 						var insn : u32 = j_rd_u32(fbase + (off as u64));
-						var op : ex_op = ex_dec_op(insn);
-						var step : u32 = (1 + ex_op_extra_words(op)) * 4;
-						if off + step > f.*.code_size { can_jit[i] = 0; changed = true; break; }
-						if op == .EX_OP_CALL_DIRECT_S or op == .EX_OP_CALL_DIRECT {
+						var op : Op = dec_op(insn);
+						var step : u32 = (1 + op_extra_words(op)) * 4;
+						if off + step > f.code_size { can_jit[i] = 0; changed = true; break; }
+						if op == .CALL_DIRECT_S or op == .CALL_DIRECT {
 							var callee : u32 = j_rd_u32(fbase + (off as u64) + 4);
-							if op == .EX_OP_CALL_DIRECT_S { callee = ex_dec_u16(insn) as u32; }
+							if op == .CALL_DIRECT_S { callee = dec_u16(insn) as u32; }
 							if callee == 0 or callee >= fn_count or can_jit[callee] == 0 {
 								can_jit[i] = 0; changed = true; break;
 							}
@@ -2311,7 +2280,7 @@ export fn ex_jit_compile_pic(maybe_bc : ?*ex_bytecode, allow_empty : bool, out_c
 		var broken_call : bool = false;
 		for i in 0..calls.count {
 			var cp : *JitCallPatch = raw_element_at(calls.data, i, JitCallPatch);
-			if fast_offs[cp.*.callee_idx] == (EX_AOT_NO_FUNC as u32) { broken_call = true; break; }
+			if fast_offs[cp.callee_idx] == (EX_AOT_NO_FUNC as u32) { broken_call = true; break; }
 		}
 		if not broken_call { break; }
 	}
@@ -2320,9 +2289,9 @@ export fn ex_jit_compile_pic(maybe_bc : ?*ex_bytecode, allow_empty : bool, out_c
 	if ok {
 		for i in 0..calls.count {
 			var cp : *JitCallPatch = raw_element_at(calls.data, i, JitCallPatch);
-			var callee : u32 = cp.*.callee_idx;
+			var callee : u32 = cp.callee_idx;
 			if callee >= fn_count or fast_offs[callee] == (EX_AOT_NO_FUNC as u32) { ok = false; break; }
-			patch_rel32(&buf, cp.*.patch_pos, fast_offs[callee]);
+			patch_rel32(&buf, cp.patch_pos, fast_offs[callee]);
 		}
 	}
 
@@ -2342,10 +2311,10 @@ export fn ex_jit_compile_pic(maybe_bc : ?*ex_bytecode, allow_empty : bool, out_c
 
 export fn ex_jit_compile_runtime(maybe_rt : ?*ex_runtime) : cptr {
 	const rt = maybe_rt else return null;
-	if rt.*.bytecode == null { return null; }
-	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
-	if bc.*.function_count <= 1 { return null; }
-	var fn_count : u32 = bc.*.function_count;
+	if rt.bytecode == null { return null; }
+	var bc : *ex_bytecode = from_cptr(rt.bytecode, ex_bytecode);
+	if bc.function_count <= 1 { return null; }
+	var fn_count : u32 = bc.function_count;
 
 	var code_data : cptr = null;
 	var code_size : u32 = 0;
@@ -2361,39 +2330,39 @@ export fn ex_jit_compile_runtime(maybe_rt : ?*ex_runtime) : cptr {
 	if exec_mem != null {
 		mem.memcpy(mem.bytes_from_ptr(exec_mem, code_size as i64), mem.bytes_from_ptr(code_data, code_size as i64));
 		if ex_platform_protect_exec(exec_mem, code_size as u64) {
-			jit_raw = j_host_alloc(rt.*.host, sizeof(ex_jit_state), 8);
+			jit_raw = j_host_alloc(rt.host, sizeof(ex_jit_state), 8);
 			if jit_raw != null {
 				mem.memset(mem.bytes_from_ptr(jit_raw, sizeof(ex_jit_state) as i64), 0);
 				var jit : *ex_jit_state = from_cptr(jit_raw, ex_jit_state);
-				jit.*.code_buf = exec_mem;
-				jit.*.code_size = code_size as u64;
-				jit.*.owns_code = true;
-				jit.*.trampoline = exec_mem;
-				jit.*.function_count = fn_count;
-				jit.*.compiled_count = compiled;
-				ex_jit_init_helpers(&jit.*.helpers);
-				jit.*.entries = j_host_alloc(rt.*.host, (fn_count as u64) * 8, 8);
-				jit.*.fast_entries = j_host_alloc(rt.*.host, (fn_count as u64) * 8, 8);
-				jit.*.frame_sizes = j_host_alloc(rt.*.host, (fn_count as u64) * 4, 4);
-				if jit.*.entries != null and jit.*.fast_entries != null and jit.*.frame_sizes != null {
-					mem.memset(mem.bytes_from_ptr(jit.*.entries, ((fn_count as u64) * 8) as i64), 0);
-					mem.memset(mem.bytes_from_ptr(jit.*.fast_entries, ((fn_count as u64) * 8) as i64), 0);
+				jit.code_buf = exec_mem;
+				jit.code_size = code_size as u64;
+				jit.owns_code = true;
+				jit.trampoline = exec_mem;
+				jit.function_count = fn_count;
+				jit.compiled_count = compiled;
+				jit_init_helpers(&jit.helpers);
+				jit.entries = j_host_alloc(rt.host, (fn_count as u64) * 8, 8);
+				jit.fast_entries = j_host_alloc(rt.host, (fn_count as u64) * 8, 8);
+				jit.frame_sizes = j_host_alloc(rt.host, (fn_count as u64) * 4, 4);
+				if jit.entries != null and jit.fast_entries != null and jit.frame_sizes != null {
+					mem.memset(mem.bytes_from_ptr(jit.entries, ((fn_count as u64) * 8) as i64), 0);
+					mem.memset(mem.bytes_from_ptr(jit.fast_entries, ((fn_count as u64) * 8) as i64), 0);
 					var entry_offs : []u32 = mem.bytes_from_ptr(entry_offs_ptr, ((fn_count as u64) * 4) as i64) as []u32;
 					var fast_offs : []u32 = mem.bytes_from_ptr(fast_offs_ptr, ((fn_count as u64) * 4) as i64) as []u32;
-					var entries : []u64 = mem.bytes_from_ptr(jit.*.entries, ((fn_count as u64) * 8) as i64) as []u64;
-					var fast_entries : []u64 = mem.bytes_from_ptr(jit.*.fast_entries, ((fn_count as u64) * 8) as i64) as []u64;
-					var frame_sizes : []u32 = mem.bytes_from_ptr(jit.*.frame_sizes, ((fn_count as u64) * 4) as i64) as []u32;
+					var entries : []u64 = mem.bytes_from_ptr(jit.entries, ((fn_count as u64) * 8) as i64) as []u64;
+					var fast_entries : []u64 = mem.bytes_from_ptr(jit.fast_entries, ((fn_count as u64) * 8) as i64) as []u64;
+					var frame_sizes : []u32 = mem.bytes_from_ptr(jit.frame_sizes, ((fn_count as u64) * 4) as i64) as []u32;
 					var exec_base : u64 = exec_mem as u64;
 					for i in 0..fn_count {
-						var f : *ex_function_bc = element_at(bc.*.functions, i);
-						frame_sizes[i] = f.*.frame_size;
+						var f : *ex_function_bc = element_at(bc.functions, i);
+						frame_sizes[i] = f.frame_size;
 						if i > 0 and entry_offs[i] != (EX_AOT_NO_FUNC as u32) {
 							entries[i] = exec_base + (entry_offs[i] as u64);
 							fast_entries[i] = exec_base + (fast_offs[i] as u64);
 						}
 					}
 				} else {
-					ex_jit_destroy(jit_raw, rt.*.host);
+					ex_jit_destroy(jit_raw, rt.host);
 					jit_raw = null;
 				}
 			} else {

@@ -14,7 +14,7 @@ import "ssa/emit_bc_fuse"
 
 struct JumpPatch {
 	offset : u32; // byte offset of the instruction word (JUMP) or of the i32 operand
-	kind : u8;    // 0 = i32 relative byte offset at offset, 1 = EX_OP_JUMP s24 at offset
+	kind : u8;    // 0 = i32 relative byte offset at offset, 1 = JUMP s24 at offset
 }
 
 struct IndexedFusion {
@@ -92,16 +92,16 @@ fn emit_word(e : *BcEmitter, word : u32) : void {
 	push_word(e, word);
 }
 
-fn abc(e : *BcEmitter, op : ex_op, a : u8, b : u8, c : u8) : void {
-	emit_word(e, ex_insn_abc(op as u8, a, b, c));
+fn abc(e : *BcEmitter, op : Op, a : u8, b : u8, c : u8) : void {
+	emit_word(e, insn_abc(op as u8, a, b, c));
 }
 
-fn ad(e : *BcEmitter, op : ex_op, a : u8, d : u16) : void {
-	emit_word(e, ex_insn_ad(op as u8, a, d));
+fn ad(e : *BcEmitter, op : Op, a : u8, d : u16) : void {
+	emit_word(e, insn_ad(op as u8, a, d));
 }
 
 fn jump_word(s24 : i32) : u32 {
-	return ex_insn_j(ex_op.EX_OP_JUMP as u8, s24);
+	return insn_j(Op.JUMP as u8, s24);
 }
 
 fn emit_jump_placeholder(e : *BcEmitter) : JumpPatch {
@@ -110,7 +110,7 @@ fn emit_jump_placeholder(e : *BcEmitter) : JumpPatch {
 	return JumpPatch { offset, 1 };
 }
 
-fn emit_cond_jump_placeholder(e : *BcEmitter, op : ex_op, reg : u8) : JumpPatch {
+fn emit_cond_jump_placeholder(e : *BcEmitter, op : Op, reg : u8) : JumpPatch {
 	abc(e, op, reg, 0, 0);
 	const operand = code_size(e);
 	push_word(e, 0);
@@ -167,14 +167,14 @@ fn flush_dst(e : *BcEmitter, dst_off : u32, size : u32, scratch_index : u32) : v
 fn emit_copy(e : *BcEmitter, dst : u32, src : u32, size : u32) : void {
 	if size == 0 or dst == src { return; }
 	if fits_in_reg(dst) and fits_in_reg(src) {
-		if size == 4 { abc(e, .EX_OP_MOV_32, (dst >> 3) as u8, (src >> 3) as u8, 0); return; }
-		if size == 8 { abc(e, .EX_OP_MOV_64, (dst >> 3) as u8, (src >> 3) as u8, 0); return; }
+		if size == 4 { abc(e, .MOV_32, (dst >> 3) as u8, (src >> 3) as u8, 0); return; }
+		if size == 8 { abc(e, .MOV_64, (dst >> 3) as u8, (src >> 3) as u8, 0); return; }
 	}
 	if fits_in_reg(src) and dst <= 65535 {
-		if size == 1 { ad(e, .EX_OP_STORE_F8, (src >> 3) as u8, dst as u16); return; }
-		if size == 2 { ad(e, .EX_OP_STORE_F16, (src >> 3) as u8, dst as u16); return; }
+		if size == 1 { ad(e, .STORE_F8, (src >> 3) as u8, dst as u16); return; }
+		if size == 2 { ad(e, .STORE_F16, (src >> 3) as u8, dst as u16); return; }
 	}
-	abc(e, .EX_OP_COPY, 0, 0, 0);
+	abc(e, .COPY, 0, 0, 0);
 	push_word(e, dst);
 	push_word(e, src);
 	push_word(e, size);
@@ -187,17 +187,17 @@ fn emit_load_const(e : *BcEmitter, dst_off : u32, tid : u32, bits : u64) : void 
 		var v = (bits as u32) as i32;
 		if size == 1 { v = (bits as u8) as i32; }
 		else if size == 2 { v = (bits as u16) as i32; }
-		if v >= -32768 and v <= 32767 { ad(e, .EX_OP_LOAD_I16, r, (v as i16) as u16); }
+		if v >= -32768 and v <= 32767 { ad(e, .LOAD_I16, r, (v as i16) as u16); }
 		else {
-			abc(e, .EX_OP_LOAD_CONST_32, r, 0, 0);
+			abc(e, .LOAD_CONST_32, r, 0, 0);
 			push_word(e, v as u32);
 		}
 	}
 	else {
 		const signed_value = bits as i64;
-		if signed_value >= -32768 and signed_value <= 32767 { ad(e, .EX_OP_LOAD_I16_64, r, (signed_value as i16) as u16); }
+		if signed_value >= -32768 and signed_value <= 32767 { ad(e, .LOAD_I16_64, r, (signed_value as i16) as u16); }
 		else {
-			abc(e, .EX_OP_LOAD_CONST_64, r, 0, 0);
+			abc(e, .LOAD_CONST_64, r, 0, 0);
 			push_word64(e, bits);
 		}
 	}
@@ -207,10 +207,10 @@ fn emit_load_const(e : *BcEmitter, dst_off : u32, tid : u32, bits : u64) : void 
 fn emit_zero_fill(e : *BcEmitter, dst : u32, size : u32) : void {
 	if size == 0 { return; }
 	if fits_in_reg(dst) {
-		if size == 4 { ad(e, .EX_OP_LOAD_I16, (dst >> 3) as u8, 0); return; }
-		if size == 8 { ad(e, .EX_OP_LOAD_I16_64, (dst >> 3) as u8, 0); return; }
+		if size == 4 { ad(e, .LOAD_I16, (dst >> 3) as u8, 0); return; }
+		if size == 8 { ad(e, .LOAD_I16_64, (dst >> 3) as u8, 0); return; }
 	}
-	abc(e, .EX_OP_MEMZERO, 0, 0, 0);
+	abc(e, .MEMZERO, 0, 0, 0);
 	push_word(e, dst);
 	push_word(e, size);
 }
@@ -313,10 +313,10 @@ fn host_array(e : *BcEmitter, size : u64, alignment : u64) : cptr {
 // Entry code that moves raw parameters into their aligned slots.
 fn emit_param_load(e : *BcEmitter, dst : u32, src : u32, size : u32, scalar : bool) : void {
 	if scalar and fits_in_reg(dst) and src <= 65535 {
-		var op = ex_op.EX_OP_LOAD_F64;
-		if size == 1 { op = .EX_OP_LOAD_F8; }
-		else if size == 2 { op = .EX_OP_LOAD_F16; }
-		else if size == 4 { op = .EX_OP_LOAD_F32; }
+		var op = Op.LOAD_F64;
+		if size == 1 { op = .LOAD_F8; }
+		else if size == 2 { op = .LOAD_F16; }
+		else if size == 4 { op = .LOAD_F32; }
 		ad(e, op, reg_of_off(dst), src as u16);
 	}
 	else { emit_copy(e, dst, src, size); }
@@ -423,8 +423,6 @@ fn emit_function(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc) : v
 	emit_debug_info(e, f, out_fn, source_map_start);
 }
 
-// ---------------------------------------------------------------- module
-
 // Copies a list into host memory; null for an empty list.
 fn to_host(host : *ex_host, list : *List($T)) : cptr {
 	if list.size == 0 { return null; }
@@ -528,6 +526,6 @@ fn ssa_emit_bytecode(mod : *SsaModule, host : *ex_host, scratch : *ex_arena, do_
 	bc.const_data_size = mod.const_data.size as u32;
 	bc.const_relocs = to_host(host, &mod.const_relocs) as ?*u32;
 	bc.const_reloc_count = mod.const_relocs.size as u32;
-	if mod.const_relocs.size > 0 { ex_self_bytecode_relocate_const_data(bc, cptr_of(bc.const_data), true); }
+	if mod.const_relocs.size > 0 { bytecode_relocate_const_data(bc, cptr_of(bc.const_data), true); }
 	return bc;
 }

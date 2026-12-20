@@ -11,8 +11,6 @@ import "base"
 import "check/core"
 import "ssa/ir"
 
-// ---------------------------------------------------------------- helpers
-
 fn opt_arena(mod : *SsaModule) : *ex_arena {
 	if const sa = mod.opt_scratch { return sa; }
 	return mod.arena;
@@ -149,8 +147,6 @@ fn clear_operands(inst : *SsaInst) : void {
 	inst.op2 = SSA_INVALID_VAL;
 }
 
-// ---------------------------------------------------------------- constant hoisting
-
 fn is_hoistable_const(op : SsaOp) : bool {
 	return op == .CONST_INT or op == .CONST_FLOAT or op == .CONST_BOOL or op == .CONST_FUNC
 		or op == .GLOBAL_PTR or op == .CONST_PTR;
@@ -200,8 +196,6 @@ fn pass_hoist_constants(mod : *SsaModule, f : *SsaFunction) : bool {
 	}
 	return changed;
 }
-
-// ---------------------------------------------------------------- mem2reg
 
 struct ActivePromoRegion {
 	kind : SsaOp;
@@ -694,8 +688,6 @@ fn pass_mem2reg(mod : *SsaModule, f : *SsaFunction) : bool {
 	return m.changed;
 }
 
-// ---------------------------------------------------------------- GVN
-
 struct GvnEntry {
 	value : u32;
 	hash : u64;
@@ -839,8 +831,6 @@ fn pass_gvn(mod : *SsaModule, f : *SsaFunction) : bool {
 	if g.changed { apply_replacements(f, g.repl); }
 	return g.changed;
 }
-
-// ---------------------------------------------------------------- simplification
 
 fn mask_int_bits(v : u64, k : SsaTypeKind) : u64 {
 	match k {
@@ -1448,8 +1438,6 @@ fn pass_simplify(mod : *SsaModule, f : *SsaFunction) : bool {
 	return changed;
 }
 
-// ---------------------------------------------------------------- dead code elimination
-
 fn is_alloca_value(f : *SsaFunction, v : u32, n : u32) : bool {
 	return v < n and ssa_inst_at(f, v).op == .ALLOCA;
 }
@@ -1503,8 +1491,6 @@ fn pass_dce(mod : *SsaModule, f : *SsaFunction) : bool {
 	}
 	return changed;
 }
-
-// ---------------------------------------------------------------- inlining
 
 struct Inliner {
 	mod : *SsaModule;
@@ -1702,8 +1688,6 @@ fn pass_inline(mod : *SsaModule, f : *SsaFunction) : bool {
 	return inlined;
 }
 
-// ---------------------------------------------------------------- SROA
-
 fn sroa_field(mod : *SsaModule, t : *SsaType, offset : u32, value_type : u32) : i32 {
 	for fi in 0..t.field_count {
 		const fl = mod.fields.at((t.field_start + fi) as i32);
@@ -1864,8 +1848,6 @@ fn pass_sroa(mod : *SsaModule, f : *SsaFunction) : bool {
 	return changed;
 }
 
-// ---------------------------------------------------------------- LICM
-
 fn is_licm_hoistable(op : SsaOp) : bool {
 	match op {
 		case .ADD, .SUB, .MUL, .NEG, .NOT, .BIT_NOT, .BIT_AND, .BIT_OR,
@@ -1958,8 +1940,6 @@ fn pass_licm(mod : *SsaModule, f : *SsaFunction) : bool {
 	}
 	return changed;
 }
-
-// ---------------------------------------------------------------- bounds check elimination
 
 struct Bce {
 	mod : *SsaModule;
@@ -2284,8 +2264,6 @@ fn pass_bce(mod : *SsaModule, f : *SsaFunction) : bool {
 	return b.changed;
 }
 
-// ---------------------------------------------------------------- block flattening
-
 struct Flatten {
 	f : *SsaFunction;
 	repl : []u32;
@@ -2444,8 +2422,6 @@ fn pass_flatten_blocks(mod : *SsaModule, f : *SsaFunction) : bool {
 	if s.changed { apply_replacements(f, s.repl); }
 	return s.changed;
 }
-
-// ---------------------------------------------------------------- region value pruning
 
 fn block_is_ancestor(f : *SsaFunction, ancestor : u32, child : u32) : bool {
 	if ancestor == SSA_INVALID_BLOCK or child == SSA_INVALID_BLOCK { return false; }
@@ -2856,8 +2832,6 @@ fn pass_prune_region_values(mod : *SsaModule, f : *SsaFunction) : bool {
 	}
 	return changed;
 }
-
-// ---------------------------------------------------------------- driver
 
 fn ssa_optimize_function(mod : *SsaModule, f : *SsaFunction) : void {
 	if not f.has_body { return; }

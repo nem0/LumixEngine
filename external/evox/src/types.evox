@@ -8,8 +8,6 @@ import "list"
 import "base"
 import "ast"
 
-// ---------------------------------------------------------------- constructors
-
 fn as_type(t : *$T) : *ResolvedType { return cast(t, ResolvedType); }
 fn no_type() : ?*ResolvedType { return null; }
 
@@ -77,11 +75,9 @@ fn new_function_resolved_type(arena : *ex_arena) : *FunctionResolvedType {
 	return result;
 }
 
-// ---------------------------------------------------------------- classification
-
 fn kind_of(t : *ResolvedType) : TypeKind { return t.kind; }
 fn kind_in(kind : TypeKind, first : TypeKind, last : TypeKind) : bool {
-	return (kind as i32) >= (first as i32) and (kind as i32) <= (last as i32);
+	return kind >= first and kind <= last;
 }
 
 // is_integer_type and is_numeric_type deliberately report concrete types only.
@@ -99,8 +95,6 @@ fn numeric_storage_kind(t : *ResolvedType) : TypeKind {
 	const backing = cast(t, EnumResolvedType).backing_type;
 	return is_resolved(backing) ? backing.kind : .I32;
 }
-
-// ---------------------------------------------------------------- layout
 
 fn align_to(offset : u32, alignment : u32) : u32 {
 	return (offset + alignment - 1) & ~(alignment - 1);
@@ -198,12 +192,10 @@ fn is_type_factory(function : *FunctionExpression) : bool {
 	return return_type.kind == .META and not cast(return_type, MetaType).runtime;
 }
 
-// ---------------------------------------------------------------- equality
-
 fn types_equal(a : *ResolvedType, b : *ResolvedType) : bool {
 	if a == b { return true; }
 	if a.kind != b.kind { return false; }
-	if (a.kind as i32) < (TypeKind.META as i32) { return true; }
+	if a.kind < TypeKind.META { return true; }
 	match a.kind {
 		case .META: return true;
 		case .FUNCTION:
@@ -283,8 +275,6 @@ fn is_zeroable(t : *ResolvedType) : bool {
 	}
 }
 
-// ---------------------------------------------------------------- compile-time numbers
-
 fn read_bytes(source : *u8, destination : cptr, size : i64) : void {
 	mem.memcpy(mem.bytes_from_ptr(destination, size), mem.bytes_from_ptr(source as cptr, size));
 }
@@ -325,9 +315,7 @@ fn comptime_to_f64(p : *u8, kind : TypeKind) : f64 {
 	}
 }
 
-fn compare_i64(a : i64, b : i64) : i32 { return a < b ? -1 : (a > b ? 1 : 0); }
 fn compare_u64(a : u64, b : u64) : i32 { return a < b ? -1 : (a > b ? 1 : 0); }
-fn compare_f64(a : f64, b : f64) : i32 { return a < b ? -1 : (a > b ? 1 : 0); }
 
 // |value| as u64, also for the minimum i64.
 fn magnitude(value : i64) : u64 { return ((-(value + 1)) as u64) + 1; }
@@ -335,14 +323,18 @@ fn magnitude(value : i64) : u64 { return ((-(value + 1)) as u64) + 1; }
 fn compare_comptime_numeric(a : ComptimeValue, b : ComptimeValue) : i32 {
 	const ak = a.value_type.kind;
 	const bk = b.value_type.kind;
-	if is_float_kind(ak) or is_float_kind(bk) { return compare_f64(comptime_to_f64(bytes_of(a), ak), comptime_to_f64(bytes_of(b), bk)); }
+	if is_float_kind(ak) or is_float_kind(bk) {
+		const af = comptime_to_f64(bytes_of(a), ak);
+		const bf = comptime_to_f64(bytes_of(b), bk);
+		return af < bf ? -1 : (af > bf ? 1 : 0);
+	}
 	const a_unsigned = is_unsigned_kind(ak);
 	const b_unsigned = is_unsigned_kind(bk);
 	const ai = comptime_to_i64(bytes_of(a), ak);
 	const bi = comptime_to_i64(bytes_of(b), bk);
 	if a_unsigned == b_unsigned {
 		if a_unsigned { return compare_u64(comptime_to_u64(bytes_of(a), ak), comptime_to_u64(bytes_of(b), bk)); }
-		return compare_i64(ai, bi);
+		return ai < bi ? -1 : (ai > bi ? 1 : 0);
 	}
 	if a_unsigned { return bi < 0 ? 1 : compare_u64(comptime_to_u64(bytes_of(a), ak), bi as u64); }
 	return ai < 0 ? -1 : compare_u64(ai as u64, comptime_to_u64(bytes_of(b), bk));
@@ -369,8 +361,6 @@ fn write_comptime_numeric(dst : *u8, src : *u8, src_kind : TypeKind, dst_kind : 
 		case: panic("write_comptime_numeric: not a numeric type");
 	}
 }
-
-// ---------------------------------------------------------------- names
 
 fn primitive_type_name(kind : TypeKind) : []const u8 {
 	match kind {
@@ -409,13 +399,8 @@ fn text_byte(out : *TextBuilder, c : u8) : void {
 	}
 }
 
-fn append_view(out : *TextBuilder, value : []const u8) : void {
-	const s = value;
-	for i in 0..value.length { text_byte(out, s[i]); }
-}
-
 fn append_text(out : *TextBuilder, value : []const u8) : void {
-	append_view(out, value);
+	for i in 0..value.length { text_byte(out, value[i]); }
 }
 
 fn append_decimal(out : *TextBuilder, value : u64) : void {
@@ -442,8 +427,8 @@ fn append_type_name(out : *TextBuilder, t : *ResolvedType) : void {
 		return;
 	}
 	match t.kind {
-		case .ENUM: append_view(out, cast(t, EnumResolvedType).decl.cached_name);
-		case .STRUCT: append_view(out, cast(t, StructResolvedType).decl.cached_name);
+		case .ENUM: append_text(out, cast(t, EnumResolvedType).decl.cached_name);
+		case .STRUCT: append_text(out, cast(t, StructResolvedType).decl.cached_name);
 		case .FUNCTION:
 			const function = cast(t, FunctionResolvedType);
 			append_text(out, "fn(");
@@ -452,7 +437,7 @@ fn append_type_name(out : *TextBuilder, t : *ResolvedType) : void {
 				if i != 0 { append_text(out, ", "); }
 				if param.is_comptime { append_text(out, "comptime "); }
 				if param.name.length > 0 {
-					append_view(out, param.name);
+					append_text(out, param.name);
 					append_text(out, " : ");
 				}
 				append_type_name(out, param.value_type);
@@ -516,21 +501,21 @@ fn reflected_type_name(arena : *ex_arena, t : *ResolvedType) : []const u8 {
 fn factory_type_name(arena : *ex_arena, function : *FunctionExpression, args : *List(ComptimeValue)) : []const u8 {
 	var out : TextBuilder = undefined;
 	out.length = 0;
-	append_view(&out, function.base.token.value);
-	append_text(&out, "(");
+	out.append_text(function.base.token.value);
+	out.append_text("(");
 	for i in 0..args.size {
-		if i != 0 { append_text(&out, ", "); }
+		if i != 0 { out.append_text(", "); }
 		const arg = args.at(i).*;
 		const is_value = arg.kind == .VALUE and is_resolved(arg.value_type);
-		if arg.kind == .TYPE { append_type_name(&out, arg.value_type); }
-		else if is_value and arg.value_type.kind == .BOOL { append_text(&out, bytes_of(arg).* != 0 ? "true" : "false"); }
-		else if is_value and is_unsigned_kind(arg.value_type.kind) { append_decimal(&out, comptime_to_u64(bytes_of(arg), arg.value_type.kind)); }
+		if arg.kind == .TYPE { out.append_type_name(arg.value_type); }
+		else if is_value and arg.value_type.kind == .BOOL { out.append_text(bytes_of(arg).* != 0 ? "true" : "false"); }
+		else if is_value and is_unsigned_kind(arg.value_type.kind) { out.append_decimal(comptime_to_u64(bytes_of(arg), arg.value_type.kind)); }
 		else if is_value and (arg.value_type.kind == .UNTYPED_INT or kind_in(arg.value_type.kind, .I8, .ISIZE)) {
-			append_signed(&out, comptime_to_i64(bytes_of(arg), arg.value_type.kind));
+			out.append_signed(comptime_to_i64(bytes_of(arg), arg.value_type.kind));
 		}
-		else { append_text(&out, "value"); }
+		else { out.append_text("value"); }
 	}
-	append_text(&out, ")");
+	out.append_text(")");
 	return builder_to_arena(arena, &out);
 }
 

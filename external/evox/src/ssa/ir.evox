@@ -62,7 +62,7 @@ extern struct SsaType {
 }
 
 fn ssa_type_kind_in(k : SsaTypeKind, first : SsaTypeKind, last : SsaTypeKind) : bool {
-	return (k as u8) >= (first as u8) and (k as u8) <= (last as u8);
+	return k >= first and k <= last;
 }
 fn ssa_type_is_int(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, .I8, .U64); }
 fn ssa_type_is_signed_int(k : SsaTypeKind) : bool { return ssa_type_kind_in(k, .I8, .I64); }
@@ -134,7 +134,7 @@ enum SsaOp : u8 {
 	UNREACHABLE
 }
 
-fn ssa_op_is_terminator(op : SsaOp) : bool { return (op as u8) >= (SsaOp.YIELD_BLOCK as u8) and (op as u8) <= (SsaOp.UNREACHABLE as u8); }
+fn ssa_op_is_terminator(op : SsaOp) : bool { return op >= SsaOp.YIELD_BLOCK and op <= SsaOp.UNREACHABLE; }
 fn ssa_op_is_region(op : SsaOp) : bool { return op == .IF or op == .LOOP or op == .BLOCK; }
 fn ssa_op_has_extra_vals(op : SsaOp) : bool {
 	return op == .CALL_DIRECT or op == .CALL_INDIRECT or op == .YIELD_BLOCK or op == .BREAK

@@ -28,8 +28,6 @@ struct CallTarget {
 	receiver_offset : i32;
 }
 
-fn no_target() : CallTarget { return CallTarget { null, null, null, 0 }; }
-
 fn target_found(target : CallTarget) : bool {
 	if target.function_type != null { return true; }
 	if const function = target.function { return function.is_template; }
@@ -48,23 +46,23 @@ fn symbol_kind_name(symbol : *Symbol) : []const u8 {
 
 fn resolve_ufcs_call_target(c : *Checker, unit : *Unit, call : *CallExpression) : CallTarget {
 	const member = cast(call.callee, MemberExpression);
-	var object = member.expression else return no_target();
+	var object = member.expression else return zero;
 	var receiver_type = object.resolved_type;
 	if receiver_type.kind == .POINTER { receiver_type = cast(receiver_type, PointerResolvedType).inner; }
 
 	// The receiver's namespace wins; lexical lookup is only a fallback.
-	var ref = no_symbol_ref();
+	var ref : SymbolRef = zero;
 	if const namespace_unit = find_type_namespace_unit(receiver_type) {
 		if const candidate = find_symbol(namespace_unit, member.name.value) {
 			ref = SymbolRef { namespace_unit, candidate, false, false };
-			if not check_symbol(c, namespace_unit, candidate) { return no_target(); }
+			if not check_symbol(c, namespace_unit, candidate) { return zero; }
 		}
 	}
 	if ref.symbol == null { ref = resolve_symbol(c, unit, empty_string(), member.name.value, .CHECKED, no_type()); }
-	if ref.check_failed { return no_target(); }
+	if ref.check_failed { return zero; }
 	if not symbol_found(ref) {
 		error_name(c, call.base.token, "Could not resolve member function: ", member.name.value);
-		return no_target();
+		return zero;
 	}
 
 	const function = as_function_expression(ref.symbol);
@@ -75,7 +73,7 @@ fn resolve_ufcs_call_target(c : *Checker, unit : *Unit, call : *CallExpression) 
 	}
 	var fn_type = as_function_type(declared) else {
 		error_format(c, call.base.token, `Cannot call {symbol_kind_name(symbol_of(ref))} '{symbol_of(ref).name}' as a function`);
-		return no_target();
+		return zero;
 	};
 	return CallTarget { fn_type, function, owner_of(ref), 1 };
 }
@@ -101,7 +99,7 @@ fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext,
 			}
 			var ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, first_arg_type);
 			callee = check_identifier_expr(c, unit, ctx, call.callee, no_type(), no_type(), &ref);
-			if callee == null { return no_target(); }
+			if callee == null { return zero; }
 			const function = as_function_expression(ref.symbol);
 			if const callee_function = function {
 				if callee_function.is_template { return CallTarget { null, callee_function, owner_of(ref), 0 }; }
@@ -111,10 +109,10 @@ fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext,
 	else if call.callee.kind == .MEMBER {
 		var lookup : MemberLookupResult = undefined;
 		lookup.missing = false;
-		lookup.symbol = no_symbol_ref();
+		lookup.symbol = zero;
 		callee = check_member_expr(c, unit, ctx, call.callee, no_type(), &lookup);
 		if lookup.missing { return resolve_ufcs_call_target(c, unit, call); }
-		if callee == null { return no_target(); }
+		if callee == null { return zero; }
 		if symbol_found(lookup.symbol) {
 			const function = as_function_expression(lookup.symbol.symbol);
 			if const callee_function = function {
@@ -123,17 +121,17 @@ fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext,
 		}
 	}
 	else { callee = check_expr(c, unit, ctx, call.callee, no_type()); }
-	var called = callee else return no_target();
+	var called = callee else return zero;
 	const t = called.resolved_type;
-	if not is_resolved(t) { return no_target(); }
+	if not is_resolved(t) { return zero; }
 	if t.kind == .FUNCTION {
-		var target = no_target();
+		var target : CallTarget = zero;
 		target.function_type = cast(t, FunctionResolvedType);
 		return target;
 	}
 	if t.kind == .NULLABLE { _ = error_type(c, call.base.token, "Cannot call nullable function type without a null check: ", t); }
 	else { _ = error_type(c, call.base.token, "Cannot call non-function type ", t); }
-	return no_target();
+	return zero;
 }
 
 // `value.foo()` calls `foo(&value)` when the first parameter of `foo` is a pointer to the type of `value`.

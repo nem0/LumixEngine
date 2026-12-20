@@ -68,3 +68,7 @@ fn string_from_view(s : ex_string_view) : []const u8 {
 fn view_of(s : []const u8) : ex_string_view {
 	return ex_string_view { ((s as []byte) as cptr) as cstr, s.length as i64 };
 }
+
+// Content equality of C ABI strings.
+fn sv_eq(a : ex_string_view, b : ex_string_view) : bool { return string_from_view(a) == string_from_view(b); }
+fn sv_eq_lit(a : ex_string_view, b : []const u8) : bool { return string_from_view(a) == b; }

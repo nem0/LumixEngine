@@ -19,8 +19,6 @@ import "check/operators"
 import "check/call"
 import "check/stmt"
 
-// ---------------------------------------------------------------- scratch stack
-
 fn fail_comptime_stack(c : *Checker) : void {
 	if c.comptime_stack_exhausted { return; }
 	c.comptime_stack_exhausted = true;
@@ -196,8 +194,6 @@ fn coerce_comptime_value(c : *Checker, value : ComptimeValue, target : *Resolved
 	return no_value();
 }
 
-// ---------------------------------------------------------------- helpers
-
 fn as_type_value(c : *Checker, result : ComptimeValue, token : Token) : ?*ResolvedType {
 	if result.kind == .FAILURE { return no_type(); }
 	if result.kind == .TYPE { return resolved_or_null(result.value_type); }
@@ -295,8 +291,6 @@ fn resolve_sizeof_value(c : *Checker, unit : *Unit, sz : *SizeofExpression, ctx 
 	sz.value = sz.is_align ? type_alignment(measured) as u64 : byte_size as u64;
 	return true;
 }
-
-// ---------------------------------------------------------------- reflection
 
 fn allocate_descriptors(c : *Checker, unit : *Unit, slice_type : *ResolvedType, count : i32, data : *cptr) : ComptimeValue {
 	const element = cast(slice_type, SliceResolvedType).element_type;
@@ -431,8 +425,6 @@ fn eval_type_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Func
 		case: return no_value();
 	}
 }
-
-// ---------------------------------------------------------------- calls
 
 // T::attribute()
 fn eval_attribute_call(c : *Checker, unit : *Unit, call : *CallExpression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
@@ -581,8 +573,6 @@ fn eval_call(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionChe
 	}
 	return result;
 }
-
-// ---------------------------------------------------------------- member and index
 
 fn eval_enum_access(c : *Checker, t : *ResolvedType, name : []const u8) : ComptimeValue {
 	const en = cast(t, EnumResolvedType);
@@ -757,8 +747,6 @@ fn eval_bracket(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Function
 	return no_value();
 }
 
-// ---------------------------------------------------------------- operators
-
 fn is_signed_integer_kind(kind : TypeKind) : bool {
 	return kind == .I8 or kind == .I16 or kind == .I32 or kind == .I64 or kind == .ISIZE or kind == .UNTYPED_INT;
 }
@@ -850,7 +838,7 @@ fn comptime_error(c : *Checker, message : []const u8) : ComptimeValue {
 
 // Operands already share the type `t`.
 fn arithmetic_op(c : *Checker, op : TokenType, t : *ResolvedType, lhs : *u8, rhs : *u8) : ComptimeValue {
-	const kind = t.kind;
+	const kind = numeric_storage_kind(t);
 	if is_float_kind(kind) {
 		const a = comptime_to_f64(lhs, kind);
 		const b = comptime_to_f64(rhs, kind);
@@ -959,6 +947,10 @@ fn eval_binary(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionC
 		return eval_bitwise(c, be, lhs, rhs);
 	}
 
+	if lhs.kind == .VALUE and rhs.kind == .VALUE and lhs.value_type.kind == .ENUM and types_equal(lhs.value_type, rhs.value_type) {
+		return arithmetic_op(c, be.op, lhs.value_type, bytes_of(lhs), bytes_of(rhs));
+	}
+
 	var numeric = lhs.kind == .VALUE and rhs.kind == .VALUE;
 	if numeric { numeric = is_numeric_or_untyped(lhs.value_type) and is_numeric_or_untyped(rhs.value_type); }
 	if not numeric { return binary_type_error(c, token, "Expected numeric values, got ", lhs.value_type, rhs.value_type); }
@@ -1041,8 +1033,6 @@ fn eval_unary(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCh
 	var negated = zero_value - (comptime_to_i64(bytes_of(operand), t.kind) as u64);
 	return copy_comptime_value(c, t, (&negated) as cptr, type_byte_size(t));
 }
-
-// ---------------------------------------------------------------- literals and types
 
 fn eval_aggregate(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
 	const t = expr.resolved_type;

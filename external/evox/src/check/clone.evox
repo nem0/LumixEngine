@@ -19,25 +19,20 @@ import "check/stmt"
 
 fn make_comptime_value_expression(c : *Checker, unit : *Unit, arg : ComptimeValue) : *Expression {
 	match arg.kind {
-				case .TYPE:
+		case .TYPE:
 			const type_expr = new_expr_in(unit.arena, ResolvedTypeExpression, .RESOLVED_TYPE);
 			type_expr.base.resolved_type = arg.value_type;
 			return cast(type_expr, Expression);
 		case .VALUE:
-			if not is_resolved(arg.value_type) { return invalid_expression(unit); }
+			if not is_resolved(arg.value_type) { return new_expr_in(unit.arena, Expression, .INVALID); }
 			const expr = new_expr_in(unit.arena, Expression, .CONSTANT);
 			expr.resolved_type = arg.value_type;
 			expr.eval_stage = comptime_stage_for_type(c, arg.value_type);
 			// Freeze the existing value instead of decoding it into literal syntax.
 			expr.comptime_value = persist(unit.arena, arg);
 			return expr;
-		case: return invalid_expression(unit);
+		case: return new_expr_in(unit.arena, Expression, .INVALID);
 	}
-}
-
-// Stands for a value that can not be written as an expression; checking it reports an error.
-fn invalid_expression(unit : *Unit) : *Expression {
-	return new_expr_in(unit.arena, Expression, .INVALID);
 }
 
 // A zeroed expression node with its default field values.

@@ -293,7 +293,14 @@ fn check_binary_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 			if not check_equality(c, expr, bin, lhs_type, rhs) { return null; }
 			result = primitive(c, .BOOL);
 		case .LT, .LT_EQUAL, .GT, .GT_EQUAL:
-			if resolve_numeric(c, expr, bin, lhs_type, rhs, .COMPARISON) == null { return null; }
+			// Enums of one type are ordered by their backing integer values.
+			if lhs_type.kind == .ENUM or rhs.kind == .ENUM {
+				if not types_equal(lhs_type, rhs) {
+					_ = compare_error(c, expr, lhs_type, rhs);
+					return null;
+				}
+			}
+			else if resolve_numeric(c, expr, bin, lhs_type, rhs, .COMPARISON) == null { return null; }
 			result = primitive(c, .BOOL);
 		case .AND, .OR:
 			const bool_type = primitive(c, .BOOL);

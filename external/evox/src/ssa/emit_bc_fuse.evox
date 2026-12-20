@@ -13,7 +13,7 @@ struct FmaMatch {
 	a : u32;
 	b : u32;
 	c : u32;
-	op : ex_op;
+	op : Op;
 }
 
 fn is_skipped(e : *BcEmitter, v : u32) : bool { return e.skip_inst.at(v as i32).*; }
@@ -73,10 +73,10 @@ fn match_fma(e : *BcEmitter, f : *SsaFunction, inst : *SsaInst, out : *FmaMatch)
 		}
 	}
 	const single = tk == .F32;
-	var op = single ? ex_op.EX_OP_MADD_F32 : ex_op.EX_OP_MADD_F64;
-	if not prod_neg and add_neg { op = single ? .EX_OP_MSUB_F32 : .EX_OP_MSUB_F64; }
-	else if prod_neg and not add_neg { op = single ? .EX_OP_NMADD_F32 : .EX_OP_NMADD_F64; }
-	else if prod_neg and add_neg { op = single ? .EX_OP_NMSUB_F32 : .EX_OP_NMSUB_F64; }
+	var op = single ? Op.MADD_F32 : Op.MADD_F64;
+	if not prod_neg and add_neg { op = single ? .MSUB_F32 : .MSUB_F64; }
+	else if prod_neg and not add_neg { op = single ? .NMADD_F32 : .NMADD_F64; }
+	else if prod_neg and add_neg { op = single ? .NMSUB_F32 : .NMSUB_F64; }
 	out.a = a;
 	out.b = b;
 	out.c = addend;
@@ -84,7 +84,7 @@ fn match_fma(e : *BcEmitter, f : *SsaFunction, inst : *SsaInst, out : *FmaMatch)
 	return true;
 }
 
-fn is_comparison(op : SsaOp) : bool { return (op as u8) >= (SsaOp.EQ as u8) and (op as u8) <= (SsaOp.GE as u8); }
+fn is_comparison(op : SsaOp) : bool { return op >= SsaOp.EQ and op <= SsaOp.GE; }
 
 fn negated_comparison(op : SsaOp) : SsaOp {
 	match op {
@@ -98,28 +98,28 @@ fn negated_comparison(op : SsaOp) : SsaOp {
 	}
 }
 
-fn cmp_jump_op(comparison : SsaOp, tk : SsaTypeKind, jump_if_true : bool, out : *ex_op) : bool {
+fn cmp_jump_op(comparison : SsaOp, tk : SsaTypeKind, jump_if_true : bool, out : *Op) : bool {
 	const cmp = jump_if_true ? comparison : negated_comparison(comparison);
 	if tk == .I32 {
 		match cmp {
-			case .EQ: out.* = .EX_OP_JE_I32;
-			case .NE: out.* = .EX_OP_JNE_I32;
-			case .LT: out.* = .EX_OP_JLT_I32;
-			case .LE: out.* = .EX_OP_JLE_I32;
-			case .GT: out.* = .EX_OP_JGT_I32;
-			case .GE: out.* = .EX_OP_JGE_I32;
+			case .EQ: out.* = .JE_I32;
+			case .NE: out.* = .JNE_I32;
+			case .LT: out.* = .JLT_I32;
+			case .LE: out.* = .JLE_I32;
+			case .GT: out.* = .JGT_I32;
+			case .GE: out.* = .JGE_I32;
 			case: return false;
 		}
 		return true;
 	}
 	if tk == .I64 {
 		match cmp {
-			case .EQ: out.* = .EX_OP_JE_I64;
-			case .NE: out.* = .EX_OP_JNE_I64;
-			case .LT: out.* = .EX_OP_JLT_I64;
-			case .LE: out.* = .EX_OP_JLE_I64;
-			case .GT: out.* = .EX_OP_JGT_I64;
-			case .GE: out.* = .EX_OP_JGE_I64;
+			case .EQ: out.* = .JE_I64;
+			case .NE: out.* = .JNE_I64;
+			case .LT: out.* = .JLT_I64;
+			case .LE: out.* = .JLE_I64;
+			case .GT: out.* = .JGT_I64;
+			case .GE: out.* = .JGE_I64;
 			case: return false;
 		}
 		return true;
@@ -127,10 +127,10 @@ fn cmp_jump_op(comparison : SsaOp, tk : SsaTypeKind, jump_if_true : bool, out : 
 	if tk == .F64 and not jump_if_true {
 		// The F64 jumps are exact negations of the comparison, so NaN behaves correctly.
 		match cmp {
-			case .GE: out.* = .EX_OP_JGE_F64;
-			case .GT: out.* = .EX_OP_JGT_F64;
-			case .LE: out.* = .EX_OP_JLE_F64;
-			case .LT: out.* = .EX_OP_JLT_F64;
+			case .GE: out.* = .JGE_F64;
+			case .GT: out.* = .JGT_F64;
+			case .LE: out.* = .JLE_F64;
+			case .LT: out.* = .JLT_F64;
 			case: return false;
 		}
 		return true;
@@ -138,15 +138,15 @@ fn cmp_jump_op(comparison : SsaOp, tk : SsaTypeKind, jump_if_true : bool, out : 
 	return false;
 }
 
-fn cmp_jump_imm_op(comparison : SsaOp, jump_if_true : bool, out : *ex_op) : bool {
+fn cmp_jump_imm_op(comparison : SsaOp, jump_if_true : bool, out : *Op) : bool {
 	const cmp = jump_if_true ? comparison : negated_comparison(comparison);
 	match cmp {
-		case .EQ: out.* = .EX_OP_JE_I32_S8;
-		case .NE: out.* = .EX_OP_JNE_I32_S8;
-		case .LT: out.* = .EX_OP_JLT_I32_S8;
-		case .LE: out.* = .EX_OP_JLE_I32_S8;
-		case .GT: out.* = .EX_OP_JGT_I32_S8;
-		case .GE: out.* = .EX_OP_JGE_I32_S8;
+		case .EQ: out.* = .JE_I32_S8;
+		case .NE: out.* = .JNE_I32_S8;
+		case .LT: out.* = .JLT_I32_S8;
+		case .LE: out.* = .JLE_I32_S8;
+		case .GT: out.* = .JGT_I32_S8;
+		case .GE: out.* = .JGE_I32_S8;
 		case: return false;
 	}
 	return true;
@@ -168,7 +168,7 @@ fn i32_s8_imm(f : *SsaFunction, v : u32, out : *u8) : bool {
 	return false;
 }
 
-fn emit_cmp_jump_placeholder(e : *BcEmitter, op : ex_op, lhs : u8, rhs : u8) : JumpPatch {
+fn emit_cmp_jump_placeholder(e : *BcEmitter, op : Op, lhs : u8, rhs : u8) : JumpPatch {
 	abc(e, op, lhs, rhs, 0);
 	const operand = code_size(e);
 	push_word(e, 0);
@@ -178,7 +178,7 @@ fn emit_cmp_jump_placeholder(e : *BcEmitter, op : ex_op, lhs : u8, rhs : u8) : J
 fn emit_cmp_jump_for_inst(e : *BcEmitter, ci : *SsaInst, jump_if_true : bool) : JumpPatch {
 	const tk = operand_kind(e, ci.op0);
 	var imm : u8 = 0;
-	var op = ex_op.EX_OP_JZ;
+	var op = Op.JZ;
 	if tk == .I32 and i32_s8_imm(e.fn_current, ci.op1, &imm) and cmp_jump_imm_op(ci.op, jump_if_true, &op) {
 		const lr = load_reg(e, ci.op0, 0);
 		return emit_cmp_jump_placeholder(e, op, lr, imm);
@@ -387,8 +387,6 @@ fn select_and_fuse(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
 		}
 	}
 }
-
-// ---------------------------------------------------------------- post-layout coalescing
 
 fn is_coalesceable_def(e : *BcEmitter, inst : *SsaInst) : bool {
 	match inst.op {

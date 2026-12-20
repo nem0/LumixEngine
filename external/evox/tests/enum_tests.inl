@@ -787,3 +787,139 @@ TEST(BackedEnumValuesReflectionPreservesDiscriminants) {
 	CAPI_END(module);
 	return true;
 }
+
+// Enums of one type are ordered by their backing integer values.
+TEST(EnumOrderingRuntime) {
+	const char* source = R"(
+		enum Level : i32 { Low = -5, Mid = 0, High = 7 }
+		fn rank(a : Level, b : Level) : i32 {
+			var result = 0;
+			if a < b { result += 1; }
+			if a <= b { result += 2; }
+			if a > b { result += 4; }
+			if a >= b { result += 8; }
+			return result;
+		}
+		fn main() : i32 {
+			// Low<High: 1+2, High>Low: 4+8, Mid vs Mid: 2+8, Low<Mid (negative backing): 1+2
+			return rank(.Low, .High) * 1000000 + rank(.High, .Low) * 10000 + rank(.Mid, .Mid) * 100 + rank(.Low, .Mid);
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(3 * 1000000 + 12 * 10000 + 10 * 100 + 3, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(EnumOrderingUnsignedBacking) {
+	const char* source = R"(
+		enum Byte : u8 { Small = 1, Big = 200 }
+		enum Wide : u64 { Small = 1, Huge = 0xffffffffffffffff }
+		fn main() : i32 {
+			var a : Byte = .Small;
+			var b : Byte = .Big;
+			var c : Wide = .Small;
+			var d : Wide = .Huge;
+			var result = 0;
+			if a < b { result += 1; }
+			if b > a { result += 2; }
+			if c < d { result += 4; }
+			if d >= c { result += 8; }
+			return result;
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(15, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(EnumOrderingComptime) {
+	const char* source = R"(
+		enum Level : i32 { Low = -5, Mid = 0, High = 7 }
+		enum Byte : u8 { Small = 1, Big = 200 }
+		comptime a = Level.Low < Level.High;
+		comptime b = Level.High <= Level.Mid;
+		comptime c = Level.Mid > Level.Low;
+		comptime d = Byte.Small >= Byte.Big;
+		comptime e = Byte.Big > Byte.Small;
+		fn main() : i32 {
+			var result = 0;
+			if a { result += 1; }
+			if b { result += 2; }
+			if c { result += 4; }
+			if d { result += 8; }
+			if e { result += 16; }
+			return result;
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(1 + 4 + 16, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(EnumOrderingShorthandAndRange) {
+	const char* source = R"(
+		enum Kind : u8 { A, B, C, D, E }
+		fn in_range(k : Kind) : bool { return k >= .B and k <= .D; }
+		fn main() : i32 {
+			return (in_range(.A) ? 1 : 0) + (in_range(.B) ? 2 : 0) + (in_range(.D) ? 4 : 0) + (in_range(.E) ? 8 : 0);
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(6, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(EnumOrderingDifferentEnumsFails) {
+	const char* source = R"(
+		enum A { X, Y }
+		enum B { X, Y }
+		fn main() : bool {
+			var a : A = .X;
+			var b : B = .Y;
+			return a < b;
+		}
+	)";
+	EXPECT_COMPILE_FAIL(source);
+	return true;
+}
+
+TEST(EnumOrderingWithIntegerFails) {
+	const char* source = R"(
+		enum A { X, Y }
+		fn main() : bool {
+			var a : A = .X;
+			return a < 1;
+		}
+	)";
+	EXPECT_COMPILE_FAIL(source);
+	return true;
+}
+
+TEST(EnumOrderingDoesNotEnableArithmetic) {
+	const char* source = R"(
+		enum A { X, Y }
+		fn main() : i32 {
+			var a : A = .X;
+			var b : A = .Y;
+			return (a + b) as i32;
+		}
+	)";
+	EXPECT_COMPILE_FAIL(source);
+	return true;
+}

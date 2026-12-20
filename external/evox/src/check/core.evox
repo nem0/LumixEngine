@@ -76,8 +76,6 @@ struct FunctionCheckContext {
 	in_defer : i32;
 }
 
-// ---------------------------------------------------------------- lists
-
 fn expr_list(arena : *ex_arena) : *List(*Expression) {
 	const list = alloc_zeroed(arena, List(*Expression));
 	list.init(arena);
@@ -114,13 +112,12 @@ fn value_of(value_type : *ResolvedType, bytes : *u8) : ComptimeValue { return Co
 fn type_value(value_type : *ResolvedType) : ComptimeValue { return ComptimeValue { .TYPE, value_type, null }; }
 fn failed(value : ComptimeValue) : bool { return value.kind == .FAILURE; }
 
-// ---------------------------------------------------------------- diagnostics
 //
 // A diagnostic is reported as
 //     error_format(c, token, `{a}{b}`);
 
 fn err(c : *Checker, text : []const u8) : void {
-	if c.suppress_errors == 0 { print_string(&c.out, text); }
+	if c.suppress_errors == 0 { print_text(&c.out, text); }
 }
 
 fn err_view(c : *Checker, text : []const u8) : void {
@@ -237,8 +234,6 @@ fn err_type(c : *Checker, optional : ?*ResolvedType) : void {
 			else { err(c, "<invalid>"); }
 	}
 }
-
-// ---------------------------------------------------------------- types
 
 fn primitive(c : *Checker, kind : TypeKind) : *ResolvedType {
 	return c.primitives[kind as i32];
@@ -606,8 +601,6 @@ fn is_kind(t : ?*ResolvedType, kind : TypeKind) : bool {
 	return false;
 }
 
-// ---------------------------------------------------------------- evaluation stages
-
 fn combine_eval_stages(lhs : *Expression, rhs : *Expression) : EvalStage {
 	if lhs.eval_stage == .COMPTIME_ONLY or rhs.eval_stage == .COMPTIME_ONLY { return .COMPTIME_ONLY; }
 	if lhs.eval_stage == .COMPTIME_VALUE and rhs.eval_stage == .COMPTIME_VALUE { return .COMPTIME_VALUE; }
@@ -684,8 +677,6 @@ fn is_runtime_materializable(c : *Checker, t : *ResolvedType) : bool {
 		case: return true;
 	}
 }
-
-// ---------------------------------------------------------------- locals and members
 
 fn find_local(optional : ?*FunctionCheckContext, name : []const u8) : ?*SemanticLocalBinding {
 	var ctx = optional else return null;

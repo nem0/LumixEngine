@@ -43,8 +43,6 @@ fn owner_of(ref : SymbolRef) : *Unit {
 	return owner;
 }
 
-fn no_symbol_ref() : SymbolRef { return SymbolRef { null, null, false, false }; }
-
 fn symbol_found(ref : SymbolRef) : bool {
 	return ref.symbol != null and not ref.ambiguous and not ref.check_failed;
 }
@@ -82,14 +80,14 @@ fn find_type_namespace_unit(optional : ?*ResolvedType) : ?*Unit {
 // A bare name is ambiguous when it matches several declarations across the current module
 // and unaliased imports. A qualified lookup is confined to the aliased unit.
 fn resolve_symbol(c : *Checker, unit : *Unit, qualifier : []const u8, name : []const u8, policy : LookupPolicy, first_arg_type : ?*ResolvedType) : SymbolRef {
-	var ref = no_symbol_ref();
+	var ref : SymbolRef = zero;
 	if qualifier.length > 0 {
 		if const owner = find_imported_unit_by_alias(c, unit, qualifier) {
 			if const candidate = find_symbol(owner, name) { ref = SymbolRef { owner, candidate, false, false }; }
 		}
 	}
 	else {
-		var namespaced = no_symbol_ref();
+		var namespaced : SymbolRef = zero;
 		if first_arg_type != null {
 			if const namespace_unit = find_type_namespace_unit(first_arg_type) {
 				if const candidate = find_symbol(namespace_unit, name) { namespaced = SymbolRef { namespace_unit, candidate, false, false }; }
@@ -97,7 +95,7 @@ fn resolve_symbol(c : *Checker, unit : *Unit, qualifier : []const u8, name : []c
 		}
 
 		const local = find_symbol(unit, name);
-		var imported = no_symbol_ref();
+		var imported : SymbolRef = zero;
 		for i in 0..unit.imports.size {
 			const entry = unit.imports.at(i);
 			if entry.alias.length > 0 { continue; }
@@ -134,12 +132,12 @@ fn resolve_symbol_expr(c : *Checker, unit : *Unit, expression : *Expression) : S
 	if expression.kind == .IDENTIFIER { name = cast(expression, IdentifierExpression).name; }
 	else if expression.kind == .MEMBER {
 		const member = cast(expression, MemberExpression);
-		var object = member.expression else return no_symbol_ref();
-		if object.kind != .IDENTIFIER { return no_symbol_ref(); }
+		var object = member.expression else return zero;
+		if object.kind != .IDENTIFIER { return zero; }
 		qualifier = cast(object, IdentifierExpression).name;
 		name = member.name.value;
 	}
-	else { return no_symbol_ref(); }
+	else { return zero; }
 	return resolve_symbol(c, unit, qualifier, name, .NAME_ONLY, no_type());
 }
 
@@ -203,8 +201,6 @@ fn check_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 	sym.check_state = .CHECKED;
 	return true;
 }
-
-// ---------------------------------------------------------------- imports
 
 fn builtin_source(path : []const u8) : []const u8 {
 	if path == "std:math" {
@@ -344,8 +340,6 @@ fn resolve_imports_for_unit(c : *Checker, unit : *Unit, resolver : ?*ImportResol
 	unit.import_state = .DONE;
 	return true;
 }
-
-// ---------------------------------------------------------------- driver
 
 fn attach_operator(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 	const op = token_from_operator_name(sym.name);

@@ -47,7 +47,7 @@ fn lower_break_or_continue(l : *Lowerer, is_break : bool, label : []const u8) : 
 		emit_break(l, (l.regions.size - 1 - target) as u32);
 		return;
 	}
-	if target + 1 < l.regions.size and l.regions.at(target + 1).*.is_loop_body_block {
+	if target + 1 < l.regions.size and l.regions.at(target + 1).is_loop_body_block {
 		emit_break(l, (l.regions.size - 2 - target) as u32);
 		return;
 	}
@@ -55,7 +55,7 @@ fn lower_break_or_continue(l : *Lowerer, is_break : bool, label : []const u8) : 
 	var depth : u32 = 0;
 	var k = l.regions.size - 1;
 	while k > target {
-		if l.regions.at(k).*.kind == .LOOP { depth += 1; }
+		if l.regions.at(k).kind == .LOOP { depth += 1; }
 		k -= 1;
 	}
 	emit_continue(l, depth);
@@ -341,8 +341,6 @@ fn lower_match(l : *Lowerer, ms : *MatchStatement) : void {
 	leave_block(l, saved);
 }
 
-// ---------------------------------------------------------------- for loops
-
 enum ForKind : i32 {
 	RANGE,
 	ITERATOR,
@@ -568,8 +566,6 @@ fn lower_statement(l : *Lowerer, st : *Statement) : void {
 	}
 	l.cur_loc = previous_loc;
 }
-
-// ---------------------------------------------------------------- functions and module
 
 fn reset_function_state(l : *Lowerer, out_fn : *SsaFunction) : void {
 	l.fn_out = out_fn;

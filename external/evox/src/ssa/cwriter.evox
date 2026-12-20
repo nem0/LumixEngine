@@ -120,6 +120,3 @@ fn put_hex(w : *CWriter, value : u64, width : i32) : void {
 	}
 	w.size += n;
 }
-
-fn indent(w : *CWriter, level : i32) : void {
-}

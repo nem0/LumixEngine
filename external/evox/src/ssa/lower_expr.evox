@@ -255,7 +255,7 @@ fn lower_direct_call(l : *Lowerer, expr : *Expression, call : *CallExpression, t
 	if const object = receiver {
 		const t = object.resolved_type;
 		if is_kind(t, .STRUCT) or is_kind(t, .ENUM) or is_kind(t, .POINTER) {
-			while target.params.at(pi).*.is_comptime { pi += 1; }
+			while target.params.at(pi).is_comptime { pi += 1; }
 			const self_param = target.params.at(pi);
 			pi += 1;
 			_ = args.push(lower_implicit_conversion(l, object, self_param.resolved_type));
@@ -546,7 +546,7 @@ fn lower_binary(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 }
 
 fn ssa_type_is_comparison(op : SsaOp) : bool {
-	return (op as u8) >= (SsaOp.EQ as u8) and (op as u8) <= (SsaOp.GE as u8);
+	return op >= SsaOp.EQ and op <= SsaOp.GE;
 }
 
 fn lower_ternary(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {

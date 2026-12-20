@@ -16,10 +16,6 @@ fn print_text(out : *Output, text : []const u8) : void {
 	out.host.print(out.host.diagnostics_userdata, view_of(text));
 }
 
-fn print_string(out : *Output, text : []const u8) : void {
-	print_text(out, text);
-}
-
 fn print_int(out : *Output, value : i64) : void {
 	var digits : [24]u8 = undefined;
 	var i : i32 = 24;
@@ -60,11 +56,11 @@ fn report_location(out : *Output, token : *Token) : void {
 		}
 	}
 	if name.length > 0 { print_text(out, name); }
-	print_string(out, ":");
+	print_text(out, ":");
 	print_int(out, line);
-	print_string(out, ":");
+	print_text(out, ":");
 	print_int(out, column);
-	print_string(out, ": ");
+	print_text(out, ": ");
 }
 
 // Only the first error is reported, as in OutputFormatter.
@@ -73,8 +69,8 @@ fn error_at(out : *Output, token : Token, message : []const u8) : void {
 	out.has_error = true;
 	var t = token;
 	report_location(out, &t);
-	print_string(out, message);
-	print_string(out, "
+	print_text(out, message);
+	print_text(out, "
 ");
 }
 
@@ -83,17 +79,17 @@ fn error_at_name(out : *Output, token : Token, message : []const u8, name : []co
 	out.has_error = true;
 	var t = token;
 	report_location(out, &t);
-	print_string(out, message);
+	print_text(out, message);
 	print_text(out, name);
-	print_string(out, "
+	print_text(out, "
 ");
 }
 
 fn output_error(out : *Output, message : []const u8, name : []const u8) : void {
 	if out.has_error { return; }
 	out.has_error = true;
-	print_string(out, message);
+	print_text(out, message);
 	print_text(out, name);
-	print_string(out, "
+	print_text(out, "
 ");
 }

@@ -23,11 +23,9 @@ struct Parser {
 	for_index_counter : i32;
 }
 
-// ---------------------------------------------------------------- tokens
-
 // Turns the packed line/column of the tokenizer into an index into the module's location table.
 fn lex(p : *Parser) : Token {
-	var token = ex_tok_next(&p.tokenizer);
+	var token = tok_next(&p.tokenizer);
 	if token.src_loc != EX_INVALID_SOURCE_LOC {
 		const module = p.unit.module;
 		const index = module.src_locs.size as u32;
@@ -74,8 +72,6 @@ fn expect(p : *Parser, kind : TokenType) : bool {
 	}
 	return true;
 }
-
-// ---------------------------------------------------------------- nodes
 
 fn new_node(p : *Parser, T : comptime type, kind : ExpressionKind, token : Token) : *T {
 	const node = alloc_zeroed(p.unit.arena, T);
@@ -169,7 +165,7 @@ fn make_for_index_name(p : *Parser) : []const u8 {
 	p.for_index_counter += 1;
 	while true {
 		n -= 1;
-		digits[n] = (48 + v % 10) as u8;
+		digits[n] = ('0' + v % 10) as u8;
 		v /= 10;
 		if v == 0 { break; }
 	}
@@ -183,8 +179,6 @@ fn make_for_index_name(p : *Parser) : []const u8 {
 	return make_string(memory, length as i64);
 }
 
-// ---------------------------------------------------------------- symbols
-
 fn hash_string_view(s : []const u8) : u32 {
 	var h : u32 = 2166136261;
 	const bytes = s;
@@ -197,6 +191,7 @@ fn hash_string_view(s : []const u8) : u32 {
 fn ensure_symbol_table(unit : *Unit) : void {
 	const total = unit.symbols.size;
 	if unit.symbols_indexed >= total { return; }
+
 	var cap = unit.symbol_table_capacity;
 	var rebuild = unit.symbol_table == null or (total as u32) * 2 >= cap;
 	if rebuild {
@@ -226,6 +221,7 @@ fn ensure_symbol_table(unit : *Unit) : void {
 
 fn find_symbol_in(unit : *Unit, name : []const u8) : ?*Symbol {
 	if unit.symbols.size == 0 { return null; }
+
 	ensure_symbol_table(unit);
 	const cap = unit.symbol_table_capacity;
 	const mask = cap - 1;
@@ -234,8 +230,10 @@ fn find_symbol_in(unit : *Unit, name : []const u8) : ?*Symbol {
 	while true {
 		const idx = table[slot];
 		if idx == 0xffffffff { return null; }
+
 		const symbol = unit.symbols.at(idx as i32);
 		if symbol.name == name { return symbol; }
+
 		slot = (slot + 1) & mask;
 	}
 	return null;
@@ -271,13 +269,11 @@ fn add_symbol(p : *Parser, symbol : Symbol) : bool {
 	return true;
 }
 
-// ---------------------------------------------------------------- literals
-
 fn parse_u64(text : []const u8, result : *u64) : bool {
 	const s = text;
 	var base : u64 = 10;
 	var i : isize = 0;
-	if text.length >= 2 and s[0] == 48 and (s[1] == 120 or s[1] == 88) {
+	if text.length >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X') {
 		base = 16;
 		i = 2;
 	}
@@ -285,11 +281,11 @@ fn parse_u64(text : []const u8, result : *u64) : bool {
 	while i < text.length {
 		const c = s[i];
 		i += 1;
-		if c == 95 { continue; }
+		if c == '_' { continue; }
 		var digit : u64 = 0;
-		if c >= 48 and c <= 57 { digit = (c - 48) as u64; }
-		else if base == 16 and c >= 97 and c <= 102 { digit = (c - 87) as u64; }
-		else if base == 16 and c >= 65 and c <= 70 { digit = (c - 55) as u64; }
+		if c >= '0' and c <= '9' { digit = (c - '0') as u64; }
+		else if base == 16 and c >= 'a' and c <= 'f' { digit = (c - 'a' + 10) as u64; }
+		else if base == 16 and c >= 'A' and c <= 'F' { digit = (c - 'A' + 10) as u64; }
 		else { break; }
 		const max : u64 = 0xffffffffffffffff;
 		if digit >= base or value > (max - digit) / base { return false; }
@@ -300,7 +296,7 @@ fn parse_u64(text : []const u8, result : *u64) : bool {
 }
 
 fn is_digit_or_separator(c : u8) : bool {
-	return (c >= 48 and c <= 57) or c == 95;
+	return (c >= '0' and c <= '9') or c == '_';
 }
 
 fn parse_f64(text : []const u8) : f64 {
@@ -309,32 +305,32 @@ fn parse_f64(text : []const u8) : f64 {
 	var i : isize = 0;
 	var whole : f64 = 0.0;
 	while i < length and is_digit_or_separator(s[i]) {
-		if s[i] != 95 { whole = whole * 10.0 + ((s[i] - 48) as f64); }
+		if s[i] != '_' { whole = whole * 10.0 + ((s[i] - '0') as f64); }
 		i += 1;
 	}
 	var frac : f64 = 0.0;
 	var scale : f64 = 1.0;
-	if i < length and s[i] == 46 {
+	if i < length and s[i] == '.' {
 		i += 1;
 		while i < length and is_digit_or_separator(s[i]) {
-			if s[i] != 95 {
-				frac = frac * 10.0 + ((s[i] - 48) as f64);
+			if s[i] != '_' {
+				frac = frac * 10.0 + ((s[i] - '0') as f64);
 				scale *= 10.0;
 			}
 			i += 1;
 		}
 	}
 	var result : f64 = whole + (scale > 1.0 ? frac / scale : 0.0);
-	if i < length and (s[i] == 101 or s[i] == 69) {
+	if i < length and (s[i] == 'e' or s[i] == 'E') {
 		i += 1;
 		var negative = false;
-		if i < length and (s[i] == 45 or s[i] == 43) {
-			negative = s[i] == 45;
+		if i < length and (s[i] == '-' or s[i] == '+') {
+			negative = s[i] == '-';
 			i += 1;
 		}
 		var exponent : i32 = 0;
-		while i < length and s[i] >= 48 and s[i] <= 57 {
-			exponent = exponent * 10 + ((s[i] - 48) as i32);
+		while i < length and s[i] >= '0' and s[i] <= '9' {
+			exponent = exponent * 10 + ((s[i] - '0') as i32);
 			i += 1;
 		}
 		var factor : f64 = 1.0;
@@ -347,10 +343,10 @@ fn parse_f64(text : []const u8) : f64 {
 fn number_literal(p : *Parser, token : Token) : ?*Expression {
 	const s = token.value;
 	// `e` and `E` are hexadecimal digits in `0x...` literals, not exponent markers
-	const is_hex = token.value.length > 1 and s[0] == 48 and (s[1] == 120 or s[1] == 88);
+	const is_hex = token.value.length > 1 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X');
 	if not is_hex {
 		for c in s {
-			if c == 46 or c == 101 or c == 69 {
+			if c == '.' or c == 'e' or c == 'E' {
 				const float_expr = new_node(p, FloatLiteralExpression, .FLOAT_LITERAL, token);
 				float_expr.value = parse_f64(token.value);
 				return upcast(float_expr);
@@ -397,8 +393,6 @@ fn rune_literal(p : *Parser, token : Token) : ?*Expression {
 	if i != end or value > 0x10ffff or (value >= 0xd800 and value <= 0xdfff) { return invalid_rune(p, token); }
 	return new_int(p, token, value as u64);
 }
-
-// ---------------------------------------------------------------- expressions
 
 fn precedence(kind : TokenType) : i32 {
 	match kind {
@@ -474,7 +468,7 @@ fn tuple_type(p : *Parser, token : Token) : ?*Expression {
 	const tuple_expr = new_node(p, TupleTypeExpression, .TUPLE_TYPE, token);
 	tuple_expr.elements.init(p.unit.arena);
 	while peek_type(p) != .RIGHT_BRACE {
-		var element = parse_type(p) else { return null; };
+		var element = parse_type(p) else return null;
 		_ = tuple_expr.elements.push(element);
 		if peek_type(p) != .COMMA { break; }
 		_ = consume_token(p);
@@ -489,14 +483,14 @@ fn bracket_primary(p : *Parser, token : Token) : ?*Expression {
 		_ = consume_token(p);
 		return slice_type(p, token);
 	}
-	var first = expression(p, .FULL) else { return null; };
+	var first = expression(p, .FULL) else return null;
 	// `[expr,` can only be array literal
 	if peek_type(p) == .COMMA {
 		const array = new_array_literal(p, token);
 		_ = array.values.push(first);
 		while peek_type(p) == .COMMA {
 			_ = consume_token(p);
-			var value = expression(p, .FULL) else { return null; };
+			var value = expression(p, .FULL) else return null;
 			_ = array.values.push(value);
 		}
 		if not expect(p, .RIGHT_BRACKET) { return null; }
@@ -523,7 +517,7 @@ fn interpolated_segment(p : *Parser, token : Token) : *Expression {
 	var escaped : isize = 0;
 	var i : isize = 0;
 	while i + 1 < value.length {
-		if s[i] == 123 and s[i + 1] == 123 {
+		if s[i] == '{' and s[i + 1] == '{' {
 			escaped += 1;
 			i += 1;
 		}
@@ -538,7 +532,7 @@ fn interpolated_segment(p : *Parser, token : Token) : *Expression {
 		while k < value.length {
 			decoded[written] = s[k];
 			written += 1;
-			if s[k] == 123 and k + 1 < value.length and s[k + 1] == 123 { k += 1; }
+			if s[k] == '{' and k + 1 < value.length and s[k + 1] == '{' { k += 1; }
 			k += 1;
 		}
 		value = make_string(memory, length);
@@ -563,7 +557,7 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 				const literal = new_node(p, TupleLiteralExpression, .TUPLE_LITERAL, token);
 				literal.values.init(p.unit.arena);
 				while peek_type(p) != .RIGHT_BRACE {
-					var value = expression(p, .FULL) else { return null; };
+					var value = expression(p, .FULL) else return null;
 					_ = literal.values.push(value);
 					if peek_type(p) != .COMMA { break; }
 					_ = consume_token(p);
@@ -583,11 +577,11 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 			return function;
 		case .TUPLE: return tuple_type(p, token);
 		case .STRUCT:
-			var st = struct_expression(p) else { return null; };
+			var st = struct_expression(p) else return null;
 			st.base.token = token;
 			return upcast(st);
 		case .ENUM:
-			var en = enum_expression(p) else { return null; };
+			var en = enum_expression(p) else return null;
 			en.base.token = token;
 			return upcast(en);
 		case .UNION: return union_type(p, token);
@@ -609,7 +603,7 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 			const size = new_node(p, SizeofExpression, .SIZEOF, token);
 			size.is_align = token.type == .ALIGNOF;
 			if not expect(p, .LEFT_PAREN) { return null; }
-			var type_expr_node = parse_type(p) else { return null; };
+			var type_expr_node = parse_type(p) else return null;
 			size.type_expr = type_expr_node;
 			if not expect(p, .RIGHT_PAREN) { return null; }
 			return upcast(size);
@@ -633,12 +627,12 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 		case .TYPEOF:
 			const type_of = new_node(p, TypeofExpression, .TYPEOF, token);
 			if not expect(p, .LEFT_PAREN) { return null; }
-			var operand_node = expression(p, .FULL) else { return null; };
+			var operand_node = expression(p, .FULL) else return null;
 			type_of.operand = operand_node;
 			if not expect(p, .RIGHT_PAREN) { return null; }
 			return upcast(type_of);
 		case .LEFT_PAREN:
-			var inner = expression(p, .FULL) else { return null; };
+			var inner = expression(p, .FULL) else return null;
 			if not expect(p, .RIGHT_PAREN) { return null; }
 			inner.parenthesized = true;
 			return inner;
@@ -660,19 +654,21 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 }
 
 fn type_member_kind(name : []const u8, kind : *TypeMemberKind) : bool {
-	if name == "kind" { kind.* = .KIND; }
-	else if name == "name" { kind.* = .NAME; }
-	else if name == "ret" { kind.* = .RET; }
-	else if name == "params" { kind.* = .PARAMS; }
-	else if name == "fields" { kind.* = .FIELDS; }
-	else if name == "values" { kind.* = .VALUES; }
-	else if name == "types" { kind.* = .TYPES; }
-	else if name == "min" { kind.* = .MIN; }
-	else if name == "max" { kind.* = .MAX; }
-	else if name == "child" { kind.* = .CHILD; }
-	else if name == "length" { kind.* = .LENGTH; }
-	else if name == "attribute" { kind.* = .ATTRIBUTE; }
-	else { return false; }
+	match name {
+		case "kind": kind.* = .KIND;
+		case "name": kind.* = .NAME;
+		case "ret": kind.* = .RET;
+		case "params": kind.* = .PARAMS;
+		case "fields": kind.* = .FIELDS;
+		case "values": kind.* = .VALUES;
+		case "types": kind.* = .TYPES;
+		case "min": kind.* = .MIN;
+		case "max": kind.* = .MAX;
+		case "child": kind.* = .CHILD;
+		case "length": kind.* = .LENGTH;
+		case "attribute": kind.* = .ATTRIBUTE;
+		case: return false;
+	}
 	return true;
 }
 
@@ -683,7 +679,7 @@ fn call_arguments(p : *Parser, call : *CallExpression) : bool {
 			output_error(&p.out, "Unexpected end of file", empty_string());
 			return false;
 		}
-		var arg = expression(p, .FULL) else { return false; };
+		var arg = expression(p, .FULL) else return false;
 		_ = call.args.push(arg);
 		if peek_type(p) != .COMMA { break; }
 		_ = consume_token(p);
@@ -779,7 +775,7 @@ fn bracket_suffix(p : *Parser, subject : *Expression) : ?*Expression {
 		slice.subject = subject;
 		slice.begin = first;
 		if peek_type(p) != .RIGHT_BRACKET {
-			var end = expression(p, .FULL) else { return null; };
+			var end = expression(p, .FULL) else return null;
 				slice.end = end;
 		}
 		if not expect(p, .RIGHT_BRACKET) { return null; }
@@ -791,7 +787,7 @@ fn bracket_suffix(p : *Parser, subject : *Expression) : ?*Expression {
 		_ = br.args.push(first_arg);
 		while peek_type(p) == .COMMA {
 			_ = consume_token(p);
-			var arg = expression(p, .FULL) else { return null; };
+			var arg = expression(p, .FULL) else return null;
 			_ = br.args.push(arg);
 		}
 	}
@@ -809,7 +805,7 @@ fn struct_literal_body(p : *Parser, type_expr : ?*Expression, start_token : Toke
 			output_error(&p.out, "Unexpected end of file", empty_string());
 			return null;
 		}
-		var item = expression(p, .FULL) else { return null; };
+		var item = expression(p, .FULL) else return null;
 		var entry : StructLiteralEntry = undefined;
 		entry.name = no_token();
 		entry.resolved_field_index = -1;
@@ -825,7 +821,7 @@ fn struct_literal_body(p : *Parser, type_expr : ?*Expression, start_token : Toke
 			result.is_designated = true;
 			entry.name = cast(item, MemberExpression).name;
 			_ = consume_token(p); // '='
-			var value_node = expression(p, .FULL) else { return null; };
+			var value_node = expression(p, .FULL) else return null;
 			entry.value = value_node;
 		}
 		else {
@@ -873,17 +869,17 @@ fn unary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 			negation.expression = child;
 			return upcast(negation);
 		case:
-			var primary = primary_expression(p, mode) else { return null; };
+			var primary = primary_expression(p, mode) else return null;
 			return postfix_suffixes(p, primary, mode);
 	}
 }
 
 fn cast_expression(p : *Parser, mode : ExprMode) : ?*Expression {
-	var expr = unary_expression(p, mode) else { return null; };
+	var expr = unary_expression(p, mode) else return null;
 	while peek_type(p) == .AS {
 		const conversion = new_node(p, CastExpression, .CAST, consume_token(p));
 		conversion.expression = expr;
-		var type_expr_node = parse_type(p) else { return null; };
+		var type_expr_node = parse_type(p) else return null;
 		conversion.type_expr = type_expr_node;
 		expr = upcast(conversion);
 	}
@@ -892,13 +888,16 @@ fn cast_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 
 // Precedence climbing, so `a * b + c` is two binary expressions and three atoms.
 fn binary_expression(p : *Parser, min_precedence : i32, mode : ExprMode) : ?*Expression {
-	var lhs = cast_expression(p, mode) else { return null; };
+	var lhs = cast_expression(p, mode) else return null;
+
 	while true {
 		const op = p.current;
 		const prec = precedence(op.type);
 		if prec < min_precedence { return lhs; }
+
 		_ = consume_token(p);
-		var rhs = binary_expression(p, prec + 1, mode) else { return null; };
+		var rhs = binary_expression(p, prec + 1, mode) else return null;
+
 		const bin = new_node(p, BinaryExpression, .BINARY, op);
 		bin.lhs = lhs;
 		bin.rhs = rhs;
@@ -911,12 +910,14 @@ fn binary_expression(p : *Parser, min_precedence : i32, mode : ExprMode) : ?*Exp
 
 // The ternary operator has the lowest precedence and is right-associative.
 fn expression(p : *Parser, mode : ExprMode) : ?*Expression {
-	var condition = binary_expression(p, 1, mode) else { return null; };
+	var condition = binary_expression(p, 1, mode) else return null;
 	if peek_type(p) != .QUESTION { return condition; }
+
 	const question = consume_token(p);
-	var true_expr = expression(p, mode) else { return null; };
+	var true_expr = expression(p, mode) else return null;
 	if not expect(p, .COLON) { return null; }
-	var false_expr = expression(p, mode) else { return null; };
+	var false_expr = expression(p, mode) else return null;
+
 	const ternary = new_node(p, TernaryExpression, .TERNARY, question);
 	ternary.condition = condition;
 	ternary.true_expr = true_expr;
@@ -924,17 +925,17 @@ fn expression(p : *Parser, mode : ExprMode) : ?*Expression {
 	return upcast(ternary);
 }
 
-// ---------------------------------------------------------------- function types
-
 fn variadic_type_param(p : *Parser, param : *FunctionTypeParam) : bool {
 	if param.is_comptime {
 		error_at(&p.out, p.current, "Variadic parameters cannot be comptime");
 		return false;
 	}
+
 	const ellipsis = consume_token(p);
 	param.is_variadic = true;
 	const slice = new_node(p, SliceTypeExpression, .SLICE_TYPE, ellipsis);
-	var element_type_node = parse_type(p) else { return false; };
+	var element_type_node = parse_type(p) else return false;
+
 	slice.element_type = element_type_node;
 	param.type_expr = upcast(slice);
 	return true;
@@ -945,8 +946,9 @@ fn function_type_param(p : *Parser, param : *FunctionTypeParam) : bool {
 		_ = consume_token(p);
 		param.is_comptime = true;
 	}
+
 	if peek_type(p) == .ELLIPSIS { return variadic_type_param(p, param); }
-	var argument = expression(p, .FULL) else { return false; };
+	var argument = expression(p, .FULL) else return false;
 	if peek_type(p) != .COLON {
 		param.type_expr = argument;
 		return true;
@@ -955,6 +957,7 @@ fn function_type_param(p : *Parser, param : *FunctionTypeParam) : bool {
 		error_at(&p.out, argument.token, "Expected parameter name");
 		return false;
 	}
+
 	param.name = argument.token;
 	_ = consume_token(p);
 	if peek_type(p) == .COMPTIME {
@@ -963,12 +966,14 @@ fn function_type_param(p : *Parser, param : *FunctionTypeParam) : bool {
 	}
 	if peek_type(p) == .ELLIPSIS { return variadic_type_param(p, param); }
 	var parsed_type = expression(p, .FULL) else return false;
+
 	param.type_expr = parsed_type;
 	return true;
 }
 
 fn function_type_signature(p : *Parser, fn_type : *FunctionTypeExpression) : bool {
 	if not expect(p, .LEFT_PAREN) { return false; }
+
 	while peek_type(p) != .RIGHT_PAREN {
 		var parsed : FunctionTypeParam = undefined;
 		parsed.name = no_token();
@@ -1016,7 +1021,7 @@ fn union_type(p : *Parser, token : Token) : ?*Expression {
 	const result = new_node(p, UnionTypeExpression, .UNION_TYPE, token);
 	result.members.init(p.unit.arena);
 	while peek_type(p) != .RIGHT_BRACE {
-		var member = parse_type(p) else { return null; };
+		var member = parse_type(p) else return null;
 		if member.kind == .UNION_TYPE {
 			const nested = cast(member, UnionTypeExpression);
 			for i in 0..nested.members.size { _ = result.members.push(nested.members.at(i).*); }
@@ -1049,11 +1054,11 @@ fn parse_type(p : *Parser) : ?*Expression {
 				if result == null { return null; }
 			}
 			else {
-				var size = expression(p, .FULL) else { return null; };
+				var size = expression(p, .FULL) else return null;
 				if not expect(p, .RIGHT_BRACKET) { return null; }
 				const array = new_node(p, ArrayTypeExpression, .ARRAY_TYPE, token);
 				array.size = size;
-				var element_type_node = parse_type(p) else { return null; };
+				var element_type_node = parse_type(p) else return null;
 				array.element_type = element_type_node;
 				result = upcast(array);
 			}
@@ -1062,7 +1067,7 @@ fn parse_type(p : *Parser) : ?*Expression {
 			if result == null { return null; }
 		case .UNION: return union_type(p, token);
 		case .QUESTION:
-			var inner = parse_type(p) else { return null; };
+			var inner = parse_type(p) else return null;
 			const nullable = new_node(p, NullableTypeExpression, .NULLABLE_TYPE, token);
 			nullable.inner = inner;
 			result = upcast(nullable);
@@ -1129,7 +1134,7 @@ fn parse_type(p : *Parser) : ?*Expression {
 				output_error(&p.out, "Unexpected end of file", empty_string());
 				return null;
 			}
-			var arg = expression(p, .HEAD) else { return null; };
+			var arg = expression(p, .HEAD) else return null;
 			_ = index.args.push(arg);
 			if peek_type(p) != .COMMA { break; }
 			_ = consume_token(p);
@@ -1139,8 +1144,6 @@ fn parse_type(p : *Parser) : ?*Expression {
 	}
 	return result;
 }
-
-// ---------------------------------------------------------------- statements
 
 fn new_var_decl(p : *Parser, token : Token) : *VarDeclStatement {
 	const result = new_stmt(p, VarDeclStatement, .VAR_DECL, token);
@@ -1162,15 +1165,15 @@ fn var_decl(p : *Parser) : ?*Statement {
 	result.name_token = name_token;
 	if peek_type(p) == .COLON {
 		_ = consume_token(p);
-		var annotation = parse_type(p) else { return null; };
+		var annotation = parse_type(p) else return null;
 		result.type_expr = annotation;
 	}
 	if not expect(p, .EQUAL) { return null; }
-	var expression_node = expression(p, .FULL) else { return null; };
+	var expression_node = expression(p, .FULL) else return null;
 	result.expression = expression_node;
 	if peek_type(p) == .ELSE {
 		_ = consume_token(p);
-		var guard = statement(p) else { return null; };
+		var guard = statement(p) else return null;
 		result.else_guard = guard;
 		if guard.kind == .BLOCK and not expect(p, .SEMICOLON) { return null; }
 		return upcast_stmt(result);
@@ -1220,7 +1223,7 @@ fn for_statement(p : *Parser) : ?*ForStatement {
 	}
 
 	if not expect(p, .IN_KW) { return null; }
-	var begin_node = expression(p, .HEAD) else { return null; };
+	var begin_node = expression(p, .HEAD) else return null;
 	result.begin = begin_node;
 	if peek_type(p) == .RANGE {
 		if is_key_value {
@@ -1228,11 +1231,11 @@ fn for_statement(p : *Parser) : ?*ForStatement {
 			return null;
 		}
 		_ = consume_token(p);
-		var end = expression(p, .HEAD) else { return null; };
+		var end = expression(p, .HEAD) else return null;
 		result.end = end;
 	}
 	result.is_key_value = is_key_value;
-	var body_node = block_statement(p) else { return null; };
+	var body_node = block_statement(p) else return null;
 	result.body = body_node;
 	return result;
 }
@@ -1250,16 +1253,16 @@ fn if_statement(p : *Parser) : ?*Statement {
 		}
 		binding.name = binding.name_token.value;
 		if not expect(p, .EQUAL) { return null; }
-		var expression_node = expression(p, .HEAD) else { return null; };
+		var expression_node = expression(p, .HEAD) else return null;
 		binding.expression = expression_node;
 		result.nullable_binding = binding;
 		result.condition = binding.expression;
 	}
 	else {
-		var condition_node = expression(p, .HEAD) else { return null; };
+		var condition_node = expression(p, .HEAD) else return null;
 		result.condition = condition_node;
 	}
-	var body_node = block_statement(p) else { return null; };
+	var body_node = block_statement(p) else return null;
 	result.body = body_node;
 	if peek_type(p) == .ELSE {
 		_ = consume_token(p);
@@ -1289,7 +1292,7 @@ fn match_pattern_expression(p : *Parser) : ?*Expression {
 }
 
 fn match_pattern(p : *Parser, pattern : *MatchPattern) : bool {
-	var begin_node = match_pattern_expression(p) else { return false; };
+	var begin_node = match_pattern_expression(p) else return false;
 	pattern.begin = begin_node;
 	if peek_type(p) == .RANGE {
 		error_at(&p.out, p.current, "Match range patterns must use ..= (inclusive), not .. (exclusive)");
@@ -1297,7 +1300,7 @@ fn match_pattern(p : *Parser, pattern : *MatchPattern) : bool {
 	}
 	if peek_type(p) == .RANGE_INCLUSIVE {
 		_ = consume_token(p);
-		var end = match_pattern_expression(p) else { return false; };
+		var end = match_pattern_expression(p) else return false;
 		pattern.end = end;
 	}
 	return true;
@@ -1312,7 +1315,7 @@ fn match_arm_body(p : *Parser) : ?*BlockStatement {
 				return null;
 			case .CASE, .RIGHT_BRACE: return body;
 			case:
-				var child = statement(p) else { return null; };
+				var child = statement(p) else return null;
 				_ = body.statements.push(child);
 		}
 	}
@@ -1324,7 +1327,7 @@ fn match_statement(p : *Parser) : ?*Statement {
 	const result = new_stmt(p, MatchStatement, .MATCH, match_token);
 	result.arms.init(p.unit.arena);
 	result.comptime_arm = -1;
-	var subject_node = expression(p, .HEAD) else { return null; };
+	var subject_node = expression(p, .HEAD) else return null;
 	result.subject = subject_node;
 	if not expect(p, .LEFT_BRACE) { return null; }
 	while peek_type(p) != .RIGHT_BRACE {
@@ -1351,7 +1354,7 @@ fn match_statement(p : *Parser) : ?*Statement {
 			}
 		}
 		if not expect(p, .COLON) { return null; }
-		var body_node = match_arm_body(p) else { return null; };
+		var body_node = match_arm_body(p) else return null;
 		arm.body = body_node;
 		_ = result.arms.push(arm);
 	}
@@ -1378,18 +1381,18 @@ fn identifier_statement(p : *Parser) : ?*Statement {
 		_ = consume_token(p);
 		const label = new_stmt(p, LabelStatement, .LABEL, token);
 		label.name = token.value;
-		var statement_node = statement(p) else { return null; };
+		var statement_node = statement(p) else return null;
 		label.statement = statement_node;
 		return upcast_stmt(label);
 	}
-	var lhs = postfix_suffixes(p, upcast(new_identifier(p, token)), .FULL) else { return null; };
+	var lhs = postfix_suffixes(p, upcast(new_identifier(p, token)), .FULL) else return null;
 	const op = p.current;
 	match op.type {
 		case .EQUAL, .PLUS_EQUAL, .MINUS_EQUAL, .STAR_EQUAL, .SLASH_EQUAL,
 			.AMPERSAND_EQUAL, .PIPE_EQUAL, .CARET_EQUAL, .SHIFT_LEFT_EQUAL, .SHIFT_RIGHT_EQUAL:
 			_ = consume_token(p);
 			const assign = assign_statement(p, op, lhs);
-			var rhs_node = expression(p, .FULL) else { return null; };
+			var rhs_node = expression(p, .FULL) else return null;
 			assign.rhs = rhs_node;
 			if not expect(p, .SEMICOLON) { return null; }
 			return upcast_stmt(assign);
@@ -1431,9 +1434,9 @@ fn statement(p : *Parser) : ?*Statement {
 			return upcast_stmt(block);
 		case .WHILE:
 			const loop = new_stmt(p, WhileStatement, .WHILE, consume_token(p));
-			var condition_node = expression(p, .HEAD) else { return null; };
+			var condition_node = expression(p, .HEAD) else return null;
 			loop.condition = condition_node;
-			var body_node = block_statement(p) else { return null; };
+			var body_node = block_statement(p) else return null;
 			loop.body = body_node;
 			return upcast_stmt(loop);
 		case .FOR:
@@ -1452,7 +1455,7 @@ fn statement(p : *Parser) : ?*Statement {
 		case .RETURN:
 			const ret = new_stmt(p, ReturnStatement, .RETURN, consume_token(p));
 			if peek_type(p) != .SEMICOLON {
-				var value = expression(p, .FULL) else { return null; };
+				var value = expression(p, .FULL) else return null;
 				ret.expression = value;
 			}
 			if not expect(p, .SEMICOLON) { return null; }
@@ -1464,12 +1467,12 @@ fn statement(p : *Parser) : ?*Statement {
 		case .IF: return if_statement(p);
 		case .DEFER:
 			const deferred = new_stmt(p, DeferStatement, .DEFER, consume_token(p));
-			var statement_node = statement(p) else { return null; };
+			var statement_node = statement(p) else return null;
 			deferred.statement = statement_node;
 			return upcast_stmt(deferred);
 		case .IDENTIFIER: return identifier_statement(p);
 		case:
-			var expr = expression(p, .FULL) else { return null; };
+			var expr = expression(p, .FULL) else return null;
 			if not expect(p, .SEMICOLON) { return null; }
 			return expression_statement(p, expr.token, expr);
 	}
@@ -1491,14 +1494,12 @@ fn block_statement(p : *Parser) : ?*BlockStatement {
 				_ = consume_token(p);
 				return result;
 			case:
-				var child = statement(p) else { return null; };
+				var child = statement(p) else return null;
 				_ = result.statements.push(child);
 		}
 	}
 	return result;
 }
-
-// ---------------------------------------------------------------- functions and declarations
 
 // Parse a runtime parameter list and return type, e.g. `(a : i32) : i32`.
 fn function_signature(p : *Parser, function : *FunctionExpression) : bool {
@@ -1650,9 +1651,9 @@ fn parse_attribute_list(p : *Parser) : ?*List(Attribute) {
 			error_at(&p.out, name, "Expected attribute type");
 			return null;
 		}
-		var type_expr = postfix_suffixes(p, upcast(new_identifier(p, name)), .HEAD) else { return null; };
+		var type_expr = postfix_suffixes(p, upcast(new_identifier(p, name)), .HEAD) else return null;
 		const brace = consume_token(p);
-		var value = struct_literal_body(p, type_expr, brace) else { return null; };
+		var value = struct_literal_body(p, type_expr, brace) else return null;
 		_ = attributes.push(Attribute { type_expr, cast(value, StructLiteralExpression), name, unresolved_type(), null, 0 });
 		if peek_type(p) != .COMMA { break; }
 		_ = consume_token(p);
@@ -1691,7 +1692,7 @@ fn struct_expression(p : *Parser) : ?*StructExpression {
 			return null;
 		}
 		if not expect(p, .COLON) { return null; }
-		var field_type = parse_type(p) else { return null; };
+		var field_type = parse_type(p) else return null;
 		field.type_expr = field_type;
 		if not expect(p, .SEMICOLON) { return null; }
 	}
@@ -1750,11 +1751,11 @@ fn symbol_decl(p : *Parser, kind : SymbolKind) : bool {
 	var type_expr : ?*Expression = null;
 	if peek_type(p) == .COLON {
 		_ = consume_token(p);
-		var annotation = parse_type(p) else { return false; };
+		var annotation = parse_type(p) else return false;
 		type_expr = annotation;
 	}
 	if not expect(p, .EQUAL) { return false; }
-	var value = expression(p, .FULL) else { return false; };
+	var value = expression(p, .FULL) else return false;
 	if not expect(p, .SEMICOLON) { return false; }
 	return add_symbol(p, new_symbol(kind, name_token.value, name_token, type_expr, value));
 }
@@ -1765,7 +1766,7 @@ fn enum_decl(p : *Parser) : bool {
 		error_at(&p.out, name_token, "Expected enum name");
 		return false;
 	}
-	var en = enum_expression(p) else { return false; };
+	var en = enum_expression(p) else return false;
 	return named_comptime_decl(p, name_token, upcast(en));
 }
 
@@ -1775,7 +1776,7 @@ fn struct_decl(p : *Parser, attributes : ?*List(Attribute), is_extern : bool) : 
 		error_at(&p.out, name_token, "Expected struct name");
 		return false;
 	}
-	var st = struct_expression(p) else { return false; };
+	var st = struct_expression(p) else return false;
 	st.attributes = attributes;
 	st.is_extern = is_extern;
 	return named_comptime_decl(p, name_token, upcast(st));
@@ -1868,7 +1869,7 @@ fn function_decl(p : *Parser, is_export : bool) : bool {
 		error_at(&p.out, name_token, "Expected function name");
 		return false;
 	}
-	var function = function_expression(p) else { return false; };
+	var function = function_expression(p) else return false;
 	if is_export {
 		if function.is_template {
 			error_at(&p.out, name_token, "Export functions cannot be templated");
@@ -1888,7 +1889,7 @@ fn function_decl(p : *Parser, is_export : bool) : bool {
 }
 
 fn attributed_decl(p : *Parser) : bool {
-	var attributes = parse_attribute_list(p) else { return false; };
+	var attributes = parse_attribute_list(p) else return false;
 	const declaration = consume_token(p);
 	if declaration.type == .STRUCT { return struct_decl(p, attributes, false); }
 	if declaration.type == .EXTERN {
@@ -1931,8 +1932,6 @@ fn parse_source(p : *Parser, source : []const u8, unit_index : u32) : bool {
 	}
 	return false;
 }
-
-// ---------------------------------------------------------------- module entry
 
 fn module_init(module : *Module, arena : *ex_arena) : void {
 	module.arena = arena;

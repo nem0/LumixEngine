@@ -412,8 +412,6 @@ fn ssa_verify_module(mod : *SsaModule, host : *ex_host) : bool {
 	return ok;
 }
 
-// ---------------------------------------------------------------- textual dump
-
 fn ssa_op_name(op : SsaOp) : []const u8 {
 	match op {
 		case .NOP: return "nop";

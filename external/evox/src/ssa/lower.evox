@@ -260,8 +260,6 @@ fn lower_type(l : *Lowerer, optional : ?*ResolvedType) : u32 {
 	}
 }
 
-// ---------------------------------------------------------------- emit helpers
-
 fn emit(l : *Lowerer, inst : SsaInst) : u32 {
 	if l.block_terminated { return SSA_INVALID_VAL; }
 	const v = ssa_add_inst(l.fn_out, l.cur_block, inst, l.cur_loc);
@@ -378,8 +376,6 @@ fn intern_string(l : *Lowerer, text : []const u8) : u32 {
 	return index;
 }
 
-// ---------------------------------------------------------------- compile-time data
-
 fn const_bytes_at(l : *Lowerer, offset : u32, out : cptr, size : i32) : void {
 	const base = out as u64;
 	for i in 0..size {
@@ -455,8 +451,6 @@ fn emit_comptime_bytes(l : *Lowerer, bytes : *u8, size : u32, rt : *ResolvedType
 	return emit_load(l, ptr, tid, 0);
 }
 
-// ---------------------------------------------------------------- terminators
-
 fn emit_terminator(l : *Lowerer, op : SsaOp, depth : u32, vals : ?*List(u32)) : void {
 	if l.block_terminated { return; }
 	var inst = ssa_inst(op, SSA_TYPE_VOID);
@@ -500,8 +494,6 @@ fn emit_defers(l : *Lowerer, mark : i32) : void {
 		i -= 1;
 	}
 }
-
-// ---------------------------------------------------------------- regions
 
 // Saved insertion point while a nested block is being filled.
 struct SavedBlock {
@@ -564,8 +556,6 @@ fn push_region(l : *Lowerer, kind : SsaOp, label : []const u8, is_body : bool, i
 }
 
 fn pop_region(l : *Lowerer) : void { l.regions.size -= 1; }
-
-// ---------------------------------------------------------------- conversions
 
 // `op` NE tests for a value, EQ for null.
 fn emit_nullable_test(l : *Lowerer, nullable : u32, payload : *ResolvedType, op : SsaOp) : u32 {

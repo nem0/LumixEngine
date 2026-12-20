@@ -2489,7 +2489,7 @@ Binding tighter than `and` and `or` is what keeps De Morgan rewriting direct: `n
 
 `not` is right-associative with itself, so `not not ready` is `not (not ready)`. Since `not` accepts only `bool`, negating a non-boolean is a compile-time error rather than silently different behaviour - unlike C, where `!a == b` compiles as `(!a) == b`.
 
-Ordering comparisons (`<`, `<=`, `>`, `>=`) require numeric operands of the same type. Equality (`==`, `!=`) is defined for:
+Ordering comparisons (`<`, `<=`, `>`, `>=`) require numeric operands of the same type, or two enum values of the same enum type. Enum values are ordered by their backing integer values (so with explicit discriminants the order follows the values, not the declaration order), using the signedness of the backing type. Comparing values of different enums, or an enum with an integer, is a compile-time error; enums support no other arithmetic. Equality (`==`, `!=`) is defined for:
 
 - numeric types, `bool`, `byte`, and enums - value comparison
 - `cstr` and `cptr` - address comparison (two `cstr` values with equal content but different storage are not equal)

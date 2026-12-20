@@ -11,6 +11,14 @@ set "ROOT=%~dp0.."
 set "EVOXC=%ROOT%\build\evoxc.exe"
 set "BENCH_DIR=%~dp0."
 
+echo Bootstrapping evoxc from src\*.evox...
+call "%ROOT%\bootstrap\run.bat"
+if errorlevel 1 (
+    echo Error: Bootstrap failed
+    exit /b 1
+)
+echo.
+
 echo Building optimized evoxc.exe...
 pushd "%ROOT%"
 call "%ROOT%\build.bat" release

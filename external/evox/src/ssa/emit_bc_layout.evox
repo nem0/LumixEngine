@@ -231,7 +231,7 @@ fn compute_liveness(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, fuse : 
 					const only = only_live_inst(e, f, inst.block0);
 					is_if_break = only != SSA_INVALID_VAL and ssa_inst_at(f, only).op == .BREAK and ssa_inst_at(f, only).extra_count == 0;
 				}
-				var jump = ex_op.EX_OP_JZ;
+				var jump = Op.JZ;
 				if cmp_jump_op(ci.op, tk, is_if_break, &jump) {
 					bump_use(f, ls, ci.op0, p);
 					var imm : u8 = 0;

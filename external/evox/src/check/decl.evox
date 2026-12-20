@@ -260,8 +260,6 @@ fn resolve_struct_fields(c : *Checker, unit : *Unit, sym : ?*Symbol, st : *Struc
 	return true;
 }
 
-// ---------------------------------------------------------------- templates
-
 fn infer_from_type(c : *Checker, unit : *Unit, bindings : *TemplateBindings, pattern : *Expression, t : *ResolvedType) : bool {
 	return infer_template_arg(c, unit, bindings, pattern, type_value(t));
 }
@@ -457,8 +455,6 @@ fn instantiate_and_check_template(c : *Checker, unit : *Unit, ctx : ?*FunctionCh
 	}
 	return instantiate_function_template(c, template_unit, function, bindings);
 }
-
-// ---------------------------------------------------------------- declarations
 
 fn check_comptime_function_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 	const function = cast(expression_of(sym), FunctionExpression);

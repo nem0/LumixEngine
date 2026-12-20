@@ -223,7 +223,7 @@ export fn evoxc_format_source(source : ex_string_view, scratch : ?*ex_arena, out
 	const memory = arena.allocate(arena.user_data, capacity as u64, 8);
 	if memory == null { return .EX_RESULT_FAILURE; }
 	const input = mem.bytes_from_ptr(source.begin as cptr, source.length) as []u8;
-	const length = ex_format_source(input, mem.bytes_from_ptr(memory, capacity));
+	const length = format_source(input, mem.bytes_from_ptr(memory, capacity));
 	if length < 0 { return .EX_RESULT_FAILURE; }
 	formatted.* = ex_string_view { memory as cstr, length };
 	return .EX_RESULT_OK;

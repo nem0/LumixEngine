@@ -111,7 +111,7 @@ fn check_type_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckConte
 fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, hint_in : ?*ResolvedType, lookup : ?*MemberLookupResult) : ?*Expression {
 	if const out = lookup {
 		out.missing = false;
-		out.symbol = no_symbol_ref();
+		out.symbol = zero;
 	}
 	const member = cast(expr, MemberExpression);
 
@@ -854,7 +854,7 @@ fn check_assignable_identifier(c : *Checker, unit : *Unit, ctx : ?*FunctionCheck
 fn check_assignable_member(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, is_writable : *bool) : ?*Expression {
 	const member = cast(expr, MemberExpression);
 	var object = member.expression else { return error_expr_name(c, expr.token, "Cannot resolve .", member.name.value); };
-	var ref = no_symbol_ref();
+	var ref : SymbolRef = zero;
 	if object.kind == .IDENTIFIER {
 		ref = resolve_symbol(c, unit, cast(object, IdentifierExpression).name, member.name.value, .CHECKED, no_type());
 	}

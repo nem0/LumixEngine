@@ -198,7 +198,7 @@ fn scan_instruction(e : *CEmitter, f : *SsaFunction, inst : *SsaInst) : void {
 
 fn scan_usage(e : *CEmitter) : void {
 	for i in 0..e.mod.types.size {
-		if e.mod.types.at(i).*.kind == .SLICE { e.use_flags.slice_type = true; }
+		if e.mod.types.at(i).kind == .SLICE { e.use_flags.slice_type = true; }
 	}
 	for fi in 1..e.mod.functions.size {
 		const f = function_at(e, fi) else continue;
@@ -577,7 +577,7 @@ fn emit_data_sections(e : *CEmitter) : void {
 			put(w, "{(u8*)ex_c_str_");
 			put_i64(w, i as i64);
 			put(w, ",");
-			put_i64(w, mod.strings.at(i).*.length);
+			put_i64(w, mod.strings.at(i).length);
 			ln(w, "LL},");
 		}
 		ln(w, "};");

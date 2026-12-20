@@ -17,8 +17,6 @@ import "check/expr"
 import "check/operators"
 import "check/call"
 
-// ---------------------------------------------------------------- reachability
-
 // A declaration guard must prevent execution from reaching the declaration on every path.
 fn statement_always_terminates(st : *Statement) : bool {
 	match st.kind {
@@ -126,8 +124,6 @@ fn statement_always_exits_loop(st : *Statement) : bool {
 		case: return false;
 	}
 }
-
-// ---------------------------------------------------------------- bodies and declarations
 
 fn check_function_body(c : *Checker, unit : *Unit, function : *FunctionExpression) : bool {
 	var function_body = function.body else return true;
@@ -311,8 +307,6 @@ fn check_var_decl_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckCont
 	return true;
 }
 
-// ---------------------------------------------------------------- assignment
-
 fn stmt_error(c : *Checker, token : Token, message : []const u8) : bool {
 	error_line(c, token, message);
 	return false;
@@ -451,8 +445,6 @@ fn check_assign_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContex
 	}
 	return check_overloaded_compound(c, assign, lhs_type, rhs_type);
 }
-
-// ---------------------------------------------------------------- if
 
 struct Narrowing {
 	name : []const u8;
@@ -621,8 +613,6 @@ fn check_if_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, i
 	if const continuing = continues_type { _ = add_local(ctx, narrowing.name, continuing, narrowing.is_immutable, narrowing.slot, null); }
 	return true;
 }
-
-// ---------------------------------------------------------------- loops
 
 // `unroll for` over an array needs the element expressions: trace to the backing literal.
 fn resolve_unroll_elements(expr : *Expression) : ?*ArrayLiteralExpression {
@@ -853,8 +843,6 @@ fn check_label_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 	ctx.label_names.size -= 1;
 	return ok;
 }
-
-// ---------------------------------------------------------------- match
 
 struct MatchState {
 	subject : *ResolvedType;
@@ -1121,8 +1109,6 @@ fn check_match_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 	}
 	return true;
 }
-
-// ---------------------------------------------------------------- statement dispatch
 
 fn check_block(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, block : *BlockStatement, return_type : *ResolvedType) : bool {
 	push_scope(ctx);

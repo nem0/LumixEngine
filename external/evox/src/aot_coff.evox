@@ -22,25 +22,25 @@ extern struct CoffBuf {
 }
 
 fn coff_reserve(b : *CoffBuf, extra : u32) : void {
-	if b.*.oom or b.*.size + extra <= b.*.cap { return; }
+	if b.oom or b.size + extra <= b.cap { return; }
 	var ncap : u32 = 4096;
-	if b.*.cap != 0 { ncap = b.*.cap * 2; }
-	while ncap < b.*.size + extra { ncap = ncap * 2; }
-	var nd : cptr = realloc(b.*.data, ncap as u64);
+	if b.cap != 0 { ncap = b.cap * 2; }
+	while ncap < b.size + extra { ncap = ncap * 2; }
+	var nd : cptr = realloc(b.data, ncap as u64);
 	if nd == null {
-		b.*.oom = true;
+		b.oom = true;
 		return;
 	}
-	b.*.data = nd;
-	b.*.cap = ncap;
+	b.data = nd;
+	b.cap = ncap;
 }
 
 fn coff_b_wr_u8(b : *CoffBuf, v : u8) : void {
 	coff_reserve(b, 1);
-	if not b.*.oom {
-		var dst : *u8 = from_cptr(offset_ptr(b.*.data, b.*.size), u8);
+	if not b.oom {
+		var dst : *u8 = from_cptr(offset_ptr(b.data, b.size), u8);
 		dst.* = v;
-		b.*.size += 1;
+		b.size += 1;
 	}
 }
 
@@ -51,53 +51,53 @@ fn coff_b_wr_u16(b : *CoffBuf, v : u16) : void {
 
 fn coff_b_wr_u32(b : *CoffBuf, v : u32) : void {
 	coff_reserve(b, 4);
-	if not b.*.oom {
-		var dst : *u32 = from_cptr(offset_ptr(b.*.data, b.*.size), u32);
+	if not b.oom {
+		var dst : *u32 = from_cptr(offset_ptr(b.data, b.size), u32);
 		dst.* = v;
-		b.*.size += 4;
+		b.size += 4;
 	}
 }
 
 fn coff_b_wr_u64(b : *CoffBuf, v : u64) : void {
 	coff_reserve(b, 8);
-	if not b.*.oom {
-		var dst : *u64 = from_cptr(offset_ptr(b.*.data, b.*.size), u64);
+	if not b.oom {
+		var dst : *u64 = from_cptr(offset_ptr(b.data, b.size), u64);
 		dst.* = v;
-		b.*.size += 8;
+		b.size += 8;
 	}
 }
 
 fn coff_b_wr_bytes(b : *CoffBuf, p : cptr, n : u32) : void {
-	if n == 0 or b.*.oom { return; }
+	if n == 0 or b.oom { return; }
 	coff_reserve(b, n);
-	if not b.*.oom {
-		var dst : cptr = offset_ptr(b.*.data, b.*.size);
+	if not b.oom {
+		var dst : cptr = offset_ptr(b.data, b.size);
 		mem.memcpy(mem.bytes_from_ptr(dst, n as i64), mem.bytes_from_ptr(p, n as i64));
-		b.*.size += n;
+		b.size += n;
 	}
 }
 
 fn coff_b_wr_zeros(b : *CoffBuf, n : u32) : void {
-	if n == 0 or b.*.oom { return; }
+	if n == 0 or b.oom { return; }
 	coff_reserve(b, n);
-	if not b.*.oom {
-		var dst : cptr = offset_ptr(b.*.data, b.*.size);
+	if not b.oom {
+		var dst : cptr = offset_ptr(b.data, b.size);
 		mem.memset(mem.bytes_from_ptr(dst, n as i64), 0);
-		b.*.size += n;
+		b.size += n;
 	}
 }
 
 export fn coff_bc_write_cb(userdata : cptr, data : cptr, size : u64) : void {
 	var b : *CoffBuf = from_cptr(userdata, CoffBuf);
 	if size > 0xffffffff {
-		b.*.oom = true;
+		b.oom = true;
 		return;
 	}
 	coff_b_wr_bytes(b, data, size as u32);
 }
 
 fn coff_strtab_add(strtab : *CoffBuf, s : cstr) : u32 {
-	var off : u32 = strtab.*.size;
+	var off : u32 = strtab.size;
 	var sl : []const u8 = mem.cstr_bytes(s);
 	coff_b_wr_bytes(strtab, s as cptr, (sl.length as u32) + 1);
 	return off;
@@ -162,7 +162,7 @@ export fn ex_jit_emit_coff_obj(maybe_bc : ?*ex_bytecode, out_path : cstr, symbol
 		return false;
 	}
 
-	var fn_count : u32 = bc.*.function_count;
+	var fn_count : u32 = bc.function_count;
 	var bc_hash : u64 = ex_jit_bytecode_hash(bc);
 
 	var bc_blob = CoffBuf { null, 0, 0, false };
@@ -210,12 +210,12 @@ export fn ex_jit_emit_coff_obj(maybe_bc : ?*ex_bytecode, out_path : cstr, symbol
 			var eoff : u32 = eoff_ptr.*;
 			if eoff == (EX_AOT_NO_FUNC as u32) { continue; }
 			var sname : [128]u8 = zero;
-			var f : *ex_function_bc = element_at(bc.*.functions, i);
-			if (f.*.name.begin as cptr) != null and f.*.name.length > 0 {
+			var f : *ex_function_bc = element_at(bc.functions, i);
+			if (f.name.begin as cptr) != null and f.name.length > 0 {
 				sname[0] = 101; sname[1] = 118; sname[2] = 111; sname[3] = 120; sname[4] = 95; // "evox_"
 				var pos : i64 = 5;
-				var nb : []u8 = mem.bytes_from_ptr(f.*.name.begin as cptr, f.*.name.length) as []u8;
-				for k in 0..f.*.name.length {
+				var nb : []u8 = mem.bytes_from_ptr(f.name.begin as cptr, f.name.length) as []u8;
+				for k in 0..f.name.length {
 					if pos >= 127 { break; }
 					var ch : u8 = nb[k];
 					var ok_ch : bool = (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95;
@@ -307,31 +307,4 @@ export fn ex_jit_emit_coff_obj(maybe_bc : ?*ex_bytecode, out_path : cstr, symbol
 	free(entry_offs);
 	free(fast_offs);
 	return ok;
-}
-
-fn coff_wr_u16(buf : []u8, off : i64, v : u16) : void {
-	buf[off] = (v & 0xff) as u8;
-	buf[off + 1] = ((v >> 8) & 0xff) as u8;
-}
-
-fn coff_wr_u32(buf : []u8, off : i64, v : u32) : void {
-	buf[off] = (v & 0xff) as u8;
-	buf[off + 1] = ((v >> 8) & 0xff) as u8;
-	buf[off + 2] = ((v >> 16) & 0xff) as u8;
-	buf[off + 3] = ((v >> 24) & 0xff) as u8;
-}
-
-// Writes a 20-byte COFF x64 file header + 40-byte .text section header.
-export fn ex_aot_write_coff_header(out_buf : []byte, code_size : u32) : i64 {
-	if (out_buf.length as i64) < 60 { return -1; }
-	var buf : []u8 = out_buf as []u8;
-	for i in 0..60 { buf[i] = 0; }
-	coff_wr_u16(buf, 0, IMAGE_FILE_MACHINE_AMD64 as u16);
-	coff_wr_u16(buf, 2, 1);
-	coff_wr_u32(buf, 8, 60 + (code_size as u32));
-	buf[20] = 46; buf[21] = 116; buf[22] = 101; buf[23] = 120; buf[24] = 116;
-	coff_wr_u32(buf, 36, code_size);
-	coff_wr_u32(buf, 40, 60);
-	coff_wr_u32(buf, 56, 0x60500020);
-	return 60;
 }

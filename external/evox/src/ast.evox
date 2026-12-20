@@ -8,8 +8,6 @@ import "base"
 
 def NO_INDEX = 0xffffffff;
 
-// ---------------------------------------------------------------- resolved types
-
 enum TypeKind : i32 {
 	INVALID,
 	VOID,
@@ -159,8 +157,6 @@ struct TemplateFunctionInstance {
 	produced_type : *ResolvedType;
 	check_failed : bool;
 }
-
-// ---------------------------------------------------------------- expressions
 
 enum EvalStage : u8 {
 	RUNTIME,
@@ -529,8 +525,6 @@ struct TernaryExpression {
 	false_expr : *Expression;
 }
 
-// ---------------------------------------------------------------- statements
-
 enum StatementKind : i32 {
 	INVALID,
 	BLOCK,
@@ -670,8 +664,6 @@ struct LabelStatement {
 	statement : *Statement;
 }
 
-// ---------------------------------------------------------------- symbols and units
-
 enum CheckState : i32 {
 	UNCHECKED,
 	CHECKING, // re-entry here means a definition cycle
@@ -733,8 +725,6 @@ struct Module {
 	union_types : List(*UnionResolvedType);
 	function_count : u32;
 }
-
-// ---------------------------------------------------------------- operator names
 
 fn operator_symbol_name(op : TokenType) : []const u8 {
 	match op {
