@@ -4,7 +4,7 @@
 #include "engine/resource.h"
 #include "core/path.h"
 #include "core/span.h"
-#include "../../external/evox/capi.h"
+#include "../../external/evox/evox.h"
 
 namespace Lumix {
 

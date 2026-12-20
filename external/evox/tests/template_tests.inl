@@ -2478,6 +2478,7 @@ TEST(ComptimeFunctionValuesInConstantData) {
 	return true;
 }
 
+#ifndef EX_SELF_HOSTED
 // Runs main() with and without optimization and expects `expected`; also lowers the
 // module to unoptimized SSA and counts the CALL_INDIRECT instructions in it.
 static bool runComptimeFunctionSource(const char* source, const char* test_name, i32 expected, i32& indirect_calls) {
@@ -2585,6 +2586,7 @@ TEST(ComptimeStructParameterFunctionLiteralField) {
 	EXPECT_EQ(0, indirect_calls);
 	return true;
 }
+#endif
 
 // Comparing a comptime type parameter with == inside a ternary.
 TEST(TemplateComptimeTypeEqualityTernary) {

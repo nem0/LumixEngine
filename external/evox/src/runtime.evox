@@ -1,0 +1,2196 @@
+// Port of external/evox/runtime.c (core VM dispatch loop, runtime/task lifecycle, accessors)
+
+import "std:mem" as mem
+import "std:math" as math
+import "capi_types"
+import "platform"
+import "bytecode"
+import "jit_loader"
+import "base"
+
+def EX_STACK_CAPACITY_BYTES = 65536 * 8;
+def EX_INITIAL_CALL_STACK_CAPACITY = 64;
+def EX_STRING_RING_SIZE = 64 * 1024;
+
+// Uses enum ex_op defined in self/bytecode.evox
+
+fn rt_alloc(host_ptr : cptr, size : u64, align : u64) : cptr {
+	if host_ptr != null {
+		var h : *ex_host = from_cptr(host_ptr, ex_host);
+		if (h.*.allocator.allocate as cptr) != null {
+			return h.*.allocator.allocate(h.*.allocator.user_data, size, align);
+		}
+	}
+	return ex_platform_allocate(size, align);
+}
+
+fn rt_free(host_ptr : cptr, ptr : cptr) : void {
+	if ptr == null { return; }
+	if host_ptr != null {
+		var h : *ex_host = from_cptr(host_ptr, ex_host);
+		if (h.*.allocator.deallocate as cptr) != null {
+			h.*.allocator.deallocate(h.*.allocator.user_data, ptr);
+			return;
+		}
+	}
+	ex_platform_deallocate(ptr);
+}
+
+fn rt_zero(ptr : cptr, size : u64) : void {
+	if ptr != null and size > 0 {
+		mem.memset(mem.bytes_from_ptr(ptr, size as i64), 0);
+	}
+}
+
+fn rt_sv_eq(a : ex_string_view, b : ex_string_view) : bool {
+	if a.length != (b.length as i64) { return false; }
+	if a.length <= 0 { return true; }
+	var sa : []byte = mem.bytes_from_ptr(a.begin as cptr, a.length);
+	var sb : []byte = mem.bytes_from_ptr(b.begin as cptr, b.length);
+	for i in 0..a.length {
+		if sa[i] != sb[i] { return false; }
+	}
+	return true;
+}
+
+fn rt_fn_ptr(bc : *ex_bytecode, idx : u32) : *ex_function_bc {
+	return from_cptr(((bc.*.functions as u64) + (idx as u64) * (sizeof(ex_function_bc) as u64)) as cptr, ex_function_bc);
+}
+
+fn rt_find_fn_by_name(bc : *ex_bytecode, name : ex_string_view) : u32 {
+	if (bc as cptr) == null or bc.*.functions == null { return 0xffffffff; }
+	for i in 0..bc.*.function_count {
+		var f : *ex_function_bc = rt_fn_ptr(bc, i);
+		if rt_sv_eq(f.*.name, name) { return i; }
+	}
+	return 0xffffffff;
+}
+
+// --- Fast inline instruction decoders for vm_execute ---
+
+fn vm_dec_op(insn : u32) : ex_op { return (insn & 0xff) as u8 as ex_op; }
+fn vm_dec_a(insn : u32) : u8 { return ((insn >> 8) & 0xff) as u8; }
+fn vm_dec_b(insn : u32) : u8 { return ((insn >> 16) & 0xff) as u8; }
+fn vm_dec_c(insn : u32) : u8 { return ((insn >> 24) & 0xff) as u8; }
+fn vm_dec_u16(insn : u32) : u16 { return ((insn >> 16) & 0xffff) as u16; }
+fn vm_dec_s16(insn : u32) : i16 { return ((insn >> 16) & 0xffff) as u16 as i16; }
+fn vm_dec_s8c(insn : u32) : i8 { return ((insn >> 24) & 0xff) as u8 as i8; }
+fn vm_dec_s24(insn : u32) : i32 {
+	const raw = (insn >> 8) as i32;
+	return (raw << 8) >> 8;
+}
+
+// --- Register slot access (8-byte slots at frame + (reg << 3)) ---
+
+fn rd_u8(addr : u64) : u8 {
+	var p : *u8 = from_cptr(addr as cptr, u8);
+	return p.*;
+}
+
+fn wr_u8(addr : u64, val : u8) : void {
+	var p : *u8 = from_cptr(addr as cptr, u8);
+	p.* = val;
+}
+
+fn rd_u16(addr : u64) : u16 {
+	var p : *u16 = from_cptr(addr as cptr, u16);
+	return p.*;
+}
+
+fn wr_u16(addr : u64, val : u16) : void {
+	var p : *u16 = from_cptr(addr as cptr, u16);
+	p.* = val;
+}
+
+fn rd_u32(addr : u64) : u32 {
+	var p : *u32 = from_cptr(addr as cptr, u32);
+	return p.*;
+}
+
+fn wr_u32(addr : u64, val : u32) : void {
+	var p : *u32 = from_cptr(addr as cptr, u32);
+	p.* = val;
+}
+
+fn rd_i32(addr : u64) : i32 {
+	var p : *i32 = from_cptr(addr as cptr, i32);
+	return p.*;
+}
+
+fn wr_i32(addr : u64, val : i32) : void {
+	var p : *i32 = from_cptr(addr as cptr, i32);
+	p.* = val;
+}
+
+fn rd_i64(addr : u64) : i64 {
+	var p : *i64 = from_cptr(addr as cptr, i64);
+	return p.*;
+}
+
+fn wr_i64(addr : u64, val : i64) : void {
+	var p : *i64 = from_cptr(addr as cptr, i64);
+	p.* = val;
+}
+
+fn rd_u64(addr : u64) : u64 {
+	var p : *u64 = from_cptr(addr as cptr, u64);
+	return p.*;
+}
+
+fn wr_u64(addr : u64, val : u64) : void {
+	var p : *u64 = from_cptr(addr as cptr, u64);
+	p.* = val;
+}
+
+fn rd_f32(addr : u64) : f32 {
+	var p : *f32 = from_cptr(addr as cptr, f32);
+	return p.*;
+}
+
+fn wr_f32(addr : u64, val : f32) : void {
+	var p : *f32 = from_cptr(addr as cptr, f32);
+	p.* = val;
+}
+
+fn rd_f64(addr : u64) : f64 {
+	var p : *f64 = from_cptr(addr as cptr, f64);
+	return p.*;
+}
+
+fn wr_f64(addr : u64, val : f64) : void {
+	var p : *f64 = from_cptr(addr as cptr, f64);
+	p.* = val;
+}
+
+fn reg_addr(frame : u64, reg : u8) : u64 {
+	return frame + ((reg as u64) << 3);
+}
+
+// --- Runtime & Task lifecycle ---
+
+extern fn ex_jit_compile_runtime(rt : cptr) : cptr;
+
+// --- Builtin native callbacks (std:mem, std:math, std:random) ---
+
+extern fn sinf(x : f32) : f32;
+extern fn cosf(x : f32) : f32;
+extern fn tanf(x : f32) : f32;
+extern fn asinf(x : f32) : f32;
+extern fn acosf(x : f32) : f32;
+extern fn atanf(x : f32) : f32;
+extern fn atan2f(y : f32, x : f32) : f32;
+extern fn powf(x : f32, y : f32) : f32;
+extern fn sqrtf(x : f32) : f32;
+extern fn floorf(x : f32) : f32;
+extern fn ceilf(x : f32) : f32;
+extern fn roundf(x : f32) : f32;
+extern fn expf(x : f32) : f32;
+extern fn logf(x : f32) : f32;
+extern fn fmodf(x : f32, y : f32) : f32;
+
+extern fn sin(x : f64) : f64;
+extern fn cos(x : f64) : f64;
+extern fn tan(x : f64) : f64;
+extern fn asin(x : f64) : f64;
+extern fn acos(x : f64) : f64;
+extern fn atan(x : f64) : f64;
+extern fn atan2(y : f64, x : f64) : f64;
+extern fn pow(x : f64, y : f64) : f64;
+extern fn sqrt(x : f64) : f64;
+extern fn floor(x : f64) : f64;
+extern fn ceil(x : f64) : f64;
+extern fn round(x : f64) : f64;
+extern fn fabs(x : f64) : f64;
+extern fn exp(x : f64) : f64;
+extern fn log(x : f64) : f64;
+extern fn hypot(x : f64, y : f64) : f64;
+extern fn fmod(x : f64, y : f64) : f64;
+extern fn strlen(s : cstr) : u64;
+
+fn rt_sv_eq_lit(a : ex_string_view, b : []const u8) : bool {
+	if a.length != (b.length as i64) { return false; }
+	if a.length <= 0 { return true; }
+	var sa : []u8 = mem.bytes_from_ptr(a.begin as cptr, a.length) as []u8;
+	for i in 0..a.length {
+		if sa[i] != b[i] { return false; }
+	}
+	return true;
+}
+
+export fn rt_self_native_alloc(rt_ptr : cptr, frame : ex_call_frame) : void {
+	var rt : *ex_runtime = from_cptr(rt_ptr, ex_runtime);
+	var size : i64 = rd_i64(frame.args as u64);
+	var align : i64 = rd_i64((frame.args as u64) + 8);
+	var ptr : cptr = null;
+	if size > 0 { ptr = rt_alloc(rt.*.host, size as u64, align as u64); }
+	var actual : i64 = 0;
+	if ptr != null { actual = size; }
+	wr_u64(frame.result as u64, ptr as u64);
+	wr_i64((frame.result as u64) + 8, actual);
+}
+
+export fn rt_self_native_free(rt_ptr : cptr, frame : ex_call_frame) : void {
+	var rt : *ex_runtime = from_cptr(rt_ptr, ex_runtime);
+	var ptr : cptr = rd_u64(frame.args as u64) as cptr;
+	rt_free(rt.*.host, ptr);
+}
+
+export fn rt_self_native_bytes_from_ptr(rt_ptr : cptr, frame : ex_call_frame) : void {
+	var ptr : cptr = rd_u64(frame.args as u64) as cptr;
+	var len : i64 = rd_i64((frame.args as u64) + 8);
+	if len < 0 or (ptr == null and len > 0) {
+		wr_u64(frame.result as u64, 0);
+		wr_i64((frame.result as u64) + 8, 0);
+		return;
+	}
+	wr_u64(frame.result as u64, ptr as u64);
+	wr_i64((frame.result as u64) + 8, len);
+}
+
+export fn rt_self_native_memcpy(rt_ptr : cptr, frame : ex_call_frame) : void {
+	var dst_ptr : cptr = rd_u64(frame.args as u64) as cptr;
+	var dst_len : i64 = rd_i64((frame.args as u64) + 8);
+	var src_ptr : cptr = rd_u64((frame.args as u64) + 16) as cptr;
+	var src_len : i64 = rd_i64((frame.args as u64) + 24);
+	if src_len > dst_len or src_len < 0 or dst_len < 0 { return; }
+	if src_len > 0 and dst_ptr != null and src_ptr != null {
+		mem.memcpy(mem.bytes_from_ptr(dst_ptr, src_len), mem.bytes_from_ptr(src_ptr, src_len));
+	}
+}
+
+export fn rt_self_native_memmove(rt_ptr : cptr, frame : ex_call_frame) : void {
+	var dst_ptr : cptr = rd_u64(frame.args as u64) as cptr;
+	var dst_len : i64 = rd_i64((frame.args as u64) + 8);
+	var src_ptr : cptr = rd_u64((frame.args as u64) + 16) as cptr;
+	var src_len : i64 = rd_i64((frame.args as u64) + 24);
+	if src_len > dst_len or src_len < 0 or dst_len < 0 { return; }
+	if src_len > 0 and dst_ptr != null and src_ptr != null {
+		mem.memmove(mem.bytes_from_ptr(dst_ptr, src_len), mem.bytes_from_ptr(src_ptr, src_len));
+	}
+}
+
+export fn rt_self_native_memset(rt_ptr : cptr, frame : ex_call_frame) : void {
+	var dst_ptr : cptr = rd_u64(frame.args as u64) as cptr;
+	var dst_len : i64 = rd_i64((frame.args as u64) + 8);
+	var val : u8 = rd_u8((frame.args as u64) + 16);
+	if dst_len > 0 and dst_ptr != null {
+		mem.memset(mem.bytes_from_ptr(dst_ptr, dst_len), val);
+	}
+}
+
+export fn rt_self_native_cstr_bytes(rt_ptr : cptr, frame : ex_call_frame) : void {
+	var s : cptr = rd_u64(frame.args as u64) as cptr;
+	var len : i64 = 0;
+	if s != null { len = strlen(s as cstr) as i64; }
+	wr_u64(frame.result as u64, s as u64);
+	wr_i64((frame.result as u64) + 8, len);
+}
+
+var g_entropy_seq : u64 = 1;
+
+export fn rt_self_native_seed_entropy(rt_ptr : cptr, frame : ex_call_frame) : void {
+	var ms : f64 = ex_platform_now_ms();
+	var seq : u64 = g_entropy_seq;
+	g_entropy_seq += 1;
+	var bits : u64 = ((ms * 1000.0) as u64) ^ (seq * 0x9e3779b97f4a7c15) ^ ((rt_ptr as u64) >> 4) ^ ((frame.args as u64) >> 3);
+	bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9;
+	bits = (bits ^ (bits >> 27)) * 0x94d049bb133111eb;
+	bits = bits ^ (bits >> 31);
+	if bits == 0 { bits = 0x9e3779b97f4a7c15; }
+	wr_u64(frame.result as u64, bits);
+}
+
+export fn rt_self_native_sin_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, sinf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_cos_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, cosf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_sqrt_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, sqrtf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_tan_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, tanf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_asin_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, asinf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_acos_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, acosf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_atan_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, atanf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_floor_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, floorf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_ceil_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, ceilf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_round_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, roundf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_abs_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, fabs(rd_f32(frame.args as u64) as f64) as f32); }
+export fn rt_self_native_exp_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, expf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_log_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, logf(rd_f32(frame.args as u64))); }
+export fn rt_self_native_pow_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, powf(rd_f32(frame.args as u64), rd_f32((frame.args as u64) + 4))); }
+export fn rt_self_native_atan2_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, atan2f(rd_f32(frame.args as u64), rd_f32((frame.args as u64) + 4))); }
+export fn rt_self_native_hypot_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, hypot(rd_f32(frame.args as u64) as f64, rd_f32((frame.args as u64) + 4) as f64) as f32); }
+export fn rt_self_native_fmod_f32(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f32(frame.result as u64, fmodf(rd_f32(frame.args as u64), rd_f32((frame.args as u64) + 4))); }
+
+export fn rt_self_native_sin_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, sin(rd_f64(frame.args as u64))); }
+export fn rt_self_native_cos_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, cos(rd_f64(frame.args as u64))); }
+export fn rt_self_native_sqrt_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, sqrt(rd_f64(frame.args as u64))); }
+export fn rt_self_native_tan_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, tan(rd_f64(frame.args as u64))); }
+export fn rt_self_native_asin_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, asin(rd_f64(frame.args as u64))); }
+export fn rt_self_native_acos_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, acos(rd_f64(frame.args as u64))); }
+export fn rt_self_native_atan_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, atan(rd_f64(frame.args as u64))); }
+export fn rt_self_native_floor_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, floor(rd_f64(frame.args as u64))); }
+export fn rt_self_native_ceil_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, ceil(rd_f64(frame.args as u64))); }
+export fn rt_self_native_round_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, round(rd_f64(frame.args as u64))); }
+export fn rt_self_native_abs_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, fabs(rd_f64(frame.args as u64))); }
+export fn rt_self_native_exp_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, exp(rd_f64(frame.args as u64))); }
+export fn rt_self_native_log_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, log(rd_f64(frame.args as u64))); }
+export fn rt_self_native_pow_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, pow(rd_f64(frame.args as u64), rd_f64((frame.args as u64) + 8))); }
+export fn rt_self_native_atan2_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, atan2(rd_f64(frame.args as u64), rd_f64((frame.args as u64) + 8))); }
+export fn rt_self_native_hypot_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, hypot(rd_f64(frame.args as u64), rd_f64((frame.args as u64) + 8))); }
+export fn rt_self_native_fmod_f64(rt_ptr : cptr, frame : ex_call_frame) : void { wr_f64(frame.result as u64, fmod(rd_f64(frame.args as u64), rd_f64((frame.args as u64) + 8))); }
+
+export fn rt_self_native_leading_zeros(rt_ptr : cptr, frame : ex_call_frame) : void {
+	wr_u32(frame.result as u64, math.leading_zeros(rd_u32(frame.args as u64)));
+}
+
+fn rt_invoke_builtin_native(rt : *ex_runtime, f : *ex_function_bc, frame : ex_call_frame) : bool {
+	if rt_sv_eq_lit(f.*.name, "sin") { rt_self_native_sin_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "cos") { rt_self_native_cos_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "sqrt") { rt_self_native_sqrt_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "sin_f64") { rt_self_native_sin_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "cos_f64") { rt_self_native_cos_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "sqrt_f64") { rt_self_native_sqrt_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "leading_zeros") { rt_self_native_leading_zeros(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "pow") { rt_self_native_pow_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "pow_f64") { rt_self_native_pow_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "atan2") { rt_self_native_atan2_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "atan2_f64") { rt_self_native_atan2_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "floor") { rt_self_native_floor_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "floor_f64") { rt_self_native_floor_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "ceil") { rt_self_native_ceil_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "ceil_f64") { rt_self_native_ceil_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "round") { rt_self_native_round_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "round_f64") { rt_self_native_round_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "abs") { rt_self_native_abs_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "abs_f64") { rt_self_native_abs_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "tan") { rt_self_native_tan_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "tan_f64") { rt_self_native_tan_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "asin") { rt_self_native_asin_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "asin_f64") { rt_self_native_asin_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "acos") { rt_self_native_acos_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "acos_f64") { rt_self_native_acos_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "atan") { rt_self_native_atan_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "atan_f64") { rt_self_native_atan_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "exp") { rt_self_native_exp_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "exp_f64") { rt_self_native_exp_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "log") { rt_self_native_log_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "log_f64") { rt_self_native_log_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "hypot") { rt_self_native_hypot_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "hypot_f64") { rt_self_native_hypot_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "fmod") { rt_self_native_fmod_f32(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "fmod_f64") { rt_self_native_fmod_f64(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "seedEntropy") { rt_self_native_seed_entropy(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "alloc") { rt_self_native_alloc(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "free") { rt_self_native_free(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "bytes_from_ptr") { rt_self_native_bytes_from_ptr(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "memcpy") { rt_self_native_memcpy(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "memmove") { rt_self_native_memmove(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "memset") { rt_self_native_memset(rt as cptr, frame); return true; }
+	else if rt_sv_eq_lit(f.*.name, "cstr_bytes") { rt_self_native_cstr_bytes(rt as cptr, frame); return true; }
+	return false;
+}
+
+fn rt_bind_builtin_callbacks(rt : *ex_runtime) : void {
+	// Builtin natives are dispatched directly via rt_invoke_builtin_native.
+}
+
+fn rt_create_base(bc : *ex_bytecode, host : *ex_host) : ?*ex_runtime {
+	if (bc as cptr) == null { return null; }
+	var host_ptr : cptr = host as cptr;
+	if host_ptr == null {
+		host_ptr = bc.*.host;
+	}
+	if host_ptr == null { return null; }
+	var h_eff : *ex_host = from_cptr(host_ptr, ex_host);
+	var raw : cptr = rt_alloc(host_ptr, sizeof(ex_runtime) as u64, 8);
+	if raw == null { return null; }
+	rt_zero(raw, sizeof(ex_runtime) as u64);
+	var rt : *ex_runtime = from_cptr(raw, ex_runtime);
+	rt.*.host = host_ptr;
+	rt.*.bytecode = bc as cptr;
+	rt.*.arena = (&h_eff.*.arena) as cptr;
+	rt.*.global_size = bc.*.global_size;
+	if bc.*.global_size > 0 {
+		rt.*.globals = rt_alloc(host_ptr, bc.*.global_size as u64, 8);
+		if rt.*.globals == null {
+			rt_free(host_ptr, raw);
+			return null;
+		}
+		rt_zero(rt.*.globals, bc.*.global_size as u64);
+	}
+	rt.*.string_ring = rt_alloc(host_ptr, EX_STRING_RING_SIZE as u64, 8);
+	rt.*.string_ring_size = EX_STRING_RING_SIZE;
+	rt.*.string_ring_cursor = 0;
+	rt.*.native_resolver = (h_eff.*.native_resolver as cptr);
+	rt.*.native_resolver_userdata = h_eff.*.native_resolver_userdata;
+	if bc.*.function_count > 0 {
+		rt.*.native_callbacks = rt_alloc(host_ptr, (bc.*.function_count as u64) * 8, 8);
+		if rt.*.native_callbacks != null {
+			rt_zero(rt.*.native_callbacks, (bc.*.function_count as u64) * 8);
+			rt.*.native_callback_count = bc.*.function_count;
+		}
+	}
+	rt_bind_builtin_callbacks(rt);
+	return rt;
+}
+
+fn rt_run_global_init(rt : *ex_runtime, bc : *ex_bytecode) : bool {
+	if bc.*.has_global_init and bc.*.function_count > 0 {
+		var init_task = ex_task_create(rt) else return false;
+		var init_res : ex_call_result = ex_call_function(init_task, bc.*.function_count - 1, null, 0);
+		ex_task_destroy(init_task);
+		if init_res != ex_call_result.EX_CALL_RESULT_OK { return false; }
+	}
+	return true;
+}
+
+export fn ex_runtime_create(bc : *ex_bytecode, host : *ex_host, options : cptr) : ?*ex_runtime {
+	var rt = rt_create_base(bc, host) else return null;
+	var enable_jit : bool = true;
+	if options != null {
+		var opts : *ex_runtime_options = from_cptr(options, ex_runtime_options);
+		enable_jit = opts.*.enable_jit;
+	}
+	if enable_jit {
+		rt.*.jit = ex_jit_compile_runtime(rt as cptr);
+	}
+	if not rt_run_global_init(rt, bc) {
+		ex_runtime_destroy(rt);
+		return null;
+	}
+	return rt;
+}
+
+export fn ex_runtime_create_aot(bc : *ex_bytecode, host : *ex_host, mod : *ex_aot_module) : ?*ex_runtime {
+	if (mod as cptr) == null { return null; }
+	var rt = rt_create_base(bc, host) else return null;
+	rt.*.jit = ex_jit_attach_aot(rt, mod);
+	if rt.*.jit == null or not rt_run_global_init(rt, bc) {
+		ex_runtime_destroy(rt);
+		return null;
+	}
+	return rt;
+}
+
+export fn ex_runtime_destroy(rt : *ex_runtime) : void {
+	if (rt as cptr) == null { return; }
+	var h : cptr = rt.*.host;
+	ex_jit_destroy(rt.*.jit, h);
+	rt_free(h, rt.*.string_ring);
+	rt_free(h, rt.*.globals);
+	rt_free(h, rt.*.native_callbacks);
+	rt_free(h, rt as cptr);
+}
+
+export fn ex_task_create(rt : *ex_runtime) : ?*ex_task {
+	if (rt as cptr) == null or rt.*.bytecode == null { return null; }
+	var h : cptr = rt.*.host;
+	var raw : cptr = rt_alloc(h, sizeof(ex_task) as u64, 8);
+	if raw == null { return null; }
+	rt_zero(raw, sizeof(ex_task) as u64);
+	var task : *ex_task = from_cptr(raw, ex_task);
+	task.*.runtime = rt as cptr;
+	task.*.host = h;
+	task.*.bytecode = rt.*.bytecode;
+	task.*.globals = rt.*.globals;
+	task.*.stack = rt_alloc(h, EX_STACK_CAPACITY_BYTES, 8);
+	if task.*.stack == null {
+		rt_free(h, raw);
+		return null;
+	}
+	rt_zero(task.*.stack, EX_STACK_CAPACITY_BYTES);
+	var cs_bytes : u64 = (sizeof(runtime_call_frame) as u64) * (EX_INITIAL_CALL_STACK_CAPACITY as u64);
+	task.*.call_stack = rt_alloc(h, cs_bytes, 8);
+	if task.*.call_stack == null {
+		rt_free(h, task.*.stack);
+		rt_free(h, raw);
+		return null;
+	}
+	task.*.call_stack_capacity = EX_INITIAL_CALL_STACK_CAPACITY;
+	task.*.stack_end = ((task.*.stack as u64) + EX_STACK_CAPACITY_BYTES) as cptr;
+	task.*.stack_top = task.*.stack;
+	task.*.frame = task.*.stack;
+	task.*.state = ex_task_state.EX_TASK_READY;
+	return task;
+}
+
+export fn ex_task_destroy(task : *ex_task) : void {
+	if (task as cptr) == null { return; }
+	var h : cptr = task.*.host;
+	rt_free(h, task.*.call_stack);
+	rt_free(h, task.*.stack);
+	rt_free(h, task as cptr);
+}
+
+export fn ex_task_get_state(task : *ex_task) : ex_task_state {
+	if (task as cptr) == null { return ex_task_state.EX_TASK_FAILED; }
+	return task.*.state;
+}
+
+export fn ex_task_result(task : *ex_task, size : *u32) : cptr {
+	if (size as cptr) != null { size.* = 0; }
+	if (task as cptr) == null or task.*.result_size == 0 { return null; }
+	if (task.*.stack_top as u64) < (task.*.stack as u64) + (task.*.result_size as u64) { return null; }
+	if (size as cptr) != null { size.* = task.*.result_size; }
+	return ((task.*.stack_top as u64) - (task.*.result_size as u64)) as cptr;
+}
+
+fn task_read_bytes(task : *ex_task, index : i32, dst : cptr, count : u32) : void {
+	if (task as cptr) == null or index != -1 or count > task.*.result_size {
+		rt_zero(dst, count as u64);
+		return;
+	}
+	var src : []byte = mem.bytes_from_ptr(task.*.stack, count as i64);
+	var out : []byte = mem.bytes_from_ptr(dst, count as i64);
+	mem.memcpy(out, src);
+}
+
+export fn ex_task_to_bool(task : *ex_task, index : i32) : i32 {
+	var v : u8 = 0;
+	task_read_bytes(task, index, (&v) as cptr, 1);
+	if v != 0 { return 1; }
+	return 0;
+}
+
+export fn ex_task_to_i8(task : *ex_task, index : i32) : i8 { var v : i8 = 0; task_read_bytes(task, index, (&v) as cptr, 1); return v; }
+export fn ex_task_to_u8(task : *ex_task, index : i32) : u8 { var v : u8 = 0; task_read_bytes(task, index, (&v) as cptr, 1); return v; }
+export fn ex_task_to_i16(task : *ex_task, index : i32) : i16 { var v : i16 = 0; task_read_bytes(task, index, (&v) as cptr, 2); return v; }
+export fn ex_task_to_u16(task : *ex_task, index : i32) : u16 { var v : u16 = 0; task_read_bytes(task, index, (&v) as cptr, 2); return v; }
+export fn ex_task_to_i32(task : *ex_task, index : i32) : i32 { var v : i32 = 0; task_read_bytes(task, index, (&v) as cptr, 4); return v; }
+export fn ex_task_to_u32(task : *ex_task, index : i32) : u32 { var v : u32 = 0; task_read_bytes(task, index, (&v) as cptr, 4); return v; }
+export fn ex_task_to_i64(task : *ex_task, index : i32) : i64 { var v : i64 = 0; task_read_bytes(task, index, (&v) as cptr, 8); return v; }
+export fn ex_task_to_u64(task : *ex_task, index : i32) : u64 { var v : u64 = 0; task_read_bytes(task, index, (&v) as cptr, 8); return v; }
+export fn ex_task_to_f32(task : *ex_task, index : i32) : f32 { var v : f32 = 0.0; task_read_bytes(task, index, (&v) as cptr, 4); return v; }
+export fn ex_task_to_f64(task : *ex_task, index : i32) : f64 { var v : f64 = 0.0; task_read_bytes(task, index, (&v) as cptr, 8); return v; }
+
+export fn ex_task_to_string(task : *ex_task, index : i32) : ex_string_view {
+	var sl : ex_slice = ex_slice { null, 0 };
+	task_read_bytes(task, index, (&sl) as cptr, sizeof(ex_slice) as u32);
+	return ex_string_view { sl.data as cstr, sl.length };
+}
+
+export fn ex_task_to_ptr(task : *ex_task, index : i32) : cptr {
+	var p : cptr = null;
+	task_read_bytes(task, index, (&p) as cptr, 8);
+	return p;
+}
+
+fn rt_slice_equal(lhs_ptr : cptr, rhs_ptr : cptr, element_size : u32, element_kind : u32) : u32 {
+	if lhs_ptr == null or rhs_ptr == null { return 0; }
+	var lhs : *ex_slice = from_cptr(lhs_ptr, ex_slice);
+	var rhs : *ex_slice = from_cptr(rhs_ptr, ex_slice);
+	if lhs.*.length != rhs.*.length { return 0; }
+	if lhs.*.length == 0 { return 1; }
+	if lhs.*.data == null or rhs.*.data == null { return 0; }
+	if lhs.*.data == rhs.*.data { return 1; }
+	if element_kind == (ex_type_kind.EX_TYPE_F32 as u32) {
+		var a32 : []f32 = mem.bytes_from_ptr(lhs.*.data, lhs.*.length * 4) as []f32;
+		var b32 : []f32 = mem.bytes_from_ptr(rhs.*.data, rhs.*.length * 4) as []f32;
+		for i in 0..lhs.*.length {
+			if not (a32[i] == b32[i]) { return 0; }
+		}
+		return 1;
+	}
+	if element_kind == (ex_type_kind.EX_TYPE_F64 as u32) {
+		var a64 : []f64 = mem.bytes_from_ptr(lhs.*.data, lhs.*.length * 8) as []f64;
+		var b64 : []f64 = mem.bytes_from_ptr(rhs.*.data, rhs.*.length * 8) as []f64;
+		for i in 0..lhs.*.length {
+			if not (a64[i] == b64[i]) { return 0; }
+		}
+		return 1;
+	}
+	var nbytes : i64 = lhs.*.length * (element_size as i64);
+	var ab : []byte = mem.bytes_from_ptr(lhs.*.data, nbytes);
+	var bb : []byte = mem.bytes_from_ptr(rhs.*.data, nbytes);
+	for i in 0..nbytes {
+		if ab[i] != bb[i] { return 0; }
+	}
+	return 1;
+}
+
+export fn ex_jit_slice_equal(lhs_ptr : cptr, rhs_ptr : cptr, element_size : u32, element_kind : u32) : u32 {
+	return rt_slice_equal(lhs_ptr, rhs_ptr, element_size, element_kind);
+}
+
+export fn ex_runtime_set_native_resolver(rt : *ex_runtime, resolver : cptr, userdata : cptr) : ex_result {
+	if (rt as cptr) == null { return ex_result.EX_RESULT_INVALID_ARGUMENT; }
+	rt.*.native_resolver = resolver;
+	rt.*.native_resolver_userdata = userdata;
+	return ex_result.EX_RESULT_OK;
+}
+
+export fn ex_result_string(rt : *ex_runtime, frame_ptr : *ex_call_frame, value : ex_string_view) : void {
+	if (rt as cptr) == null or (frame_ptr as cptr) == null { return; }
+	var out : ex_slice = ex_slice { null, 0 };
+	if value.length > 0 and (value.begin as cptr) != null and rt.*.string_ring != null and (value.length as u32) <= rt.*.string_ring_size {
+		if rt.*.string_ring_cursor + (value.length as u32) > rt.*.string_ring_size {
+			rt.*.string_ring_cursor = 0;
+		}
+		var dst_ptr : cptr = ((rt.*.string_ring as u64) + (rt.*.string_ring_cursor as u64)) as cptr;
+		mem.memcpy(mem.bytes_from_ptr(dst_ptr, value.length), mem.bytes_from_ptr(value.begin as cptr, value.length));
+		rt.*.string_ring_cursor += value.length as u32;
+		out.data = dst_ptr;
+		out.length = value.length;
+	}
+	var dst_sl : *ex_slice = from_cptr(frame_ptr.*.result, ex_slice);
+	dst_sl.* = out;
+}
+
+export fn ex_runtime_find_function(rt : *ex_runtime, unit_path : ex_string_view, name : ex_string_view) : i32 {
+	if (rt as cptr) == null or rt.*.bytecode == null { return -1; }
+	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
+	for i in 0..bc.*.function_count {
+		var f : *ex_function_bc = rt_fn_ptr(bc, i);
+		if rt_sv_eq(f.*.unit_path, unit_path) and rt_sv_eq(f.*.name, name) {
+			return i as i32;
+		}
+	}
+	return -1;
+}
+
+export fn ex_arg_read_string(frame_ptr : *ex_call_frame) : ex_string_view {
+	var np : cptr = null;
+	if (frame_ptr as cptr) == null or frame_ptr.*.args == null {
+		return ex_string_view { np as cstr, 0 };
+	}
+	var sl : *ex_slice = from_cptr(frame_ptr.*.args, ex_slice);
+	frame_ptr.*.args = ((frame_ptr.*.args as u64) + (sizeof(ex_slice) as u64)) as cptr;
+	return ex_string_view { sl.*.data as cstr, sl.*.length };
+}
+
+export fn ex_function_result_kind(rt : *ex_runtime, func_idx : u32) : ex_type_kind {
+	if (rt as cptr) == null or rt.*.bytecode == null { return ex_type_kind.EX_TYPE_INVALID; }
+	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
+	if func_idx >= bc.*.function_count { return ex_type_kind.EX_TYPE_INVALID; }
+	var f : *ex_function_bc = rt_fn_ptr(bc, func_idx);
+	return f.*.return_kind;
+}
+
+export fn ex_function_result_type(rt : *ex_runtime, func_idx : u32) : cptr {
+	if (rt as cptr) == null or rt.*.bytecode == null { return null; }
+	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
+	if func_idx >= bc.*.function_count { return null; }
+	var f : *ex_function_bc = rt_fn_ptr(bc, func_idx);
+	if f.*.return_type_index >= bc.*.type_info_count { return null; }
+	return ((bc.*.type_info as u64) + (f.*.return_type_index as u64) * (sizeof(ex_type) as u64)) as cptr;
+}
+
+export fn ex_bytecode_runtime_result_kind(rt : *ex_runtime, function_name : ex_string_view) : ex_type_kind {
+	if (rt as cptr) == null or rt.*.bytecode == null { return ex_type_kind.EX_TYPE_INVALID; }
+	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
+	var idx : u32 = rt_find_fn_by_name(bc, function_name);
+	if idx == 0xffffffff { return ex_type_kind.EX_TYPE_INVALID; }
+	return ex_function_result_kind(rt, idx);
+}
+
+export fn ex_bytecode_runtime_result_type(rt : *ex_runtime, function_name : ex_string_view) : cptr {
+	if (rt as cptr) == null or rt.*.bytecode == null { return null; }
+	var bc : *ex_bytecode = from_cptr(rt.*.bytecode, ex_bytecode);
+	var idx : u32 = rt_find_fn_by_name(bc, function_name);
+	if idx == 0xffffffff { return null; }
+	return ex_function_result_type(rt, idx);
+}
+
+fn rt_resolve_native(rt : *ex_runtime, bc : *ex_bytecode, callee_idx : u32) : cptr {
+	if (rt as cptr) == null or (bc as cptr) == null or callee_idx >= bc.*.function_count { return null; }
+	if rt.*.native_callbacks != null and callee_idx < rt.*.native_callback_count {
+		var cached : cptr = rd_u64((rt.*.native_callbacks as u64) + (callee_idx as u64) * 8) as cptr;
+		if cached != null { return cached; }
+	}
+	if rt.*.native_resolver == null { return null; }
+	var f : *ex_function_bc = rt_fn_ptr(bc, callee_idx);
+	var desc : ex_native_function_desc = ex_native_function_desc { f.*.unit_path, f.*.name, callee_idx as i32, f.*.param_size, f.*.return_size };
+	var resolver : extern fn(cptr, ex_native_function_desc, cptr) : cptr = rt.*.native_resolver as extern fn(cptr, ex_native_function_desc, cptr) : cptr;
+	var resolved : cptr = resolver(rt as cptr, desc, rt.*.native_resolver_userdata);
+	if resolved != null and rt.*.native_callbacks != null and callee_idx < rt.*.native_callback_count {
+		wr_u64((rt.*.native_callbacks as u64) + (callee_idx as u64) * 8, resolved as u64);
+	}
+	return resolved;
+}
+
+fn rt_grow_call_stack(task : *ex_task, min_cap : u32) : bool {
+	var max_cap : u32 = (EX_MAX_CALL_DEPTH as u32) + 1;
+	if min_cap > max_cap { return false; }
+	if task.*.call_stack_capacity >= min_cap { return true; }
+	var new_cap : u32 = EX_INITIAL_CALL_STACK_CAPACITY as u32;
+	if task.*.call_stack_capacity != 0 { new_cap = task.*.call_stack_capacity * 2; }
+	while new_cap < min_cap and new_cap < max_cap { new_cap = new_cap * 2; }
+	if new_cap > max_cap { new_cap = max_cap; }
+	var stride : u64 = sizeof(runtime_call_frame) as u64;
+	var grown : cptr = rt_alloc(task.*.host, (new_cap as u64) * stride, 8);
+	if grown == null { return false; }
+	var copy_count : u32 = task.*.call_depth;
+	if copy_count > task.*.call_stack_capacity { copy_count = task.*.call_stack_capacity; }
+	if task.*.call_stack != null and copy_count > 0 {
+		mem.memcpy(mem.bytes_from_ptr(grown, ((copy_count as u64) * stride) as i64), mem.bytes_from_ptr(task.*.call_stack, ((copy_count as u64) * stride) as i64));
+	}
+	if new_cap > copy_count {
+		rt_zero(((grown as u64) + (copy_count as u64) * stride) as cptr, ((new_cap - copy_count) as u64) * stride);
+	}
+	rt_free(task.*.host, task.*.call_stack);
+	task.*.call_stack = grown;
+	task.*.call_stack_capacity = new_cap;
+	return true;
+}
+
+fn rt_jit_call_native(task : *ex_task, caller_frame : cptr, callee_and_arg_off : u64, caller_and_bc_off : u64, jit_depth : u32) : ex_call_result {
+	if (task as cptr) == null or task.*.bytecode == null { return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT; }
+	var callee_idx : u32 = (callee_and_arg_off >> 32) as u32;
+	var arg_off : u32 = (callee_and_arg_off & 0xffffffff) as u32;
+	var caller_idx : u32 = (caller_and_bc_off >> 32) as u32;
+	var caller_bc_off : u32 = (caller_and_bc_off & 0xffffffff) as u32;
+	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
+	task.*.jit_trap_from_vm = false;
+	if callee_idx == 0 or callee_idx >= bc.*.function_count { return ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL; }
+	if not rt_grow_call_stack(task, jit_depth + 1) { return ex_call_result.EX_CALL_RESULT_OUT_OF_MEMORY; }
+	var rt : *ex_runtime = from_cptr(task.*.runtime, ex_runtime);
+	var f : *ex_function_bc = rt_fn_ptr(bc, callee_idx);
+	var np : cptr = null;
+	var caller_ptr : cptr = null;
+	if caller_idx < bc.*.function_count { caller_ptr = rt_fn_ptr(bc, caller_idx) as cptr; }
+	var saved_depth : u32 = task.*.call_depth;
+	var saved_frame : cptr = task.*.frame;
+	var saved_top : cptr = task.*.stack_top;
+	var caller_top : cptr = saved_top;
+	var caller_ip : cptr = np;
+	if caller_ptr != null {
+		const caller_fn = from_cptr(caller_ptr, ex_function_bc);
+		caller_top = ((caller_frame as u64) + (caller_fn.*.frame_size as u64)) as cptr;
+		if caller_fn.*.code != null and caller_bc_off <= caller_fn.*.code_size {
+			caller_ip = ((caller_fn.*.code as u64) + (caller_bc_off as u64)) as cptr;
+		} else {
+			caller_ip = caller_fn.*.code;
+		}
+	}
+	var stride : u64 = sizeof(runtime_call_frame) as u64;
+	if jit_depth > saved_depth {
+		rt_zero(((task.*.call_stack as u64) + (saved_depth as u64) * stride) as cptr, ((jit_depth - saved_depth) as u64) * stride);
+	}
+	task.*.frame = caller_frame;
+	task.*.stack_top = caller_top;
+	var slot : *runtime_call_frame = from_cptr(((task.*.call_stack as u64) + (jit_depth as u64) * stride) as cptr, runtime_call_frame);
+	slot.*.function = caller_ptr;
+	slot.*.ip = caller_ip;
+	slot.*.frame = caller_frame;
+	slot.*.stack_top = caller_top;
+	task.*.call_depth = jit_depth + 1;
+
+	var panic_sv : ex_string_view = ex_string_view { np as cstr, 0 };
+	var arg_ptr : cptr = ((caller_frame as u64) + (arg_off as u64)) as cptr;
+	var cf : ex_call_frame = ex_call_frame { arg_ptr, arg_ptr, (&panic_sv) as *ex_string_view };
+	var ok : bool = true;
+	if not (f.*.is_builtin_native and rt_invoke_builtin_native(rt, f, cf)) {
+		var fn_ptr : cptr = rt_resolve_native(rt, bc, callee_idx);
+		if fn_ptr == null {
+			ok = false;
+		} else {
+			var cb : extern fn(cptr, ex_call_frame) : void = fn_ptr as extern fn(cptr, ex_call_frame) : void;
+			cb(rt as cptr, cf);
+		}
+	}
+	task.*.call_depth = saved_depth;
+	task.*.frame = saved_frame;
+	task.*.stack_top = saved_top;
+	if not ok { return ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL; }
+	if (panic_sv.begin as cptr) != null {
+		task.*.pause_event.message = panic_sv;
+		return ex_call_result.EX_CALL_RESULT_PANIC;
+	}
+	return ex_call_result.EX_CALL_RESULT_OK;
+}
+
+export fn ex_jit_call_native(task : *ex_task, caller_frame : cptr, callee_and_arg_off : u64, caller_and_bc_off : u64, jit_depth : u32) : ex_call_result {
+	return rt_jit_call_native(task, caller_frame, callee_and_arg_off, caller_and_bc_off, jit_depth);
+}
+
+export fn ex_jit_call_indirect_fallback(task : *ex_task, caller_frame : cptr, callee_and_arg_off : u64, caller_and_bc_off : u64, jit_depth : u32) : ex_call_result {
+	if (task as cptr) == null or task.*.bytecode == null { return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT; }
+	var callee_idx : u32 = (callee_and_arg_off >> 32) as u32;
+	var arg_off : u32 = (callee_and_arg_off & 0xffffffff) as u32;
+	var caller_idx : u32 = (caller_and_bc_off >> 32) as u32;
+	var caller_bc_off : u32 = (caller_and_bc_off & 0xffffffff) as u32;
+	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
+	task.*.jit_trap_from_vm = false;
+	if callee_idx >= bc.*.function_count { return ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL; }
+	var callee : *ex_function_bc = rt_fn_ptr(bc, callee_idx);
+	if callee.*.kind == ex_function_kind.EX_FUNCTION_NATIVE {
+		return rt_jit_call_native(task, caller_frame, callee_and_arg_off, caller_and_bc_off, jit_depth);
+	}
+	if callee.*.code == null or callee.*.code_size == 0 { return ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL; }
+	if jit_depth >= (EX_MAX_CALL_DEPTH as u32) { return ex_call_result.EX_CALL_RESULT_CALL_DEPTH; }
+	if not rt_grow_call_stack(task, jit_depth + 1) { return ex_call_result.EX_CALL_RESULT_OUT_OF_MEMORY; }
+	var arg_ptr : u64 = (caller_frame as u64) + (arg_off as u64);
+	if arg_ptr + (callee.*.frame_size as u64) > (task.*.stack_end as u64) { return ex_call_result.EX_CALL_RESULT_STACK_OVERFLOW; }
+
+	var saved_depth : u32 = task.*.call_depth;
+	var saved_has : bool = task.*.has_call_start;
+	var saved_start : runtime_restore_point = task.*.call_start;
+	var saved_frame : cptr = task.*.frame;
+	var saved_top : cptr = task.*.stack_top;
+	var saved_result : u32 = task.*.result_size;
+
+	var stride : u64 = sizeof(runtime_call_frame) as u64;
+	if jit_depth > saved_depth {
+		rt_zero(((task.*.call_stack as u64) + (saved_depth as u64) * stride) as cptr, ((jit_depth - saved_depth) as u64) * stride);
+	}
+	var np : cptr = null;
+	var caller_ptr : cptr = null;
+	if caller_idx < bc.*.function_count { caller_ptr = rt_fn_ptr(bc, caller_idx) as cptr; }
+	var caller_top : cptr = saved_top;
+	var caller_ip : cptr = np;
+	if caller_ptr != null {
+		const caller_fn = from_cptr(caller_ptr, ex_function_bc);
+		caller_top = ((caller_frame as u64) + (caller_fn.*.frame_size as u64)) as cptr;
+		if caller_fn.*.code != null and caller_bc_off <= caller_fn.*.code_size {
+			caller_ip = ((caller_fn.*.code as u64) + (caller_bc_off as u64)) as cptr;
+		} else {
+			caller_ip = caller_fn.*.code;
+		}
+	}
+	var slot : *runtime_call_frame = from_cptr(((task.*.call_stack as u64) + (jit_depth as u64) * stride) as cptr, runtime_call_frame);
+	slot.*.function = caller_ptr;
+	slot.*.ip = caller_ip;
+	slot.*.frame = caller_frame;
+	slot.*.stack_top = caller_top;
+
+	task.*.call_depth = jit_depth + 1;
+	task.*.has_call_start = false;
+	task.*.frame = arg_ptr as cptr;
+	task.*.stack_top = (arg_ptr + (callee.*.param_size as u64)) as cptr;
+	var res : ex_call_result = vm_execute(task, callee, null, jit_depth + 1);
+
+	task.*.has_call_start = saved_has;
+	task.*.call_start = saved_start;
+	if res == ex_call_result.EX_CALL_RESULT_OK {
+		task.*.call_depth = saved_depth;
+		task.*.frame = saved_frame;
+		task.*.stack_top = saved_top;
+		task.*.result_size = saved_result;
+	} else {
+		task.*.jit_trap_depth = task.*.call_depth;
+		task.*.jit_trap_from_vm = true;
+	}
+	return res;
+}
+
+fn vm_to_u64(addr : u64, kind : ex_type_kind) : u64 {
+	match kind {
+		case ex_type_kind.EX_TYPE_BOOL: if rd_u8(addr) != 0 { return 1; } return 0;
+		case ex_type_kind.EX_TYPE_I8: return (rd_u8(addr) as i8) as u64;
+		case ex_type_kind.EX_TYPE_U8: return rd_u8(addr) as u64;
+		case ex_type_kind.EX_TYPE_I16: return (rd_u16(addr) as i16) as u64;
+		case ex_type_kind.EX_TYPE_U16: return rd_u16(addr) as u64;
+		case ex_type_kind.EX_TYPE_I32: return (rd_i32(addr) as i64) as u64;
+		case ex_type_kind.EX_TYPE_U32: return rd_u32(addr) as u64;
+		case ex_type_kind.EX_TYPE_ENUM: return rd_u32(addr) as u64;
+		case ex_type_kind.EX_TYPE_I64: return rd_i64(addr) as u64;
+		case ex_type_kind.EX_TYPE_U64: return rd_u64(addr);
+		case ex_type_kind.EX_TYPE_F32: return (rd_f32(addr) as i64) as u64;
+		case ex_type_kind.EX_TYPE_F64: return (rd_f64(addr) as i64) as u64;
+		case: return rd_u64(addr);
+	}
+	return 0;
+}
+
+fn vm_to_f64(addr : u64, kind : ex_type_kind) : f64 {
+	match kind {
+		case ex_type_kind.EX_TYPE_BOOL: if rd_u8(addr) != 0 { return 1.0; } return 0.0;
+		case ex_type_kind.EX_TYPE_I8: return (rd_u8(addr) as i8) as f64;
+		case ex_type_kind.EX_TYPE_U8: return rd_u8(addr) as f64;
+		case ex_type_kind.EX_TYPE_I16: return (rd_u16(addr) as i16) as f64;
+		case ex_type_kind.EX_TYPE_U16: return rd_u16(addr) as f64;
+		case ex_type_kind.EX_TYPE_I32: return rd_i32(addr) as f64;
+		case ex_type_kind.EX_TYPE_U32: return rd_u32(addr) as f64;
+		case ex_type_kind.EX_TYPE_ENUM: return rd_u32(addr) as f64;
+		case ex_type_kind.EX_TYPE_I64: return rd_i64(addr) as f64;
+		case ex_type_kind.EX_TYPE_U64: return rd_u64(addr) as f64;
+		case ex_type_kind.EX_TYPE_F32: return rd_f32(addr) as f64;
+		case ex_type_kind.EX_TYPE_F64: return rd_f64(addr);
+		case: return 0.0;
+	}
+	return 0.0;
+}
+
+fn vm_cast(dst_addr : u64, src_addr : u64, src_kind : ex_type_kind, dst_kind : ex_type_kind) : void {
+	match dst_kind {
+		case ex_type_kind.EX_TYPE_BOOL:
+			if src_kind == ex_type_kind.EX_TYPE_F32 {
+				if rd_f32(src_addr) != 0.0 { wr_u32(dst_addr, 1); } else { wr_u32(dst_addr, 0); }
+			} else if src_kind == ex_type_kind.EX_TYPE_F64 {
+				if rd_f64(src_addr) != 0.0 { wr_u32(dst_addr, 1); } else { wr_u32(dst_addr, 0); }
+			} else {
+				if vm_to_u64(src_addr, src_kind) != 0 { wr_u32(dst_addr, 1); } else { wr_u32(dst_addr, 0); }
+			}
+		case ex_type_kind.EX_TYPE_I8: wr_u8(dst_addr, vm_to_u64(src_addr, src_kind) as u8);
+		case ex_type_kind.EX_TYPE_U8: wr_u8(dst_addr, vm_to_u64(src_addr, src_kind) as u8);
+		case ex_type_kind.EX_TYPE_I16: wr_u16(dst_addr, vm_to_u64(src_addr, src_kind) as u16);
+		case ex_type_kind.EX_TYPE_U16: wr_u16(dst_addr, vm_to_u64(src_addr, src_kind) as u16);
+		case ex_type_kind.EX_TYPE_I32: wr_u32(dst_addr, vm_to_u64(src_addr, src_kind) as u32);
+		case ex_type_kind.EX_TYPE_U32: wr_u32(dst_addr, vm_to_u64(src_addr, src_kind) as u32);
+		case ex_type_kind.EX_TYPE_I64: wr_u64(dst_addr, vm_to_u64(src_addr, src_kind));
+		case ex_type_kind.EX_TYPE_U64: wr_u64(dst_addr, vm_to_u64(src_addr, src_kind));
+		case ex_type_kind.EX_TYPE_F32: wr_f32(dst_addr, vm_to_f64(src_addr, src_kind) as f32);
+		case ex_type_kind.EX_TYPE_F64: wr_f64(dst_addr, vm_to_f64(src_addr, src_kind));
+		case: wr_u64(dst_addr, vm_to_u64(src_addr, src_kind));
+	}
+}
+
+fn vm_cmp_val(op : ex_op, kind : ex_type_kind, b_addr : u64, c_addr : u64) : u32 {
+	var res : bool = false;
+	match kind {
+		case ex_type_kind.EX_TYPE_BOOL:
+			var lb : u8 = rd_u8(b_addr);
+			var rb : u8 = rd_u8(c_addr);
+			if op == ex_op.EX_OP_EQ { res = lb == rb; }
+			else if op == ex_op.EX_OP_NE { res = lb != rb; }
+		case ex_type_kind.EX_TYPE_I8:
+			var li8 : i8 = rd_u8(b_addr) as i8;
+			var ri8 : i8 = rd_u8(c_addr) as i8;
+			match op {
+				case ex_op.EX_OP_EQ: res = li8 == ri8;
+				case ex_op.EX_OP_NE: res = li8 != ri8;
+				case ex_op.EX_OP_LT: res = li8 < ri8;
+				case ex_op.EX_OP_LE: res = li8 <= ri8;
+				case ex_op.EX_OP_GT: res = li8 > ri8;
+				case ex_op.EX_OP_GE: res = li8 >= ri8;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_U8:
+			var lu8 : u8 = rd_u8(b_addr);
+			var ru8 : u8 = rd_u8(c_addr);
+			match op {
+				case ex_op.EX_OP_EQ: res = lu8 == ru8;
+				case ex_op.EX_OP_NE: res = lu8 != ru8;
+				case ex_op.EX_OP_LT: res = lu8 < ru8;
+				case ex_op.EX_OP_LE: res = lu8 <= ru8;
+				case ex_op.EX_OP_GT: res = lu8 > ru8;
+				case ex_op.EX_OP_GE: res = lu8 >= ru8;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_I16:
+			var li16 : i16 = rd_u16(b_addr) as i16;
+			var ri16 : i16 = rd_u16(c_addr) as i16;
+			match op {
+				case ex_op.EX_OP_EQ: res = li16 == ri16;
+				case ex_op.EX_OP_NE: res = li16 != ri16;
+				case ex_op.EX_OP_LT: res = li16 < ri16;
+				case ex_op.EX_OP_LE: res = li16 <= ri16;
+				case ex_op.EX_OP_GT: res = li16 > ri16;
+				case ex_op.EX_OP_GE: res = li16 >= ri16;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_U16:
+			var lu16 : u16 = rd_u16(b_addr);
+			var ru16 : u16 = rd_u16(c_addr);
+			match op {
+				case ex_op.EX_OP_EQ: res = lu16 == ru16;
+				case ex_op.EX_OP_NE: res = lu16 != ru16;
+				case ex_op.EX_OP_LT: res = lu16 < ru16;
+				case ex_op.EX_OP_LE: res = lu16 <= ru16;
+				case ex_op.EX_OP_GT: res = lu16 > ru16;
+				case ex_op.EX_OP_GE: res = lu16 >= ru16;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_I32:
+			var l : i32 = rd_i32(b_addr);
+			var r : i32 = rd_i32(c_addr);
+			match op {
+				case ex_op.EX_OP_EQ: res = l == r;
+				case ex_op.EX_OP_NE: res = l != r;
+				case ex_op.EX_OP_LT: res = l < r;
+				case ex_op.EX_OP_LE: res = l <= r;
+				case ex_op.EX_OP_GT: res = l > r;
+				case ex_op.EX_OP_GE: res = l >= r;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_U32:
+			var lu : u32 = rd_u32(b_addr);
+			var ru : u32 = rd_u32(c_addr);
+			match op {
+				case ex_op.EX_OP_EQ: res = lu == ru;
+				case ex_op.EX_OP_NE: res = lu != ru;
+				case ex_op.EX_OP_LT: res = lu < ru;
+				case ex_op.EX_OP_LE: res = lu <= ru;
+				case ex_op.EX_OP_GT: res = lu > ru;
+				case ex_op.EX_OP_GE: res = lu >= ru;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_I64:
+			var l64 : i64 = rd_i64(b_addr);
+			var r64 : i64 = rd_i64(c_addr);
+			match op {
+				case ex_op.EX_OP_EQ: res = l64 == r64;
+				case ex_op.EX_OP_NE: res = l64 != r64;
+				case ex_op.EX_OP_LT: res = l64 < r64;
+				case ex_op.EX_OP_LE: res = l64 <= r64;
+				case ex_op.EX_OP_GT: res = l64 > r64;
+				case ex_op.EX_OP_GE: res = l64 >= r64;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_U64:
+			var lu64 : u64 = rd_u64(b_addr);
+			var ru64 : u64 = rd_u64(c_addr);
+			match op {
+				case ex_op.EX_OP_EQ: res = lu64 == ru64;
+				case ex_op.EX_OP_NE: res = lu64 != ru64;
+				case ex_op.EX_OP_LT: res = lu64 < ru64;
+				case ex_op.EX_OP_LE: res = lu64 <= ru64;
+				case ex_op.EX_OP_GT: res = lu64 > ru64;
+				case ex_op.EX_OP_GE: res = lu64 >= ru64;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_F32:
+			var lf32 : f32 = rd_f32(b_addr);
+			var rf32 : f32 = rd_f32(c_addr);
+			match op {
+				case ex_op.EX_OP_EQ: res = lf32 == rf32;
+				case ex_op.EX_OP_NE: res = lf32 != rf32;
+				case ex_op.EX_OP_LT: res = lf32 < rf32;
+				case ex_op.EX_OP_LE: res = lf32 <= rf32;
+				case ex_op.EX_OP_GT: res = lf32 > rf32;
+				case ex_op.EX_OP_GE: res = lf32 >= rf32;
+				case: res = false;
+			}
+		case ex_type_kind.EX_TYPE_F64:
+			var lf64 : f64 = rd_f64(b_addr);
+			var rf64 : f64 = rd_f64(c_addr);
+			match op {
+				case ex_op.EX_OP_EQ: res = lf64 == rf64;
+				case ex_op.EX_OP_NE: res = lf64 != rf64;
+				case ex_op.EX_OP_LT: res = lf64 < rf64;
+				case ex_op.EX_OP_LE: res = lf64 <= rf64;
+				case ex_op.EX_OP_GT: res = lf64 > rf64;
+				case ex_op.EX_OP_GE: res = lf64 >= rf64;
+				case: res = false;
+			}
+		case:
+			var lv : u64 = rd_u64(b_addr);
+			var rv : u64 = rd_u64(c_addr);
+			if op == ex_op.EX_OP_EQ { res = lv == rv; }
+			else if op == ex_op.EX_OP_NE { res = lv != rv; }
+	}
+	if res { return 1; }
+	return 0;
+}
+
+// --- Debug helpers (mirrors runtime.c) ---
+
+fn rt_empty_sv() : ex_string_view {
+	var p : cptr = null;
+	return ex_string_view { p as cstr, 0 };
+}
+
+fn rt_debug_frame_location(bc : *ex_bytecode, fn_bc : *ex_function_bc, code_offset : u32, out_loc : *ex_debug_location) : bool {
+	if (fn_bc as cptr) == null or fn_bc.*.source_map_count == 0 { return false; }
+	var sm_base : u64 = fn_bc.*.source_map as u64;
+	var sm_stride : u64 = sizeof(ex_bytecode_source_map_entry) as u64;
+	var lo : u32 = 0;
+	var hi : u32 = fn_bc.*.source_map_count;
+	while lo < hi {
+		var mid : u32 = lo + ((hi - lo) >> 1);
+		var e : *ex_bytecode_source_map_entry = from_cptr((sm_base + (mid as u64) * sm_stride) as cptr, ex_bytecode_source_map_entry);
+		if e.*.code_offset <= code_offset { lo = mid + 1; } else { hi = mid; }
+	}
+	if lo == 0 { return false; }
+	var entry : *ex_bytecode_source_map_entry = from_cptr((sm_base + ((lo - 1) as u64) * sm_stride) as cptr, ex_bytecode_source_map_entry);
+	if entry.*.location_index >= bc.*.location_count { return false; }
+	var loc : *ex_bytecode_location = from_cptr(((bc.*.locations as u64) + (entry.*.location_index as u64) * (sizeof(ex_bytecode_location) as u64)) as cptr, ex_bytecode_location);
+	if loc.*.unit_index >= bc.*.unit_count { return false; }
+	var unit : *ex_bytecode_unit = from_cptr(((bc.*.units as u64) + (loc.*.unit_index as u64) * (sizeof(ex_bytecode_unit) as u64)) as cptr, ex_bytecode_unit);
+	out_loc.*.source_name = unit.*.source_name;
+	out_loc.*.line = loc.*.line;
+	out_loc.*.column = loc.*.column;
+	return true;
+}
+
+fn rt_has_source_map_offset(fn_bc : *ex_function_bc, code_offset : u32) : bool {
+	if (fn_bc as cptr) == null or fn_bc.*.source_map_count == 0 { return false; }
+	var sm_base : u64 = fn_bc.*.source_map as u64;
+	var sm_stride : u64 = sizeof(ex_bytecode_source_map_entry) as u64;
+	var lo : u32 = 0;
+	var hi : u32 = fn_bc.*.source_map_count;
+	while lo < hi {
+		var mid : u32 = lo + ((hi - lo) >> 1);
+		var e : *ex_bytecode_source_map_entry = from_cptr((sm_base + (mid as u64) * sm_stride) as cptr, ex_bytecode_source_map_entry);
+		if e.*.code_offset < code_offset { lo = mid + 1; } else { hi = mid; }
+	}
+	if lo >= fn_bc.*.source_map_count { return false; }
+	var entry : *ex_bytecode_source_map_entry = from_cptr((sm_base + (lo as u64) * sm_stride) as cptr, ex_bytecode_source_map_entry);
+	return entry.*.code_offset == code_offset;
+}
+
+fn rt_find_breakpoint(bc : *ex_bytecode, code_ip : u64) : bool {
+	var bp_base : u64 = bc.*.breakpoints as u64;
+	var bp_stride : u64 = sizeof(ex_bytecode_breakpoint) as u64;
+	for i in 0..bc.*.breakpoint_count {
+		var bp : *ex_bytecode_breakpoint = from_cptr((bp_base + (i as u64) * bp_stride) as cptr, ex_bytecode_breakpoint);
+		if (bp.*.code as u64) == code_ip { return true; }
+	}
+	return false;
+}
+
+// Prints `source:line message`, as the C runtime does.
+fn rt_report_panic(task : *ex_task, message : ex_string_view) : void {
+	if task.*.host == null { return; }
+	var h : *ex_host = from_cptr(task.*.host, ex_host);
+	if (h.*.print as cptr) == null { return; }
+	const location = task.*.pause_event.location;
+	if (location.source_name.begin as cptr) != null {
+		var digits : [12]u8 = undefined;
+		var i : i32 = 11;
+		digits[i] = 32;
+		var line : u32 = location.line;
+		while true {
+			i -= 1;
+			digits[i] = (48 + line % 10) as u8;
+			line /= 10;
+			if line == 0 { break; }
+		}
+		const suffix = digits[i:12];
+		h.*.print(h.*.diagnostics_userdata, location.source_name);
+		h.*.print(h.*.diagnostics_userdata, ex_string_view { ":", 1 });
+		h.*.print(h.*.diagnostics_userdata, ex_string_view { ((suffix as []byte) as cptr) as cstr, suffix.length as i64 });
+	}
+	if (message.begin as cptr) != null { h.*.print(h.*.diagnostics_userdata, message); }
+	h.*.print(h.*.diagnostics_userdata, ex_string_view { "
+", 1 });
+}
+
+fn rt_suspend(task : *ex_task, cur_fn : *ex_function_bc, ip : u64, frame : u64, stack_top : u64, reason : ex_debug_pause_reason, msg : ex_string_view, ret_res : ex_call_result) : ex_call_result {
+	var step_out_completed : bool = (task.*.step_action == ex_debug_action.EX_DEBUG_STEP_OUT) and (reason == ex_debug_pause_reason.EX_DEBUG_PAUSE_STEP) and (task.*.call_depth < task.*.step_start_call_depth);
+	task.*.step_action = ex_debug_action.EX_DEBUG_CONTINUE;
+	task.*.pause_event.reason = reason;
+	task.*.pause_event.message = msg;
+	task.*.frame = frame as cptr;
+	task.*.stack_top = stack_top as cptr;
+	task.*.suspended_frame.function = cur_fn as cptr;
+	task.*.suspended_frame.ip = ip as cptr;
+	task.*.suspended_frame.frame = frame as cptr;
+	task.*.suspended_frame.stack_top = stack_top as cptr;
+	task.*.is_suspended = true;
+	task.*.state = ex_task_state.EX_TASK_SUSPENDED;
+	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
+	if step_out_completed and task.*.call_depth < task.*.call_stack_capacity {
+		var caller : *runtime_call_frame = from_cptr(((task.*.call_stack as u64) + (task.*.call_depth as u64) * (sizeof(runtime_call_frame) as u64)) as cptr, runtime_call_frame);
+		if caller.*.function != null {
+			var caller_fn : *ex_function_bc = from_cptr(caller.*.function, ex_function_bc);
+			if (caller.*.ip as u64) > (caller_fn.*.code as u64) {
+				var caller_off : u32 = ((caller.*.ip as u64) - 1 - (caller_fn.*.code as u64)) as u32;
+				if rt_debug_frame_location(bc, caller_fn, caller_off, &task.*.pause_event.location) {
+					return ex_call_result.EX_CALL_RESULT_SUSPENDED;
+				}
+			}
+		}
+	}
+	var cur_off : u32 = (ip - (cur_fn.*.code as u64)) as u32;
+	if not rt_debug_frame_location(bc, cur_fn, cur_off, &task.*.pause_event.location) {
+		task.*.pause_event.location.source_name = rt_empty_sv();
+		task.*.pause_event.location.line = 0;
+		task.*.pause_event.location.column = 0;
+	}
+	// A trap that already went through the VM below JIT code has been reported there.
+	if ret_res == ex_call_result.EX_CALL_RESULT_PANIC and not task.*.jit_trap_from_vm {
+		rt_report_panic(task, msg);
+	}
+	return ret_res;
+}
+
+// --- Core VM Dispatch Loop ---
+
+fn vm_execute(task : *ex_task, entry_fn : *ex_function_bc, resume_frame : cptr, initial_depth : u32) : ex_call_result {
+	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
+	var cur_fn : *ex_function_bc = entry_fn;
+	var ip : u64 = entry_fn.*.code as u64;
+	var frame : u64 = task.*.frame as u64;
+	var stack_end : u64 = task.*.stack_end as u64;
+	var cs_base : u64 = task.*.call_stack as u64;
+	var cs_stride : u64 = sizeof(runtime_call_frame) as u64;
+	var stack_top : u64 = frame + (cur_fn.*.frame_size as u64);
+	var skip_debug_once : bool = false;
+
+	if resume_frame != null {
+		var rf : *runtime_call_frame = from_cptr(resume_frame, runtime_call_frame);
+		cur_fn = from_cptr(rf.*.function, ex_function_bc);
+		ip = rf.*.ip as u64;
+		frame = rf.*.frame as u64;
+		stack_top = rf.*.stack_top as u64;
+		task.*.is_suspended = false;
+		var resume_from_yield : bool = task.*.pause_event.reason == ex_debug_pause_reason.EX_DEBUG_PAUSE_YIELD;
+		if bc.*.breakpoint_count != 0 and rt_find_breakpoint(bc, ip) {
+			if resume_from_yield {
+				return rt_suspend(task, cur_fn, ip, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_BREAKPOINT, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_SUSPENDED);
+			}
+			skip_debug_once = true;
+		}
+	} else {
+		if frame + (cur_fn.*.frame_size as u64) > stack_end {
+			return ex_call_result.EX_CALL_RESULT_STACK_OVERFLOW;
+		}
+	}
+
+	const has_debug : bool = task.*.step_action != ex_debug_action.EX_DEBUG_CONTINUE or bc.*.breakpoint_count != 0;
+	while true {
+		if has_debug {
+			if skip_debug_once {
+				skip_debug_once = false;
+			} else {
+			if task.*.step_action != ex_debug_action.EX_DEBUG_CONTINUE {
+				var code_off : u32 = (ip - (cur_fn.*.code as u64)) as u32;
+				if rt_has_source_map_offset(cur_fn, code_off) {
+					var loc : ex_debug_location = zero;
+					var pause_for_step : bool = rt_debug_frame_location(bc, cur_fn, code_off, &loc);
+					if pause_for_step and loc.line == task.*.step_start_line and task.*.call_depth == task.*.step_start_call_depth {
+						pause_for_step = false;
+					}
+					if pause_for_step and task.*.step_action == ex_debug_action.EX_DEBUG_STEP_OVER {
+						pause_for_step = task.*.call_depth <= task.*.step_start_call_depth;
+					} else if pause_for_step and task.*.step_action != ex_debug_action.EX_DEBUG_STEP_INTO {
+						pause_for_step = task.*.call_depth < task.*.step_start_call_depth;
+					}
+					if pause_for_step {
+						return rt_suspend(task, cur_fn, ip, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_STEP, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_SUSPENDED);
+					}
+				}
+			}
+			if bc.*.breakpoint_count != 0 and rt_find_breakpoint(bc, ip) {
+				return rt_suspend(task, cur_fn, ip, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_BREAKPOINT, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_SUSPENDED);
+			}
+			}
+		}
+		var insn : u32 = rd_u32(ip);
+		ip += 4;
+		var op : ex_op = vm_dec_op(insn);
+		var a : u8 = vm_dec_a(insn);
+		var b : u8 = vm_dec_b(insn);
+		var c : u8 = vm_dec_c(insn);
+
+		match op {
+			case ex_op.EX_OP_LOAD_I16:
+				wr_i32(reg_addr(frame, a), vm_dec_s16(insn) as i32);
+			case ex_op.EX_OP_LOAD_I16_64:
+				wr_i64(reg_addr(frame, a), vm_dec_s16(insn) as i64);
+			case ex_op.EX_OP_LOAD_CONST_32:
+				wr_u32(reg_addr(frame, a), rd_u32(ip));
+				ip += 4;
+			case ex_op.EX_OP_LOAD_CONST_64:
+				wr_u64(reg_addr(frame, a), rd_u64(ip));
+				ip += 8;
+			case ex_op.EX_OP_MOV_32:
+				wr_u32(reg_addr(frame, a), rd_u32(reg_addr(frame, b)));
+			case ex_op.EX_OP_MOV_64:
+				wr_u64(reg_addr(frame, a), rd_u64(reg_addr(frame, b)));
+			case ex_op.EX_OP_STRING_SLICE:
+				var str_dst : u32 = rd_u32(ip);
+				var str_idx : u32 = rd_u32(ip + 4);
+				ip += 8;
+				if str_idx >= bc.*.string_count { return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT; }
+				var sv_ptr : *ex_string_view = from_cptr(((bc.*.strings as u64) + (str_idx as u64) * (sizeof(ex_string_view) as u64)) as cptr, ex_string_view);
+				var sl_dst : *ex_slice = from_cptr((frame + (str_dst as u64)) as cptr, ex_slice);
+				sl_dst.*.data = sv_ptr.*.begin as cptr;
+				sl_dst.*.length = sv_ptr.*.length;
+			case ex_op.EX_OP_COPY:
+				var dst_off : u32 = rd_u32(ip);
+				var src_off : u32 = rd_u32(ip + 4);
+				var copy_sz : u32 = rd_u32(ip + 8);
+				ip += 12;
+				if copy_sz > 0 {
+					mem.memmove(mem.bytes_from_ptr((frame + (dst_off as u64)) as cptr, copy_sz as i64), mem.bytes_from_ptr((frame + (src_off as u64)) as cptr, copy_sz as i64));
+				}
+			case ex_op.EX_OP_MEMZERO:
+				var z_off : u32 = rd_u32(ip);
+				var z_sz : u32 = rd_u32(ip + 4);
+				ip += 8;
+				if z_sz > 0 {
+					mem.memset(mem.bytes_from_ptr((frame + (z_off as u64)) as cptr, z_sz as i64), 0);
+				}
+			case ex_op.EX_OP_LOAD_F8:
+				wr_u64(reg_addr(frame, a), rd_u8(frame + (vm_dec_u16(insn) as u64)) as u64);
+			case ex_op.EX_OP_LOAD_F16:
+				wr_u64(reg_addr(frame, a), rd_u16(frame + (vm_dec_u16(insn) as u64)) as u64);
+			case ex_op.EX_OP_LOAD_F32:
+				wr_u32(reg_addr(frame, a), rd_u32(frame + (vm_dec_u16(insn) as u64)));
+			case ex_op.EX_OP_LOAD_F64:
+				wr_u64(reg_addr(frame, a), rd_u64(frame + (vm_dec_u16(insn) as u64)));
+			case ex_op.EX_OP_STORE_F8:
+				wr_u8(frame + (vm_dec_u16(insn) as u64), rd_u32(reg_addr(frame, a)) as u8);
+			case ex_op.EX_OP_STORE_F16:
+				wr_u16(frame + (vm_dec_u16(insn) as u64), rd_u32(reg_addr(frame, a)) as u16);
+			case ex_op.EX_OP_STORE_F32:
+				wr_u32(frame + (vm_dec_u16(insn) as u64), rd_u32(reg_addr(frame, a)));
+			case ex_op.EX_OP_STORE_F64:
+				wr_u64(frame + (vm_dec_u16(insn) as u64), rd_u64(reg_addr(frame, a)));
+			case ex_op.EX_OP_FRAME_PTR:
+				var fp_off : u32 = rd_u32(ip);
+				ip += 4;
+				wr_u64(reg_addr(frame, a), frame + (fp_off as u64));
+			case ex_op.EX_OP_GLOBAL_PTR:
+				var gp_off : u32 = rd_u32(ip);
+				ip += 4;
+				wr_u64(reg_addr(frame, a), (task.*.globals as u64) + (gp_off as u64));
+			case ex_op.EX_OP_CONST_PTR:
+				var cp_off : u32 = rd_u32(ip);
+				ip += 4;
+				wr_u64(reg_addr(frame, a), (bc.*.const_data as u64) + (cp_off as u64));
+			case ex_op.EX_OP_LOAD_PTR_32:
+				var lp32_addr : u64 = rd_u64(reg_addr(frame, b));
+				if lp32_addr == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_RUNTIME_ERROR); }
+				wr_u32(reg_addr(frame, a), rd_u32(lp32_addr + (c as u64)));
+			case ex_op.EX_OP_LOAD_PTR_64:
+				var lp64_addr : u64 = rd_u64(reg_addr(frame, b));
+				if lp64_addr == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_RUNTIME_ERROR); }
+				wr_u64(reg_addr(frame, a), rd_u64(lp64_addr + (c as u64)));
+			case ex_op.EX_OP_STORE_PTR_32:
+				var sp32_addr : u64 = rd_u64(reg_addr(frame, a));
+				if sp32_addr == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_RUNTIME_ERROR); }
+				wr_u32(sp32_addr + (c as u64), rd_u32(reg_addr(frame, b)));
+			case ex_op.EX_OP_STORE_PTR_64:
+				var sp64_addr : u64 = rd_u64(reg_addr(frame, a));
+				if sp64_addr == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_RUNTIME_ERROR); }
+				wr_u64(sp64_addr + (c as u64), rd_u64(reg_addr(frame, b)));
+			case ex_op.EX_OP_LOAD_PTR:
+				var lp_dst : u32 = rd_u32(ip);
+				var lp_ptr : u32 = rd_u32(ip + 4);
+				var lp_off : u32 = rd_u32(ip + 8);
+				var lp_sz : u32 = rd_u32(ip + 12);
+				ip += 16;
+				var lp_base : u64 = rd_u64(frame + (lp_ptr as u64));
+				if lp_base == 0 { return rt_suspend(task, cur_fn, ip - 20, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_RUNTIME_ERROR); }
+				mem.memmove(mem.bytes_from_ptr((frame + (lp_dst as u64)) as cptr, lp_sz as i64), mem.bytes_from_ptr((lp_base + (lp_off as u64)) as cptr, lp_sz as i64));
+			case ex_op.EX_OP_STORE_PTR:
+				var sp_ptr : u32 = rd_u32(ip);
+				var sp_off : u32 = rd_u32(ip + 4);
+				var sp_src : u32 = rd_u32(ip + 8);
+				var sp_sz : u32 = rd_u32(ip + 12);
+				ip += 16;
+				var sp_base : u64 = rd_u64(frame + (sp_ptr as u64));
+				if sp_base == 0 { return rt_suspend(task, cur_fn, ip - 20, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_RUNTIME_ERROR); }
+				mem.memmove(mem.bytes_from_ptr((sp_base + (sp_off as u64)) as cptr, sp_sz as i64), mem.bytes_from_ptr((frame + (sp_src as u64)) as cptr, sp_sz as i64));
+			case ex_op.EX_OP_LOAD_INDEXED_32:
+				var li32_aux : u32 = rd_u32(ip);
+				ip += 4;
+				var li32_base : u32 = li32_aux & 0xffff;
+				var li32_len : u32 = li32_aux >> 16;
+				var li32_idx : u32 = rd_u32(reg_addr(frame, b));
+				if li32_len != 0 and li32_idx >= li32_len { return rt_suspend(task, cur_fn, ip - 8, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS); }
+				var li32_esz : u64 = c as u64;
+				var li32_src : u64 = frame + (li32_base as u64) + (li32_idx as u64) * li32_esz;
+				if c == 4 { wr_u32(reg_addr(frame, a), rd_u32(li32_src)); }
+				else if c == 8 { wr_u64(reg_addr(frame, a), rd_u64(li32_src)); }
+				else { mem.memmove(mem.bytes_from_ptr(reg_addr(frame, a) as cptr, li32_esz as i64), mem.bytes_from_ptr(li32_src as cptr, li32_esz as i64)); }
+			case ex_op.EX_OP_LOAD_INDEXED_64:
+				var li64_aux : u32 = rd_u32(ip);
+				ip += 4;
+				var li64_base : u32 = li64_aux & 0xffff;
+				var li64_len : u32 = li64_aux >> 16;
+				var li64_idx : u64 = rd_u64(reg_addr(frame, b));
+				if li64_len != 0 and li64_idx >= (li64_len as u64) { return rt_suspend(task, cur_fn, ip - 8, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS); }
+				var li64_esz : u64 = c as u64;
+				var li64_src : u64 = frame + (li64_base as u64) + li64_idx * li64_esz;
+				if c == 4 { wr_u32(reg_addr(frame, a), rd_u32(li64_src)); }
+				else if c == 8 { wr_u64(reg_addr(frame, a), rd_u64(li64_src)); }
+				else { mem.memmove(mem.bytes_from_ptr(reg_addr(frame, a) as cptr, li64_esz as i64), mem.bytes_from_ptr(li64_src as cptr, li64_esz as i64)); }
+			case ex_op.EX_OP_STORE_INDEXED_32:
+				var si32_aux : u32 = rd_u32(ip);
+				ip += 4;
+				var si32_base : u32 = si32_aux & 0xffff;
+				var si32_len : u32 = si32_aux >> 16;
+				var si32_idx : u32 = rd_u32(reg_addr(frame, b));
+				if si32_len != 0 and si32_idx >= si32_len { return rt_suspend(task, cur_fn, ip - 8, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS); }
+				var si32_esz : u64 = c as u64;
+				var si32_dst : u64 = frame + (si32_base as u64) + (si32_idx as u64) * si32_esz;
+				if c == 4 { wr_u32(si32_dst, rd_u32(reg_addr(frame, a))); }
+				else if c == 8 { wr_u64(si32_dst, rd_u64(reg_addr(frame, a))); }
+				else { mem.memmove(mem.bytes_from_ptr(si32_dst as cptr, si32_esz as i64), mem.bytes_from_ptr(reg_addr(frame, a) as cptr, si32_esz as i64)); }
+			case ex_op.EX_OP_STORE_INDEXED_64:
+				var si64_aux : u32 = rd_u32(ip);
+				ip += 4;
+				var si64_base : u32 = si64_aux & 0xffff;
+				var si64_len : u32 = si64_aux >> 16;
+				var si64_idx : u64 = rd_u64(reg_addr(frame, b));
+				if si64_len != 0 and si64_idx >= (si64_len as u64) { return rt_suspend(task, cur_fn, ip - 8, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS); }
+				var si64_esz : u64 = c as u64;
+				var si64_dst : u64 = frame + (si64_base as u64) + si64_idx * si64_esz;
+				if c == 4 { wr_u32(si64_dst, rd_u32(reg_addr(frame, a))); }
+				else if c == 8 { wr_u64(si64_dst, rd_u64(reg_addr(frame, a))); }
+				else { mem.memmove(mem.bytes_from_ptr(si64_dst as cptr, si64_esz as i64), mem.bytes_from_ptr(reg_addr(frame, a) as cptr, si64_esz as i64)); }
+			case ex_op.EX_OP_BOUNDS_CHECK:
+				var bc_len : u64 = rd_u64(ip);
+				ip += 8;
+				var bc_idx : u64 = vm_to_u64(reg_addr(frame, a), (b as ex_type_kind));
+				if bc_idx >= bc_len { return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS); }
+			case ex_op.EX_OP_SLICE:
+				var s_dst : u32 = rd_u32(ip);
+				var s_src : u32 = rd_u32(ip + 4);
+				var s_beg : u32 = rd_u32(ip + 8);
+				var s_end : u32 = rd_u32(ip + 12);
+				var s_esz : u32 = rd_u32(ip + 16);
+				ip += 20;
+				var src_sl : *ex_slice = from_cptr((frame + (s_src as u64)) as cptr, ex_slice);
+				var beg : i64 = rd_i64(frame + (s_beg as u64));
+				var end : i64 = rd_i64(frame + (s_end as u64));
+				if beg < 0 or end < beg or (end as u64) > (src_sl.*.length as u64) {
+					return rt_suspend(task, cur_fn, ip - 24, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS);
+				}
+				var dst_sl : *ex_slice = from_cptr((frame + (s_dst as u64)) as cptr, ex_slice);
+				if src_sl.*.data != null {
+					dst_sl.*.data = ((src_sl.*.data as u64) + (beg as u64) * (s_esz as u64)) as cptr;
+				} else {
+					dst_sl.*.data = null;
+				}
+				dst_sl.*.length = end - beg;
+			case ex_op.EX_OP_SLICE_REF:
+				var sr_off : u32 = rd_u32(ip);
+				var sr_esz : u32 = rd_u32(ip + 4);
+				ip += 8;
+				var sr_sl : *ex_slice = from_cptr((frame + (sr_off as u64)) as cptr, ex_slice);
+				var sr_idx : u64 = 0;
+				var idx_kind : u8 = c;
+				if idx_kind == (ex_type_kind.EX_TYPE_I64 as u8) {
+					sr_idx = rd_i64(reg_addr(frame, b)) as u64;
+				} else if idx_kind == (ex_type_kind.EX_TYPE_I32 as u8) {
+					sr_idx = (rd_i32(reg_addr(frame, b)) as i64) as u64;
+				} else {
+					sr_idx = vm_to_u64(reg_addr(frame, b), (c as ex_type_kind));
+				}
+				if sr_sl.*.data == null or sr_idx >= (sr_sl.*.length as u64) {
+					return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS);
+				}
+				wr_u64(reg_addr(frame, a), (sr_sl.*.data as u64) + sr_idx * (sr_esz as u64));
+			case ex_op.EX_OP_SLICE_EQ:
+				var se_lhs : u32 = rd_u32(ip);
+				var se_rhs : u32 = rd_u32(ip + 4);
+				var se_esz : u32 = rd_u32(ip + 8);
+				ip += 12;
+				wr_u32(reg_addr(frame, a), rt_slice_equal((frame + (se_lhs as u64)) as cptr, (frame + (se_rhs as u64)) as cptr, se_esz, b as u32));
+			case ex_op.EX_OP_ADD_I32:
+				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, b)) + rd_i32(reg_addr(frame, c)));
+			case ex_op.EX_OP_SUB_I32:
+				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, b)) - rd_i32(reg_addr(frame, c)));
+			case ex_op.EX_OP_MUL_I32:
+				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, b)) * rd_i32(reg_addr(frame, c)));
+			case ex_op.EX_OP_ADD_I64:
+				wr_i64(reg_addr(frame, a), rd_i64(reg_addr(frame, b)) + rd_i64(reg_addr(frame, c)));
+			case ex_op.EX_OP_SUB_I64:
+				wr_i64(reg_addr(frame, a), rd_i64(reg_addr(frame, b)) - rd_i64(reg_addr(frame, c)));
+			case ex_op.EX_OP_MUL_I64:
+				wr_i64(reg_addr(frame, a), rd_i64(reg_addr(frame, b)) * rd_i64(reg_addr(frame, c)));
+			case ex_op.EX_OP_ADD_F32:
+				wr_f32(reg_addr(frame, a), rd_f32(reg_addr(frame, b)) + rd_f32(reg_addr(frame, c)));
+			case ex_op.EX_OP_SUB_F32:
+				wr_f32(reg_addr(frame, a), rd_f32(reg_addr(frame, b)) - rd_f32(reg_addr(frame, c)));
+			case ex_op.EX_OP_MUL_F32:
+				wr_f32(reg_addr(frame, a), rd_f32(reg_addr(frame, b)) * rd_f32(reg_addr(frame, c)));
+			case ex_op.EX_OP_DIV_F32:
+				var df32_r : f32 = rd_f32(reg_addr(frame, c));
+				if df32_r == 0.0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO); }
+				wr_f32(reg_addr(frame, a), rd_f32(reg_addr(frame, b)) / df32_r);
+			case ex_op.EX_OP_ADD_F64:
+				wr_f64(reg_addr(frame, a), rd_f64(reg_addr(frame, b)) + rd_f64(reg_addr(frame, c)));
+			case ex_op.EX_OP_SUB_F64:
+				wr_f64(reg_addr(frame, a), rd_f64(reg_addr(frame, b)) - rd_f64(reg_addr(frame, c)));
+			case ex_op.EX_OP_MUL_F64:
+				wr_f64(reg_addr(frame, a), rd_f64(reg_addr(frame, b)) * rd_f64(reg_addr(frame, c)));
+			case ex_op.EX_OP_DIV_F64:
+				var df64_r : f64 = rd_f64(reg_addr(frame, c));
+				if df64_r == 0.0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO); }
+				wr_f64(reg_addr(frame, a), rd_f64(reg_addr(frame, b)) / df64_r);
+			case ex_op.EX_OP_ADD_I64_S8:
+				wr_i64(reg_addr(frame, a), rd_i64(reg_addr(frame, b)) + (vm_dec_s8c(insn) as i64));
+			case ex_op.EX_OP_INC_I64:
+				wr_i64(reg_addr(frame, a), rd_i64(reg_addr(frame, a)) + 1);
+			case ex_op.EX_OP_DEC_I64:
+				wr_i64(reg_addr(frame, a), rd_i64(reg_addr(frame, a)) - 1);
+			case ex_op.EX_OP_NEG_I64:
+				wr_i64(reg_addr(frame, a), -rd_i64(reg_addr(frame, b)));
+			case ex_op.EX_OP_NEG_F32:
+				wr_f32(reg_addr(frame, a), -rd_f32(reg_addr(frame, b)));
+			case ex_op.EX_OP_NEG_F64:
+				wr_f64(reg_addr(frame, a), -rd_f64(reg_addr(frame, b)));
+			case ex_op.EX_OP_SQRT_F32:
+				wr_f32(reg_addr(frame, a), math.sqrt(rd_f32(reg_addr(frame, b))));
+			case ex_op.EX_OP_SQRT_F64:
+				wr_f64(reg_addr(frame, a), math.sqrt_f64(rd_f64(reg_addr(frame, b))));
+			case ex_op.EX_OP_NOT:
+				var nv : u32 = rd_u32(reg_addr(frame, b));
+				if nv == 0 { wr_u32(reg_addr(frame, a), 1); } else { wr_u32(reg_addr(frame, a), 0); }
+			case ex_op.EX_OP_ADD_I32_S8:
+				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, b)) + (vm_dec_s8c(insn) as i32));
+			case ex_op.EX_OP_INC_I32:
+				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, a)) + 1);
+			case ex_op.EX_OP_DEC_I32:
+				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, a)) - 1);
+			case ex_op.EX_OP_DIV_I32:
+				var divisor : i32 = rd_i32(reg_addr(frame, c));
+				if divisor == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO); }
+				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, b)) / divisor);
+			case ex_op.EX_OP_DIV_U32:
+				var divu32 : u32 = rd_u32(reg_addr(frame, c));
+				if divu32 == 0 { return ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO; }
+				wr_u32(reg_addr(frame, a), rd_u32(reg_addr(frame, b)) / divu32);
+			case ex_op.EX_OP_DIV_I8:
+				var d_i8 : i8 = rd_u8(reg_addr(frame, c)) as i8;
+				if d_i8 == 0 { return ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO; }
+				wr_u8(reg_addr(frame, a), ((rd_u8(reg_addr(frame, b)) as i8) / d_i8) as u8);
+			case ex_op.EX_OP_DIV_U8:
+				var d_u8 : u8 = rd_u8(reg_addr(frame, c));
+				if d_u8 == 0 { return ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO; }
+				wr_u8(reg_addr(frame, a), rd_u8(reg_addr(frame, b)) / d_u8);
+			case ex_op.EX_OP_DIV_I16:
+				var d_i16 : i16 = rd_u16(reg_addr(frame, c)) as i16;
+				if d_i16 == 0 { return ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO; }
+				wr_u16(reg_addr(frame, a), ((rd_u16(reg_addr(frame, b)) as i16) / d_i16) as u16);
+			case ex_op.EX_OP_DIV_U16:
+				var d_u16 : u16 = rd_u16(reg_addr(frame, c));
+				if d_u16 == 0 { return ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO; }
+				wr_u16(reg_addr(frame, a), rd_u16(reg_addr(frame, b)) / d_u16);
+			case ex_op.EX_OP_MADD_F32:
+				var ma32_d : u8 = rd_u32(ip) as u8; ip += 4;
+				wr_f32(reg_addr(frame, a), rd_f32(reg_addr(frame, b)) * rd_f32(reg_addr(frame, c)) + rd_f32(reg_addr(frame, ma32_d)));
+			case ex_op.EX_OP_MADD_F64:
+				var ma64_d : u8 = rd_u32(ip) as u8; ip += 4;
+				wr_f64(reg_addr(frame, a), rd_f64(reg_addr(frame, b)) * rd_f64(reg_addr(frame, c)) + rd_f64(reg_addr(frame, ma64_d)));
+			case ex_op.EX_OP_MSUB_F32:
+				var ms32_d : u8 = rd_u32(ip) as u8; ip += 4;
+				wr_f32(reg_addr(frame, a), rd_f32(reg_addr(frame, b)) * rd_f32(reg_addr(frame, c)) - rd_f32(reg_addr(frame, ms32_d)));
+			case ex_op.EX_OP_MSUB_F64:
+				var ms64_d : u8 = rd_u32(ip) as u8; ip += 4;
+				wr_f64(reg_addr(frame, a), rd_f64(reg_addr(frame, b)) * rd_f64(reg_addr(frame, c)) - rd_f64(reg_addr(frame, ms64_d)));
+			case ex_op.EX_OP_NMADD_F32:
+				var nma32_d : u8 = rd_u32(ip) as u8; ip += 4;
+				wr_f32(reg_addr(frame, a), rd_f32(reg_addr(frame, nma32_d)) - rd_f32(reg_addr(frame, b)) * rd_f32(reg_addr(frame, c)));
+			case ex_op.EX_OP_NMADD_F64:
+				var nma64_d : u8 = rd_u32(ip) as u8; ip += 4;
+				wr_f64(reg_addr(frame, a), rd_f64(reg_addr(frame, nma64_d)) - rd_f64(reg_addr(frame, b)) * rd_f64(reg_addr(frame, c)));
+			case ex_op.EX_OP_NMSUB_F32:
+				var nms32_d : u8 = rd_u32(ip) as u8; ip += 4;
+				wr_f32(reg_addr(frame, a), -(rd_f32(reg_addr(frame, b)) * rd_f32(reg_addr(frame, c))) - rd_f32(reg_addr(frame, nms32_d)));
+			case ex_op.EX_OP_NMSUB_F64:
+				var nms64_d : u8 = rd_u32(ip) as u8; ip += 4;
+				wr_f64(reg_addr(frame, a), -(rd_f64(reg_addr(frame, b)) * rd_f64(reg_addr(frame, c))) - rd_f64(reg_addr(frame, nms64_d)));
+			case ex_op.EX_OP_MOD_U32:
+				var modu32 : u32 = rd_u32(reg_addr(frame, c));
+				if modu32 == 0 { return ex_call_result.EX_CALL_RESULT_MODULO_BY_ZERO; }
+				wr_u32(reg_addr(frame, a), rd_u32(reg_addr(frame, b)) % modu32);
+			case ex_op.EX_OP_MOD_I8:
+				var m_i8 : i8 = rd_u8(reg_addr(frame, c)) as i8;
+				if m_i8 == 0 { return ex_call_result.EX_CALL_RESULT_MODULO_BY_ZERO; }
+				wr_u8(reg_addr(frame, a), ((rd_u8(reg_addr(frame, b)) as i8) % m_i8) as u8);
+			case ex_op.EX_OP_MOD_U8:
+				var m_u8 : u8 = rd_u8(reg_addr(frame, c));
+				if m_u8 == 0 { return ex_call_result.EX_CALL_RESULT_MODULO_BY_ZERO; }
+				wr_u8(reg_addr(frame, a), rd_u8(reg_addr(frame, b)) % m_u8);
+			case ex_op.EX_OP_MOD_I16:
+				var m_i16 : i16 = rd_u16(reg_addr(frame, c)) as i16;
+				if m_i16 == 0 { return ex_call_result.EX_CALL_RESULT_MODULO_BY_ZERO; }
+				wr_u16(reg_addr(frame, a), ((rd_u16(reg_addr(frame, b)) as i16) % m_i16) as u16);
+			case ex_op.EX_OP_MOD_U16:
+				var m_u16 : u16 = rd_u16(reg_addr(frame, c));
+				if m_u16 == 0 { return ex_call_result.EX_CALL_RESULT_MODULO_BY_ZERO; }
+				wr_u16(reg_addr(frame, a), rd_u16(reg_addr(frame, b)) % m_u16);
+			case ex_op.EX_OP_DIV_I64:
+				var div64 : i64 = rd_i64(reg_addr(frame, c));
+				if div64 == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO); }
+				wr_i64(reg_addr(frame, a), rd_i64(reg_addr(frame, b)) / div64);
+			case ex_op.EX_OP_DIV_U64:
+				var divu64 : u64 = rd_u64(reg_addr(frame, c));
+				if divu64 == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO); }
+				wr_u64(reg_addr(frame, a), rd_u64(reg_addr(frame, b)) / divu64);
+			case ex_op.EX_OP_MOD_I32:
+				var divisor2 : i32 = rd_i32(reg_addr(frame, c));
+				if divisor2 == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_MODULO_BY_ZERO); }
+				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, b)) % divisor2);
+			case ex_op.EX_OP_MOD_I64:
+				var mod64 : i64 = rd_i64(reg_addr(frame, c));
+				if mod64 == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_MODULO_BY_ZERO); }
+				wr_i64(reg_addr(frame, a), rd_i64(reg_addr(frame, b)) % mod64);
+			case ex_op.EX_OP_MOD_U64:
+				var modu64 : u64 = rd_u64(reg_addr(frame, c));
+				if modu64 == 0 { return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_MODULO_BY_ZERO); }
+				wr_u64(reg_addr(frame, a), rd_u64(reg_addr(frame, b)) % modu64);
+			case ex_op.EX_OP_NEG_I32:
+				wr_i32(reg_addr(frame, a), -rd_i32(reg_addr(frame, b)));
+			case ex_op.EX_OP_BAND_32:
+				wr_u32(reg_addr(frame, a), rd_u32(reg_addr(frame, b)) & rd_u32(reg_addr(frame, c)));
+			case ex_op.EX_OP_BOR_32:
+				wr_u32(reg_addr(frame, a), rd_u32(reg_addr(frame, b)) | rd_u32(reg_addr(frame, c)));
+			case ex_op.EX_OP_BXOR_32:
+				wr_u32(reg_addr(frame, a), rd_u32(reg_addr(frame, b)) ^ rd_u32(reg_addr(frame, c)));
+			case ex_op.EX_OP_BNOT_32:
+				wr_u32(reg_addr(frame, a), ~rd_u32(reg_addr(frame, b)));
+			case ex_op.EX_OP_BNOT_64:
+				wr_u64(reg_addr(frame, a), ~rd_u64(reg_addr(frame, b)));
+			case ex_op.EX_OP_BAND_64:
+				wr_u64(reg_addr(frame, a), rd_u64(reg_addr(frame, b)) & rd_u64(reg_addr(frame, c)));
+			case ex_op.EX_OP_BOR_64:
+				wr_u64(reg_addr(frame, a), rd_u64(reg_addr(frame, b)) | rd_u64(reg_addr(frame, c)));
+			case ex_op.EX_OP_BXOR_64:
+				wr_u64(reg_addr(frame, a), rd_u64(reg_addr(frame, b)) ^ rd_u64(reg_addr(frame, c)));
+			case ex_op.EX_OP_SHL_32:
+				var sh32_n : u64 = rd_u64(reg_addr(frame, c));
+				if sh32_n >= 32 { wr_u32(reg_addr(frame, a), 0); } else { wr_u32(reg_addr(frame, a), rd_u32(reg_addr(frame, b)) << (sh32_n as u32)); }
+			case ex_op.EX_OP_SHL_64:
+				var sh64_n : u64 = rd_u64(reg_addr(frame, c));
+				if sh64_n >= 64 { wr_u64(reg_addr(frame, a), 0); } else { wr_u64(reg_addr(frame, a), rd_u64(reg_addr(frame, b)) << sh64_n); }
+			case ex_op.EX_OP_SHR_I32:
+				var sri32_n : u64 = rd_u64(reg_addr(frame, c));
+				var sri32_v : i32 = rd_i32(reg_addr(frame, b));
+				if sri32_n >= 32 { if sri32_v < 0 { wr_i32(reg_addr(frame, a), -1); } else { wr_i32(reg_addr(frame, a), 0); } }
+				else { wr_i32(reg_addr(frame, a), sri32_v >> (sri32_n as u32)); }
+			case ex_op.EX_OP_SHR_U32:
+				var sru32_n : u64 = rd_u64(reg_addr(frame, c));
+				if sru32_n >= 32 { wr_u32(reg_addr(frame, a), 0); } else { wr_u32(reg_addr(frame, a), rd_u32(reg_addr(frame, b)) >> (sru32_n as u32)); }
+			case ex_op.EX_OP_SHR_I64:
+				var sri64_n : u64 = rd_u64(reg_addr(frame, c));
+				var sri64_v : i64 = rd_i64(reg_addr(frame, b));
+				if sri64_n >= 64 { if sri64_v < 0 { wr_i64(reg_addr(frame, a), -1); } else { wr_i64(reg_addr(frame, a), 0); } }
+				else { wr_i64(reg_addr(frame, a), sri64_v >> sri64_n); }
+			case ex_op.EX_OP_SHR_U64:
+				var sru64_n : u64 = rd_u64(reg_addr(frame, c));
+				if sru64_n >= 64 { wr_u64(reg_addr(frame, a), 0); } else { wr_u64(reg_addr(frame, a), rd_u64(reg_addr(frame, b)) >> sru64_n); }
+			case ex_op.EX_OP_JUMP:
+				var delta : i64 = (vm_dec_s24(insn) as i64) * 4;
+				ip = ((ip as i64) + delta) as u64;
+			case ex_op.EX_OP_JZ:
+				var rel : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_u8(reg_addr(frame, a)) == 0 {
+					ip = ((ip as i64) + (rel as i64)) as u64;
+				}
+			case ex_op.EX_OP_JNZ:
+				var rel2 : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_u8(reg_addr(frame, a)) != 0 {
+					ip = ((ip as i64) + (rel2 as i64)) as u64;
+				}
+			case ex_op.EX_OP_JE_I32:
+				var rel_je : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) == rd_i32(reg_addr(frame, b)) {
+					ip = ((ip as i64) + (rel_je as i64)) as u64;
+				}
+			case ex_op.EX_OP_JNE_I32:
+				var rel_jne : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) != rd_i32(reg_addr(frame, b)) {
+					ip = ((ip as i64) + (rel_jne as i64)) as u64;
+				}
+			case ex_op.EX_OP_JLE_I32:
+				var rel_jle : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) <= rd_i32(reg_addr(frame, b)) {
+					ip = ((ip as i64) + (rel_jle as i64)) as u64;
+				}
+			case ex_op.EX_OP_JGT_I32:
+				var rel_jgt : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) > rd_i32(reg_addr(frame, b)) {
+					ip = ((ip as i64) + (rel_jgt as i64)) as u64;
+				}
+			case ex_op.EX_OP_JGE_I32:
+				var rel_jge : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) >= rd_i32(reg_addr(frame, b)) {
+					ip = ((ip as i64) + (rel_jge as i64)) as u64;
+				}
+			case ex_op.EX_OP_JE_I32_S8:
+				var rel_jes : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) == ((b as i8) as i32) {
+					ip = ((ip as i64) + (rel_jes as i64)) as u64;
+				}
+			case ex_op.EX_OP_JNE_I32_S8:
+				var rel_jnes : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) != ((b as i8) as i32) {
+					ip = ((ip as i64) + (rel_jnes as i64)) as u64;
+				}
+			case ex_op.EX_OP_JLT_I32_S8:
+				var rel_jlts : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) < ((b as i8) as i32) {
+					ip = ((ip as i64) + (rel_jlts as i64)) as u64;
+				}
+			case ex_op.EX_OP_JLE_I32_S8:
+				var rel3 : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) <= ((b as i8) as i32) {
+					ip = ((ip as i64) + (rel3 as i64)) as u64;
+				}
+			case ex_op.EX_OP_JLT_I32:
+				var rel4 : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				if rd_i32(reg_addr(frame, a)) < rd_i32(reg_addr(frame, b)) {
+					ip = ((ip as i64) + (rel4 as i64)) as u64;
+				}
+			case ex_op.EX_OP_INC_JLT_I32:
+				var rel5 : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				var next_v : i32 = rd_i32(reg_addr(frame, a)) + 1;
+				wr_i32(reg_addr(frame, a), next_v);
+				if next_v < rd_i32(reg_addr(frame, b)) {
+					ip = ((ip as i64) + (rel5 as i64)) as u64;
+				}
+			case ex_op.EX_OP_INC_JLT_I64:
+				var rel6 : i32 = rd_u32(ip) as i32;
+				ip += 4;
+				var next_v64 : i64 = rd_i64(reg_addr(frame, a)) + 1;
+				wr_i64(reg_addr(frame, a), next_v64);
+				if next_v64 < rd_i64(reg_addr(frame, b)) {
+					ip = ((ip as i64) + (rel6 as i64)) as u64;
+				}
+			case ex_op.EX_OP_CALL_DIRECT:
+				var cd_func_idx : u32 = rd_u32(ip);
+				var cd_arg_off : u32 = rd_u32(ip + 4);
+				ip += 8;
+				if cd_func_idx >= bc.*.function_count {
+					return ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL;
+				}
+				if task.*.call_depth >= (EX_MAX_CALL_DEPTH as u32) {
+					return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_CALL_DEPTH);
+				}
+				if not rt_grow_call_stack(task, task.*.call_depth + 1) {
+					return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_OUT_OF_MEMORY);
+				}
+				cs_base = task.*.call_stack as u64;
+				var cd_callee : *ex_function_bc = rt_fn_ptr(bc, cd_func_idx);
+				var cd_saved : *runtime_call_frame = from_cptr((cs_base + (task.*.call_depth as u64) * cs_stride) as cptr, runtime_call_frame);
+				cd_saved.*.function = cur_fn as cptr;
+				cd_saved.*.ip = ip as cptr;
+				cd_saved.*.frame = frame as cptr;
+				cd_saved.*.stack_top = stack_top as cptr;
+				task.*.call_depth += 1;
+				var cd_new_frame : u64 = frame + (cd_arg_off as u64);
+				if cd_new_frame + (cd_callee.*.frame_size as u64) > stack_end {
+					return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_STACK_OVERFLOW);
+				}
+				cur_fn = cd_callee;
+				frame = cd_new_frame;
+				stack_top = frame + (cd_callee.*.frame_size as u64);
+				ip = (cd_callee.*.code as u64) + (cd_callee.*.fast_entry_offset as u64);
+			case ex_op.EX_OP_CALL_DIRECT_S:
+				var arg_slot : u32 = a as u32;
+				var func_idx : u32 = vm_dec_u16(insn) as u32;
+				if func_idx >= bc.*.function_count {
+					return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL);
+				}
+				if task.*.call_depth >= (EX_MAX_CALL_DEPTH as u32) {
+					return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_CALL_DEPTH);
+				}
+				if not rt_grow_call_stack(task, task.*.call_depth + 1) {
+					return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_OUT_OF_MEMORY);
+				}
+				cs_base = task.*.call_stack as u64;
+				var callee : *ex_function_bc = rt_fn_ptr(bc, func_idx);
+				var saved : *runtime_call_frame = from_cptr((cs_base + (task.*.call_depth as u64) * cs_stride) as cptr, runtime_call_frame);
+				saved.*.function = cur_fn as cptr;
+				saved.*.ip = ip as cptr;
+				saved.*.frame = frame as cptr;
+				saved.*.stack_top = stack_top as cptr;
+				task.*.call_depth += 1;
+				var new_frame : u64 = frame + ((arg_slot as u64) << 3);
+				if new_frame + (callee.*.frame_size as u64) > stack_end {
+					return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_STACK_OVERFLOW);
+				}
+				cur_fn = callee;
+				frame = new_frame;
+				stack_top = frame + (callee.*.frame_size as u64);
+				ip = (callee.*.code as u64) + (callee.*.fast_entry_offset as u64);
+			case ex_op.EX_OP_CALL_NATIVE:
+				var cn_idx : u32 = rd_u32(ip);
+				var cn_arg_base : u32 = rd_u32(ip + 4);
+				ip += 8;
+				if cn_idx >= bc.*.function_count {
+					return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL);
+				}
+				if not rt_grow_call_stack(task, task.*.call_depth + 1) {
+					return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_OUT_OF_MEMORY);
+				}
+				cs_base = task.*.call_stack as u64;
+				var cn_saved : *runtime_call_frame = from_cptr((cs_base + (task.*.call_depth as u64) * cs_stride) as cptr, runtime_call_frame);
+				cn_saved.*.function = cur_fn as cptr;
+				cn_saved.*.ip = ip as cptr;
+				cn_saved.*.frame = frame as cptr;
+				cn_saved.*.stack_top = stack_top as cptr;
+				task.*.frame = frame as cptr;
+				task.*.stack_top = stack_top as cptr;
+				task.*.call_depth += 1;
+				var cn_rt : *ex_runtime = from_cptr(task.*.runtime, ex_runtime);
+				var cn_f : *ex_function_bc = rt_fn_ptr(bc, cn_idx);
+				var cn_np : cptr = null;
+				var cn_panic : ex_string_view = ex_string_view { cn_np as cstr, 0 };
+				var cn_frame_arg : ex_call_frame = ex_call_frame { (frame + (cn_arg_base as u64)) as cptr, (frame + (cn_arg_base as u64)) as cptr, (&cn_panic) as *ex_string_view };
+				var cn_ok : bool = true;
+				if not (cn_f.*.is_builtin_native and rt_invoke_builtin_native(cn_rt, cn_f, cn_frame_arg)) {
+					var cn_fn_ptr : cptr = rt_resolve_native(cn_rt, bc, cn_idx);
+					if cn_fn_ptr == null {
+						cn_ok = false;
+					} else {
+						var cn_cb : extern fn(cptr, ex_call_frame) : void = cn_fn_ptr as extern fn(cptr, ex_call_frame) : void;
+						cn_cb(cn_rt as cptr, cn_frame_arg);
+					}
+				}
+				task.*.call_depth -= 1;
+				if not cn_ok {
+					return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL);
+				}
+				if (cn_panic.begin as cptr) != null {
+					return rt_suspend(task, cur_fn, ip - 12, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, cn_panic, ex_call_result.EX_CALL_RESULT_PANIC);
+				}
+			case ex_op.EX_OP_CALL_INDIRECT:
+				var ci_dst : u32 = rd_u32(ip);
+				var ci_arg_sz : u32 = rd_u32(ip + 4);
+				ip += 12;
+				var ci_callee_idx : u32 = rd_u32(frame + (ci_dst as u64));
+				if ci_callee_idx >= bc.*.function_count {
+					return rt_suspend(task, cur_fn, ip - 16, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL);
+				}
+				if ci_arg_sz > 0 {
+					mem.memmove(mem.bytes_from_ptr((frame + (ci_dst as u64)) as cptr, ci_arg_sz as i64), mem.bytes_from_ptr((frame + (ci_dst as u64) + 4) as cptr, ci_arg_sz as i64));
+				}
+				var ci_callee : *ex_function_bc = rt_fn_ptr(bc, ci_callee_idx);
+				if ci_callee.*.kind == ex_function_kind.EX_FUNCTION_NATIVE {
+					if not rt_grow_call_stack(task, task.*.call_depth + 1) {
+						return rt_suspend(task, cur_fn, ip - 16, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_OUT_OF_MEMORY);
+					}
+					cs_base = task.*.call_stack as u64;
+					var ci_nsaved : *runtime_call_frame = from_cptr((cs_base + (task.*.call_depth as u64) * cs_stride) as cptr, runtime_call_frame);
+					ci_nsaved.*.function = cur_fn as cptr;
+					ci_nsaved.*.ip = ip as cptr;
+					ci_nsaved.*.frame = frame as cptr;
+					ci_nsaved.*.stack_top = stack_top as cptr;
+					task.*.frame = frame as cptr;
+					task.*.stack_top = stack_top as cptr;
+					task.*.call_depth += 1;
+					var ci_rt : *ex_runtime = from_cptr(task.*.runtime, ex_runtime);
+					var ci_np : cptr = null;
+					var ci_panic : ex_string_view = ex_string_view { ci_np as cstr, 0 };
+					var ci_frame_arg : ex_call_frame = ex_call_frame { (frame + (ci_dst as u64)) as cptr, (frame + (ci_dst as u64)) as cptr, (&ci_panic) as *ex_string_view };
+					var ci_ok : bool = true;
+					if not (ci_callee.*.is_builtin_native and rt_invoke_builtin_native(ci_rt, ci_callee, ci_frame_arg)) {
+						var ci_fn_ptr : cptr = rt_resolve_native(ci_rt, bc, ci_callee_idx);
+						if ci_fn_ptr == null {
+							ci_ok = false;
+						} else {
+							var ci_cb : extern fn(cptr, ex_call_frame) : void = ci_fn_ptr as extern fn(cptr, ex_call_frame) : void;
+							ci_cb(ci_rt as cptr, ci_frame_arg);
+						}
+					}
+					task.*.call_depth -= 1;
+					if not ci_ok {
+						return rt_suspend(task, cur_fn, ip - 16, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL);
+					}
+					if (ci_panic.begin as cptr) != null {
+						return rt_suspend(task, cur_fn, ip - 16, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, ci_panic, ex_call_result.EX_CALL_RESULT_PANIC);
+					}
+				} else {
+					if ci_callee.*.code == null or ci_callee.*.code_size == 0 {
+						return rt_suspend(task, cur_fn, ip - 16, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL);
+					}
+					if task.*.call_depth >= task.*.call_stack_capacity {
+						return rt_suspend(task, cur_fn, ip - 16, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_CALL_DEPTH);
+					}
+					var ci_saved : *runtime_call_frame = from_cptr((cs_base + (task.*.call_depth as u64) * cs_stride) as cptr, runtime_call_frame);
+					ci_saved.*.function = cur_fn as cptr;
+					ci_saved.*.ip = ip as cptr;
+					ci_saved.*.frame = frame as cptr;
+					ci_saved.*.stack_top = stack_top as cptr;
+					task.*.call_depth += 1;
+					var ci_new_frame : u64 = frame + (ci_dst as u64);
+					if ci_new_frame + (ci_callee.*.frame_size as u64) > stack_end {
+						return rt_suspend(task, cur_fn, ip - 16, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_STACK_OVERFLOW);
+					}
+					cur_fn = ci_callee;
+					frame = ci_new_frame;
+					stack_top = frame + (ci_callee.*.frame_size as u64);
+					ip = ci_callee.*.code as u64;
+				}
+			case ex_op.EX_OP_RETURN:
+				var ret_src : u32 = rd_u32(ip);
+				var ret_sz : u32 = rd_u32(ip + 4);
+				ip += 8;
+				if ret_sz > 0 {
+					mem.memmove(mem.bytes_from_ptr(frame as cptr, ret_sz as i64), mem.bytes_from_ptr((frame + (ret_src as u64)) as cptr, ret_sz as i64));
+					stack_top = frame + (ret_sz as u64);
+				} else {
+					stack_top = frame;
+				}
+				if task.*.call_depth == initial_depth {
+					task.*.step_action = ex_debug_action.EX_DEBUG_CONTINUE;
+					task.*.frame = frame as cptr;
+					task.*.stack_top = stack_top as cptr;
+					task.*.result_size = ret_sz;
+					return ex_call_result.EX_CALL_RESULT_OK;
+				}
+				task.*.call_depth -= 1;
+				var ret_restored : *runtime_call_frame = from_cptr((cs_base + (task.*.call_depth as u64) * cs_stride) as cptr, runtime_call_frame);
+				cur_fn = from_cptr(ret_restored.*.function, ex_function_bc);
+				ip = ret_restored.*.ip as u64;
+				frame = ret_restored.*.frame as u64;
+				stack_top = ret_restored.*.stack_top as u64;
+			case ex_op.EX_OP_RETURN_BASE:
+				if task.*.call_depth == initial_depth {
+					var base_ret_sz : u32 = cur_fn.*.return_size;
+					task.*.step_action = ex_debug_action.EX_DEBUG_CONTINUE;
+					task.*.frame = frame as cptr;
+					task.*.stack_top = (frame + (base_ret_sz as u64)) as cptr;
+					task.*.result_size = base_ret_sz;
+					return ex_call_result.EX_CALL_RESULT_OK;
+				}
+				task.*.call_depth -= 1;
+				var restored : *runtime_call_frame = from_cptr((cs_base + (task.*.call_depth as u64) * cs_stride) as cptr, runtime_call_frame);
+				cur_fn = from_cptr(restored.*.function, ex_function_bc);
+				ip = restored.*.ip as u64;
+				frame = restored.*.frame as u64;
+				stack_top = restored.*.stack_top as u64;
+			case ex_op.EX_OP_EQ:
+				var eq_k : ex_type_kind = (rd_u32(ip) as u8) as ex_type_kind;
+				ip += 4;
+				wr_u32(reg_addr(frame, a), vm_cmp_val(op, eq_k, reg_addr(frame, b), reg_addr(frame, c)));
+			case ex_op.EX_OP_NE:
+				var ne_k : ex_type_kind = (rd_u32(ip) as u8) as ex_type_kind;
+				ip += 4;
+				wr_u32(reg_addr(frame, a), vm_cmp_val(op, ne_k, reg_addr(frame, b), reg_addr(frame, c)));
+			case ex_op.EX_OP_LT:
+				var lt_k : ex_type_kind = (rd_u32(ip) as u8) as ex_type_kind;
+				ip += 4;
+				wr_u32(reg_addr(frame, a), vm_cmp_val(op, lt_k, reg_addr(frame, b), reg_addr(frame, c)));
+			case ex_op.EX_OP_LE:
+				var le_k : ex_type_kind = (rd_u32(ip) as u8) as ex_type_kind;
+				ip += 4;
+				wr_u32(reg_addr(frame, a), vm_cmp_val(op, le_k, reg_addr(frame, b), reg_addr(frame, c)));
+			case ex_op.EX_OP_GT:
+				var gt_k : ex_type_kind = (rd_u32(ip) as u8) as ex_type_kind;
+				ip += 4;
+				wr_u32(reg_addr(frame, a), vm_cmp_val(op, gt_k, reg_addr(frame, b), reg_addr(frame, c)));
+			case ex_op.EX_OP_GE:
+				var ge_k : ex_type_kind = (rd_u32(ip) as u8) as ex_type_kind;
+				ip += 4;
+				wr_u32(reg_addr(frame, a), vm_cmp_val(op, ge_k, reg_addr(frame, b), reg_addr(frame, c)));
+			case ex_op.EX_OP_JE_I64:
+				var rel_je64 : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_i64(reg_addr(frame, a)) == rd_i64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_je64 as i64)) as u64; }
+			case ex_op.EX_OP_JNE_I64:
+				var rel_jne64 : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_i64(reg_addr(frame, a)) != rd_i64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jne64 as i64)) as u64; }
+			case ex_op.EX_OP_JLT_I64:
+				var rel_jlt64 : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_i64(reg_addr(frame, a)) < rd_i64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jlt64 as i64)) as u64; }
+			case ex_op.EX_OP_JLE_I64:
+				var rel_jle64 : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_i64(reg_addr(frame, a)) <= rd_i64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jle64 as i64)) as u64; }
+			case ex_op.EX_OP_JGT_I64:
+				var rel_jgt64 : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_i64(reg_addr(frame, a)) > rd_i64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jgt64 as i64)) as u64; }
+			case ex_op.EX_OP_JGE_I64:
+				var rel_jge64 : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_i64(reg_addr(frame, a)) >= rd_i64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jge64 as i64)) as u64; }
+			case ex_op.EX_OP_JLT_F64:
+				var rel_jltf : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_f64(reg_addr(frame, a)) < rd_f64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jltf as i64)) as u64; }
+			case ex_op.EX_OP_JLE_F64:
+				var rel_jlef : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_f64(reg_addr(frame, a)) <= rd_f64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jlef as i64)) as u64; }
+			case ex_op.EX_OP_JGT_F64:
+				var rel_jgtf : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_f64(reg_addr(frame, a)) > rd_f64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jgtf as i64)) as u64; }
+			case ex_op.EX_OP_JGE_F64:
+				var rel_jgef : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_f64(reg_addr(frame, a)) >= rd_f64(reg_addr(frame, b)) { ip = ((ip as i64) + (rel_jgef as i64)) as u64; }
+			case ex_op.EX_OP_JGT_I32_S8:
+				var rel_jgts : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_i32(reg_addr(frame, a)) > ((b as i8) as i32) { ip = ((ip as i64) + (rel_jgts as i64)) as u64; }
+			case ex_op.EX_OP_JGE_I32_S8:
+				var rel_jges : i32 = rd_u32(ip) as i32; ip += 4;
+				if rd_i32(reg_addr(frame, a)) >= ((b as i8) as i32) { ip = ((ip as i64) + (rel_jges as i64)) as u64; }
+			case ex_op.EX_OP_YIELD:
+				task.*.suspended_yield_destination = rd_u32(ip);
+				task.*.suspended_yield_type = rd_u32(ip + 4);
+				task.*.suspended_yield_size = rd_u32(ip + 8);
+				ip += 12;
+				return rt_suspend(task, cur_fn, ip, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_YIELD, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_SUSPENDED);
+			case ex_op.EX_OP_CAST:
+				var cast_kinds : u32 = rd_u32(ip); ip += 4;
+				var src_k : ex_type_kind = (cast_kinds & 0xff) as u8 as ex_type_kind;
+				var dst_k : ex_type_kind = ((cast_kinds >> 8) & 0xff) as u8 as ex_type_kind;
+				vm_cast(reg_addr(frame, a), reg_addr(frame, b), src_k, dst_k);
+			case ex_op.EX_OP_SHL_8:
+				var sh8_n : u64 = rd_u64(reg_addr(frame, c));
+				if sh8_n >= 8 { wr_u8(reg_addr(frame, a), 0); } else { wr_u8(reg_addr(frame, a), rd_u8(reg_addr(frame, b)) << (sh8_n as u8)); }
+			case ex_op.EX_OP_SHL_16:
+				var sh16_n : u64 = rd_u64(reg_addr(frame, c));
+				if sh16_n >= 16 { wr_u16(reg_addr(frame, a), 0); } else { wr_u16(reg_addr(frame, a), rd_u16(reg_addr(frame, b)) << (sh16_n as u16)); }
+			case ex_op.EX_OP_SHR_I8:
+				var sri8_n : u64 = rd_u64(reg_addr(frame, c));
+				var sri8_v : i8 = rd_u8(reg_addr(frame, b)) as i8;
+				if sri8_n >= 8 { if sri8_v < 0 { wr_u8(reg_addr(frame, a), 0xff); } else { wr_u8(reg_addr(frame, a), 0); } }
+				else { wr_u8(reg_addr(frame, a), (sri8_v >> (sri8_n as u8)) as u8); }
+			case ex_op.EX_OP_SHR_U8:
+				var sru8_n : u64 = rd_u64(reg_addr(frame, c));
+				if sru8_n >= 8 { wr_u8(reg_addr(frame, a), 0); } else { wr_u8(reg_addr(frame, a), rd_u8(reg_addr(frame, b)) >> (sru8_n as u8)); }
+			case ex_op.EX_OP_SHR_I16:
+				var sri16_n : u64 = rd_u64(reg_addr(frame, c));
+				var sri16_v : i16 = rd_u16(reg_addr(frame, b)) as i16;
+				if sri16_n >= 16 { if sri16_v < 0 { wr_u16(reg_addr(frame, a), 0xffff); } else { wr_u16(reg_addr(frame, a), 0); } }
+				else { wr_u16(reg_addr(frame, a), (sri16_v >> (sri16_n as u16)) as u16); }
+			case ex_op.EX_OP_SHR_U16:
+				var sru16_n : u64 = rd_u64(reg_addr(frame, c));
+				if sru16_n >= 16 { wr_u16(reg_addr(frame, a), 0); } else { wr_u16(reg_addr(frame, a), rd_u16(reg_addr(frame, b)) >> (sru16_n as u16)); }
+			case ex_op.EX_OP_BREAK:
+				return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_BREAKPOINT, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_SUSPENDED);
+			case ex_op.EX_OP_PANIC:
+				var p_msg : ex_string_view = rt_empty_sv();
+				var p_str_off : u32 = rd_u32(ip);
+				var p_sl : *ex_slice = from_cptr((frame + (p_str_off as u64)) as cptr, ex_slice);
+				p_msg.begin = p_sl.*.data as cstr;
+				p_msg.length = p_sl.*.length;
+				return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, p_msg, ex_call_result.EX_CALL_RESULT_PANIC);
+			case:
+				return ex_call_result.EX_CALL_RESULT_RUNTIME_ERROR;
+		}
+	}
+	return ex_call_result.EX_CALL_RESULT_OK;
+}
+
+fn rt_call_fn(task : *ex_task, fn_bc : *ex_function_bc, args : cptr, args_size : u32) : ex_call_result {
+	if args_size != fn_bc.*.param_size {
+		task.*.state = ex_task_state.EX_TASK_FAILED;
+		return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT;
+	}
+	if args_size > 0 and args == null {
+		task.*.state = ex_task_state.EX_TASK_FAILED;
+		return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT;
+	}
+	task.*.stack_top = task.*.stack;
+	task.*.frame = task.*.stack;
+	task.*.result_size = 0;
+	task.*.call_depth = 0;
+	task.*.is_suspended = false;
+	if args_size > 0 {
+		var dst : []byte = mem.bytes_from_ptr(task.*.stack, args_size as i64);
+		var src : []byte = mem.bytes_from_ptr(args, args_size as i64);
+		mem.memcpy(dst, src);
+	}
+	task.*.executing = true;
+	var res : ex_call_result = ex_call_result.EX_CALL_RESULT_OK;
+	if fn_bc.*.kind == ex_function_kind.EX_FUNCTION_NATIVE {
+		var rt : *ex_runtime = from_cptr(task.*.runtime, ex_runtime);
+		var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
+		var fn_idx : u32 = ((((fn_bc as cptr) as u64) - (bc.*.functions as u64)) / (sizeof(ex_function_bc) as u64)) as u32;
+		var np : cptr = null;
+		var panic_sv : ex_string_view = ex_string_view { np as cstr, 0 };
+		var cf : ex_call_frame = ex_call_frame { task.*.stack, task.*.stack, (&panic_sv) as *ex_string_view };
+		if not (fn_bc.*.is_builtin_native and rt_invoke_builtin_native(rt, fn_bc, cf)) {
+			var fn_ptr : cptr = rt_resolve_native(rt, bc, fn_idx);
+			if fn_ptr == null {
+				res = ex_call_result.EX_CALL_RESULT_INVALID_FUNCTION_CALL;
+			} else {
+				var cb : extern fn(cptr, ex_call_frame) : void = fn_ptr as extern fn(cptr, ex_call_frame) : void;
+				cb(rt as cptr, cf);
+			}
+		}
+		if (panic_sv.begin as cptr) != null {
+			task.*.pause_event.reason = ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR;
+			task.*.pause_event.message = panic_sv;
+			task.*.suspended_frame.function = fn_bc as cptr;
+			task.*.suspended_frame.ip = null;
+			task.*.suspended_frame.frame = task.*.stack;
+			task.*.suspended_frame.stack_top = task.*.stack;
+			task.*.is_suspended = true;
+			res = ex_call_result.EX_CALL_RESULT_PANIC;
+		} else if res == ex_call_result.EX_CALL_RESULT_OK {
+			task.*.result_size = fn_bc.*.return_size;
+			task.*.stack_top = ((task.*.stack as u64) + (fn_bc.*.return_size as u64)) as cptr;
+		}
+	} else {
+		var rt_j : *ex_runtime = from_cptr(task.*.runtime, ex_runtime);
+		var bc_j : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
+		var used_jit : bool = false;
+		if (task.*.stack as u64) + (fn_bc.*.frame_size as u64) > (task.*.stack_end as u64) {
+			res = rt_suspend(task, fn_bc, fn_bc.*.code as u64, task.*.stack as u64, task.*.stack as u64, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, rt_empty_sv(), ex_call_result.EX_CALL_RESULT_STACK_OVERFLOW);
+			used_jit = true;
+		} else if rt_j.*.jit != null and task.*.step_action == ex_debug_action.EX_DEBUG_CONTINUE and bc_j.*.breakpoint_count == 0 {
+			var jit : *ex_jit_state = from_cptr(rt_j.*.jit, ex_jit_state);
+			var fn_idx_j : u32 = ((((fn_bc as cptr) as u64) - (bc_j.*.functions as u64)) / (sizeof(ex_function_bc) as u64)) as u32;
+			if fn_idx_j < jit.*.function_count and jit.*.entries != null and jit.*.trampoline != null {
+				var entry_ptr : cptr = rd_u64((jit.*.entries as u64) + (fn_idx_j as u64) * 8) as cptr;
+				if entry_ptr != null {
+					task.*.jit_trap_from_vm = false;
+					var tramp : extern fn(cptr, cptr, cptr) : ex_call_result = jit.*.trampoline as extern fn(cptr, cptr, cptr) : ex_call_result;
+					var jres : ex_call_result = tramp(task as cptr, task.*.stack, entry_ptr);
+					if jres == ex_call_result.EX_CALL_RESULT_OK {
+						task.*.step_action = ex_debug_action.EX_DEBUG_CONTINUE;
+						task.*.stack_top = ((task.*.stack as u64) + (fn_bc.*.return_size as u64)) as cptr;
+						task.*.result_size = fn_bc.*.return_size;
+						res = ex_call_result.EX_CALL_RESULT_OK;
+					} else {
+						var tf : *ex_function_bc = from_cptr(task.*.suspended_frame.function, ex_function_bc);
+						var tip : u64 = task.*.suspended_frame.ip as u64;
+						var tframe : u64 = task.*.suspended_frame.frame as u64;
+						var ttop : u64 = task.*.suspended_frame.stack_top as u64;
+						task.*.call_depth = task.*.jit_trap_depth;
+						var msg : ex_string_view = rt_empty_sv();
+						if jres == ex_call_result.EX_CALL_RESULT_PANIC { msg = task.*.pause_event.message; }
+						if (tf as cptr) != null {
+							if (not task.*.jit_trap_from_vm) and tip > (tf.*.code as u64) {
+								tip = tip - 4;
+							}
+							res = rt_suspend(task, tf, tip, tframe, ttop, ex_debug_pause_reason.EX_DEBUG_PAUSE_ERROR, msg, jres);
+						} else {
+							res = jres;
+						}
+						task.*.jit_trap_from_vm = false;
+					}
+					used_jit = true;
+				}
+			}
+		}
+		if not used_jit {
+			res = vm_execute(task, fn_bc, null, 0);
+		}
+	}
+	task.*.executing = false;
+	if task.*.is_suspended { task.*.state = ex_task_state.EX_TASK_SUSPENDED; }
+	else if res == ex_call_result.EX_CALL_RESULT_OK { task.*.state = ex_task_state.EX_TASK_READY; }
+	else { task.*.state = ex_task_state.EX_TASK_FAILED; }
+	return res;
+}
+
+export fn ex_call(task : *ex_task, name : ex_string_view, args : cptr, args_size : u32) : ex_call_result {
+	if (task as cptr) == null { return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT; }
+	if task.*.executing or task.*.is_suspended { return ex_call_result.EX_CALL_RESULT_INVALID_STATE; }
+	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
+	var idx : u32 = rt_find_fn_by_name(bc, name);
+	if idx == 0xffffffff { return ex_call_result.EX_CALL_RESULT_FUNCTION_NOT_FOUND; }
+	return rt_call_fn(task, rt_fn_ptr(bc, idx), args, args_size);
+}
+
+export fn ex_call_function(task : *ex_task, func_idx : u32, args : cptr, args_size : u32) : ex_call_result {
+	if (task as cptr) == null { return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT; }
+	if task.*.executing or task.*.is_suspended { return ex_call_result.EX_CALL_RESULT_INVALID_STATE; }
+	var bc : *ex_bytecode = from_cptr(task.*.bytecode, ex_bytecode);
+	if func_idx >= bc.*.function_count { return ex_call_result.EX_CALL_RESULT_FUNCTION_NOT_FOUND; }
+	return rt_call_fn(task, rt_fn_ptr(bc, func_idx), args, args_size);
+}
+
+export fn ex_task_resume_suspended(task : *ex_task) : ex_call_result {
+	if (task as cptr) == null { return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT; }
+	if not task.*.is_suspended { return ex_call_result.EX_CALL_RESULT_NOT_SUSPENDED; }
+	return vm_execute(task, from_cptr(task.*.suspended_frame.function, ex_function_bc), (&task.*.suspended_frame) as cptr, 0);
+}
+
+export fn ex_task_resume(task : *ex_task, type_ptr : cptr, data : cptr, size : u32) : ex_call_result {
+	if (task as cptr) == null { return ex_call_result.EX_CALL_RESULT_INVALID_ARGUMENT; }
+	if task.*.executing { return ex_call_result.EX_CALL_RESULT_ALREADY_EXECUTING; }
+	if not task.*.is_suspended { return ex_call_result.EX_CALL_RESULT_NOT_SUSPENDED; }
+	if task.*.pause_event.reason != ex_debug_pause_reason.EX_DEBUG_PAUSE_YIELD { return ex_call_result.EX_CALL_RESULT_NOT_RESUMABLE; }
+	if size != task.*.suspended_yield_size { return ex_call_result.EX_CALL_RESULT_INVALID_YIELD_VALUE; }
+	if size > 0 {
+		if data == null { return ex_call_result.EX_CALL_RESULT_INVALID_YIELD_VALUE; }
+		var dst : u64 = (task.*.suspended_frame.frame as u64) + (task.*.suspended_yield_destination as u64);
+		mem.memcpy(mem.bytes_from_ptr(dst as cptr, size as i64), mem.bytes_from_ptr(data, size as i64));
+	}
+	task.*.executing = true;
+	var res : ex_call_result = vm_execute(task, from_cptr(task.*.suspended_frame.function, ex_function_bc), (&task.*.suspended_frame) as cptr, 0);
+	task.*.executing = false;
+	if task.*.is_suspended { task.*.state = ex_task_state.EX_TASK_SUSPENDED; }
+	else if res == ex_call_result.EX_CALL_RESULT_OK { task.*.state = ex_task_state.EX_TASK_READY; }
+	else { task.*.state = ex_task_state.EX_TASK_FAILED; }
+	return res;
+}

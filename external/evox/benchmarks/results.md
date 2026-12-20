@@ -17,25 +17,25 @@ Ports of the [bolt benchmarks](https://github.com/Beariish/bolt/tree/main/benchm
 - Lua: 5.4.2 (interpreter, built from lua.org source with `cl /O2` into `../build/lua`)
 - C: MSVC 19.51, `cl /O2`
 
-Measured 2026-08-24 (evoxc VM, evoxc JIT, and C `/O2` updated 2026-12-08). Times are the minimum of 5 runs.
+Measured 2026-12-20 with self-hosted `evoxc`, pinned to P-core 0. Times are the minimum of 5 runs.
 
 ## Results
 
 | Benchmark | Workload | Result | evoxc (VM) | evoxc (JIT) | lua 5.4 | node --jitless | node | C /O2 |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| recursion | fib(30) | 832040 | 15.22 ms | 1.88 ms | 31 ms | 43.40 ms | 5.06 ms | 2.07 ms |
-| mandel | 256x256, 255 iters | 1694719 | 33.81 ms | 3.45 ms | 96 ms | 129.08 ms | 6.24 ms | 3.30 ms |
-| fannkuch | n=9 | 30 | 121.20 ms | 18.42 ms | 179 ms | 257.76 ms | 17.41 ms | 15.77 ms |
-| nbodies | 500k steps | -0.169097 | 287.48 ms | 21.24 ms | 916 ms | 1237.79 ms | 33.02 ms | 16.56 ms |
+| recursion | fib(30) | 832040 | 24.19 ms | 2.73 ms | 36 ms | 46.70 ms | 6.41 ms | 2.73 ms |
+| mandel | 256x256, 255 iters | 1694719 | 50.76 ms | 4.21 ms | 103 ms | 140.01 ms | 7.37 ms | 3.92 ms |
+| fannkuch | n=9 | 30 | 190.87 ms | 17.89 ms | 199 ms | 276.64 ms | 20.18 ms | 18.84 ms |
+| nbodies | 500k steps | -0.169097 | 497.71 ms | 25.02 ms | 1111 ms | 1329.30 ms | 35.77 ms | 20.90 ms |
 
 Relative to evoxc (JIT) (higher = faster than evoxc JIT):
 
 | Benchmark | evoxc (VM) | lua 5.4 | node --jitless | node | C /O2 |
 |---|---:|---:|---:|---:|---:|
-| recursion | 0.12x | 0.06x | 0.04x | 0.37x | 0.91x |
-| mandel | 0.10x | 0.04x | 0.03x | 0.55x | 1.05x |
-| fannkuch | 0.15x | 0.10x | 0.07x | 1.06x | 1.17x |
-| nbodies | 0.07x | 0.02x | 0.02x | 0.64x | 1.28x |
+| recursion | 0.11x | 0.08x | 0.06x | 0.43x | 1.00x |
+| mandel | 0.08x | 0.04x | 0.03x | 0.57x | 1.07x |
+| fannkuch | 0.09x | 0.09x | 0.06x | 0.89x | 0.95x |
+| nbodies | 0.05x | 0.02x | 0.02x | 0.70x | 1.20x |
 
 ## Bytecode instruction counts
 
@@ -64,7 +64,7 @@ xychart-beta
     title "recursion: fib(30)"
     x-axis [vm, jit, lua, jitless, node, C]
     y-axis "milliseconds" 0 --> 50
-    bar [15.2, 1.9, 31, 43, 5.1, 2.1]
+    bar [24.2, 2.7, 36, 46.7, 6.4, 2.7]
 ```
 
 ```mermaid
@@ -72,7 +72,7 @@ xychart-beta
     title "mandel"
     x-axis [vm, jit, lua, jitless, node, C]
     y-axis "milliseconds" 0 --> 160
-    bar [33.8, 3.4, 96, 129, 6.2, 3.3]
+    bar [50.8, 4.2, 103, 140.0, 7.4, 3.9]
 ```
 
 ```mermaid
@@ -80,15 +80,15 @@ xychart-beta
     title "fannkuch"
     x-axis [vm, jit, lua, jitless, node, C]
     y-axis "milliseconds" 0 --> 300
-    bar [121.2, 18.4, 179, 258, 17.4, 15.8]
+    bar [190.9, 17.9, 199, 276.6, 20.2, 18.8]
 ```
 
 ```mermaid
 xychart-beta
     title "nbodies"
     x-axis [vm, jit, lua, jitless, node, C]
-    y-axis "milliseconds" 0 --> 1300
-    bar [287.5, 21.2, 916, 1238, 33.0, 16.6]
+    y-axis "milliseconds" 0 --> 1400
+    bar [497.7, 25.0, 1111, 1329.3, 35.8, 20.9]
 ```
 
 ## Reproducing
@@ -97,6 +97,6 @@ xychart-beta
 run.bat            evoxc (builds release evoxc.exe first)
 run_lua.bat        lua (../build/lua/lua54.exe, falls back to PATH)
 run_js.bat         node
-run_js_jitless.bat node --jitless
+run_js.bat --jitless node --jitless
 run_c.bat          C (compiles with cl /O2 into ../build/bench_c)
 ```

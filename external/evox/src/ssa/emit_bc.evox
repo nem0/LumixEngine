@@ -1,0 +1,534 @@
+// Port of external/evox/ssa_emit_bc.cpp: bytecode from the structured SSA.
+// Layout is in emit_bc_layout.evox, instructions in emit_bc_inst.evox.
+
+import "std:mem" as mem
+import "capi_types"
+import "bytecode"
+import "list"
+import "base"
+import "check/core"
+import "ssa/ir"
+import "ssa/emit_bc_layout"
+import "ssa/emit_bc_inst"
+import "ssa/emit_bc_fuse"
+
+struct JumpPatch {
+	offset : u32; // byte offset of the instruction word (JUMP) or of the i32 operand
+	kind : u8;    // 0 = i32 relative byte offset at offset, 1 = EX_OP_JUMP s24 at offset
+}
+
+struct IndexedFusion {
+	base_alloca : u32;
+	index_val : u32;
+	length : u64;
+	elem_size : u32;
+}
+
+struct ActiveRegion {
+	kind : SsaOp;
+	region_val : u32;
+	loop_header_offset : u32;
+	body_block : u32;
+	break_patches : List(JumpPatch);
+	continue_patches : List(JumpPatch);
+	invert_loop : bool;
+}
+
+struct BcEmitter {
+	host : *ex_host;
+	scratch : *ex_arena;
+	mod : *SsaModule;
+	code : List(u32);
+	source_map : List(ex_bytecode_source_map_entry);
+	fn_current : *SsaFunction;
+	fn_code_start : u32;
+	cur_loc : u32;
+	val_slot : List(u32);
+	alloca_slot : List(u32);
+	alloca_scope_begin : List(u32);
+	alloca_needs_ptr : List(bool);
+	region_res_base : List(u32);
+	region_res_slots : List(u32);
+	param_raw_offsets : List(u32);
+	params_need_unpack : bool;
+	params_relocated : bool;
+	params_raw_size : u32;
+	param_save_base : u32;
+	frame_cursor : u32;
+	scratch_base : u32;
+	call_window_base : u32;
+	max_frame_size : u32;
+	active_regions : List(*ActiveRegion);
+	do_optimize : bool;
+	skip_inst : List(bool);
+	indexed_fusion : List(IndexedFusion);
+	call_arg_base : List(u32);
+}
+
+fn code_size(e : *BcEmitter) : u32 { return (e.code.size as u32) * 4; }
+
+fn push_word(e : *BcEmitter, word : u32) : void { _ = list_push(&e.code, word); }
+
+fn push_word64(e : *BcEmitter, value : u64) : void {
+	push_word(e, (value & 0xffffffff) as u32);
+	push_word(e, (value >> 32) as u32);
+}
+
+fn record_source_map(e : *BcEmitter, loc : u32) : void {
+	if loc == SSA_INVALID_LOC { return; }
+	const at = code_size(e);
+	if e.source_map.size > 0 {
+		const last = list_at(&e.source_map, e.source_map.size - 1);
+		if last.code_offset == at {
+			last.location_index = loc;
+			return;
+		}
+	}
+	_ = list_push(&e.source_map, ex_bytecode_source_map_entry { at, loc });
+}
+
+fn emit_word(e : *BcEmitter, word : u32) : void {
+	record_source_map(e, e.cur_loc);
+	push_word(e, word);
+}
+
+fn abc(e : *BcEmitter, op : ex_op, a : u8, b : u8, c : u8) : void {
+	emit_word(e, ex_insn_abc(op as u8, a, b, c));
+}
+
+fn ad(e : *BcEmitter, op : ex_op, a : u8, d : u16) : void {
+	emit_word(e, ex_insn_ad(op as u8, a, d));
+}
+
+fn jump_word(s24 : i32) : u32 {
+	return ex_insn_j(ex_op.EX_OP_JUMP as u8, s24);
+}
+
+fn emit_jump_placeholder(e : *BcEmitter) : JumpPatch {
+	const offset = code_size(e);
+	emit_word(e, jump_word(0));
+	return JumpPatch { offset, 1 };
+}
+
+fn emit_cond_jump_placeholder(e : *BcEmitter, op : ex_op, reg : u8) : JumpPatch {
+	abc(e, op, reg, 0, 0);
+	const operand = code_size(e);
+	push_word(e, 0);
+	return JumpPatch { operand, 0 };
+}
+
+fn patch_jump(e : *BcEmitter, patch : JumpPatch, target : u32) : void {
+	const word = list_at(&e.code, (patch.offset / 4) as i32);
+	const relative = (target as i32) - ((patch.offset + 4) as i32);
+	if patch.kind == 0 { word.* = relative as u32; }
+	else { word.* = jump_word(relative / 4); }
+}
+
+fn fits_in_reg(offset : u32) : bool {
+	return offset != 0xffffffff and (offset & 7) == 0 and (offset >> 3) < 256;
+}
+
+fn reg_of_off(offset : u32) : u8 {
+	if not fits_in_reg(offset) { panic("frame offset is not a register"); }
+	return (offset >> 3) as u8;
+}
+
+fn slot_of(e : *BcEmitter, value : u32) : u32 { return get_u32(&e.val_slot, value); }
+
+fn reg_of(e : *BcEmitter, value : u32) : u8 { return reg_of_off(slot_of(e, value)); }
+
+fn scratch_slot(e : *BcEmitter, offset : u32) : u32 {
+	if e.scratch_base == 0xffffffff { panic("no scratch space reserved"); }
+	return e.scratch_base + offset;
+}
+
+fn value_size(e : *BcEmitter, value : u32) : u32 {
+	return type_size(e, ssa_inst_at(e.fn_current, value).value_type);
+}
+
+fn load_reg(e : *BcEmitter, value : u32, scratch_index : u32) : u8 {
+	const offset = slot_of(e, value);
+	if fits_in_reg(offset) { return (offset >> 3) as u8; }
+	const temporary = scratch_slot(e, scratch_index * 8);
+	emit_copy(e, temporary, offset, value_size(e, value));
+	return reg_of_off(temporary);
+}
+
+fn dst_reg(e : *BcEmitter, dst_off : u32, scratch_index : u32) : u8 {
+	if fits_in_reg(dst_off) { return (dst_off >> 3) as u8; }
+	return reg_of_off(scratch_slot(e, scratch_index * 8));
+}
+
+fn flush_dst(e : *BcEmitter, dst_off : u32, size : u32, scratch_index : u32) : void {
+	if fits_in_reg(dst_off) { return; }
+	emit_copy(e, dst_off, scratch_slot(e, scratch_index * 8), size);
+}
+
+fn emit_copy(e : *BcEmitter, dst : u32, src : u32, size : u32) : void {
+	if size == 0 or dst == src { return; }
+	if fits_in_reg(dst) and fits_in_reg(src) {
+		if size == 4 { abc(e, ex_op.EX_OP_MOV_32, (dst >> 3) as u8, (src >> 3) as u8, 0); return; }
+		if size == 8 { abc(e, ex_op.EX_OP_MOV_64, (dst >> 3) as u8, (src >> 3) as u8, 0); return; }
+	}
+	if fits_in_reg(src) and dst <= 65535 {
+		if size == 1 { ad(e, ex_op.EX_OP_STORE_F8, (src >> 3) as u8, dst as u16); return; }
+		if size == 2 { ad(e, ex_op.EX_OP_STORE_F16, (src >> 3) as u8, dst as u16); return; }
+	}
+	abc(e, ex_op.EX_OP_COPY, 0, 0, 0);
+	push_word(e, dst);
+	push_word(e, src);
+	push_word(e, size);
+}
+
+fn emit_load_const(e : *BcEmitter, dst_off : u32, tid : u32, bits : u64) : void {
+	const size = type_size(e, tid);
+	const r = dst_reg(e, dst_off, 0);
+	if size <= 4 {
+		var v = (bits as u32) as i32;
+		if size == 1 { v = (bits as u8) as i32; }
+		else if size == 2 { v = (bits as u16) as i32; }
+		if v >= -32768 and v <= 32767 { ad(e, ex_op.EX_OP_LOAD_I16, r, (v as i16) as u16); }
+		else {
+			abc(e, ex_op.EX_OP_LOAD_CONST_32, r, 0, 0);
+			push_word(e, v as u32);
+		}
+	}
+	else {
+		const signed_value = bits as i64;
+		if signed_value >= -32768 and signed_value <= 32767 { ad(e, ex_op.EX_OP_LOAD_I16_64, r, (signed_value as i16) as u16); }
+		else {
+			abc(e, ex_op.EX_OP_LOAD_CONST_64, r, 0, 0);
+			push_word64(e, bits);
+		}
+	}
+	flush_dst(e, dst_off, size, 0);
+}
+
+fn emit_zero_fill(e : *BcEmitter, dst : u32, size : u32) : void {
+	if size == 0 { return; }
+	if fits_in_reg(dst) {
+		if size == 4 { ad(e, ex_op.EX_OP_LOAD_I16, (dst >> 3) as u8, 0); return; }
+		if size == 8 { ad(e, ex_op.EX_OP_LOAD_I16_64, (dst >> 3) as u8, 0); return; }
+	}
+	abc(e, ex_op.EX_OP_MEMZERO, 0, 0, 0);
+	push_word(e, dst);
+	push_word(e, size);
+}
+
+fn overlaps(a : u32, a_size : u32, b : u32, b_size : u32) : bool {
+	return a < b + b_size and b < a + a_size;
+}
+
+struct PendingCopy {
+	dst : u32;
+	src : u32;
+	size : u32;
+}
+
+// Copies all sources to their destinations as if simultaneously.
+fn emit_parallel_copy(e : *BcEmitter, copies : *List(PendingCopy)) : void {
+	var pending : List(PendingCopy) = undefined;
+	list_init(&pending, e.scratch);
+	for i in 0..copies.size {
+		const item = list_at(copies, i).*;
+		if item.dst == item.src or item.size == 0 { continue; }
+		_ = list_push(&pending, item);
+	}
+	while pending.size > 0 {
+		var ready : i32 = -1;
+		for i in 0..pending.size {
+			const candidate = list_at(&pending, i);
+			var blocked = false;
+			for j in 0..pending.size {
+				const other = list_at(&pending, j);
+				if i != j and overlaps(candidate.dst, candidate.size, other.src, other.size) {
+					blocked = true;
+					break;
+				}
+			}
+			if not blocked {
+				ready = i;
+				break;
+			}
+		}
+		if ready >= 0 {
+			const chosen = list_at(&pending, ready);
+			emit_copy(e, chosen.dst, chosen.src, chosen.size);
+			const last = list_at(&pending, pending.size - 1).*;
+			chosen.* = last;
+			pending.size -= 1;
+		}
+		else {
+			// pure cycle: save one source aside to break it
+			const first = list_at(&pending, 0).*;
+			const temporary = e.call_window_base;
+			emit_copy(e, temporary, first.src, first.size);
+			if temporary + align_up(first.size, 8) > e.max_frame_size { e.max_frame_size = temporary + align_up(first.size, 8); }
+			for j in 0..pending.size {
+				const item = list_at(&pending, j);
+				if item.src == first.src and item.size == first.size { item.src = temporary; }
+			}
+		}
+	}
+}
+
+fn ssa_type_to_ex_kind(k : SsaTypeKind) : ex_type_kind {
+	match k {
+		case SsaTypeKind.VOID: return ex_type_kind.EX_TYPE_VOID;
+		case SsaTypeKind.BOOL: return ex_type_kind.EX_TYPE_BOOL;
+		case SsaTypeKind.I8: return ex_type_kind.EX_TYPE_I8;
+		case SsaTypeKind.I16: return ex_type_kind.EX_TYPE_I16;
+		case SsaTypeKind.I32: return ex_type_kind.EX_TYPE_I32;
+		case SsaTypeKind.I64: return ex_type_kind.EX_TYPE_I64;
+		case SsaTypeKind.U8: return ex_type_kind.EX_TYPE_U8;
+		case SsaTypeKind.U16: return ex_type_kind.EX_TYPE_U16;
+		case SsaTypeKind.U32: return ex_type_kind.EX_TYPE_U32;
+		case SsaTypeKind.U64: return ex_type_kind.EX_TYPE_U64;
+		case SsaTypeKind.F32: return ex_type_kind.EX_TYPE_F32;
+		case SsaTypeKind.F64: return ex_type_kind.EX_TYPE_F64;
+		case SsaTypeKind.PTR: return ex_type_kind.EX_TYPE_CPTR;
+		case SsaTypeKind.SLICE: return ex_type_kind.EX_TYPE_SLICE;
+		case: return ex_type_kind.EX_TYPE_INVALID;
+	}
+	return ex_type_kind.EX_TYPE_INVALID;
+}
+
+fn kind_byte(k : ex_type_kind) : u8 { return (k as i32) as u8; }
+fn kind_word(k : ex_type_kind) : u32 { return (k as i32) as u32; }
+
+fn emit_block(e : *BcEmitter, block_id : u32) : void {
+	const block = ssa_block_at(e.fn_current, block_id);
+	for i in 0..block.insts.size {
+		const id = vec_at(&block.insts, i).*;
+		const inst = ssa_inst_at(e.fn_current, id);
+		if inst.op == SsaOp.NOP or is_skipped(e, id) { continue; }
+		e.cur_loc = vec_at(&e.fn_current.locs, id as i32).*;
+		emit_instruction(e, id, inst);
+	}
+}
+
+fn host_array(e : *BcEmitter, size : u64, alignment : u64) : cptr {
+	return e.host.arena.allocate(e.host.arena.user_data, size, alignment);
+}
+
+// Entry code that moves raw parameters into their aligned slots.
+fn emit_param_load(e : *BcEmitter, dst : u32, src : u32, size : u32, scalar : bool) : void {
+	if scalar and fits_in_reg(dst) and src <= 65535 {
+		var op = ex_op.EX_OP_LOAD_F64;
+		if size == 1 { op = ex_op.EX_OP_LOAD_F8; }
+		else if size == 2 { op = ex_op.EX_OP_LOAD_F16; }
+		else if size == 4 { op = ex_op.EX_OP_LOAD_F32; }
+		ad(e, op, reg_of_off(dst), src as u16);
+	}
+	else { emit_copy(e, dst, src, size); }
+}
+
+fn emit_prologue(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc) : void {
+	if f.entry_block == SSA_INVALID_BLOCK { return; }
+	const entry = ssa_block_at(f, f.entry_block);
+	if e.params_relocated {
+		e.cur_loc = SSA_INVALID_LOC;
+		emit_copy(e, e.param_save_base, 0, e.params_raw_size);
+		for i in 0..entry.params.size {
+			const param = vec_at(&entry.params, i).*;
+			const param_type = ssa_inst_at(f, param).value_type;
+			if not is_scalar_type(e, param_type) { continue; }
+			emit_param_load(e, slot_of(e, param), e.param_save_base + get_u32(&e.param_raw_offsets, i as u32), type_size(e, param_type), true);
+		}
+	}
+	else if e.params_need_unpack {
+		// Unpack in reverse order into 8-byte-aligned slots (ex_call / CALL_INDIRECT).
+		// Direct calls pass aligned args and enter at fast_entry_offset.
+		e.cur_loc = SSA_INVALID_LOC;
+		var i = entry.params.size - 1;
+		while i >= 0 {
+			const param = vec_at(&entry.params, i).*;
+			const param_type = ssa_inst_at(f, param).value_type;
+			const raw = get_u32(&e.param_raw_offsets, i as u32);
+			const dst = slot_of(e, param);
+			if dst != raw { emit_param_load(e, dst, raw, type_size(e, param_type), is_scalar_type(e, param_type)); }
+			i -= 1;
+		}
+		out_fn.fast_entry_offset = code_size(e) - e.fn_code_start;
+	}
+}
+
+fn emit_debug_info(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc, source_map_start : i32) : void {
+	const count = e.source_map.size - source_map_start;
+	if count > 0 {
+		const memory = host_array(e, sizeof(ex_bytecode_source_map_entry) as u64 * (count as u64), 4);
+		for i in 0..count {
+			var entry = list_at(&e.source_map, source_map_start + i).*;
+			entry.code_offset -= e.fn_code_start;
+			const slot = byte_at(memory, (i as u64) * (sizeof(ex_bytecode_source_map_entry) as u64));
+			const typed = cast(slot, ex_bytecode_source_map_entry);
+			typed.* = entry;
+		}
+		out_fn.source_map = memory;
+		out_fn.source_map_count = count as u32;
+	}
+
+	var named : u32 = 0;
+	for i in 0..f.allocas.size {
+		const meta = list_at(&f.allocas, i);
+		if meta.name.length > 0 and ssa_inst_at(f, meta.alloca_inst).op == SsaOp.ALLOCA { named += 1; }
+	}
+	if named == 0 { return; }
+	const stride = sizeof(ex_bytecode_local_debug_entry) as u64;
+	const memory = host_array(e, stride * (named as u64), 8);
+	var written : u64 = 0;
+	for i in 0..f.allocas.size {
+		const meta = list_at(&f.allocas, i);
+		const alloca_inst = ssa_inst_at(f, meta.alloca_inst);
+		if meta.name.length <= 0 or alloca_inst.op != SsaOp.ALLOCA { continue; }
+		const entry = cast(byte_at(memory, written * stride), ex_bytecode_local_debug_entry);
+		written += 1;
+		entry.name = meta.name;
+		entry.offset = get_u32(&e.alloca_slot, meta.alloca_inst);
+		entry.byte_size = type_size(e, alloca_inst.aux_u32);
+		entry.type_index = meta.ex_type_index;
+		const begin = get_u32(&e.alloca_scope_begin, meta.alloca_inst);
+		entry.scope_begin_offset = begin == 0xffffffff ? 0 : begin;
+	}
+	out_fn.locals = memory;
+	out_fn.local_count = named;
+}
+
+fn emit_function(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc) : void {
+	e.fn_current = f;
+	mem.memset(mem.bytes_from_ptr(out_fn as cptr, sizeof(ex_function_bc) as i64), 0);
+	out_fn.name = f.name;
+	out_fn.unit_path = f.unit_path;
+	out_fn.kind = f.is_extern ? ex_function_kind.EX_FUNCTION_NATIVE : ex_function_kind.EX_FUNCTION_SCRIPT;
+	out_fn.is_builtin_native = f.is_builtin_native;
+	out_fn.return_size = type_size(e, f.return_type);
+	out_fn.return_kind = f.return_ex_kind;
+	if f.return_ex_kind == ex_type_kind.EX_TYPE_INVALID { out_fn.return_kind = ssa_type_to_ex_kind(ssa_get_type(e.mod, f.return_type).kind); }
+	out_fn.return_type_index = f.return_ex_type_index;
+	for i in 0..f.param_types.size { out_fn.param_size += type_size(e, list_at(&f.param_types, i).*); }
+
+	e.fn_code_start = code_size(e);
+	const source_map_start = e.source_map.size;
+	if not f.has_body {
+		out_fn.frame_size = out_fn.param_size;
+		return;
+	}
+
+	layout_frame(e, f);
+	emit_prologue(e, f, out_fn);
+	emit_block(e, f.entry_block);
+
+	out_fn.code_size = code_size(e) - e.fn_code_start;
+	const frame = e.max_frame_size > out_fn.return_size ? e.max_frame_size : out_fn.return_size;
+	out_fn.frame_size = align_up(frame, 8);
+	emit_debug_info(e, f, out_fn, source_map_start);
+}
+
+// ---------------------------------------------------------------- module
+
+// Copies a list into host memory; null for an empty list.
+fn to_host(host : *ex_host, list : *List($T)) : cptr {
+	if list.size == 0 { return null; }
+	const stride = sizeof(T) as u64;
+	const memory = host.arena.allocate(host.arena.user_data, stride * (list.size as u64), 16);
+	for i in 0..list.size {
+		const slot = byte_at(memory, (i as u64) * stride) as cptr;
+		const typed = from_cptr(slot, T);
+		typed.* = list_at(list, i).*;
+	}
+	return memory;
+}
+
+fn new_emitter(host : *ex_host, scratch : *ex_arena, mod : *SsaModule) : *BcEmitter {
+	const e = alloc_zeroed(scratch, BcEmitter);
+	e.host = host;
+	e.scratch = scratch;
+	e.mod = mod;
+	e.cur_loc = SSA_INVALID_LOC;
+	list_init(&e.code, scratch);
+	list_init(&e.source_map, scratch);
+	list_init(&e.val_slot, scratch);
+	list_init(&e.alloca_slot, scratch);
+	list_init(&e.alloca_scope_begin, scratch);
+	list_init(&e.alloca_needs_ptr, scratch);
+	list_init(&e.region_res_base, scratch);
+	list_init(&e.region_res_slots, scratch);
+	list_init(&e.param_raw_offsets, scratch);
+	list_init(&e.active_regions, scratch);
+	list_init(&e.skip_inst, scratch);
+	list_init(&e.indexed_fusion, scratch);
+	list_init(&e.call_arg_base, scratch);
+	return e;
+}
+
+fn copy_module_tables(host : *ex_host, mod : *SsaModule, bc : *ex_bytecode) : void {
+	bc.units = to_host(host, &mod.units);
+	bc.unit_count = mod.units.size as u32;
+	bc.unit_imports = to_host(host, &mod.unit_imports);
+	bc.unit_import_count = mod.unit_imports.size as u32;
+	bc.global_size = mod.global_size;
+	bc.global_debug = to_host(host, &mod.global_debug);
+	bc.global_debug_count = mod.global_debug.size as u32;
+	bc.locations = to_host(host, &mod.locations);
+	bc.location_count = mod.locations.size as u32;
+	bc.type_info = to_host(host, &mod.type_info);
+	bc.type_info_count = mod.type_info.size as u32;
+	bc.type_info_capacity = bc.type_info_count;
+	for i in 0..mod.type_info.size {
+		const entry = cast(byte_at(bc.type_info, (i as u64) * (sizeof(ex_type) as u64)), ex_type);
+		entry.bytecode = bc as cptr;
+	}
+	bc.type_attributes = to_host(host, &mod.type_attributes);
+	bc.type_attribute_count = mod.type_attributes.size as u32;
+	bc.type_attribute_capacity = bc.type_attribute_count;
+	bc.type_fields = to_host(host, &mod.type_fields);
+	bc.type_field_count = mod.type_fields.size as u32;
+	bc.type_field_capacity = bc.type_field_count;
+	bc.type_member_indices = to_host(host, &mod.type_member_indices);
+	bc.type_member_count = mod.type_member_indices.size as u32;
+	bc.type_member_capacity = bc.type_member_count;
+	bc.type_enum_values = to_host(host, &mod.type_enum_values);
+	bc.type_enum_value_count = mod.type_enum_values.size as u32;
+	bc.type_enum_value_capacity = bc.type_enum_value_count;
+}
+
+fn ssa_emit_bytecode(mod : *SsaModule, host : *ex_host, scratch : *ex_arena, do_optimize : bool) : *ex_bytecode {
+	const bc = alloc_zeroed(&host.arena, ex_bytecode);
+	bc.host = host as cptr;
+	bc.arena = (&host.arena) as cptr;
+	copy_module_tables(host, mod, bc);
+
+	const function_count = mod.functions.size;
+	bc.function_count = function_count as u32;
+	bc.function_capacity = bc.function_count;
+	bc.has_global_init = mod.has_global_init;
+	const stride = sizeof(ex_function_bc) as u64;
+	bc.functions = host.arena.allocate(host.arena.user_data, stride * (function_count as u64), 16);
+
+	const e = new_emitter(host, scratch, mod);
+	e.do_optimize = do_optimize;
+	var code_offsets : List(u32) = undefined;
+	list_init(&code_offsets, scratch);
+	for i in 0..function_count {
+		const out_fn = cast(byte_at(bc.functions, (i as u64) * stride), ex_function_bc);
+		_ = list_push(&code_offsets, code_size(e));
+		const function = vec_at(&mod.functions, i).* else panic("function slot was never lowered");
+		emit_function(e, function, out_fn);
+	}
+
+	const final_code = to_host(host, &e.code);
+	for i in 0..function_count {
+		const out_fn = cast(byte_at(bc.functions, (i as u64) * stride), ex_function_bc);
+		if out_fn.code_size != 0 { out_fn.code = byte_at(final_code, list_at(&code_offsets, i).* as u64) as cptr; }
+		else { out_fn.code = null; }
+	}
+
+	bc.strings = to_host(host, &mod.strings);
+	bc.string_count = mod.strings.size as u32;
+	bc.const_data = to_host(host, &mod.const_data);
+	bc.const_data_size = mod.const_data.size as u32;
+	bc.const_relocs = to_host(host, &mod.const_relocs);
+	bc.const_reloc_count = mod.const_relocs.size as u32;
+	if mod.const_relocs.size > 0 { ex_self_bytecode_relocate_const_data(bc, bc.const_data, true); }
+	return bc;
+}

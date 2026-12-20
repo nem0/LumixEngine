@@ -1,0 +1,458 @@
+// Port of compiler.cpp: symbol lookup, imports, check_symbol and the typecheck driver.
+
+import "capi_types"
+import "token"
+import "list"
+import "base"
+import "ast"
+import "types"
+import "output"
+import "parser"
+import "check/core"
+import "check/concrete"
+import "check/comptime"
+import "check/decl"
+import "check/expr"
+import "check/clone"
+import "check/interpret"
+import "check/operators"
+import "check/call"
+import "check/stmt"
+
+enum LookupPolicy : i32 {
+	NAME_ONLY,
+	CHECKED
+}
+
+// `check_failed` is set only under CHECKED when the symbol was found but did not check.
+struct SymbolRef {
+	owner : ?*Unit;
+	symbol : ?*Symbol;
+	ambiguous : bool;
+	check_failed : bool;
+}
+
+// The symbol of a reference for which symbol_found() holds.
+fn symbol_of(ref : SymbolRef) : *Symbol {
+	const symbol = ref.symbol else panic("unresolved symbol reference");
+	return symbol;
+}
+
+// The declaring unit of a reference for which symbol_found() holds.
+fn owner_of(ref : SymbolRef) : *Unit {
+	const owner = ref.owner else panic("unresolved symbol reference");
+	return owner;
+}
+
+fn no_symbol_ref() : SymbolRef { return SymbolRef { null, null, false, false }; }
+
+fn symbol_found(ref : SymbolRef) : bool {
+	return ref.symbol != null and not ref.ambiguous and not ref.check_failed;
+}
+
+fn find_symbol(unit : *Unit, name : ex_string_view) : ?*Symbol {
+	return find_symbol_in(unit, name);
+}
+
+// True when the symbol occupies runtime storage in the global data segment.
+fn symbol_has_global_storage(sym : *Symbol) : bool {
+	const expression = sym.expression else return false;
+	if sym.kind == SymbolKind.COMPTIME { return false; }
+	if is_kind(sym.resolved_type, TypeKind.META) { return false; }
+	const kind = expression.kind;
+	return kind != ExpressionKind.FUNCTION and kind != ExpressionKind.STRUCT and kind != ExpressionKind.ENUM;
+}
+
+fn find_imported_unit_by_alias(c : *Checker, unit : *Unit, alias : ex_string_view) : ?*Unit {
+	for i in 0..unit.imports.size {
+		const imported = list_at(&unit.imports, i);
+		if strings_equal(imported.alias, alias) { return imported.unit; }
+	}
+	return null;
+}
+
+fn find_type_namespace_unit(optional : ?*ResolvedType) : ?*Unit {
+	const t = optional else return null;
+	match t.kind {
+		case TypeKind.STRUCT: return cast(t, StructResolvedType).decl.cached_owner;
+		case TypeKind.ENUM: return cast(t, EnumResolvedType).decl.cached_owner;
+		case: return null;
+	}
+	return null;
+}
+
+// A bare name is ambiguous when it matches several declarations across the current module
+// and unaliased imports. A qualified lookup is confined to the aliased unit.
+fn resolve_symbol(c : *Checker, unit : *Unit, qualifier : ex_string_view, name : ex_string_view, policy : LookupPolicy, first_arg_type : ?*ResolvedType) : SymbolRef {
+	var ref = no_symbol_ref();
+	if qualifier.length > 0 {
+		if const owner = find_imported_unit_by_alias(c, unit, qualifier) {
+			if const candidate = find_symbol(owner, name) { ref = SymbolRef { owner, candidate, false, false }; }
+		}
+	}
+	else {
+		var namespaced = no_symbol_ref();
+		if first_arg_type != null {
+			if const namespace_unit = find_type_namespace_unit(first_arg_type) {
+				if const candidate = find_symbol(namespace_unit, name) { namespaced = SymbolRef { namespace_unit, candidate, false, false }; }
+			}
+		}
+
+		const local = find_symbol(unit, name);
+		var imported = no_symbol_ref();
+		for i in 0..unit.imports.size {
+			const entry = list_at(&unit.imports, i);
+			if entry.alias.length > 0 { continue; }
+			const imported_unit = entry.unit else continue;
+			var candidate = find_symbol(imported_unit, name) else { continue; };
+			// an unaliased import must not re-export aliases of the imported unit
+			if candidate.kind == SymbolKind.IMPORT { continue; }
+			if imported.symbol != null {
+				imported = SymbolRef { null, null, true, false };
+				break;
+			}
+			imported = SymbolRef { imported_unit, candidate, false, false };
+		}
+		const ambiguous = imported.ambiguous or (local != null and imported.symbol != null);
+		// ADL applies only when no local or unaliased-import match exists
+		if const own = local { ref = SymbolRef { unit, own, ambiguous, false }; }
+		else if imported.symbol != null {
+			ref = imported;
+			ref.ambiguous = ambiguous;
+		}
+		else if namespaced.symbol != null { ref = namespaced; }
+	}
+	const symbol = ref.symbol else return ref;
+
+	if policy == LookupPolicy.CHECKED {
+		if not check_symbol(c, owner_of(ref), symbol) { ref.check_failed = true; }
+	}
+	return ref;
+}
+
+fn resolve_symbol_expr(c : *Checker, unit : *Unit, expression : *Expression) : SymbolRef {
+	var qualifier = empty_string();
+	var name = empty_string();
+	if expression.kind == ExpressionKind.IDENTIFIER { name = cast(expression, IdentifierExpression).name; }
+	else if expression.kind == ExpressionKind.MEMBER {
+		const member = cast(expression, MemberExpression);
+		var object = member.expression else return no_symbol_ref();
+		if object.kind != ExpressionKind.IDENTIFIER { return no_symbol_ref(); }
+		qualifier = cast(object, IdentifierExpression).name;
+		name = member.name.value;
+	}
+	else { return no_symbol_ref(); }
+	return resolve_symbol(c, unit, qualifier, name, LookupPolicy.NAME_ONLY, no_type());
+}
+
+fn is_primitive_shadow_name(name : ex_string_view) : bool {
+	const last_kind = (TypeKind.CPTR as i32) + 1;
+	for i in (TypeKind.VOID as i32)..last_kind {
+		if string_is(name, primitive_type_name(i as TypeKind)) { return true; }
+	}
+	return string_is(name, "type");
+}
+
+fn fail_symbol(sym : *Symbol) : bool {
+	sym.check_state = CheckState.FAILED;
+	return false;
+}
+
+fn check_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	if sym.check_state == CheckState.CHECKED { return true; }
+	if sym.check_state == CheckState.FAILED { return false; }
+	// A declaration is checked on first use, which can be inside a speculative (suppressed)
+	// check. Its failure is cached and never reported again, so report it right away.
+	const previous_suppress = c.suppress_errors;
+	c.suppress_errors = 0;
+	defer c.suppress_errors = previous_suppress;
+	if sym.kind == SymbolKind.IMPORT {
+		sym.check_state = CheckState.CHECKED;
+		return true;
+	}
+	if sym.kind == SymbolKind.COMPTIME and is_primitive_shadow_name(sym.name) {
+		error_name(c, sym.token, "Can not shadow primitive type: ", sym.name);
+		return fail_symbol(sym);
+	}
+	if sym.check_state == CheckState.CHECKING {
+		// Recursive functions and structs publish a provisional type while being checked.
+		if const expression = sym.expression { if is_resolved(sym.resolved_type) {
+			if expression.kind == ExpressionKind.FUNCTION { return true; }
+			if expression.kind == ExpressionKind.STRUCT and sym.resolved_type.kind == TypeKind.META { return true; }
+		} }
+		error_name(c, sym.token, "Cyclic definition: ", sym.name);
+		return fail_symbol(sym);
+	}
+	sym.check_state = CheckState.CHECKING;
+
+	// Publish a function symbol's signature before any body is checked, for recursion.
+	if const expression = expression_of_kind(sym, ExpressionKind.FUNCTION) {
+		const function = cast(expression, FunctionExpression);
+		if not function.is_template {
+			var annotation : ?*ResolvedType = null;
+			if sym.kind != SymbolKind.COMPTIME { if const type_expr = sym.type_expr { annotation = eval_type(c, unit, type_expr, no_context(), no_bindings()); } }
+			var fn_type = build_function_type(c, unit, function) else { return fail_symbol(sym); };
+			sym.resolved_type = as_type(fn_type);
+			if const wanted = annotation { sym.resolved_type = wanted; }
+		}
+	}
+
+	var checked = false;
+	if sym.kind == SymbolKind.COMPTIME { checked = check_comptime_symbol(c, unit, sym); }
+	else { checked = check_runtime_symbol(c, unit, sym); }
+	if not checked { return fail_symbol(sym); }
+
+	sym.check_state = CheckState.CHECKED;
+	return true;
+}
+
+// ---------------------------------------------------------------- imports
+
+fn builtin_source(path : ex_string_view) : ex_string_view {
+	if string_is(path, "std:math") {
+		return string_of("
+		extern fn sin(v : f32) : f32;
+		extern fn cos(v : f32) : f32;
+		extern fn sqrt(v : f32) : f32;
+		extern fn sin_f64(v : f64) : f64;
+		extern fn cos_f64(v : f64) : f64;
+		extern fn sqrt_f64(v : f64) : f64;
+		extern fn pow(v : f32, exponent : f32) : f32;
+		extern fn pow_f64(v : f64, exponent : f64) : f64;
+		extern fn atan2(y : f32, x : f32) : f32;
+		extern fn atan2_f64(y : f64, x : f64) : f64;
+		extern fn floor(v : f32) : f32;
+		extern fn floor_f64(v : f64) : f64;
+		extern fn ceil(v : f32) : f32;
+		extern fn ceil_f64(v : f64) : f64;
+		extern fn round(v : f32) : f32;
+		extern fn round_f64(v : f64) : f64;
+		extern fn abs(v : f32) : f32;
+		extern fn abs_f64(v : f64) : f64;
+		extern fn tan(v : f32) : f32;
+		extern fn tan_f64(v : f64) : f64;
+		extern fn asin(v : f32) : f32;
+		extern fn asin_f64(v : f64) : f64;
+		extern fn acos(v : f32) : f32;
+		extern fn acos_f64(v : f64) : f64;
+		extern fn atan(v : f32) : f32;
+		extern fn atan_f64(v : f64) : f64;
+		extern fn exp(v : f32) : f32;
+		extern fn exp_f64(v : f64) : f64;
+		extern fn log(v : f32) : f32;
+		extern fn log_f64(v : f64) : f64;
+		extern fn hypot(a : f32, b : f32) : f32;
+		extern fn hypot_f64(a : f64, b : f64) : f64;
+		extern fn fmod(a : f32, b : f32) : f32;
+		extern fn fmod_f64(a : f64, b : f64) : f64;
+		extern fn leading_zeros(v : u32) : u32;
+		fn min(a : $T, b : T) : T {
+			if b < a { return b; }
+			return a;
+		}
+		fn max(a : $T, b : T) : T {
+			if b > a { return b; }
+			return a;
+		}
+		comptime pi = 3.14159265358979323846;
+	");
+	}
+	if string_is(path, "std:random") { return string_of("
+		extern fn seedEntropy() : u32;
+	"); }
+	if string_is(path, "std:mem") {
+		return string_of("
+		extern fn alloc(size : isize, align : isize) : []byte;
+		extern fn free(memory : []byte) : void;
+		extern fn bytes_from_ptr(ptr : cptr, len : i64) : []byte;
+		extern fn memcpy(dst : []byte, src : []const byte) : void;
+		extern fn memmove(dst : []byte, src : []const byte) : void;
+		extern fn memset(dst : []byte, value : u8) : void;
+		extern fn cstr_bytes(s : cstr) : []const u8;
+	");
+	}
+	return empty_string();
+}
+
+extern struct ImportResolver {
+	resolve : extern fn(user_data : cptr, path : ex_string_view, alias : ex_string_view, source : *ex_string_view) : bool;
+	user_data : cptr;
+}
+
+fn import_error(c : *Checker, message : cstr, name : ex_string_view) : bool {
+	var token = Token { TokenType.END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC };
+	error_name(c, token, message, name);
+	return false;
+}
+
+fn import_not_found(c : *Checker, path : ex_string_view, importer : ex_string_view) : bool {
+	var token = Token { TokenType.END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC };
+	error_format(c, token, `Import not found: {path} (while importing from {importer})`);
+	return false;
+}
+
+// a root is named with its extension ("scripts/defs.evox") while imports of it are not
+fn same_unit_path(unit_path : ex_string_view, import_path : ex_string_view) : bool {
+	if strings_equal(unit_path, import_path) { return true; }
+	if unit_path.length != import_path.length + 5 { return false; }
+	const u = string_bytes(unit_path);
+	const i = string_bytes(import_path);
+	for k in 0..import_path.length {
+		if u[k] != i[k] { return false; }
+	}
+	const extension = string_bytes(string_of(".evox"));
+	for k in 0 as i64..5 {
+		if u[import_path.length + k] != extension[k] { return false; }
+	}
+	return true;
+}
+
+fn resolve_imports_for_unit(c : *Checker, unit : *Unit, resolver : ?*ImportResolver) : bool {
+	if unit.import_state == ImportState.DONE { return true; }
+	// Reaching a unit on the traversal stack again is a cyclic import, which is allowed.
+	if unit.import_state == ImportState.RESOLVING { return true; }
+	unit.import_state = ImportState.RESOLVING;
+
+	for i in 0..unit.imports.size {
+		const a = list_at(&unit.imports, i);
+		const next = i + 1;
+		for j in next..unit.imports.size {
+			const b = list_at(&unit.imports, j);
+			if a.alias.length > 0 and strings_equal(a.alias, b.alias) { return import_error(c, "Duplicate import alias: ", a.alias); }
+			if strings_equal(a.path, b.path) { return import_error(c, "Duplicate import: ", a.path); }
+		}
+	}
+
+	for i in 0..unit.imports.size {
+		const entry = list_at(&unit.imports, i);
+		var imported = entry.unit;
+		if imported == null {
+			for k in 0..c.module.units.size {
+				const candidate = list_get(&c.module.units, k);
+				if same_unit_path(candidate.path, entry.path) {
+					imported = candidate;
+					break;
+				}
+			}
+		}
+		if imported == null {
+			var source = builtin_source(entry.path);
+			if source.length == 0 {
+				const handler = resolver else return import_error(c, "No import resolver for: ", entry.path);
+				if not handler.resolve(handler.user_data, entry.path, entry.alias, &source) { return import_not_found(c, entry.path, unit.path); }
+			}
+			if not module_parse(c.module, c.out.host, source, entry.path) { return false; }
+			imported = list_get(&c.module.units, c.module.units.size - 1);
+		}
+		const dependency = imported else return false;
+		entry.unit = dependency;
+		if not resolve_imports_for_unit(c, dependency, resolver) { return false; }
+	}
+
+	unit.import_state = ImportState.DONE;
+	return true;
+}
+
+// ---------------------------------------------------------------- driver
+
+fn attach_operator(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	const op = token_from_operator_name(sym.name);
+	if op == TokenType.ERROR { return true; }
+	const expression = expression_of_kind(sym, ExpressionKind.FUNCTION) else return true;
+	const function = cast(expression, FunctionExpression);
+	if function.is_template { return true; }
+	var fn_type = build_function_type(c, unit, function) else { return false; };
+	for i in 0..fn_type.params.size {
+		const param = list_at(&fn_type.params, i);
+		if param.value_type.kind != TypeKind.STRUCT { continue; }
+		const decl = cast(param.value_type, StructResolvedType).decl;
+		var attached = false;
+		for k in 0..decl.operators.size {
+			const existing = list_at(&decl.operators, k);
+			if existing.op == op and existing.function == function { attached = true; }
+		}
+		if not attached { _ = list_push(&decl.operators, StructOperator { op, function }); }
+		break;
+	}
+	return true;
+}
+
+// Makes template instances visible to lowering, which iterates unit symbols.
+fn promote_template_instances(unit : *Unit) : void {
+	const n = unit.symbols.size;
+	for i in 0..n {
+		const sym = list_at(&unit.symbols, i);
+		const expression = expression_of_kind(sym, ExpressionKind.FUNCTION) else continue;
+		const function = cast(expression, FunctionExpression);
+		if not function.is_template { continue; }
+		for k in 0..function.template_function_instances.size {
+			const instance = list_at(&function.template_function_instances, k);
+			const specialized = instance.instance else continue;
+			const expr = cast(specialized, Expression);
+			var promoted = false;
+			for j in 0..unit.symbols.size {
+				const other = list_at(&unit.symbols, j);
+				if other.expression != null and expression_of(other) == expr {
+					promoted = true;
+					break;
+				}
+			}
+			if promoted { continue; }
+			const no_token_value = Token { TokenType.END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC };
+			var new_sym = new_symbol(SymbolKind.COMPTIME, empty_string(), no_token_value, null, expr);
+			new_sym.check_state = CheckState.CHECKED;
+			if const signature = instance.function_type { new_sym.resolved_type = as_type(signature); }
+			_ = list_push(&unit.symbols, new_sym);
+		}
+	}
+}
+
+fn typecheck_units(c : *Checker) : bool {
+	// Phase 1: attach operator signatures to their host structs; bodies may use operators.
+	for u in 0..c.module.units.size {
+		const unit = list_get(&c.module.units, u);
+		for i in 0..unit.symbols.size {
+			if not attach_operator(c, unit, list_at(&unit.symbols, i)) { return false; }
+		}
+	}
+	// Phase 2: check all symbols including operator bodies.
+	for u in 0..c.module.units.size {
+		const unit = list_get(&c.module.units, u);
+		var i : i32 = 0;
+		while i < unit.symbols.size {
+			if not check_symbol(c, unit, list_at(&unit.symbols, i)) { return false; }
+			i += 1;
+		}
+	}
+	// Phase 3
+	for u in 0..c.module.units.size { promote_template_instances(list_get(&c.module.units, u)); }
+	return not c.comptime_stack_exhausted;
+}
+
+fn collect_native_symbols(module : *Module) : void {
+	for u in 0..module.units.size {
+		const unit = list_get(&module.units, u);
+		list_truncate(&unit.native_symbols, 0);
+		for k in 0..unit.symbols.size {
+			const sym = list_at(&unit.symbols, k);
+			const expression = expression_of_kind(sym, ExpressionKind.FUNCTION) else continue;
+			const function = cast(expression, FunctionExpression);
+			if function.is_extern and not function.is_template { _ = list_push(&unit.native_symbols, sym); }
+		}
+	}
+}
+
+// ex_module_compile: parse, resolve imports and typecheck.
+fn module_compile(module : *Module, host : *ex_host, source : ex_string_view, source_name : ex_string_view, resolver : *ImportResolver) : bool {
+	var checker : Checker = undefined;
+	init_checker(&checker, module, host);
+	if not module_parse(module, host, source, source_name) { return false; }
+	var i : i32 = 0;
+	while i < module.units.size {
+		if not resolve_imports_for_unit(&checker, list_get(&module.units, i), resolver) { return false; }
+		i += 1;
+	}
+	if not typecheck_units(&checker) { return false; }
+	collect_native_symbols(module);
+	return true;
+}

@@ -9,8 +9,7 @@
 #include "engine/reflection.h"
 #include "engine/world.h"
 #include "imgui/imgui.h"
-#include "evox/capi.h"
-#include "evox/bytecode.h"
+#include "evox/evox.h"
 #include "evox/evox_module.h"
 #include "renderer/evox_render.h"
 #include "evox/evox_capi.gen.h"
@@ -573,7 +572,7 @@ static void evox_world_getEvoxDataRaw(ex_runtime*, ex_call_frame frame) {
 		panic(frame, "Evox module has no data types");
 		return;
 	}
-	const ex_type* type = ex_bytecode_type(types[0]->bytecode, type_index);
+	const ex_type* type = ex_bytecode_type(ex_type_get_bytecode(types[0]), type_index);
 	if (!type) {
 		panic(frame, "Invalid Evox data type");
 		return;

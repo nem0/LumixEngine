@@ -1,0 +1,111 @@
+// Growable arena-backed array, the counterpart of ExpArray<T> in exparray.h.
+// Elements never move once pushed: storage is a chain of bins of doubling size.
+
+import "std:mem" as mem
+import "std:math" as math
+import "capi_types"
+import "base"
+
+fn List(T : comptime type) : type {
+	return struct {
+		bins : [28]cptr;
+		arena : *ex_arena;
+		size : i32;
+		num_bins : i32;
+	};
+}
+
+fn list_init(list : *List($T), arena : *ex_arena) : void {
+	list.arena = arena;
+	list.size = 0;
+	list.num_bins = 0;
+}
+
+// Bin b holds indices [4 * (2^b - 1), 4 * (2^(b + 1) - 1)), so it is floor(log2(index + 4)) - 2.
+fn list_bin_of(index : i32) : i32 {
+	return 29 - (math.leading_zeros((index as u32) + 4) as i32);
+}
+
+fn list_at(list : *List($T), index : i32) : *T {
+	if (index as u32) >= (list.size as u32) { panic("list index out of bounds"); }
+	const bin = list_bin_of(index);
+	const inner = index + 4 - (4 << (bin as u32));
+	const address = (list.bins[bin] as u64) + (inner as u64) * (sizeof(T) as u64);
+	return from_cptr(address as cptr, T);
+}
+
+fn list_push(list : *List($T), value : T) : *T {
+	const index = list.size;
+	const bin = list_bin_of(index);
+	if bin == list.num_bins {
+		const count = 4 << (bin as u32);
+		list.bins[bin] = list.arena.allocate(list.arena.user_data, (count as u64) * (sizeof(T) as u64), alignof(T) as u64);
+		list.num_bins += 1;
+	}
+	list.size = index + 1;
+	const inner = index + 4 - (4 << (bin as u32));
+	const address = (list.bins[bin] as u64) + (inner as u64) * (sizeof(T) as u64);
+	const slot = from_cptr(address as cptr, T);
+	slot.* = value;
+	return slot;
+}
+
+// Flat growable arena-backed array for index-addressed tables (no pointer stability across growth).
+fn Vec(T : comptime type) : type {
+	return struct {
+		data : cptr;
+		arena : *ex_arena;
+		size : i32;
+		cap : i32;
+	};
+}
+
+fn vec_init(v : *Vec($T), arena : *ex_arena) : void {
+	v.data = null;
+	v.arena = arena;
+	v.size = 0;
+	v.cap = 0;
+}
+
+fn vec_reserve(v : *Vec($T), needed : i32) : void {
+	if needed <= v.cap { return; }
+	var ncap = v.cap > 0 ? v.cap * 2 : 16;
+	while ncap < needed { ncap *= 2; }
+	const ndata = v.arena.allocate(v.arena.user_data, (ncap as u64) * (sizeof(T) as u64), alignof(T) as u64);
+	if v.size > 0 {
+		mem.memcpy(
+			mem.bytes_from_ptr(ndata, (v.size as i64) * (sizeof(T) as i64)),
+			mem.bytes_from_ptr(v.data, (v.size as i64) * (sizeof(T) as i64))
+		);
+	}
+	v.data = ndata;
+	v.cap = ncap;
+}
+
+fn vec_init_cap(v : *Vec($T), arena : *ex_arena, cap : i32) : void {
+	v.data = null;
+	v.arena = arena;
+	v.size = 0;
+	v.cap = 0;
+	if cap > 0 { vec_reserve(v, cap); }
+}
+
+fn vec_at(v : *Vec($T), index : i32) : *T {
+	if (index as u32) >= (v.size as u32) { panic("vec index out of bounds"); }
+	const address = (v.data as u64) + (index as u64) * (sizeof(T) as u64);
+	return from_cptr(address as cptr, T);
+}
+
+fn vec_push(v : *Vec($T), value : T) : *T {
+	const index = v.size;
+	if index == v.cap { vec_reserve(v, index + 1); }
+	v.size = index + 1;
+	const address = (v.data as u64) + (index as u64) * (sizeof(T) as u64);
+	const slot = from_cptr(address as cptr, T);
+	slot.* = value;
+	return slot;
+}
+
+fn vec_truncate(v : *Vec($T), new_size : i32) : void {
+	if new_size < v.size { v.size = new_size; }
+}

@@ -1,0 +1,51 @@
+// Helpers shared by the front end ported from the C++ sources.
+//
+// Conventions of this port: a pointer that may be missing is `?*T`; a *ResolvedType field starts
+// as unresolved_type() instead.
+// C++ inheritance is a `base` first member plus cast(); ExpArray<T> is List(T) from "list".
+
+import "std:mem" as mem
+import "capi_types"
+
+
+// A cptr that is known to point at a T. A pointer that may be null is cast to ?*T instead.
+fn from_cptr(p : cptr, T : comptime type) : *T {
+	const typed = p as ?*T else panic("unexpected null pointer");
+	return typed;
+}
+
+// Downcast or upcast between a node and its `base`.
+fn cast(p : *$F, T : comptime type) : *T { return from_cptr(p as cptr, T); }
+
+// Zero-filled arena allocation of one T.
+fn alloc_zeroed(arena : *ex_arena, T : comptime type) : *T {
+	const size = sizeof(T) as u64;
+	const memory = arena.allocate(arena.user_data, size, alignof(T) as u64);
+	mem.memset(mem.bytes_from_ptr(memory, size as i64), 0);
+	return from_cptr(memory, T);
+}
+
+fn empty_string() : ex_string_view {
+	return ex_string_view { "", 0 };
+}
+
+fn string_of(s : cstr) : ex_string_view {
+	return ex_string_view { s, mem.cstr_bytes(s).length as i64 };
+}
+
+fn string_bytes(s : ex_string_view) : []u8 {
+	return mem.bytes_from_ptr(s.begin as cptr, s.length) as []u8;
+}
+
+extern fn memcmp(a : cptr, b : cptr, n : u64) : i32;
+
+fn strings_equal(a : ex_string_view, b : ex_string_view) : bool {
+	if a.length != b.length { return false; }
+	if a.length == 0 { return true; }
+	if a.begin == b.begin { return true; }
+	return memcmp(a.begin as cptr, b.begin as cptr, a.length as u64) == 0;
+}
+
+fn string_is(a : ex_string_view, b : cstr) : bool {
+	return strings_equal(a, string_of(b));
+}

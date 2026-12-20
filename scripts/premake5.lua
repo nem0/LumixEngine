@@ -234,21 +234,23 @@ beginProject(ENGINE_NAME, LIB_KIND)
 		dependson { CORE_NAME }
 		links { CORE_NAME }
 	end
-	includedirs { "../src", "../external/freetype/include" }
+	includedirs { "../src", "../external/freetype/include", "../external/evox" }
 	files {
 		"../src/engine/**.h", "../src/engine/**.c", "../src/engine/**.cpp", "../src/engine/**.inl",
 		"../external/imgui/**.h", "../external/imgui/**.cpp", "../external/imgui/**.inl",
 		"../external/lz4/**.c", "../external/lz4/**.h",
-		-- EVOX script compiler and runtime
-		"../external/evox/**.cpp", "../external/evox/**.c", "../external/evox/**.h"
+		-- EVOX script compiler and runtime (self-hosted C99 bootstrap)
+		"../external/evox/bootstrap/evox_bootstrap.c", "../external/evox/*.h"
 	}
 	-- imgui is built through imgui_unity.cpp, which includes these files
 	excludes {
 		"../external/imgui/imgui_demo.cpp", "../external/imgui/imgui.cpp", "../external/imgui/imgui_tables.cpp",
-		"../external/imgui/imgui_draw.cpp", "../external/imgui/imgui_widgets.cpp", "../external/imgui/imgui_freetype.cpp",
-		-- evoxc is the command line compiler, tests and benchmarks are not part of the library
-		"../external/evox/evoxc.c", "../external/evox/aot_main.c", "../external/evox/tests/*.cpp", "../external/evox/benchmarks/**.*"
+		"../external/imgui/imgui_draw.cpp", "../external/imgui/imgui_widgets.cpp", "../external/imgui/imgui_freetype.cpp"
 	}
+	filter { "files:../external/evox/bootstrap/evox_bootstrap.c", "action:vs*" }
+		buildoptions { "/WX-", "/w" }
+	filter { "files:../external/evox/bootstrap/evox_bootstrap.c", "system:linux" }
+		buildoptions { "-w" }
 	filter "system:linux"
 		buildoptions { "`pkg-config --cflags gtk+-3.0`" }
 	filter {}

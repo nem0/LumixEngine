@@ -1,0 +1,750 @@
+// Port of compiler.cpp: checking of top level declarations, function signatures, operator
+// overloads and templates.
+
+import "std:mem" as mem
+import "capi_types"
+import "token"
+import "tokenizer"
+import "list"
+import "base"
+import "ast"
+import "types"
+import "output"
+import "check/core"
+import "check/interpret"
+import "check/clone"
+import "check/resolve"
+import "check/concrete"
+import "check/comptime"
+import "check/expr"
+import "check/stmt"
+import "check/operators"
+import "check/call"
+
+fn build_function_type(c : *Checker, unit : *Unit, function : *FunctionExpression) : ?*FunctionResolvedType {
+	if is_resolved(function.base.resolved_type) { return cast(function.base.resolved_type, FunctionResolvedType); }
+	const fn_type = new_function_resolved_type(unit.arena);
+	fn_type.decl = function;
+	fn_type.is_variadic = function.is_variadic;
+	for i in 0..function.params.size {
+		const param = list_at(&function.params, i);
+		param.resolved_type = or_unresolved(eval_type(c, unit, param.type_expr, no_context(), no_bindings()));
+		if not is_resolved(param.resolved_type) { return null; }
+		if not param.is_comptime and param.resolved_type.kind == TypeKind.META {
+			param.resolved_type = runtime_meta_type(c, unit, cast(param.resolved_type, MetaType).inner);
+		}
+		_ = list_push(&fn_type.params, FunctionResolvedParam { param.name.value, param.resolved_type, param.is_comptime });
+	}
+	const returned = eval_type(c, unit, function.return_type, no_context(), no_bindings()) else return null;
+	fn_type.return_type = returned;
+	function.base.resolved_type = as_type(fn_type);
+	return fn_type;
+}
+
+enum OverloadResult : i32 {
+	NOT_FOUND,
+	FOUND,
+	AMBIGUOUS,
+	FAILED
+}
+
+fn as_function_type(t : *ResolvedType) : ?*FunctionResolvedType {
+	const inner = unwrap_meta(t);
+	if inner.kind == TypeKind.FUNCTION { return cast(inner, FunctionResolvedType); }
+	return null;
+}
+
+fn as_function_expression(optional : ?*Symbol) : ?*FunctionExpression {
+	var symbol = optional else return null;
+	if const found = expression_of_kind(symbol, ExpressionKind.FUNCTION) { return cast(found, FunctionExpression); }
+	return null;
+}
+
+fn prepare_call_arguments(c : *Checker, unit : *Unit, call : *CallExpression, parameter_count : i32, variadic : bool, implicit_count : i32) : bool {
+	if parameter_count < implicit_count or (variadic and parameter_count == implicit_count) {
+		error_line(c, call.base.token, variadic ? "Variadic parameter cannot be used as a UFCS receiver" : "Function has no parameter for the UFCS receiver");
+		return false;
+	}
+	const count = parameter_count - implicit_count;
+	const fixed_count = count - (variadic ? 1 : 0);
+	const valid_count = variadic ? call.args.size >= fixed_count : call.args.size == fixed_count;
+	if not valid_count {
+		error_format(c, call.base.token, `Function call argument count mismatch: expected {fixed_count}{variadic ? " or more, got " : ", got "}{call.args.size}`);
+		return false;
+	}
+	if variadic and not call.variadic_args_packed {
+		const pack = new_expr_in(unit.arena, ArrayLiteralExpression, ExpressionKind.ARRAY_LITERAL);
+		list_init(&pack.values, unit.arena);
+		pack.base.token = call.base.token;
+		pack.is_variadic_pack = true;
+		for i in fixed_count..call.args.size { _ = list_push(&pack.values, list_get(&call.args, i)); }
+		list_truncate(&call.args, fixed_count);
+		_ = list_push(&call.args, cast(pack, Expression));
+		call.variadic_args_packed = true;
+	}
+	return true;
+}
+
+fn check_call_candidate(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, call : *CallExpression, fn_type : *FunctionResolvedType, resolved_fn : ?*FunctionExpression, ufcs_param_offset : i32) : ?*Expression {
+	if not prepare_call_arguments(c, unit, call, fn_type.params.size, fn_type.is_variadic, ufcs_param_offset) { return null; }
+
+	// ufcs type mismatch
+	if ufcs_param_offset != 0 {
+		const member = cast(call.callee, MemberExpression);
+		var object = member.expression else return null;
+		const receiver_type = object.resolved_type;
+		const first = list_at(&fn_type.params, 0);
+		const parameter_type = first.value_type;
+		if not is_resolved(receiver_type) or not can_implicitly_convert(receiver_type, parameter_type) {
+			error_format(c, call.base.token, `Cannot call member function {member.name.value} on receiver of type {receiver_type}; expected {parameter_type}`);
+			return null;
+		}
+	}
+
+	for i in 0..call.args.size {
+		const param_index = ufcs_param_offset + i;
+		const param = list_at(&fn_type.params, param_index);
+		const param_type = param.value_type;
+		const arg = list_get(&call.args, i);
+		if param.is_comptime { continue; }
+
+		var arg_type = check_expr_for_target(c, unit, ctx, arg, param_type) else { return null; };
+		// A compile-time type value can be materialized when the destination is a runtime `type`.
+		const runtime_type = is_runtime_meta(param_type);
+		if runtime_type and arg.comptime_value.kind == ComptimeKind.TYPE and arg_type.kind != TypeKind.META {
+			arg.resolved_type = runtime_meta_type(c, unit, arg.comptime_value.value_type);
+			arg.eval_stage = EvalStage.COMPTIME_VALUE;
+			arg_type = arg.resolved_type;
+		}
+		if not runtime_type and not require_materializable(c, arg, "a runtime function argument") { return null; }
+
+		if arg_type.kind == TypeKind.INVALID or not is_resolved(param_type) or param_type.kind == TypeKind.INVALID {
+			error_format(c, arg.token, `Invalid type while checking argument {i + 1} of function call; expected {param_type}`);
+			return null;
+		}
+		if not can_implicitly_convert(arg_type, param_type) {
+			conversion_error(c, arg.token, arg_type, param_type, i);
+			return null;
+		}
+	}
+
+	if resolved_fn != null { call.resolved_fn = resolved_fn; }
+	call.base.resolved_type = fn_type.return_type;
+	const comptime_only = fn_type.return_type.kind == TypeKind.META or fn_type.return_type == c.type_kind;
+	call.base.eval_stage = comptime_only ? EvalStage.COMPTIME_ONLY : EvalStage.RUNTIME;
+	return cast(call, Expression);
+}
+
+fn conversion_error(c : *Checker, token : Token, from : *ResolvedType, to : *ResolvedType, argument : i32) : void {
+	error_format(c, token, `Cannot convert {from} to {to} for argument {argument + 1} of function call`);
+}
+
+fn operand_matches_param(c : *Checker, operand : *Expression, t : *ResolvedType, param : *ResolvedType) : bool {
+	if types_equal(t, param) { return true; }
+	if is_untyped_numeric(t) { return can_make_concrete(c, operand, param); }
+	return false;
+}
+
+fn resolve_operator_overload(c : *Checker, op : TokenType, arity : i32, first : *Expression, second : *Expression, first_type : *ResolvedType, second_type : *ResolvedType, host : *StructExpression, result_type : **ResolvedType, result_fn : *?*FunctionExpression) : OverloadResult {
+	var matched_type : ?*FunctionResolvedType = null;
+	var matched_fn : ?*FunctionExpression = null;
+	for i in 0..host.operators.size {
+		const candidate = list_at(&host.operators, i);
+		if candidate.op != op { continue; }
+		const fn_type = cast(candidate.function.base.resolved_type, FunctionResolvedType);
+		if fn_type.params.size != arity { continue; }
+		const p0 = list_at(&fn_type.params, 0);
+		if not operand_matches_param(c, first, first_type, p0.value_type) { continue; }
+		if arity > 1 {
+			const p1 = list_at(&fn_type.params, 1);
+			if not operand_matches_param(c, second, second_type, p1.value_type) { continue; }
+		}
+		if matched_fn != null { return OverloadResult.AMBIGUOUS; }
+		matched_type = fn_type;
+		matched_fn = candidate.function;
+	}
+	const signature = matched_type else return OverloadResult.NOT_FOUND;
+	// Commit pass: pin untyped numeric operands to the winning signature.
+	const q0 = list_at(&signature.params, 0);
+	_ = make_concrete(c, first, q0.value_type, true);
+	if arity > 1 {
+		const q1 = list_at(&signature.params, 1);
+		_ = make_concrete(c, second, q1.value_type, true);
+	}
+	result_type.* = signature.return_type;
+	result_fn.* = matched_fn;
+	return OverloadResult.FOUND;
+}
+
+fn is_c_abi_compatible_field_type(t : *ResolvedType) : bool {
+	// every scalar from BOOL to BYTE
+	if kind_in(t.kind, TypeKind.BOOL, TypeKind.BYTE) { return true; }
+	match t.kind {
+		case TypeKind.POINTER, TypeKind.CPTR, TypeKind.CSTR, TypeKind.SLICE, TypeKind.ENUM: return true;
+		case TypeKind.ARRAY: return is_c_abi_compatible_field_type(cast(t, ArrayResolvedType).element_type);
+		case TypeKind.STRUCT:
+			const st = cast(t, StructResolvedType);
+			return st.decl.is_extern;
+		case TypeKind.FUNCTION: return cast(t, FunctionResolvedType).is_extern;
+		case: return false;
+	}
+	return false;
+}
+
+fn resolve_attributes(c : *Checker, unit : *Unit, optional : ?*List(Attribute)) : bool {
+	var attributes = optional else return true;
+	for i in 0..attributes.size {
+		const attribute = list_at(attributes, i);
+		attribute.resolved_type = or_unresolved(eval_type(c, unit, attribute.type_expr, no_context(), no_bindings()));
+		if not is_resolved(attribute.resolved_type) or attribute.resolved_type.kind != TypeKind.STRUCT { return false; }
+		const value = cast(attribute.value, Expression);
+		if check_expr_for_target(c, unit, no_context(), value, attribute.resolved_type) == null { return false; }
+		const payload = eval_comptime(c, unit, value, no_context(), no_bindings(), no_frame(), attribute.resolved_type);
+		if payload.kind != ComptimeKind.VALUE { return false; }
+		attribute.comptime_bytes = payload.value;
+		attribute.comptime_byte_size = type_byte_size(attribute.resolved_type);
+	}
+	return true;
+}
+
+fn contains_struct_by_value(t : *ResolvedType, target : *ResolvedType, visited : *List(*ResolvedType)) : bool {
+	if t == target { return true; }
+	if t.kind == TypeKind.ARRAY { return contains_struct_by_value(cast(t, ArrayResolvedType).element_type, target, visited); }
+	if t.kind == TypeKind.NULLABLE { return contains_struct_by_value(cast(t, NullableResolvedType).inner, target, visited); }
+	if t.kind == TypeKind.UNION {
+		const un = cast(t, UnionResolvedType);
+		for i in 0..un.members.size {
+			if contains_struct_by_value(list_get(&un.members, i), target, visited) { return true; }
+		}
+		return false;
+	}
+	if t.kind != TypeKind.STRUCT { return false; }
+	for i in 0..visited.size {
+		if list_get(visited, i) == t { return false; }
+	}
+	_ = list_push(visited, t);
+	const st = cast(t, StructResolvedType);
+	for i in 0..st.fields.size {
+		const field = list_at(&st.fields, i);
+		if contains_struct_by_value(field.value_type, target, visited) { return true; }
+	}
+	return false;
+}
+
+// `sym` may be null for anonymous structs.
+fn resolve_struct_fields(c : *Checker, unit : *Unit, sym : ?*Symbol, st : *StructExpression, st_type : *StructResolvedType) : bool {
+	for i in 0..st.fields.size {
+		const field = list_at(&st.fields, i);
+		var type_expr = field.type_expr else return false;
+		var field_type = eval_type(c, unit, type_expr, no_context(), no_bindings()) else { return false; };
+		if st.is_extern and not is_c_abi_compatible_field_type(field_type) {
+			error_format(c, type_expr.token, `Extern struct field {field.name.value} is not C ABI compatible`);
+			return false;
+		}
+		_ = list_push(&st_type.fields, ResolvedStructField { field_type, 0 });
+		if not resolve_attributes(c, unit, field.attributes) { return false; }
+	}
+	if not resolve_attributes(c, unit, st.attributes) { return false; }
+
+	const visited = new_type_list(unit.arena);
+	for i in 0..st_type.fields.size {
+		const field = list_at(&st_type.fields, i);
+		if contains_struct_by_value(field.value_type, as_type(st_type), visited) {
+			if const owner = sym { error_name(c, owner.token, "Recursive by-value field in struct ", owner.name); }
+			else { error_line(c, st.base.token, "Recursive by-value field in struct"); }
+			return false;
+		}
+	}
+	cache_struct_field_offsets(st_type);
+	return true;
+}
+
+// ---------------------------------------------------------------- templates
+
+fn infer_from_type(c : *Checker, unit : *Unit, bindings : *TemplateBindings, pattern : *Expression, t : *ResolvedType) : bool {
+	return infer_template_arg(c, unit, bindings, pattern, type_value(t));
+}
+
+fn infer_template_arg(c : *Checker, unit : *Unit, bindings : *TemplateBindings, pattern : *Expression, actual : ComptimeValue) : bool {
+	var actual_type : ?*ResolvedType = null;
+	if actual.kind == ComptimeKind.TYPE { actual_type = resolved_or_null(actual.value_type); }
+	var value = actual;
+	if const t = actual_type { value = type_value(t); }
+	match pattern.kind {
+		case ExpressionKind.GENERIC_IDENTIFIER:
+			return bind_template_arg(c, bindings, cast(pattern, GenericIdentifierExpression).name, value);
+		case ExpressionKind.IDENTIFIER:
+			const id = cast(pattern, IdentifierExpression);
+			if find_template_binding(bindings, id.name) != null { return bind_template_arg(c, bindings, id.name, value); }
+			if actual_type != null {
+				const ref = resolve_symbol(c, unit, empty_string(), id.name, LookupPolicy.NAME_ONLY, no_type());
+				if not symbol_found(ref) { return bind_template_arg(c, bindings, id.name, value); }
+			}
+		case ExpressionKind.ARRAY_TYPE:
+			const t = actual_type else return false;
+			if t.kind != TypeKind.ARRAY { return false; }
+			return infer_from_type(c, unit, bindings, cast(pattern, ArrayTypeExpression).element_type, cast(t, ArrayResolvedType).element_type);
+		case ExpressionKind.SLICE_TYPE:
+			const t = actual_type else return false;
+			var element = unresolved_type();
+			if t.kind == TypeKind.SLICE { element = cast(t, SliceResolvedType).element_type; }
+			else if t.kind == TypeKind.ARRAY { element = cast(t, ArrayResolvedType).element_type; }
+			else { return false; }
+			return infer_from_type(c, unit, bindings, cast(pattern, SliceTypeExpression).element_type, element);
+		case ExpressionKind.NULLABLE_TYPE:
+			const t = actual_type else return false;
+			if t.kind != TypeKind.NULLABLE { return false; }
+			return infer_from_type(c, unit, bindings, cast(pattern, NullableTypeExpression).inner, cast(t, NullableResolvedType).inner);
+		case ExpressionKind.POINTER_TYPE:
+			const t = actual_type else return false;
+			if t.kind != TypeKind.POINTER { return false; }
+			return infer_from_type(c, unit, bindings, cast(pattern, PointerTypeExpression).inner, cast(t, PointerResolvedType).inner);
+		case ExpressionKind.CALL:
+			// `fn foo(v : Box($T))` - find the factory instance that produced the argument's type.
+			if const produced = actual_type {
+				const call = cast(pattern, CallExpression);
+				const ref = resolve_symbol_expr(c, unit, call.callee);
+				if symbol_found(ref) {
+					if const factory = as_function_expression(ref.symbol) {
+						if factory.is_template and factory.params.size == call.args.size {
+							for i in 0..factory.template_function_instances.size {
+								const instance = list_at(&factory.template_function_instances, i);
+								if instance.check_failed or instance.instance == null or instance.args.size != call.args.size { continue; }
+								if not instance.produced_type == produced { continue; }
+								for k in 0..call.args.size {
+									if not infer_template_arg(c, unit, bindings, list_get(&call.args, k), list_get(&instance.args, k)) { return false; }
+								}
+								return true;
+							}
+							return false;
+						}
+					}
+				}
+			}
+		case: {}
+	}
+	if actual.kind != ComptimeKind.TYPE { return false; }
+	var pattern_type = eval_type(c, unit, pattern, no_context(), bindings) else { return false; };
+	return types_equal(pattern_type, actual.value_type);
+}
+
+fn instantiate_function_template(c : *Checker, unit : *Unit, function : *FunctionExpression, bindings : *TemplateBindings) : ?*FunctionExpression {
+	// check cache first
+	for i in 0..function.template_function_instances.size {
+		const instance = list_at(&function.template_function_instances, i);
+		if instance.args.size != bindings.values.size { continue; }
+		var equal = true;
+		for k in 0..instance.args.size {
+			const binding = list_at(&bindings.values, k);
+			if not comptime_values_equal(c, list_get(&instance.args, k), binding.arg) {
+				equal = false;
+				break;
+			}
+		}
+		if equal {
+			// The first instantiation may have been attempted while errors were suppressed.
+			if instance.check_failed {
+				error_format(c, function.base.token, `Instantiation of {function.base.token.value} with these arguments failed`);
+				return null;
+			}
+			return instance.instance;
+		}
+	}
+
+	// create new instance
+	// Its failure is cached, so diagnostics are on even during a speculative check.
+	const previous_suppress = c.suppress_errors;
+	c.suppress_errors = 0;
+	defer c.suppress_errors = previous_suppress;
+	var empty : TemplateFunctionInstance = undefined;
+	list_init(&empty.args, unit.arena);
+	empty.instance = null;
+	empty.function_type = null;
+	empty.produced_type = unresolved_type();
+	empty.check_failed = false;
+	const instance = list_push(&function.template_function_instances, empty);
+	for i in 0..bindings.values.size {
+		const binding = list_at(&bindings.values, i);
+		var arg = binding.arg;
+		if arg.kind == ComptimeKind.VALUE and is_resolved(arg.value_type) { arg = persist(unit.arena, arg); }
+		_ = list_push(&instance.args, arg);
+	}
+
+	const clone = clone_function(c, unit, function, bindings);
+	clone.base.token = function.base.token;
+	clone.is_template = false;
+	instance.instance = clone;
+
+	var fn_type = build_function_type(c, unit, clone) else {
+		instance.check_failed = true;
+		clone.base.resolved_type = unresolved_type();
+		return null;
+	};
+	instance.function_type = fn_type;
+
+	if not check_function_body(c, unit, clone) {
+		error_line(c, clone.base.token, "Failed to check function body for template instantiation");
+		instance.check_failed = true;
+		clone.base.resolved_type = unresolved_type();
+		return null;
+	}
+	return clone;
+}
+
+fn instantiate_and_check_template(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, call : *CallExpression, template_unit : *Unit, function : *FunctionExpression, ufcs_param_offset : i32) : ?*FunctionExpression {
+	const bindings = new_bindings(unit.arena);
+	if not prepare_call_arguments(c, unit, call, function.params.size, function.is_variadic, ufcs_param_offset) { return null; }
+	if ufcs_param_offset != 0 {
+		const member = cast(call.callee, MemberExpression);
+		const receiver = list_at(&function.params, 0);
+		var object = member.expression else return null;
+		if not infer_from_type(c, template_unit, bindings, receiver.type_expr, object.resolved_type) {
+			error_name(c, call.base.token, "Cannot infer template arguments for receiver of ", function.base.token.value);
+			return null;
+		}
+	}
+
+	for i in 0..call.args.size {
+		const param_index = ufcs_param_offset + i;
+		const param = list_at(&function.params, param_index);
+		const arg = list_get(&call.args, i);
+
+		var expected = no_type();
+		var is_type_param = false;
+		if param.is_comptime and param.type_expr.kind == ExpressionKind.TYPE_LITERAL {
+			is_type_param = cast(param.type_expr, TypeLiteralExpression).literal == TypeKind.META;
+		}
+		if not is_type_param {
+			c.suppress_errors += 1;
+			expected = eval_type(c, template_unit, param.type_expr, no_context(), bindings);
+			c.suppress_errors -= 1;
+		}
+
+		if param.is_comptime {
+			// Check even without a target: eval_comptime needs a checked expression.
+			if not is_type_param and check_expr_for_target(c, unit, ctx, arg, expected) == null { return null; }
+			const template_arg = eval_comptime(c, unit, arg, ctx, bindings, no_frame(), expected);
+			if failed(template_arg) { return null; }
+			if not comptime_value_matches_expected(c, template_arg, expected) {
+				error_format(c, arg.token, `Could not resolve comptime template argument, expected {expected}, got {template_arg.value_type}`);
+				return null;
+			}
+			if not bind_template_arg(c, bindings, param.name.value, template_arg) {
+				error_line(c, arg.token, "Conflicting comptime template argument");
+				return null;
+			}
+			continue;
+		}
+
+		var arg_type = check_expr_for_target(c, unit, ctx, arg, expected) else { return null; };
+		var inferred_type : *ResolvedType = arg_type;
+		if const wanted = expected {
+			if arg_type.kind == TypeKind.INVALID or wanted.kind == TypeKind.INVALID {
+				error_format(c, arg.token, `Invalid type while checking argument {i + 1} of function call; expected {wanted}`);
+				return null;
+			}
+			if not can_implicitly_convert(arg_type, wanted) {
+				conversion_error(c, arg.token, arg_type, wanted, i);
+				return null;
+			}
+			if wanted.kind == TypeKind.META { inferred_type = unwrap_meta(arg_type); }
+		}
+		if not infer_from_type(c, template_unit, bindings, param.type_expr, inferred_type) {
+			error_format(c, arg.token, `Cannot infer template parameter type for argument {i + 1} of {function.base.token.value}`);
+			return null;
+		}
+	}
+	return instantiate_function_template(c, template_unit, function, bindings);
+}
+
+// ---------------------------------------------------------------- declarations
+
+fn check_comptime_function_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	const function = cast(expression_of(sym), FunctionExpression);
+	if function.is_template {
+		sym.resolved_type = unresolved_type();
+		return true;
+	}
+	// Signature was built and published by check_symbol before dispatching here.
+	const fn_type = cast(function.base.resolved_type, FunctionResolvedType);
+	const op_token = token_from_operator_name(sym.name);
+	if op_token != TokenType.ERROR {
+		const arity = fn_type.params.size;
+		var bad_arity = arity != 2;
+		if op_token == TokenType.MINUS { bad_arity = arity != 1 and arity != 2; }
+		else if op_token == TokenType.TILDE { bad_arity = arity != 1; }
+		if bad_arity {
+			error_line(c, sym.token, "Invalid operator arity");
+			return false;
+		}
+		var has_struct = false;
+		for i in 0..fn_type.params.size {
+			const param = list_at(&fn_type.params, i);
+			if param.value_type.kind == TypeKind.STRUCT { has_struct = true; }
+		}
+		if not has_struct {
+			error_line(c, sym.token, "Operator overloads must have at least one struct parameter");
+			return false;
+		}
+		for i in 0..fn_type.params.size {
+			const param = list_at(&fn_type.params, i);
+			if param.value_type.kind == TypeKind.TUPLE {
+				error_line(c, sym.token, "Operator overloads cannot have tuple parameters");
+				return false;
+			}
+			if param.value_type.kind == TypeKind.ENUM {
+				error_line(c, sym.token, "Operator overloads with enum parameters are not allowed; use a wrapper struct instead");
+				return false;
+			}
+		}
+	}
+	return check_function_body(c, unit, function);
+}
+
+fn token_from_operator_name(name : ex_string_view) : TokenType {
+	const last_op = (TokenType.SHIFT_RIGHT as i32) + 1;
+	// PIPE precedes PLUS in the enum
+	if strings_equal(operator_symbol_name(TokenType.PIPE), name) { return TokenType.PIPE; }
+	for i in (TokenType.PLUS as i32)..last_op {
+		const op = i as TokenType;
+		const candidate = operator_symbol_name(op);
+		if candidate.length > 0 and strings_equal(candidate, name) { return op; }
+	}
+	return TokenType.ERROR;
+}
+
+fn check_comptime_struct_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	const st = cast(expression_of(sym), StructExpression);
+	st.cached_name = sym.name;
+	st.cached_owner = unit;
+	const st_type = new_struct_type(unit.arena);
+	st_type.decl = st;
+	sym.resolved_type = make_meta(unit.arena, as_type(st_type));
+	return resolve_struct_fields(c, unit, sym, st, st_type);
+}
+
+fn enum_backing_bits(kind : TypeKind) : u32 {
+	match kind {
+		case TypeKind.I8, TypeKind.U8: return 8;
+		case TypeKind.I16, TypeKind.U16: return 16;
+		case TypeKind.I32, TypeKind.U32: return 32;
+		case: return 64;
+	}
+	return 64;
+}
+
+fn mask_enum_bits(value : u64, kind : TypeKind) : u64 {
+	const bits = enum_backing_bits(kind);
+	if bits == 64 { return value; }
+	return value & (((1 as u64) << (bits as u64)) - 1);
+}
+
+fn resolve_enum_values(c : *Checker, unit : *Unit, t : *EnumResolvedType) : bool {
+	const en = t.decl;
+	list_truncate(&en.cached_values, 0);
+	const backing_kind = t.backing_type.kind;
+	const backing_unsigned = is_unsigned_kind(backing_kind);
+	const bits = enum_backing_bits(backing_kind);
+	const all_ones : u64 = 0xffffffffffffffff;
+	const unsigned_max = bits == 64 ? all_ones : ((1 as u64) << (bits as u64)) - 1;
+	const signed_max = (unsigned_max >> 1) as i64;
+	const signed_min = -signed_max - 1;
+
+	for i in 0..en.members.size {
+		const member = list_at(&en.members, i);
+		var bits_value : u64 = 0;
+		if const value_expr = member.value {
+			var checked = check_expr(c, unit, no_context(), value_expr, no_type()) else { return false; };
+			if not is_integer_type(checked.resolved_type) and checked.resolved_type.kind != TypeKind.UNTYPED_INT {
+				error_line(c, member.name, "Enum member value must be a compile-time integer");
+				return false;
+			}
+			const value = eval_comptime(c, unit, value_expr, no_context(), no_bindings(), no_frame(), no_type());
+			if value.kind != ComptimeKind.VALUE {
+				error_line(c, member.name, "Enum member value must be known at compile time");
+				return false;
+			}
+			const source_unsigned = is_unsigned_kind(value.value_type.kind)
+				or (value.value_type.kind == TypeKind.UNTYPED_INT and untyped_int_is_unsigned(value_expr));
+			const unsigned_value = comptime_to_u64(bytes_of(value), value.value_type.kind);
+			const signed_value = comptime_to_i64(bytes_of(value), value.value_type.kind);
+			const negative = not source_unsigned and signed_value < 0;
+			var fits = false;
+			if negative { fits = not backing_unsigned and signed_value >= signed_min; }
+			else { fits = unsigned_value <= (backing_unsigned ? unsigned_max : signed_max as u64); }
+			bits_value = negative ? signed_value as u64 : unsigned_value;
+			if not fits {
+				error_format(c, member.name, `Enum member value is not representable by backing type {t.backing_type}`);
+				return false;
+			}
+			bits_value = mask_enum_bits(bits_value, backing_kind);
+		}
+		else if i > 0 {
+			const previous = list_get(&en.cached_values, i - 1);
+			var previous_signed = previous as i64;
+			if bits != 64 {
+				const sign_bit = (1 as u64) << ((bits - 1) as u64);
+				previous_signed = ((previous ^ sign_bit) as i64) - (sign_bit as i64);
+			}
+			const overflow = backing_unsigned ? previous == unsigned_max : previous_signed == signed_max;
+			if overflow {
+				error_format(c, member.name, `Implicit enum member value overflows backing type {t.backing_type}`);
+				return false;
+			}
+			bits_value = backing_unsigned ? mask_enum_bits(previous + 1, backing_kind) : mask_enum_bits((previous_signed + 1) as u64, backing_kind);
+		}
+		// Multiple enum members may intentionally share a discriminant.
+		_ = list_push(&en.cached_values, bits_value);
+	}
+	return true;
+}
+
+fn check_comptime_enum_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	const en = cast(expression_of(sym), EnumExpression);
+	en.cached_name = sym.name;
+	en.cached_owner = unit;
+	const en_type = new_type(unit.arena, EnumResolvedType, TypeKind.ENUM);
+	en_type.decl = en;
+	sym.resolved_type = make_meta(unit.arena, as_type(en_type));
+	en_type.backing_type = primitive(c, TypeKind.I32);
+	if const backing_expr = en.backing_type_expr {
+		var backing = eval_type(c, unit, backing_expr, no_context(), no_bindings()) else { return false; };
+		if not is_integer_type(backing) {
+			error_format(c, backing_expr.token, `Enum backing type must be an integer type, got {backing}`);
+			return false;
+		}
+		en_type.backing_type = backing;
+	}
+	return resolve_enum_values(c, unit, en_type);
+}
+
+fn annotation_error(c : *Checker, sym : *Symbol, prefix : cstr, from : *ResolvedType, annotation : *ResolvedType) : void {
+	error_format(c, sym.token, `{prefix}{from} to annotated type {annotation} for: {sym.name}`);
+}
+
+fn check_comptime_value_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	// Plain comptime value: comptime N = expr;
+	var annotation = no_type();
+	if const type_expr = sym.type_expr {
+		annotation = eval_type(c, unit, type_expr, no_context(), no_bindings());
+		if annotation == null { return false; }
+	}
+	var initializer = check_expr(c, unit, no_context(), expression_of(sym), annotation) else { return false; };
+	if annotation != null and is_untyped_numeric(initializer.resolved_type) {
+		if make_concrete(c, expression_of(sym), annotation, true) == null { return false; }
+	}
+
+	var t = eval_comptime(c, unit, expression_of(sym), no_context(), no_bindings(), no_frame(), annotation);
+	if failed(t) { return false; }
+
+	if const wanted = annotation {
+		if t.kind == ComptimeKind.VALUE {
+			if wanted.kind == TypeKind.NULLABLE or wanted.kind == TypeKind.UNION or is_untyped_numeric(t.value_type) {
+				const initializer_type = t.value_type;
+				t = coerce_comptime_value(c, t, wanted);
+				if failed(t) {
+					annotation_error(c, sym, "Cannot convert comptime initializer type ", initializer_type, wanted);
+					return false;
+				}
+			}
+			else if not can_implicitly_convert(t.value_type, wanted) {
+				annotation_error(c, sym, "Cannot convert comptime initializer type ", t.value_type, wanted);
+				return false;
+			}
+		}
+	}
+
+	sym.comptime_value = t;
+	if t.kind == ComptimeKind.VALUE {
+		sym.comptime_byte_size = type_byte_size(t.value_type);
+		const bytes = arena_bytes(unit.arena, sym.comptime_byte_size as u64);
+		copy_bytes(bytes, bytes_of(t), sym.comptime_byte_size);
+		sym.comptime_bytes = bytes;
+		sym.comptime_value.value = bytes;
+		sym.resolved_type = t.value_type;
+	}
+	else if t.kind == ComptimeKind.TYPE { sym.resolved_type = make_meta(unit.arena, t.value_type); }
+	else { sym.resolved_type = t.value_type; }
+	return true;
+}
+
+fn check_comptime_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	match expression_of(sym).kind {
+		case ExpressionKind.FUNCTION: return check_comptime_function_symbol(c, unit, sym);
+		case ExpressionKind.STRUCT: return check_comptime_struct_symbol(c, unit, sym);
+		case ExpressionKind.ENUM: return check_comptime_enum_symbol(c, unit, sym);
+		case: return check_comptime_value_symbol(c, unit, sym);
+	}
+	return false;
+}
+
+fn fold_runtime_constant(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, hint : ?*ResolvedType) : ComptimeValue {
+	c.suppress_errors += 1;
+	const previous = c.allow_runtime_const;
+	c.allow_runtime_const = true;
+	var value = eval_comptime(c, unit, expr, ctx, no_bindings(), no_frame(), hint);
+	c.allow_runtime_const = previous;
+	c.suppress_errors -= 1;
+	// A function value is a bytecode index, only assigned during lowering.
+	if value.kind == ComptimeKind.VALUE and value.value_type.kind == TypeKind.FUNCTION { return no_value(); }
+	if value.kind == ComptimeKind.VALUE {
+		value = persist(unit.arena, value);
+		expr.comptime_value = value;
+	}
+	return value;
+}
+
+fn check_runtime_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	var annotation = no_type();
+	if const type_expr = sym.type_expr {
+		annotation = eval_type(c, unit, type_expr, no_context(), no_bindings());
+		if annotation == null { return false; }
+	}
+	const expr = expression_of(sym);
+
+	if expr.kind == ExpressionKind.ZERO and annotation == null {
+		error_name(c, sym.token, "'zero' initializer requires an explicit type annotation: ", sym.name);
+		return false;
+	}
+	if expr.kind == ExpressionKind.UNDEFINED {
+		if annotation == null {
+			error_name(c, sym.token, "'undefined' initializer requires an explicit type annotation: ", sym.name);
+			return false;
+		}
+		if sym.kind == SymbolKind.CONST {
+			error_name(c, sym.token, "const cannot be initialized with 'undefined': ", sym.name);
+			return false;
+		}
+	}
+
+	if expr.kind == ExpressionKind.FUNCTION and not cast(expr, FunctionExpression).is_template {
+		// check_symbol already published the signature; the body must be checked here.
+		if not check_function_body(c, unit, cast(expr, FunctionExpression)) { return false; }
+	}
+
+	var expr_type = check_expr_for_target(c, unit, no_context(), expr, annotation) else { return false; };
+
+	if not require_materializable(c, expr, "a runtime global initializer") { return false; }
+	if is_kind(annotation, TypeKind.ANY) {
+		error_line(c, sym.token, "any global initializer would create a dangling borrowed value");
+		return false;
+	}
+	if const wanted = annotation {
+		if not can_implicitly_convert(expr_type, wanted) {
+			annotation_error(c, sym, "Cannot convert initializer type ", expr_type, wanted);
+			return false;
+		}
+	}
+
+	sym.resolved_type = expr_type;
+	if const wanted = annotation { sym.resolved_type = wanted; }
+	if sym.kind == SymbolKind.CONST and is_runtime_materializable(c, sym.resolved_type) {
+		const value = fold_runtime_constant(c, unit, expr, no_context(), annotation);
+		if value.kind == ComptimeKind.VALUE {
+			sym.comptime_byte_size = type_byte_size(value.value_type);
+			sym.comptime_bytes = value.value;
+			sym.comptime_value = value_of(value.value_type, bytes_of(value));
+		}
+	}
+	return true;
+}

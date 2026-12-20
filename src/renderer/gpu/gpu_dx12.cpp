@@ -3659,11 +3659,13 @@ void execute(CommandStream& stream) {
 				case Instruction::DRAW_INDIRECT: {
 					READ(cmd::DrawIndirect, data);
 					drawIndirect(data.index_type, data.indirect_buffer_offset, data.count);
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::DRAW_INDIRECT_COUNT: {
 					READ(cmd::DrawIndirectCount, data);
 					drawIndirectCount(data.index_type, data.indirect_buffer_offset, data.count_buffer, data.count_buffer_offset, data.max_count);
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::UAV_BARRIER: {
@@ -3758,6 +3760,7 @@ void execute(CommandStream& stream) {
 						d3d->cmd_list->IASetPrimitiveTopology(d3d->current_program->primitive_topology);
 						d3d->cmd_list->DrawInstanced(data.count, 1, data.offset, 0);
 					}
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::REQUEST_DISASSEMBLY: {
@@ -3778,11 +3781,13 @@ void execute(CommandStream& stream) {
 						d3d->cmd_list->IASetPrimitiveTopology(d3d->current_program->primitive_topology);
 						d3d->cmd_list->DrawInstanced(data.indices_count, data.instances_count, 0, 0);
 					}
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::DRAW_INDEXED: {
 					READ(cmd::DrawIndexed, data);
 					drawIndexed(data.offset, data.count, data.type);
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::SET_CURRENT_WINDOW: {

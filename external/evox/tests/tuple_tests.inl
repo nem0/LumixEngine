@@ -1817,7 +1817,7 @@ TEST(BytecodeTupleUnpackTemporaryOrderAndLifetime) {
 		EXPECT_EQ(EX_CALL_RESULT_OK, ex_call(task, toLs("main"), nullptr, 0));
 		EXPECT_EQ(42, ex_task_to_i32(task, -1));
 		ex_task_destroy(task);
-		ex_runtime_destroy(runtime);
+		test_runtime_destroy(runtime);
 		ex_bytecode_destroy(bytecode);
 	}
 	CAPI_END(module);

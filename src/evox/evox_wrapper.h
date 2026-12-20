@@ -2,7 +2,7 @@
 
 #include "core/math.h"
 #include "core/metaprogramming.h"
-#include "evox/capi.h"
+#include "evox/evox.h"
 #include <string.h> // memcpy
 #include <tuple> // TODO remove
 

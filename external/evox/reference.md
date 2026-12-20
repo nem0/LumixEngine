@@ -165,7 +165,7 @@ fn main() : f32 {
 }
 ```
 
-Builtin math functions live under `std:`. Use `std:math` for `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sqrt`, `pow`, `exp`, `log`, `hypot`, `fmod`, `floor`, `ceil`, `round` and `abs` (each also has an `_f64` variant, e.g. `atan2_f64`), the generic `min(a, b)` and `max(a, b)` that work on any ordered type such as `i32` or `f32` (both arguments must have the same type, so write `math.max(x, 0.0 as f32)` or put the typed value first), plus the untyped comptime constant `pi`, which takes the type of its use (`f32` or `f64`).
+Builtin math functions live under `std:`. Use `std:math` for `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sqrt`, `pow`, `exp`, `log`, `hypot`, `fmod`, `floor`, `ceil`, `round` and `abs` (each also has an `_f64` variant, e.g. `atan2_f64`), the generic `min(a, b)` and `max(a, b)` that work on any ordered type such as `i32` or `f32` (both arguments must have the same type, so write `math.max(x, 0.0 as f32)` or put the typed value first), plus the untyped comptime constant `pi`, which takes the type of its use (`f32` or `f64`). `leading_zeros(v : u32) : u32` counts the zero bits above the highest set bit, and is 32 for `0`.
 The `std:` prefix is reserved for builtin modules and cannot be used for user-defined imports.
 
 Rules:
@@ -1061,6 +1061,9 @@ Pointer rules:
 - nullable pointers must be narrowed before dereference or field selection;
   `if const p2 = p` binds a non-null `*T` payload in the then branch
 - `null` is valid for `?*T`, but not for `*T`
+- `?*T` is pointer sized, with the same layout as a C pointer; a null address is
+  `null`
+- a `cptr` casts only to `?*T`, never to `*T`, because it may be null
 - pointers are copied by value and do not copy their pointees
 - `*T` converts implicitly to `*const T`; the reverse conversion is invalid
 - the same conversion applies through nullability: `?*T` converts to

@@ -1,5 +1,6 @@
 @echo off
 REM Evox Benchmark Suite - Node.js reference ports
+REM Arguments go to node: "run_js.bat --jitless" compares interpreter to interpreter.
 
 echo.
 echo === Node.js Benchmark Suite ===
@@ -23,7 +24,7 @@ for /f "delims=" %%A in ('dir /b /o:n "!BENCH_DIR!\*.js"') do (
     set "bench=%%A"
 
     echo Running: %%A
-    node "!BENCH_DIR!\!bench!" 2>&1
+    node %* "!BENCH_DIR!\!bench!" 2>&1
     if !errorlevel! equ 0 (
         echo   [OK] %%A completed successfully
         set /a passed+=1

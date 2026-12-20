@@ -1,369 +1,457 @@
 function 0  (script, params=0, frame=16, returns=0)
   0000: STRING_SLICE         dst=0, string=0
   0012: PANIC                message=0
-function 1 combinations (script, params=20, frame=104, returns=0)
-  0000: LOAD_F32             r3 = frame[0]
-  0004: COPY                 dst=32, src=4, size=16
-  0020: LOAD_I16             r9 = 0                                                                                      // 	var count : i32 = 0;
-  0024: MOV_32               r6, r9                                                                                      // 	var count : i32 = 0;
-  0028: MOV_32               r7, r9                                                                                      // 	for i in 0..n - 1 {
-  0032: ADD_I32_S8           r9, r3, -1                                                                                  // 	for i in 0..n - 1 {
-  0036: JGE_I32              r7, r9, target=124                                                                          // 	for i in 0..n - 1 {
-  0044: ADD_I32_S8           r8, r7, 1                                                                                   // 		for j in i + 1..n {
-  0048: JGE_I32              r8, r3, target=116                                                                          // 		for j in i + 1..n {
-  0056: SLICE_REF            r10, slice=32, idx=r6, type=i32, elem=8                                                     // 			pairs[count] = BodyPair { i, j };
-  0068: LOAD_I16_64          r11 = 0                                                                                     // 			pairs[count] = BodyPair { i, j };
-  0072: MOV_32               r11, r7                                                                                     // 			pairs[count] = BodyPair { i, j };
-  0076: STORE_F32            frame[92] = r8                                                                              // 			pairs[count] = BodyPair { i, j };
-  0080: MOV_64               r12, r11                                                                                    // 			pairs[count] = BodyPair { i, j };
-  0084: STORE_PTR            ptr=80, offset=0, src=96, size=8                                                            // 			pairs[count] = BodyPair { i, j };
-  0104: INC_I32              r6                                                                                          // 			count += 1;
-  0108: INC_JLT_I32          r8, r3, target=56                                                                           // 		for j in i + 1..n {
-  0116: INC_JLT_I32          r7, r9, target=44                                                                           // 	for i in 0..n - 1 {
-  0124: RETURN_BASE                                                                                                      // fn combinations(n : i32, pairs : []BodyPair) : void {
-function 2 make_system (script, params=16, frame=400, returns=0)
+function 1 combinations (script, params=20, frame=120, returns=0)
+  0000: COPY                 dst=8, src=4, size=16
+  0016: LOAD_I16             r4 = 0                                                                                      // 	var count : i32 = 0;
+  0020: ADD_I32_S8           r5, r0, -1                                                                                  // 	for i in 0..n - 1 {
+  0024: MOV_32               r6, r4                                                                                      // 	for i in 0..n - 1 {
+  0028: JGE_I32              r6, r5, target=144                                                                          // 	for i in 0..n - 1 {
+  0036: ADD_I32_S8           r7, r6, 1                                                                                   // 		for j in i + 1..n {
+  0040: MOV_32               r8, r4                                                                                      // 		for j in i + 1..n {
+  0044: MOV_32               r9, r7                                                                                      // 		for j in i + 1..n {
+  0048: JLT_I32              r9, r0, target=64                                                                           // 		for j in i + 1..n {
+  0056: MOV_32               r3, r8                                                                                      // 		for j in i + 1..n {
+  0060: JUMP                 target=132                                                                                  // 		for j in i + 1..n {
+  0064: SLICE_REF            r10, slice=8, idx=r8, type=i32, elem=8                                                      // 			pairs[count] = BodyPair { i, j };
+  0076: LOAD_I16_64          r13 = 0                                                                                     // 			pairs[count] = BodyPair { i, j };
+  0080: MOV_32               r13, r6                                                                                     // 			pairs[count] = BodyPair { i, j };
+  0084: STORE_F32            frame[108] = r9                                                                             // 			pairs[count] = BodyPair { i, j };
+  0088: MOV_64               r14, r13                                                                                    // 			pairs[count] = BodyPair { i, j };
+  0092: STORE_PTR            ptr=80, offset=0, src=112, size=8                                                           // 			pairs[count] = BodyPair { i, j };
+  0112: ADD_I32_S8           r11, r8, 1                                                                                  // 			count += 1;
+  0116: ADD_I32_S8           r12, r9, 1                                                                                  // 		for j in i + 1..n {
+  0120: MOV_32               r8, r11                                                                                     // 		for j in i + 1..n {
+  0124: MOV_32               r9, r12                                                                                     // 		for j in i + 1..n {
+  0128: JUMP                 target=48                                                                                   // 		for j in i + 1..n {
+  0132: MOV_32               r4, r3                                                                                      // 	for i in 0..n - 1 {
+  0136: MOV_32               r6, r7                                                                                      // 	for i in 0..n - 1 {
+  0140: JUMP                 target=28                                                                                   // 	for i in 0..n - 1 {
+  0144: RETURN_BASE                                                                                                      // fn combinations(n : i32, pairs : []BodyPair) : void {
+function 2 make_system (script, params=16, frame=424, returns=0)
   0000: LOAD_I16             r2 = 0                                                                                      // 	bodies[0] = Body {
   0004: SLICE_REF            r3, slice=0, idx=r2, type=i32, elem=56                                                      // 	bodies[0] = Body {
-  0016: MEMZERO              dst=64, size=56                                                                             // 	bodies[0] = Body {
-  0028: LOAD_I16_64          r2 = 0                                                                                      // 		0.0, 0.0, 0.0,
-  0032: MOV_64               r8, r2                                                                                      // 	bodies[0] = Body {
-  0036: MOV_64               r9, r2                                                                                      // 	bodies[0] = Body {
-  0040: MOV_64               r10, r2                                                                                     // 	bodies[0] = Body {
-  0044: MOV_64               r11, r2                                                                                     // 	bodies[0] = Body {
-  0048: MOV_64               r12, r2                                                                                     // 	bodies[0] = Body {
-  0052: MOV_64               r13, r2                                                                                     // 	bodies[0] = Body {
-  0056: GLOBAL_PTR           r2, offset=8                                                                                // 		solar_mass
-  0064: LOAD_PTR_64          r4 = *(r2 + 0)                                                                              // 		solar_mass
-  0068: MOV_64               r14, r4                                                                                     // 	bodies[0] = Body {
-  0072: COPY                 dst=344, src=64, size=56                                                                    // 	bodies[0] = Body {
-  0088: STORE_PTR            ptr=24, offset=0, src=344, size=56                                                          // 	bodies[0] = Body {
-  0108: LOAD_I16             r3 = 1                                                                                      // 	bodies[1] = Body {
-  0112: SLICE_REF            r4, slice=0, idx=r3, type=i32, elem=56                                                      // 	bodies[1] = Body {
-  0124: MEMZERO              dst=120, size=56                                                                            // 	bodies[1] = Body {
-  0136: LOAD_CONST_64        r3 = 0x40135da0343cd92c                                                                     // 		4.84143144246472090, -1.16032004402742839, -0.103622044471123109,
-  0148: MOV_64               r15, r3                                                                                     // 	bodies[1] = Body {
-  0152: LOAD_CONST_64        r3 = 0xbff290abc01fdb7c                                                                     // 		4.84143144246472090, -1.16032004402742839, -0.103622044471123109,
-  0164: MOV_64               r16, r3                                                                                     // 	bodies[1] = Body {
-  0168: LOAD_CONST_64        r3 = 0xbfba86f96c25ebf1                                                                     // 		4.84143144246472090, -1.16032004402742839, -0.103622044471123109,
-  0180: MOV_64               r17, r3                                                                                     // 	bodies[1] = Body {
-  0184: LOAD_CONST_64        r3 = 0x3f5b32ddb8ec9208                                                                     // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0196: GLOBAL_PTR           r5, offset=16                                                                               // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0204: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0208: MUL_F64              r7, r3, r6                                                                                  // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0212: MOV_64               r18, r7                                                                                     // 	bodies[1] = Body {
-  0216: LOAD_CONST_64        r3 = 0x3f7f88ff93f670b6                                                                     // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0228: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0232: MUL_F64              r7, r3, r6                                                                                  // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0236: MOV_64               r19, r7                                                                                     // 	bodies[1] = Body {
-  0240: LOAD_CONST_64        r3 = 0xbf12199946debd80                                                                     // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0252: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0256: MUL_F64              r7, r3, r6                                                                                  // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
-  0260: MOV_64               r20, r7                                                                                     // 	bodies[1] = Body {
-  0264: LOAD_CONST_64        r3 = 0x3f4f49601333c134                                                                     // 		0.000954791938424326609 * solar_mass
-  0276: LOAD_PTR_64          r6 = *(r2 + 0)                                                                              // 		0.000954791938424326609 * solar_mass
-  0280: MUL_F64              r7, r3, r6                                                                                  // 		0.000954791938424326609 * solar_mass
-  0284: MOV_64               r21, r7                                                                                     // 	bodies[1] = Body {
-  0288: COPY                 dst=344, src=120, size=56                                                                   // 	bodies[1] = Body {
-  0304: STORE_PTR            ptr=32, offset=0, src=344, size=56                                                          // 	bodies[1] = Body {
-  0324: LOAD_I16             r3 = 2                                                                                      // 	bodies[2] = Body {
-  0328: SLICE_REF            r4, slice=0, idx=r3, type=i32, elem=56                                                      // 	bodies[2] = Body {
-  0340: MEMZERO              dst=176, size=56                                                                            // 	bodies[2] = Body {
-  0352: LOAD_CONST_64        r3 = 0x4020afcdc332ca67                                                                     // 		8.34336671824457987, 4.12479856412430479, -0.403523417114321381,
-  0364: MOV_64               r22, r3                                                                                     // 	bodies[2] = Body {
-  0368: LOAD_CONST_64        r3 = 0x40107fcb31de01b0                                                                     // 		8.34336671824457987, 4.12479856412430479, -0.403523417114321381,
-  0380: MOV_64               r23, r3                                                                                     // 	bodies[2] = Body {
-  0384: LOAD_CONST_64        r3 = 0xbfd9d353e1eb467b                                                                     // 		8.34336671824457987, 4.12479856412430479, -0.403523417114321381,
-  0396: MOV_64               r24, r3                                                                                     // 	bodies[2] = Body {
-  0400: LOAD_CONST_64        r3 = 0xbf66abb60a8e1d76                                                                     // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0412: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0416: MUL_F64              r7, r3, r6                                                                                  // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0420: MOV_64               r25, r7                                                                                     // 	bodies[2] = Body {
-  0424: LOAD_CONST_64        r3 = 0x3f747956257578b7                                                                     // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0436: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0440: MUL_F64              r7, r3, r6                                                                                  // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0444: MOV_64               r26, r7                                                                                     // 	bodies[2] = Body {
-  0448: LOAD_CONST_64        r3 = 0x3ef829379cad4abf                                                                     // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0460: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0464: MUL_F64              r7, r3, r6                                                                                  // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
-  0468: MOV_64               r27, r7                                                                                     // 	bodies[2] = Body {
-  0472: LOAD_CONST_64        r3 = 0x3f32bc5eeff5e6f8                                                                     // 		0.000285885980666130812 * solar_mass
-  0484: LOAD_PTR_64          r6 = *(r2 + 0)                                                                              // 		0.000285885980666130812 * solar_mass
-  0488: MUL_F64              r7, r3, r6                                                                                  // 		0.000285885980666130812 * solar_mass
-  0492: MOV_64               r28, r7                                                                                     // 	bodies[2] = Body {
-  0496: COPY                 dst=344, src=176, size=56                                                                   // 	bodies[2] = Body {
-  0512: STORE_PTR            ptr=32, offset=0, src=344, size=56                                                          // 	bodies[2] = Body {
-  0532: LOAD_I16             r3 = 3                                                                                      // 	bodies[3] = Body {
-  0536: SLICE_REF            r4, slice=0, idx=r3, type=i32, elem=56                                                      // 	bodies[3] = Body {
-  0548: MEMZERO              dst=232, size=56                                                                            // 	bodies[3] = Body {
-  0560: LOAD_CONST_64        r3 = 0x4029c9eacea7d9cf                                                                     // 		12.8943695621391310, -15.1111514016986312, -0.223307578892655734,
-  0572: MOV_64               r29, r3                                                                                     // 	bodies[3] = Body {
-  0576: LOAD_CONST_64        r3 = 0xc02e38e8d626667e                                                                     // 		12.8943695621391310, -15.1111514016986312, -0.223307578892655734,
-  0588: MOV_64               r30, r3                                                                                     // 	bodies[3] = Body {
-  0592: LOAD_CONST_64        r3 = 0xbfcc9557be257d9f                                                                     // 		12.8943695621391310, -15.1111514016986312, -0.223307578892655734,
-  0604: MOV_64               r31, r3                                                                                     // 	bodies[3] = Body {
-  0608: LOAD_CONST_64        r3 = 0x3f6849383e87d954                                                                     // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0620: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0624: MUL_F64              r7, r3, r6                                                                                  // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0628: MOV_64               r32, r7                                                                                     // 	bodies[3] = Body {
-  0632: LOAD_CONST_64        r3 = 0x3f637c044ac0ace0                                                                     // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0644: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0648: MUL_F64              r7, r3, r6                                                                                  // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0652: MOV_64               r33, r7                                                                                     // 	bodies[3] = Body {
-  0656: LOAD_CONST_64        r3 = 0xbeff1983fedbfaa0                                                                     // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0668: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0672: MUL_F64              r7, r3, r6                                                                                  // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
-  0676: MOV_64               r34, r7                                                                                     // 	bodies[3] = Body {
-  0680: LOAD_CONST_64        r3 = 0x3f06e44607a13bd5                                                                     // 		0.0000436624404335156298 * solar_mass
-  0692: LOAD_PTR_64          r6 = *(r2 + 0)                                                                              // 		0.0000436624404335156298 * solar_mass
-  0696: MUL_F64              r7, r3, r6                                                                                  // 		0.0000436624404335156298 * solar_mass
-  0700: MOV_64               r35, r7                                                                                     // 	bodies[3] = Body {
-  0704: COPY                 dst=344, src=232, size=56                                                                   // 	bodies[3] = Body {
-  0720: STORE_PTR            ptr=32, offset=0, src=344, size=56                                                          // 	bodies[3] = Body {
-  0740: LOAD_I16             r3 = 4                                                                                      // 	bodies[4] = Body {
-  0744: SLICE_REF            r4, slice=0, idx=r3, type=i32, elem=56                                                      // 	bodies[4] = Body {
-  0756: MEMZERO              dst=288, size=56                                                                            // 	bodies[4] = Body {
-  0768: LOAD_CONST_64        r3 = 0x402ec267a905572a                                                                     // 		15.3796971148509165, -25.9193146099879641, 0.179258772950371181,
-  0780: MOV_64               r36, r3                                                                                     // 	bodies[4] = Body {
-  0784: LOAD_CONST_64        r3 = 0xc039eb5833c8a220                                                                     // 		15.3796971148509165, -25.9193146099879641, 0.179258772950371181,
-  0796: MOV_64               r37, r3                                                                                     // 	bodies[4] = Body {
-  0800: LOAD_CONST_64        r3 = 0x3fc6f1f393abe540                                                                     // 		15.3796971148509165, -25.9193146099879641, 0.179258772950371181,
-  0812: MOV_64               r38, r3                                                                                     // 	bodies[4] = Body {
-  0816: LOAD_CONST_64        r3 = 0x3f65f5c9e51b431f                                                                     // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0828: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0832: MUL_F64              r7, r3, r6                                                                                  // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0836: MOV_64               r39, r7                                                                                     // 	bodies[4] = Body {
-  0840: LOAD_CONST_64        r3 = 0x3f5aad5736999d87                                                                     // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0852: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0856: MUL_F64              r7, r3, r6                                                                                  // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0860: MOV_64               r40, r7                                                                                     // 	bodies[4] = Body {
-  0864: LOAD_CONST_64        r3 = 0xbf18f2070b7f9750                                                                     // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0876: LOAD_PTR_64          r6 = *(r5 + 0)                                                                              // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0880: MUL_F64              r5, r3, r6                                                                                  // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
-  0884: MOV_64               r41, r5                                                                                     // 	bodies[4] = Body {
-  0888: LOAD_CONST_64        r3 = 0x3f0b0213ca2d0eec                                                                     // 		0.0000515138902046611451 * solar_mass
-  0900: LOAD_PTR_64          r5 = *(r2 + 0)                                                                              // 		0.0000515138902046611451 * solar_mass
-  0904: MUL_F64              r2, r3, r5                                                                                  // 		0.0000515138902046611451 * solar_mass
-  0908: MOV_64               r42, r2                                                                                     // 	bodies[4] = Body {
-  0912: COPY                 dst=344, src=288, size=56                                                                   // 	bodies[4] = Body {
-  0928: STORE_PTR            ptr=32, offset=0, src=344, size=56                                                          // 	bodies[4] = Body {
+  0016: MEMZERO              dst=88, size=56                                                                             // 	bodies[0] = Body {
+  0028: LOAD_I16_64          r4 = 0                                                                                      // 		0.0, 0.0, 0.0,
+  0032: MOV_64               r11, r4                                                                                     // 	bodies[0] = Body {
+  0036: MOV_64               r12, r4                                                                                     // 	bodies[0] = Body {
+  0040: MOV_64               r13, r4                                                                                     // 	bodies[0] = Body {
+  0044: MOV_64               r14, r4                                                                                     // 	bodies[0] = Body {
+  0048: MOV_64               r15, r4                                                                                     // 	bodies[0] = Body {
+  0052: MOV_64               r16, r4                                                                                     // 	bodies[0] = Body {
+  0056: GLOBAL_PTR           r5, offset=8                                                                                // 		solar_mass
+  0064: LOAD_PTR_64          r4 = *(r5 + 0)                                                                              // 		solar_mass
+  0068: MOV_64               r17, r4                                                                                     // 	bodies[0] = Body {
+  0072: COPY                 dst=368, src=88, size=56                                                                    // 	bodies[0] = Body {
+  0088: STORE_PTR            ptr=24, offset=0, src=368, size=56                                                          // 	bodies[0] = Body {
+  0108: LOAD_I16             r2 = 1                                                                                      // 	bodies[1] = Body {
+  0112: SLICE_REF            r3, slice=0, idx=r2, type=i32, elem=56                                                      // 	bodies[1] = Body {
+  0124: MEMZERO              dst=144, size=56                                                                            // 	bodies[1] = Body {
+  0136: LOAD_CONST_64        r4 = 0x40135da0343cd92c                                                                     // 		4.84143144246472090, -1.16032004402742839, -0.103622044471123109,
+  0148: MOV_64               r18, r4                                                                                     // 	bodies[1] = Body {
+  0152: LOAD_CONST_64        r4 = 0xbff290abc01fdb7c                                                                     // 		4.84143144246472090, -1.16032004402742839, -0.103622044471123109,
+  0164: MOV_64               r19, r4                                                                                     // 	bodies[1] = Body {
+  0168: LOAD_CONST_64        r4 = 0xbfba86f96c25ebf1                                                                     // 		4.84143144246472090, -1.16032004402742839, -0.103622044471123109,
+  0180: MOV_64               r20, r4                                                                                     // 	bodies[1] = Body {
+  0184: LOAD_CONST_64        r4 = 0x3f5b32ddb8ec9208                                                                     // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0196: GLOBAL_PTR           r6, offset=16                                                                               // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0204: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0208: MUL_F64              r8, r7, r4                                                                                  // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0212: MOV_64               r21, r8                                                                                     // 	bodies[1] = Body {
+  0216: LOAD_CONST_64        r4 = 0x3f7f88ff93f670b6                                                                     // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0228: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0232: MUL_F64              r8, r7, r4                                                                                  // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0236: MOV_64               r22, r8                                                                                     // 	bodies[1] = Body {
+  0240: LOAD_CONST_64        r4 = 0xbf12199946debd80                                                                     // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0252: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0256: MUL_F64              r8, r7, r4                                                                                  // 		0.00166007664274403694 * days_per_year, 0.00769901118419740425 * days_per_year, -0.0000690460016972063023 * days_per_year,
+  0260: MOV_64               r23, r8                                                                                     // 	bodies[1] = Body {
+  0264: LOAD_CONST_64        r4 = 0x3f4f49601333c134                                                                     // 		0.000954791938424326609 * solar_mass
+  0276: LOAD_PTR_64          r7 = *(r5 + 0)                                                                              // 		0.000954791938424326609 * solar_mass
+  0280: MUL_F64              r8, r7, r4                                                                                  // 		0.000954791938424326609 * solar_mass
+  0284: MOV_64               r24, r8                                                                                     // 	bodies[1] = Body {
+  0288: COPY                 dst=368, src=144, size=56                                                                   // 	bodies[1] = Body {
+  0304: STORE_PTR            ptr=24, offset=0, src=368, size=56                                                          // 	bodies[1] = Body {
+  0324: LOAD_I16             r2 = 2                                                                                      // 	bodies[2] = Body {
+  0328: SLICE_REF            r3, slice=0, idx=r2, type=i32, elem=56                                                      // 	bodies[2] = Body {
+  0340: MEMZERO              dst=200, size=56                                                                            // 	bodies[2] = Body {
+  0352: LOAD_CONST_64        r4 = 0x4020afcdc332ca67                                                                     // 		8.34336671824457987, 4.12479856412430479, -0.403523417114321381,
+  0364: MOV_64               r25, r4                                                                                     // 	bodies[2] = Body {
+  0368: LOAD_CONST_64        r4 = 0x40107fcb31de01b0                                                                     // 		8.34336671824457987, 4.12479856412430479, -0.403523417114321381,
+  0380: MOV_64               r26, r4                                                                                     // 	bodies[2] = Body {
+  0384: LOAD_CONST_64        r4 = 0xbfd9d353e1eb467b                                                                     // 		8.34336671824457987, 4.12479856412430479, -0.403523417114321381,
+  0396: MOV_64               r27, r4                                                                                     // 	bodies[2] = Body {
+  0400: LOAD_CONST_64        r4 = 0xbf66abb60a8e1d76                                                                     // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0412: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0416: MUL_F64              r8, r7, r4                                                                                  // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0420: MOV_64               r28, r8                                                                                     // 	bodies[2] = Body {
+  0424: LOAD_CONST_64        r4 = 0x3f747956257578b7                                                                     // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0436: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0440: MUL_F64              r8, r7, r4                                                                                  // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0444: MOV_64               r29, r8                                                                                     // 	bodies[2] = Body {
+  0448: LOAD_CONST_64        r4 = 0x3ef829379cad4abf                                                                     // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0460: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0464: MUL_F64              r8, r7, r4                                                                                  // 		-0.00276742510726862411 * days_per_year, 0.00499852801234917238 * days_per_year, 0.0000230417297573763929 * days_per_year,
+  0468: MOV_64               r30, r8                                                                                     // 	bodies[2] = Body {
+  0472: LOAD_CONST_64        r4 = 0x3f32bc5eeff5e6f8                                                                     // 		0.000285885980666130812 * solar_mass
+  0484: LOAD_PTR_64          r7 = *(r5 + 0)                                                                              // 		0.000285885980666130812 * solar_mass
+  0488: MUL_F64              r8, r7, r4                                                                                  // 		0.000285885980666130812 * solar_mass
+  0492: MOV_64               r31, r8                                                                                     // 	bodies[2] = Body {
+  0496: COPY                 dst=368, src=200, size=56                                                                   // 	bodies[2] = Body {
+  0512: STORE_PTR            ptr=24, offset=0, src=368, size=56                                                          // 	bodies[2] = Body {
+  0532: LOAD_I16             r2 = 3                                                                                      // 	bodies[3] = Body {
+  0536: SLICE_REF            r3, slice=0, idx=r2, type=i32, elem=56                                                      // 	bodies[3] = Body {
+  0548: MEMZERO              dst=256, size=56                                                                            // 	bodies[3] = Body {
+  0560: LOAD_CONST_64        r4 = 0x4029c9eacea7d9cf                                                                     // 		12.8943695621391310, -15.1111514016986312, -0.223307578892655734,
+  0572: MOV_64               r32, r4                                                                                     // 	bodies[3] = Body {
+  0576: LOAD_CONST_64        r4 = 0xc02e38e8d626667e                                                                     // 		12.8943695621391310, -15.1111514016986312, -0.223307578892655734,
+  0588: MOV_64               r33, r4                                                                                     // 	bodies[3] = Body {
+  0592: LOAD_CONST_64        r4 = 0xbfcc9557be257d9f                                                                     // 		12.8943695621391310, -15.1111514016986312, -0.223307578892655734,
+  0604: MOV_64               r34, r4                                                                                     // 	bodies[3] = Body {
+  0608: LOAD_CONST_64        r4 = 0x3f6849383e87d954                                                                     // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0620: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0624: MUL_F64              r8, r7, r4                                                                                  // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0628: MOV_64               r35, r8                                                                                     // 	bodies[3] = Body {
+  0632: LOAD_CONST_64        r4 = 0x3f637c044ac0ace0                                                                     // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0644: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0648: MUL_F64              r8, r7, r4                                                                                  // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0652: MOV_64               r36, r8                                                                                     // 	bodies[3] = Body {
+  0656: LOAD_CONST_64        r4 = 0xbeff1983fedbfaa0                                                                     // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0668: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0672: MUL_F64              r8, r7, r4                                                                                  // 		0.00296460137564761618 * days_per_year, 0.00237847173959480950 * days_per_year, -0.0000296589568540237556 * days_per_year,
+  0676: MOV_64               r37, r8                                                                                     // 	bodies[3] = Body {
+  0680: LOAD_CONST_64        r4 = 0x3f06e44607a13bd5                                                                     // 		0.0000436624404335156298 * solar_mass
+  0692: LOAD_PTR_64          r7 = *(r5 + 0)                                                                              // 		0.0000436624404335156298 * solar_mass
+  0696: MUL_F64              r8, r7, r4                                                                                  // 		0.0000436624404335156298 * solar_mass
+  0700: MOV_64               r38, r8                                                                                     // 	bodies[3] = Body {
+  0704: COPY                 dst=368, src=256, size=56                                                                   // 	bodies[3] = Body {
+  0720: STORE_PTR            ptr=24, offset=0, src=368, size=56                                                          // 	bodies[3] = Body {
+  0740: LOAD_I16             r2 = 4                                                                                      // 	bodies[4] = Body {
+  0744: SLICE_REF            r3, slice=0, idx=r2, type=i32, elem=56                                                      // 	bodies[4] = Body {
+  0756: MEMZERO              dst=312, size=56                                                                            // 	bodies[4] = Body {
+  0768: LOAD_CONST_64        r4 = 0x402ec267a905572a                                                                     // 		15.3796971148509165, -25.9193146099879641, 0.179258772950371181,
+  0780: MOV_64               r39, r4                                                                                     // 	bodies[4] = Body {
+  0784: LOAD_CONST_64        r4 = 0xc039eb5833c8a220                                                                     // 		15.3796971148509165, -25.9193146099879641, 0.179258772950371181,
+  0796: MOV_64               r40, r4                                                                                     // 	bodies[4] = Body {
+  0800: LOAD_CONST_64        r4 = 0x3fc6f1f393abe540                                                                     // 		15.3796971148509165, -25.9193146099879641, 0.179258772950371181,
+  0812: MOV_64               r41, r4                                                                                     // 	bodies[4] = Body {
+  0816: LOAD_CONST_64        r4 = 0x3f65f5c9e51b431f                                                                     // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0828: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0832: MUL_F64              r8, r7, r4                                                                                  // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0836: MOV_64               r42, r8                                                                                     // 	bodies[4] = Body {
+  0840: LOAD_CONST_64        r4 = 0x3f5aad5736999d87                                                                     // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0852: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0856: MUL_F64              r8, r7, r4                                                                                  // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0860: MOV_64               r43, r8                                                                                     // 	bodies[4] = Body {
+  0864: LOAD_CONST_64        r4 = 0xbf18f2070b7f9750                                                                     // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0876: LOAD_PTR_64          r7 = *(r6 + 0)                                                                              // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0880: MUL_F64              r8, r7, r4                                                                                  // 		0.00268067772490389322 * days_per_year, 0.00162824170038242295 * days_per_year, -0.0000951592254519715870 * days_per_year,
+  0884: MOV_64               r44, r8                                                                                     // 	bodies[4] = Body {
+  0888: LOAD_CONST_64        r4 = 0x3f0b0213ca2d0eec                                                                     // 		0.0000515138902046611451 * solar_mass
+  0900: LOAD_PTR_64          r7 = *(r5 + 0)                                                                              // 		0.0000515138902046611451 * solar_mass
+  0904: MUL_F64              r8, r7, r4                                                                                  // 		0.0000515138902046611451 * solar_mass
+  0908: MOV_64               r45, r8                                                                                     // 	bodies[4] = Body {
+  0912: COPY                 dst=368, src=312, size=56                                                                   // 	bodies[4] = Body {
+  0928: STORE_PTR            ptr=24, offset=0, src=368, size=56                                                          // 	bodies[4] = Body {
   0948: RETURN_BASE                                                                                                      // fn make_system(bodies : []Body) : void {
-function 3 offset_momentum (script, params=16, frame=80, returns=0)
-  0000: LOAD_I16_64          r6 = 0                                                                                      // 	var px = 0.0;
-  0004: MOV_64               r2, r6                                                                                      // 	var px = 0.0;
-  0008: MOV_64               r3, r6                                                                                      // 	var py = 0.0;
-  0012: MOV_64               r4, r6                                                                                      // 	var pz = 0.0;
-  0016: LOAD_I16_64          r5 = 0                                                                                      // 	for bi in 0..bodies.length {
-  0020: MOV_64               r6, r1                                                                                      // 	for bi in 0..bodies.length {
-  0024: JGE_I64              r5, r6, target=100                                                                          // 	for bi in 0..bodies.length {
-  0032: SLICE_REF            r7, slice=0, idx=r5, type=i64, elem=56                                                      // 		px -= bodies[bi].vx * bodies[bi].mass;
-  0044: LOAD_PTR_64          r8 = *(r7 + 24)                                                                             // 		px -= bodies[bi].vx * bodies[bi].mass;
-  0048: LOAD_PTR_64          r9 = *(r7 + 48)                                                                             // 		px -= bodies[bi].vx * bodies[bi].mass;
-  0052: NMADD_F64            r2, r8, r9, r2                                                                              // 		px -= bodies[bi].vx * bodies[bi].mass;
-  0060: LOAD_PTR_64          r8 = *(r7 + 32)                                                                             // 		py -= bodies[bi].vy * bodies[bi].mass;
-  0064: LOAD_PTR_64          r9 = *(r7 + 48)                                                                             // 		py -= bodies[bi].vy * bodies[bi].mass;
-  0068: NMADD_F64            r3, r8, r9, r3                                                                              // 		py -= bodies[bi].vy * bodies[bi].mass;
-  0076: LOAD_PTR_64          r8 = *(r7 + 40)                                                                             // 		pz -= bodies[bi].vz * bodies[bi].mass;
-  0080: LOAD_PTR_64          r9 = *(r7 + 48)                                                                             // 		pz -= bodies[bi].vz * bodies[bi].mass;
-  0084: NMADD_F64            r4, r8, r9, r4                                                                              // 		pz -= bodies[bi].vz * bodies[bi].mass;
-  0092: INC_JLT_I64          r5, r6, target=32                                                                           // 	for bi in 0..bodies.length {
-  0100: LOAD_I16             r7 = 0                                                                                      // 	bodies[0].vx = px / bodies[0].mass;
-  0104: SLICE_REF            r6, slice=0, idx=r7, type=i32, elem=56                                                      // 	bodies[0].vx = px / bodies[0].mass;
-  0116: LOAD_PTR_64          r7 = *(r6 + 48)                                                                             // 	bodies[0].vx = px / bodies[0].mass;
-  0120: DIV_F64              r8, r2, r7                                                                                  // 	bodies[0].vx = px / bodies[0].mass;
-  0124: STORE_PTR_64         *(r6 + 24) = r8                                                                             // 	bodies[0].vx = px / bodies[0].mass;
-  0128: LOAD_PTR_64          r7 = *(r6 + 48)                                                                             // 	bodies[0].vy = py / bodies[0].mass;
-  0132: DIV_F64              r8, r3, r7                                                                                  // 	bodies[0].vy = py / bodies[0].mass;
-  0136: STORE_PTR_64         *(r6 + 32) = r8                                                                             // 	bodies[0].vy = py / bodies[0].mass;
-  0140: LOAD_PTR_64          r7 = *(r6 + 48)                                                                             // 	bodies[0].vz = pz / bodies[0].mass;
-  0144: DIV_F64              r8, r4, r7                                                                                  // 	bodies[0].vz = pz / bodies[0].mass;
-  0148: STORE_PTR_64         *(r6 + 40) = r8                                                                             // 	bodies[0].vz = pz / bodies[0].mass;
-  0152: RETURN_BASE                                                                                                      // fn offset_momentum(bodies : []Body) : void {
-function 4 sum_energy (script, params=32, frame=352, returns=8)
-  0000: LOAD_CONST_64        r7 = 0x4000000000000000                                                                     // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0012: LOAD_I16_64          r4 = 0                                                                                      // 	var e = 0.0;
+function 3 offset_momentum (script, params=16, frame=192, returns=0)
+  0000: LOAD_I16_64          r5 = 0                                                                                      // 	var px = 0.0;
+  0004: LOAD_I16_64          r6 = 0                                                                                      // 	for bi in 0..bodies.length {
+  0008: MOV_64               r7, r1                                                                                      // 	for bi in 0..bodies.length {
+  0012: MOV_64               r8, r0                                                                                      // 	for bi in 0..bodies.length {
+  0016: LOAD_I16_64          r9 = 56                                                                                     // 	for bi in 0..bodies.length {
+  0020: MOV_64               r10, r5                                                                                     // 	for bi in 0..bodies.length {
+  0024: MOV_64               r11, r5                                                                                     // 	for bi in 0..bodies.length {
+  0028: JLT_I64              r6, r7, target=52                                                                           // 	for bi in 0..bodies.length {
+  0036: MOV_64               r2, r5                                                                                      // 	for bi in 0..bodies.length {
+  0040: MOV_64               r3, r10                                                                                     // 	for bi in 0..bodies.length {
+  0044: MOV_64               r4, r11                                                                                     // 	for bi in 0..bodies.length {
+  0048: JUMP                 target=132                                                                                  // 	for bi in 0..bodies.length {
+  0052: MUL_I64              r12, r6, r9                                                                                 // 	for bi in 0..bodies.length {
+  0056: ADD_I64              r13, r8, r12                                                                                // 		px -= bodies[bi].vx * bodies[bi].mass;
+  0060: LOAD_PTR_64          r14 = *(r13 + 24)                                                                           // 		px -= bodies[bi].vx * bodies[bi].mass;
+  0064: LOAD_PTR_64          r15 = *(r13 + 48)                                                                           // 		px -= bodies[bi].vx * bodies[bi].mass;
+  0068: NMADD_F64            r16, r14, r15, r5                                                                           // 		px -= bodies[bi].vx * bodies[bi].mass;
+  0076: LOAD_PTR_64          r14 = *(r13 + 32)                                                                           // 		py -= bodies[bi].vy * bodies[bi].mass;
+  0080: LOAD_PTR_64          r15 = *(r13 + 48)                                                                           // 		py -= bodies[bi].vy * bodies[bi].mass;
+  0084: NMADD_F64            r17, r14, r15, r10                                                                          // 		py -= bodies[bi].vy * bodies[bi].mass;
+  0092: LOAD_PTR_64          r14 = *(r13 + 40)                                                                           // 		pz -= bodies[bi].vz * bodies[bi].mass;
+  0096: LOAD_PTR_64          r15 = *(r13 + 48)                                                                           // 		pz -= bodies[bi].vz * bodies[bi].mass;
+  0100: NMADD_F64            r18, r14, r15, r11                                                                          // 		pz -= bodies[bi].vz * bodies[bi].mass;
+  0108: ADD_I64_S8           r12, r6, 1                                                                                  // 	for bi in 0..bodies.length {
+  0112: MOV_64               r5, r16                                                                                     // 	for bi in 0..bodies.length {
+  0116: MOV_64               r6, r12                                                                                     // 	for bi in 0..bodies.length {
+  0120: MOV_64               r11, r18                                                                                    // 	for bi in 0..bodies.length {
+  0124: MOV_64               r10, r17                                                                                    // 	for bi in 0..bodies.length {
+  0128: JUMP                 target=28                                                                                   // 	for bi in 0..bodies.length {
+  0132: LOAD_I16             r19 = 0                                                                                     // 	bodies[0].vx = px / bodies[0].mass;
+  0136: SLICE_REF            r6, slice=0, idx=r19, type=i32, elem=56                                                     // 	bodies[0].vx = px / bodies[0].mass;
+  0148: LOAD_PTR_64          r5 = *(r6 + 48)                                                                             // 	bodies[0].vx = px / bodies[0].mass;
+  0152: DIV_F64              r10, r2, r5                                                                                 // 	bodies[0].vx = px / bodies[0].mass;
+  0156: STORE_PTR_64         *(r6 + 24) = r10                                                                            // 	bodies[0].vx = px / bodies[0].mass;
+  0160: LOAD_PTR_64          r5 = *(r6 + 48)                                                                             // 	bodies[0].vy = py / bodies[0].mass;
+  0164: DIV_F64              r10, r3, r5                                                                                 // 	bodies[0].vy = py / bodies[0].mass;
+  0168: STORE_PTR_64         *(r6 + 32) = r10                                                                            // 	bodies[0].vy = py / bodies[0].mass;
+  0172: LOAD_PTR_64          r5 = *(r6 + 48)                                                                             // 	bodies[0].vz = pz / bodies[0].mass;
+  0176: DIV_F64              r10, r4, r5                                                                                 // 	bodies[0].vz = pz / bodies[0].mass;
+  0180: STORE_PTR_64         *(r6 + 40) = r10                                                                            // 	bodies[0].vz = pz / bodies[0].mass;
+  0184: RETURN_BASE                                                                                                      // fn offset_momentum(bodies : []Body) : void {
+function 4 sum_energy (script, params=32, frame=464, returns=8)
+  0000: LOAD_CONST_64        r6 = 0x4000000000000000                                                                     // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0012: LOAD_I16_64          r7 = 0                                                                                      // 	var e = 0.0;
   0016: LOAD_I16_64          r8 = 0                                                                                      // 	for pi_ in 0..pairs.length {
-  0020: MOV_64               r5, r8                                                                                      // 	for pi_ in 0..pairs.length {
-  0024: MOV_64               r9, r3                                                                                      // 	for pi_ in 0..pairs.length {
-  0028: JGE_I64              r5, r9, target=240                                                                          // 	for pi_ in 0..pairs.length {
-  0036: SLICE_REF            r10, slice=16, idx=r5, type=i64, elem=8                                                     // 		const b1 = bodies[pairs[pi_].first];
-  0048: LOAD_PTR_32          r11 = *(r10 + 0)                                                                            // 		const b1 = bodies[pairs[pi_].first];
-  0052: SLICE_REF            r12, slice=0, idx=r11, type=i32, elem=56                                                    // 		const b1 = bodies[pairs[pi_].first];
-  0064: LOAD_PTR             dst=296, ptr=96, offset=0, size=56                                                          // 		const b1 = bodies[pairs[pi_].first];
-  0084: COPY                 dst=128, src=296, size=56                                                                   // 		const b1 = bodies[pairs[pi_].first];
-  0100: LOAD_PTR_32          r11 = *(r10 + 4)                                                                            // 		const b2 = bodies[pairs[pi_].second];
-  0104: SLICE_REF            r10, slice=0, idx=r11, type=i32, elem=56                                                    // 		const b2 = bodies[pairs[pi_].second];
-  0116: LOAD_PTR             dst=296, ptr=80, offset=0, size=56                                                          // 		const b2 = bodies[pairs[pi_].second];
-  0136: COPY                 dst=184, src=296, size=56                                                                   // 		const b2 = bodies[pairs[pi_].second];
-  0152: MOV_64               r10, r16                                                                                    // 		const dx = b1.px - b2.px;
-  0156: MOV_64               r11, r23                                                                                    // 		const dx = b1.px - b2.px;
-  0160: SUB_F64              r12, r10, r11                                                                               // 		const dx = b1.px - b2.px;
-  0164: MOV_64               r10, r17                                                                                    // 		const dy = b1.py - b2.py;
-  0168: MOV_64               r11, r24                                                                                    // 		const dy = b1.py - b2.py;
-  0172: SUB_F64              r13, r10, r11                                                                               // 		const dy = b1.py - b2.py;
-  0176: MOV_64               r10, r18                                                                                    // 		const dz = b1.pz - b2.pz;
-  0180: MOV_64               r11, r25                                                                                    // 		const dz = b1.pz - b2.pz;
-  0184: SUB_F64              r14, r10, r11                                                                               // 		const dz = b1.pz - b2.pz;
-  0188: MOV_64               r10, r22                                                                                    // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0192: MOV_64               r11, r29                                                                                    // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0196: MUL_F64              r15, r10, r11                                                                               // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0200: MUL_F64              r10, r13, r13                                                                               // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0204: MADD_F64             r11, r12, r12, r10                                                                          // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0212: MADD_F64             r10, r14, r14, r11                                                                          // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0220: SQRT_F64             r11, r10                                                                                    // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0224: DIV_F64              r10, r15, r11                                                                               // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0228: SUB_F64              r4, r4, r10                                                                                 // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
-  0232: INC_JLT_I64          r5, r9, target=36                                                                           // 	for pi_ in 0..pairs.length {
-  0240: MOV_64               r6, r8                                                                                      // 	for bi in 0..bodies.length {
-  0244: MOV_64               r8, r1                                                                                      // 	for bi in 0..bodies.length {
-  0248: JGE_I64              r6, r8, target=372                                                                          // 	for bi in 0..bodies.length {
-  0256: SLICE_REF            r9, slice=0, idx=r6, type=i64, elem=56                                                      // 		const body = bodies[bi];
-  0268: LOAD_PTR             dst=296, ptr=72, offset=0, size=56                                                          // 		const body = bodies[bi];
-  0288: COPY                 dst=240, src=296, size=56                                                                   // 		const body = bodies[bi];
-  0304: MOV_64               r9, r36                                                                                     // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0308: MOV_64               r10, r33                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0312: MOV_64               r11, r33                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0316: MOV_64               r12, r34                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0320: MOV_64               r13, r34                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0324: MUL_F64              r14, r12, r13                                                                               // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0328: MADD_F64             r12, r10, r11, r14                                                                          // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0336: MOV_64               r10, r35                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0340: MOV_64               r11, r35                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0344: MADD_F64             r13, r10, r11, r12                                                                          // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0352: DIV_F64              r10, r13, r7                                                                                // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0356: MADD_F64             r4, r9, r10, r4                                                                             // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
-  0364: INC_JLT_I64          r6, r8, target=256                                                                          // 	for bi in 0..bodies.length {
-  0372: RETURN               src=32, size=8                                                                              // 	return e;
-function 5 advance (script, params=44, frame=216, returns=0)
-  0000: LOAD_F64             r6 = frame[0]
-  0004: LOAD_F32             r7 = frame[8]
-  0008: COPY                 dst=64, src=12, size=16
-  0024: COPY                 dst=80, src=28, size=16
-  0040: LOAD_I16_64          r15 = 0                                                                                     // 		for pi_ in 0..n_pairs {
-  0044: MOV_64               r16, r11                                                                                    // 	const n_pairs = pairs.length;
-  0048: MOV_64               r17, r9                                                                                     // 	const n_bodies = bodies.length;
-  0052: LOAD_I16             r12 = 0                                                                                     // 	for i in 0..iters {
-  0056: JGE_I32              r12, r7, target=408                                                                         // 	for i in 0..iters {
-  0064: MOV_64               r13, r15                                                                                    // 		for pi_ in 0..n_pairs {
-  0068: JGE_I64              r13, r16, target=308                                                                        // 		for pi_ in 0..n_pairs {
-  0076: SLICE_REF            r18, slice=80, idx=r13, type=i64, elem=8                                                    // 			const first = pairs[pi_].first;
-  0088: LOAD_PTR_32          r19 = *(r18 + 0)                                                                            // 			const first = pairs[pi_].first;
-  0092: LOAD_PTR_32          r20 = *(r18 + 4)                                                                            // 			const second = pairs[pi_].second;
-  0096: SLICE_REF            r18, slice=64, idx=r19, type=i32, elem=56                                                   // 			const dx = bodies[first].px - bodies[second].px;
-  0108: LOAD_PTR_64          r19 = *(r18 + 0)                                                                            // 			const dx = bodies[first].px - bodies[second].px;
-  0112: SLICE_REF            r21, slice=64, idx=r20, type=i32, elem=56                                                   // 			const dx = bodies[first].px - bodies[second].px;
-  0124: LOAD_PTR_64          r20 = *(r21 + 0)                                                                            // 			const dx = bodies[first].px - bodies[second].px;
-  0128: SUB_F64              r22, r19, r20                                                                               // 			const dx = bodies[first].px - bodies[second].px;
-  0132: LOAD_PTR_64          r19 = *(r18 + 8)                                                                            // 			const dy = bodies[first].py - bodies[second].py;
-  0136: LOAD_PTR_64          r20 = *(r21 + 8)                                                                            // 			const dy = bodies[first].py - bodies[second].py;
-  0140: SUB_F64              r23, r19, r20                                                                               // 			const dy = bodies[first].py - bodies[second].py;
-  0144: LOAD_PTR_64          r19 = *(r18 + 16)                                                                           // 			const dz = bodies[first].pz - bodies[second].pz;
-  0148: LOAD_PTR_64          r20 = *(r21 + 16)                                                                           // 			const dz = bodies[first].pz - bodies[second].pz;
-  0152: SUB_F64              r24, r19, r20                                                                               // 			const dz = bodies[first].pz - bodies[second].pz;
-  0156: MUL_F64              r19, r23, r23                                                                               // 			const d = dx * dx + dy * dy + dz * dz;
-  0160: MADD_F64             r20, r22, r22, r19                                                                          // 			const d = dx * dx + dy * dy + dz * dz;
-  0168: MADD_F64             r19, r24, r24, r20                                                                          // 			const d = dx * dx + dy * dy + dz * dz;
-  0176: SQRT_F64             r20, r19                                                                                    // 			const mag = time / (d * math.sqrt_f64(d));
-  0180: MUL_F64              r25, r19, r20                                                                               // 			const mag = time / (d * math.sqrt_f64(d));
-  0184: DIV_F64              r19, r6, r25                                                                                // 			const mag = time / (d * math.sqrt_f64(d));
-  0188: LOAD_PTR_64          r20 = *(r18 + 48)                                                                           // 			const b1m = bodies[first].mass * mag;
-  0192: MUL_F64              r25, r20, r19                                                                               // 			const b1m = bodies[first].mass * mag;
-  0196: LOAD_PTR_64          r20 = *(r21 + 48)                                                                           // 			const b2m = bodies[second].mass * mag;
-  0200: MUL_F64              r26, r20, r19                                                                               // 			const b2m = bodies[second].mass * mag;
-  0204: LOAD_PTR_64          r19 = *(r18 + 24)                                                                           // 			bodies[first].vx -= dx * b2m;
-  0208: NMADD_F64            r20, r22, r26, r19                                                                          // 			bodies[first].vx -= dx * b2m;
-  0216: STORE_PTR_64         *(r18 + 24) = r20                                                                           // 			bodies[first].vx -= dx * b2m;
-  0220: LOAD_PTR_64          r19 = *(r18 + 32)                                                                           // 			bodies[first].vy -= dy * b2m;
-  0224: NMADD_F64            r20, r23, r26, r19                                                                          // 			bodies[first].vy -= dy * b2m;
-  0232: STORE_PTR_64         *(r18 + 32) = r20                                                                           // 			bodies[first].vy -= dy * b2m;
-  0236: LOAD_PTR_64          r19 = *(r18 + 40)                                                                           // 			bodies[first].vz -= dz * b2m;
-  0240: NMADD_F64            r20, r24, r26, r19                                                                          // 			bodies[first].vz -= dz * b2m;
-  0248: STORE_PTR_64         *(r18 + 40) = r20                                                                           // 			bodies[first].vz -= dz * b2m;
-  0252: LOAD_PTR_64          r18 = *(r21 + 24)                                                                           // 			bodies[second].vx += dx * b1m;
-  0256: MADD_F64             r19, r22, r25, r18                                                                          // 			bodies[second].vx += dx * b1m;
-  0264: STORE_PTR_64         *(r21 + 24) = r19                                                                           // 			bodies[second].vx += dx * b1m;
-  0268: LOAD_PTR_64          r18 = *(r21 + 32)                                                                           // 			bodies[second].vy += dy * b1m;
-  0272: MADD_F64             r19, r23, r25, r18                                                                          // 			bodies[second].vy += dy * b1m;
-  0280: STORE_PTR_64         *(r21 + 32) = r19                                                                           // 			bodies[second].vy += dy * b1m;
-  0284: LOAD_PTR_64          r18 = *(r21 + 40)                                                                           // 			bodies[second].vz += dz * b1m;
-  0288: MADD_F64             r19, r24, r25, r18                                                                          // 			bodies[second].vz += dz * b1m;
-  0296: STORE_PTR_64         *(r21 + 40) = r19                                                                           // 			bodies[second].vz += dz * b1m;
-  0300: INC_JLT_I64          r13, r16, target=76                                                                         // 		for pi_ in 0..n_pairs {
-  0308: MOV_64               r14, r15                                                                                    // 		for bi in 0..n_bodies {
-  0312: JGE_I64              r14, r17, target=400                                                                        // 		for bi in 0..n_bodies {
-  0320: SLICE_REF            r18, slice=64, idx=r14, type=i64, elem=56                                                   // 			bodies[bi].px += time * bodies[bi].vx;
-  0332: LOAD_PTR_64          r19 = *(r18 + 24)                                                                           // 			bodies[bi].px += time * bodies[bi].vx;
-  0336: LOAD_PTR_64          r20 = *(r18 + 0)                                                                            // 			bodies[bi].px += time * bodies[bi].vx;
-  0340: MADD_F64             r21, r6, r19, r20                                                                           // 			bodies[bi].px += time * bodies[bi].vx;
-  0348: STORE_PTR_64         *(r18 + 0) = r21                                                                            // 			bodies[bi].px += time * bodies[bi].vx;
-  0352: LOAD_PTR_64          r19 = *(r18 + 32)                                                                           // 			bodies[bi].py += time * bodies[bi].vy;
-  0356: LOAD_PTR_64          r20 = *(r18 + 8)                                                                            // 			bodies[bi].py += time * bodies[bi].vy;
-  0360: MADD_F64             r21, r6, r19, r20                                                                           // 			bodies[bi].py += time * bodies[bi].vy;
-  0368: STORE_PTR_64         *(r18 + 8) = r21                                                                            // 			bodies[bi].py += time * bodies[bi].vy;
-  0372: LOAD_PTR_64          r19 = *(r18 + 40)                                                                           // 			bodies[bi].pz += time * bodies[bi].vz;
-  0376: LOAD_PTR_64          r20 = *(r18 + 16)                                                                           // 			bodies[bi].pz += time * bodies[bi].vz;
-  0380: MADD_F64             r21, r6, r19, r20                                                                           // 			bodies[bi].pz += time * bodies[bi].vz;
-  0388: STORE_PTR_64         *(r18 + 16) = r21                                                                           // 			bodies[bi].pz += time * bodies[bi].vz;
-  0392: INC_JLT_I64          r14, r17, target=320                                                                        // 		for bi in 0..n_bodies {
-  0400: INC_JLT_I32          r12, r7, target=64                                                                          // 	for i in 0..iters {
-  0408: RETURN_BASE                                                                                                      // fn advance(time : f64, iters : i32, bodies : []Body, pairs : []BodyPair) : void {
-function 6 sim_system (script, params=4, frame=528, returns=8)
-  0000: LOAD_I16             r4 = 0                                                                                      // 	var count : i32 = 0;
-  0004: FRAME_PTR            r5, offset=72                                                                               // 	var bodies : [5]Body = undefined;
-  0012: FRAME_PTR            r6, offset=352                                                                              // 	var pairs : [10]BodyPair = undefined;
-  0020: LOAD_I16_64          r7 = 5                                                                                      // 	make_system(bodies);
-  0024: MOV_64               r55, r5                                                                                     // 	make_system(bodies);
-  0028: MOV_64               r56, r7                                                                                     // 	make_system(bodies);
-  0032: COPY                 dst=480, src=440, size=16                                                                   // 	make_system(bodies);
-  0048: CALL_DIRECT_S        function=2, arg_base=480                                                                    // 	make_system(bodies);
-  0052: LOAD_I16_64          r8 = 10                                                                                     // 	combinations(5, pairs);
-  0056: MOV_64               r55, r6                                                                                     // 	combinations(5, pairs);
-  0060: MOV_64               r56, r8                                                                                     // 	combinations(5, pairs);
-  0064: MOV_32               r1, r4                                                                                      // 	var count : i32 = 0;
-  0068: MOV_32               r2, r4                                                                                      // 	for i in 0..n - 1 {
-  0072: JGE_I32_S8           r2, 4, target=168                                                                           // 	for i in 0..n - 1 {
-  0080: ADD_I32_S8           r3, r2, 1                                                                                   // 		for j in i + 1..n {
-  0084: JGE_I32_S8           r3, 5, target=156                                                                           // 		for j in i + 1..n {
-  0092: SLICE_REF            r4, slice=440, idx=r1, type=i32, elem=8                                                     // 			pairs[count] = BodyPair { i, j };
-  0104: LOAD_I16_64          r54 = 0                                                                                     // 			pairs[count] = BodyPair { i, j };
-  0108: MOV_32               r54, r2                                                                                     // 			pairs[count] = BodyPair { i, j };
-  0112: STORE_F32            frame[436] = r3                                                                             // 			pairs[count] = BodyPair { i, j };
-  0116: MOV_64               r57, r54                                                                                    // 			pairs[count] = BodyPair { i, j };
-  0120: STORE_PTR            ptr=32, offset=0, src=456, size=8                                                           // 			pairs[count] = BodyPair { i, j };
-  0140: INC_I32              r1                                                                                          // 			count += 1;
-  0144: INC_I32              r3                                                                                          // 		for j in i + 1..n {
-  0148: JLT_I32_S8           r3, 5, target=92                                                                            // 		for j in i + 1..n {
-  0156: INC_I32              r2                                                                                          // 	for i in 0..n - 1 {
-  0160: JLT_I32_S8           r2, 4, target=80                                                                            // 	for i in 0..n - 1 {
-  0168: MOV_64               r58, r5                                                                                     // 	offset_momentum(bodies);
-  0172: MOV_64               r59, r7                                                                                     // 	offset_momentum(bodies);
-  0176: COPY                 dst=480, src=464, size=16                                                                   // 	offset_momentum(bodies);
-  0192: CALL_DIRECT_S        function=3, arg_base=480                                                                    // 	offset_momentum(bodies);
-  0196: MOV_64               r55, r5                                                                                     // 	_ = sum_energy(bodies, pairs);
-  0200: MOV_64               r56, r7                                                                                     // 	_ = sum_energy(bodies, pairs);
-  0204: MOV_64               r58, r6                                                                                     // 	_ = sum_energy(bodies, pairs);
-  0208: MOV_64               r59, r8                                                                                     // 	_ = sum_energy(bodies, pairs);
-  0212: COPY                 dst=480, src=440, size=16                                                                   // 	_ = sum_energy(bodies, pairs);
-  0228: COPY                 dst=496, src=464, size=16                                                                   // 	_ = sum_energy(bodies, pairs);
-  0244: CALL_DIRECT_S        function=4, arg_base=480                                                                    // 	_ = sum_energy(bodies, pairs);
-  0248: MOV_64               r4, r60                                                                                     // 	_ = sum_energy(bodies, pairs);
-  0252: LOAD_CONST_64        r4 = 0x3f847ae147ae147b                                                                     // 	advance(0.01, iters, bodies, pairs);
-  0264: MOV_64               r55, r5                                                                                     // 	advance(0.01, iters, bodies, pairs);
-  0268: MOV_64               r56, r7                                                                                     // 	advance(0.01, iters, bodies, pairs);
-  0272: MOV_64               r58, r6                                                                                     // 	advance(0.01, iters, bodies, pairs);
-  0276: MOV_64               r59, r8                                                                                     // 	advance(0.01, iters, bodies, pairs);
-  0280: MOV_64               r60, r4                                                                                     // 	advance(0.01, iters, bodies, pairs);
-  0284: MOV_32               r61, r0                                                                                     // 	advance(0.01, iters, bodies, pairs);
-  0288: COPY                 dst=492, src=440, size=16                                                                   // 	advance(0.01, iters, bodies, pairs);
-  0304: COPY                 dst=508, src=464, size=16                                                                   // 	advance(0.01, iters, bodies, pairs);
-  0320: CALL_DIRECT_S        function=5, arg_base=480                                                                    // 	advance(0.01, iters, bodies, pairs);
-  0324: MOV_64               r55, r5                                                                                     // 	return sum_energy(bodies, pairs);
-  0328: MOV_64               r56, r7                                                                                     // 	return sum_energy(bodies, pairs);
-  0332: MOV_64               r58, r6                                                                                     // 	return sum_energy(bodies, pairs);
-  0336: MOV_64               r59, r8                                                                                     // 	return sum_energy(bodies, pairs);
-  0340: COPY                 dst=480, src=440, size=16                                                                   // 	return sum_energy(bodies, pairs);
-  0356: COPY                 dst=496, src=464, size=16                                                                   // 	return sum_energy(bodies, pairs);
-  0372: CALL_DIRECT_S        function=4, arg_base=480                                                                    // 	return sum_energy(bodies, pairs);
-  0376: RETURN               src=480, size=8                                                                             // 	return sum_energy(bodies, pairs);
+  0020: MOV_64               r9, r3                                                                                      // 	for pi_ in 0..pairs.length {
+  0024: MOV_64               r10, r2                                                                                     // 	for pi_ in 0..pairs.length {
+  0028: LOAD_I16_64          r11 = 8                                                                                     // 	for pi_ in 0..pairs.length {
+  0032: MOV_64               r12, r8                                                                                     // 	for pi_ in 0..pairs.length {
+  0036: JLT_I64              r12, r9, target=52                                                                          // 	for pi_ in 0..pairs.length {
+  0044: MOV_64               r4, r7                                                                                      // 	for pi_ in 0..pairs.length {
+  0048: JUMP                 target=260                                                                                  // 	for pi_ in 0..pairs.length {
+  0052: MUL_I64              r13, r12, r11                                                                               // 	for pi_ in 0..pairs.length {
+  0056: ADD_I64              r14, r10, r13                                                                               // 		const b1 = bodies[pairs[pi_].first];
+  0060: LOAD_PTR_32          r15 = *(r14 + 0)                                                                            // 		const b1 = bodies[pairs[pi_].first];
+  0064: SLICE_REF            r13, slice=0, idx=r15, type=i32, elem=56                                                    // 		const b1 = bodies[pairs[pi_].first];
+  0076: LOAD_PTR             dst=408, ptr=104, offset=0, size=56                                                         // 		const b1 = bodies[pairs[pi_].first];
+  0096: COPY                 dst=240, src=408, size=56                                                                   // 		const b1 = bodies[pairs[pi_].first];
+  0112: LOAD_PTR_32          r15 = *(r14 + 4)                                                                            // 		const b2 = bodies[pairs[pi_].second];
+  0116: SLICE_REF            r13, slice=0, idx=r15, type=i32, elem=56                                                    // 		const b2 = bodies[pairs[pi_].second];
+  0128: LOAD_PTR             dst=408, ptr=104, offset=0, size=56                                                         // 		const b2 = bodies[pairs[pi_].second];
+  0148: COPY                 dst=296, src=408, size=56                                                                   // 		const b2 = bodies[pairs[pi_].second];
+  0164: MOV_64               r16, r30                                                                                    // 		const dx = b1.px - b2.px;
+  0168: MOV_64               r17, r37                                                                                    // 		const dx = b1.px - b2.px;
+  0172: SUB_F64              r18, r16, r17                                                                               // 		const dx = b1.px - b2.px;
+  0176: MOV_64               r16, r31                                                                                    // 		const dy = b1.py - b2.py;
+  0180: MOV_64               r17, r38                                                                                    // 		const dy = b1.py - b2.py;
+  0184: SUB_F64              r19, r16, r17                                                                               // 		const dy = b1.py - b2.py;
+  0188: MOV_64               r16, r32                                                                                    // 		const dz = b1.pz - b2.pz;
+  0192: MOV_64               r17, r39                                                                                    // 		const dz = b1.pz - b2.pz;
+  0196: SUB_F64              r20, r16, r17                                                                               // 		const dz = b1.pz - b2.pz;
+  0200: MOV_64               r16, r36                                                                                    // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0204: MOV_64               r17, r43                                                                                    // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0208: MUL_F64              r21, r16, r17                                                                               // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0212: MUL_F64              r16, r19, r19                                                                               // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0216: MADD_F64             r17, r18, r18, r16                                                                          // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0224: MADD_F64             r16, r20, r20, r17                                                                          // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0232: SQRT_F64             r17, r16                                                                                    // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0236: DIV_F64              r16, r21, r17                                                                               // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0240: SUB_F64              r17, r7, r16                                                                                // 		e -= (b1.mass * b2.mass) / math.sqrt_f64(dx * dx + dy * dy + dz * dz);
+  0244: ADD_I64_S8           r13, r12, 1                                                                                 // 	for pi_ in 0..pairs.length {
+  0248: MOV_64               r7, r17                                                                                     // 	for pi_ in 0..pairs.length {
+  0252: MOV_64               r12, r13                                                                                    // 	for pi_ in 0..pairs.length {
+  0256: JUMP                 target=36                                                                                   // 	for pi_ in 0..pairs.length {
+  0260: MOV_64               r9, r1                                                                                      // 	for bi in 0..bodies.length {
+  0264: MOV_64               r10, r0                                                                                     // 	for bi in 0..bodies.length {
+  0268: LOAD_I16_64          r11 = 56                                                                                    // 	for bi in 0..bodies.length {
+  0272: MOV_64               r7, r4                                                                                      // 	for bi in 0..bodies.length {
+  0276: JLT_I64              r8, r9, target=292                                                                          // 	for bi in 0..bodies.length {
+  0284: MOV_64               r5, r7                                                                                      // 	for bi in 0..bodies.length {
+  0288: JUMP                 target=412                                                                                  // 	for bi in 0..bodies.length {
+  0292: MUL_I64              r12, r8, r11                                                                                // 	for bi in 0..bodies.length {
+  0296: ADD_I64              r13, r10, r12                                                                               // 		const body = bodies[bi];
+  0300: LOAD_PTR             dst=408, ptr=104, offset=0, size=56                                                         // 		const body = bodies[bi];
+  0320: COPY                 dst=352, src=408, size=56                                                                   // 		const body = bodies[bi];
+  0336: MOV_64               r16, r50                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0340: MOV_64               r17, r47                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0344: MOV_64               r18, r47                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0348: MOV_64               r19, r48                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0352: MOV_64               r20, r48                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0356: MUL_F64              r21, r19, r20                                                                               // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0360: MADD_F64             r19, r17, r18, r21                                                                          // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0368: MOV_64               r17, r49                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0372: MOV_64               r18, r49                                                                                    // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0376: MADD_F64             r20, r17, r18, r19                                                                          // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0384: DIV_F64              r17, r20, r6                                                                                // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0388: MADD_F64             r18, r16, r17, r7                                                                           // 		e += body.mass * ((body.vx * body.vx + body.vy * body.vy + body.vz * body.vz) / 2.0);
+  0396: ADD_I64_S8           r12, r8, 1                                                                                  // 	for bi in 0..bodies.length {
+  0400: MOV_64               r7, r18                                                                                     // 	for bi in 0..bodies.length {
+  0404: MOV_64               r8, r12                                                                                     // 	for bi in 0..bodies.length {
+  0408: JUMP                 target=276                                                                                  // 	for bi in 0..bodies.length {
+  0412: RETURN               src=40, size=8                                                                              // 	return e;
+function 5 advance (script, params=44, frame=264, returns=0)
+  0000: COPY                 dst=32, src=28, size=16
+  0016: COPY                 dst=16, src=12, size=16
+  0032: LOAD_I16_64          r6 = 0                                                                                      // 		for pi_ in 0..n_pairs {
+  0036: MOV_64               r7, r5                                                                                      // 	const n_pairs = pairs.length;
+  0040: MOV_64               r8, r3                                                                                      // 	const n_bodies = bodies.length;
+  0044: LOAD_I16             r9 = 0                                                                                      // 	for i in 0..iters {
+  0048: MOV_64               r10, r4                                                                                     // 		for pi_ in 0..n_pairs {
+  0052: MOV_64               r11, r2                                                                                     // 		for bi in 0..n_bodies {
+  0056: JGE_I32              r9, r1, target=420                                                                          // 	for i in 0..iters {
+  0064: LOAD_I16_64          r12 = 8                                                                                     // 		for pi_ in 0..n_pairs {
+  0068: MOV_64               r13, r6                                                                                     // 		for pi_ in 0..n_pairs {
+  0072: JGE_I64              r13, r7, target=312                                                                         // 		for pi_ in 0..n_pairs {
+  0080: MUL_I64              r14, r13, r12                                                                               // 		for pi_ in 0..n_pairs {
+  0084: ADD_I64              r15, r10, r14                                                                               // 			const first = pairs[pi_].first;
+  0088: LOAD_PTR_32          r16 = *(r15 + 0)                                                                            // 			const first = pairs[pi_].first;
+  0092: LOAD_PTR_32          r17 = *(r15 + 4)                                                                            // 			const second = pairs[pi_].second;
+  0096: SLICE_REF            r14, slice=16, idx=r16, type=i32, elem=56                                                   // 			const dx = bodies[first].px - bodies[second].px;
+  0108: LOAD_PTR_64          r18 = *(r14 + 0)                                                                            // 			const dx = bodies[first].px - bodies[second].px;
+  0112: SLICE_REF            r15, slice=16, idx=r17, type=i32, elem=56                                                   // 			const dx = bodies[first].px - bodies[second].px;
+  0124: LOAD_PTR_64          r19 = *(r15 + 0)                                                                            // 			const dx = bodies[first].px - bodies[second].px;
+  0128: SUB_F64              r20, r18, r19                                                                               // 			const dx = bodies[first].px - bodies[second].px;
+  0132: LOAD_PTR_64          r18 = *(r14 + 8)                                                                            // 			const dy = bodies[first].py - bodies[second].py;
+  0136: LOAD_PTR_64          r19 = *(r15 + 8)                                                                            // 			const dy = bodies[first].py - bodies[second].py;
+  0140: SUB_F64              r21, r18, r19                                                                               // 			const dy = bodies[first].py - bodies[second].py;
+  0144: LOAD_PTR_64          r18 = *(r14 + 16)                                                                           // 			const dz = bodies[first].pz - bodies[second].pz;
+  0148: LOAD_PTR_64          r19 = *(r15 + 16)                                                                           // 			const dz = bodies[first].pz - bodies[second].pz;
+  0152: SUB_F64              r22, r18, r19                                                                               // 			const dz = bodies[first].pz - bodies[second].pz;
+  0156: MUL_F64              r18, r21, r21                                                                               // 			const d = dx * dx + dy * dy + dz * dz;
+  0160: MADD_F64             r19, r20, r20, r18                                                                          // 			const d = dx * dx + dy * dy + dz * dz;
+  0168: MADD_F64             r18, r22, r22, r19                                                                          // 			const d = dx * dx + dy * dy + dz * dz;
+  0176: SQRT_F64             r19, r18                                                                                    // 			const mag = time / (d * math.sqrt_f64(d));
+  0180: MUL_F64              r23, r18, r19                                                                               // 			const mag = time / (d * math.sqrt_f64(d));
+  0184: DIV_F64              r18, r0, r23                                                                                // 			const mag = time / (d * math.sqrt_f64(d));
+  0188: LOAD_PTR_64          r19 = *(r14 + 48)                                                                           // 			const b1m = bodies[first].mass * mag;
+  0192: MUL_F64              r23, r19, r18                                                                               // 			const b1m = bodies[first].mass * mag;
+  0196: LOAD_PTR_64          r19 = *(r15 + 48)                                                                           // 			const b2m = bodies[second].mass * mag;
+  0200: MUL_F64              r24, r19, r18                                                                               // 			const b2m = bodies[second].mass * mag;
+  0204: LOAD_PTR_64          r18 = *(r14 + 24)                                                                           // 			bodies[first].vx -= dx * b2m;
+  0208: NMADD_F64            r19, r20, r24, r18                                                                          // 			bodies[first].vx -= dx * b2m;
+  0216: STORE_PTR_64         *(r14 + 24) = r19                                                                           // 			bodies[first].vx -= dx * b2m;
+  0220: LOAD_PTR_64          r18 = *(r14 + 32)                                                                           // 			bodies[first].vy -= dy * b2m;
+  0224: NMADD_F64            r19, r21, r24, r18                                                                          // 			bodies[first].vy -= dy * b2m;
+  0232: STORE_PTR_64         *(r14 + 32) = r19                                                                           // 			bodies[first].vy -= dy * b2m;
+  0236: LOAD_PTR_64          r18 = *(r14 + 40)                                                                           // 			bodies[first].vz -= dz * b2m;
+  0240: NMADD_F64            r19, r22, r24, r18                                                                          // 			bodies[first].vz -= dz * b2m;
+  0248: STORE_PTR_64         *(r14 + 40) = r19                                                                           // 			bodies[first].vz -= dz * b2m;
+  0252: LOAD_PTR_64          r18 = *(r15 + 24)                                                                           // 			bodies[second].vx += dx * b1m;
+  0256: MADD_F64             r19, r20, r23, r18                                                                          // 			bodies[second].vx += dx * b1m;
+  0264: STORE_PTR_64         *(r15 + 24) = r19                                                                           // 			bodies[second].vx += dx * b1m;
+  0268: LOAD_PTR_64          r18 = *(r15 + 32)                                                                           // 			bodies[second].vy += dy * b1m;
+  0272: MADD_F64             r19, r21, r23, r18                                                                          // 			bodies[second].vy += dy * b1m;
+  0280: STORE_PTR_64         *(r15 + 32) = r19                                                                           // 			bodies[second].vy += dy * b1m;
+  0284: LOAD_PTR_64          r18 = *(r15 + 40)                                                                           // 			bodies[second].vz += dz * b1m;
+  0288: MADD_F64             r19, r22, r23, r18                                                                          // 			bodies[second].vz += dz * b1m;
+  0296: STORE_PTR_64         *(r15 + 40) = r19                                                                           // 			bodies[second].vz += dz * b1m;
+  0300: ADD_I64_S8           r14, r13, 1                                                                                 // 		for pi_ in 0..n_pairs {
+  0304: MOV_64               r13, r14                                                                                    // 		for pi_ in 0..n_pairs {
+  0308: JUMP                 target=72                                                                                   // 		for pi_ in 0..n_pairs {
+  0312: LOAD_I16_64          r14 = 56                                                                                    // 		for bi in 0..n_bodies {
+  0316: MOV_64               r12, r6                                                                                     // 		for bi in 0..n_bodies {
+  0320: JGE_I64              r12, r8, target=408                                                                         // 		for bi in 0..n_bodies {
+  0328: MUL_I64              r13, r12, r14                                                                               // 		for bi in 0..n_bodies {
+  0332: ADD_I64              r15, r11, r13                                                                               // 			bodies[bi].px += time * bodies[bi].vx;
+  0336: LOAD_PTR_64          r18 = *(r15 + 24)                                                                           // 			bodies[bi].px += time * bodies[bi].vx;
+  0340: LOAD_PTR_64          r19 = *(r15 + 0)                                                                            // 			bodies[bi].px += time * bodies[bi].vx;
+  0344: MADD_F64             r20, r0, r18, r19                                                                           // 			bodies[bi].px += time * bodies[bi].vx;
+  0352: STORE_PTR_64         *(r15 + 0) = r20                                                                            // 			bodies[bi].px += time * bodies[bi].vx;
+  0356: LOAD_PTR_64          r18 = *(r15 + 32)                                                                           // 			bodies[bi].py += time * bodies[bi].vy;
+  0360: LOAD_PTR_64          r19 = *(r15 + 8)                                                                            // 			bodies[bi].py += time * bodies[bi].vy;
+  0364: MADD_F64             r20, r0, r18, r19                                                                           // 			bodies[bi].py += time * bodies[bi].vy;
+  0372: STORE_PTR_64         *(r15 + 8) = r20                                                                            // 			bodies[bi].py += time * bodies[bi].vy;
+  0376: LOAD_PTR_64          r18 = *(r15 + 40)                                                                           // 			bodies[bi].pz += time * bodies[bi].vz;
+  0380: LOAD_PTR_64          r19 = *(r15 + 16)                                                                           // 			bodies[bi].pz += time * bodies[bi].vz;
+  0384: MADD_F64             r20, r0, r18, r19                                                                           // 			bodies[bi].pz += time * bodies[bi].vz;
+  0392: STORE_PTR_64         *(r15 + 16) = r20                                                                           // 			bodies[bi].pz += time * bodies[bi].vz;
+  0396: ADD_I64_S8           r13, r12, 1                                                                                 // 		for bi in 0..n_bodies {
+  0400: MOV_64               r12, r13                                                                                    // 		for bi in 0..n_bodies {
+  0404: JUMP                 target=320                                                                                  // 		for bi in 0..n_bodies {
+  0408: ADD_I32_S8           r16, r9, 1                                                                                  // 	for i in 0..iters {
+  0412: MOV_32               r9, r16                                                                                     // 	for i in 0..iters {
+  0416: JUMP                 target=56                                                                                   // 	for i in 0..iters {
+  0420: RETURN_BASE                                                                                                      // fn advance(time : f64, iters : i32, bodies : []Body, pairs : []BodyPair) : void {
+function 6 sim_system (script, params=4, frame=736, returns=8)
+  0000: LOAD_I16             r5 = 0                                                                                      // 	var count : i32 = 0;
+  0004: LOAD_I16_64          r6 = 0                                                                                      // 	var px = 0.0;
+  0008: LOAD_I16_64          r7 = 0                                                                                      // 	for bi in 0..bodies.length {
+  0012: LOAD_I16_64          r8 = 56                                                                                     // 	for bi in 0..bodies.length {
+  0016: FRAME_PTR            r9, offset=280                                                                              // 	var bodies : [5]Body = undefined;
+  0024: FRAME_PTR            r10, offset=560                                                                             // 	var pairs : [10]BodyPair = undefined;
+  0032: LOAD_I16_64          r11 = 5                                                                                     // 	make_system(bodies);
+  0036: MOV_64               r81, r9                                                                                     // 	make_system(bodies);
+  0040: MOV_64               r82, r11                                                                                    // 	make_system(bodies);
+  0044: COPY                 dst=688, src=648, size=16                                                                   // 	make_system(bodies);
+  0060: CALL_DIRECT_S        function=2, arg_base=688                                                                    // 	make_system(bodies);
+  0064: LOAD_I16_64          r12 = 10                                                                                    // 	combinations(5, pairs);
+  0068: MOV_64               r81, r10                                                                                    // 	combinations(5, pairs);
+  0072: MOV_64               r82, r12                                                                                    // 	combinations(5, pairs);
+  0076: MOV_32               r13, r5                                                                                     // 	for i in 0..n - 1 {
+  0080: MOV_32               r14, r5                                                                                     // 	for i in 0..n - 1 {
+  0084: JGE_I32_S8           r14, 4, target=200                                                                          // 	for i in 0..n - 1 {
+  0092: ADD_I32_S8           r15, r14, 1                                                                                 // 		for j in i + 1..n {
+  0096: MOV_32               r16, r13                                                                                    // 		for j in i + 1..n {
+  0100: MOV_32               r17, r15                                                                                    // 		for j in i + 1..n {
+  0104: JLT_I32_S8           r17, 5, target=120                                                                          // 		for j in i + 1..n {
+  0112: MOV_32               r1, r16                                                                                     // 		for j in i + 1..n {
+  0116: JUMP                 target=188                                                                                  // 		for j in i + 1..n {
+  0120: SLICE_REF            r18, slice=648, idx=r16, type=i32, elem=8                                                   // 			pairs[count] = BodyPair { i, j };
+  0132: LOAD_I16_64          r80 = 0                                                                                     // 			pairs[count] = BodyPair { i, j };
+  0136: MOV_32               r80, r14                                                                                    // 			pairs[count] = BodyPair { i, j };
+  0140: STORE_F32            frame[644] = r17                                                                            // 			pairs[count] = BodyPair { i, j };
+  0144: MOV_64               r83, r80                                                                                    // 			pairs[count] = BodyPair { i, j };
+  0148: STORE_PTR            ptr=144, offset=0, src=664, size=8                                                          // 			pairs[count] = BodyPair { i, j };
+  0168: ADD_I32_S8           r19, r16, 1                                                                                 // 			count += 1;
+  0172: ADD_I32_S8           r20, r17, 1                                                                                 // 		for j in i + 1..n {
+  0176: MOV_32               r16, r19                                                                                    // 		for j in i + 1..n {
+  0180: MOV_32               r17, r20                                                                                    // 		for j in i + 1..n {
+  0184: JUMP                 target=104                                                                                  // 		for j in i + 1..n {
+  0188: MOV_32               r13, r1                                                                                     // 	for i in 0..n - 1 {
+  0192: MOV_32               r14, r15                                                                                    // 	for i in 0..n - 1 {
+  0196: JUMP                 target=84                                                                                   // 	for i in 0..n - 1 {
+  0200: MOV_64               r84, r9                                                                                     // 	offset_momentum(bodies);
+  0204: MOV_64               r85, r11                                                                                    // 	offset_momentum(bodies);
+  0208: MOV_64               r18, r85                                                                                    // 	for bi in 0..bodies.length {
+  0212: MOV_64               r21, r84                                                                                    // 	for bi in 0..bodies.length {
+  0216: MOV_64               r22, r6                                                                                     // 	for bi in 0..bodies.length {
+  0220: MOV_64               r23, r6                                                                                     // 	for bi in 0..bodies.length {
+  0224: JLT_I64              r7, r18, target=248                                                                         // 	for bi in 0..bodies.length {
+  0232: MOV_64               r2, r6                                                                                      // 	for bi in 0..bodies.length {
+  0236: MOV_64               r3, r22                                                                                     // 	for bi in 0..bodies.length {
+  0240: MOV_64               r4, r23                                                                                     // 	for bi in 0..bodies.length {
+  0244: JUMP                 target=328                                                                                  // 	for bi in 0..bodies.length {
+  0248: MUL_I64              r24, r7, r8                                                                                 // 	for bi in 0..bodies.length {
+  0252: ADD_I64              r25, r21, r24                                                                               // 		px -= bodies[bi].vx * bodies[bi].mass;
+  0256: LOAD_PTR_64          r26 = *(r25 + 24)                                                                           // 		px -= bodies[bi].vx * bodies[bi].mass;
+  0260: LOAD_PTR_64          r27 = *(r25 + 48)                                                                           // 		px -= bodies[bi].vx * bodies[bi].mass;
+  0264: NMADD_F64            r28, r26, r27, r6                                                                           // 		px -= bodies[bi].vx * bodies[bi].mass;
+  0272: LOAD_PTR_64          r26 = *(r25 + 32)                                                                           // 		py -= bodies[bi].vy * bodies[bi].mass;
+  0276: LOAD_PTR_64          r27 = *(r25 + 48)                                                                           // 		py -= bodies[bi].vy * bodies[bi].mass;
+  0280: NMADD_F64            r29, r26, r27, r22                                                                          // 		py -= bodies[bi].vy * bodies[bi].mass;
+  0288: LOAD_PTR_64          r26 = *(r25 + 40)                                                                           // 		pz -= bodies[bi].vz * bodies[bi].mass;
+  0292: LOAD_PTR_64          r27 = *(r25 + 48)                                                                           // 		pz -= bodies[bi].vz * bodies[bi].mass;
+  0296: NMADD_F64            r30, r26, r27, r23                                                                          // 		pz -= bodies[bi].vz * bodies[bi].mass;
+  0304: ADD_I64_S8           r24, r7, 1                                                                                  // 	for bi in 0..bodies.length {
+  0308: MOV_64               r6, r28                                                                                     // 	for bi in 0..bodies.length {
+  0312: MOV_64               r7, r24                                                                                     // 	for bi in 0..bodies.length {
+  0316: MOV_64               r23, r30                                                                                    // 	for bi in 0..bodies.length {
+  0320: MOV_64               r22, r29                                                                                    // 	for bi in 0..bodies.length {
+  0324: JUMP                 target=224                                                                                  // 	for bi in 0..bodies.length {
+  0328: SLICE_REF            r7, slice=672, idx=r5, type=i32, elem=56                                                    // 	bodies[0].vx = px / bodies[0].mass;
+  0340: LOAD_PTR_64          r6 = *(r7 + 48)                                                                             // 	bodies[0].vx = px / bodies[0].mass;
+  0344: DIV_F64              r22, r2, r6                                                                                 // 	bodies[0].vx = px / bodies[0].mass;
+  0348: STORE_PTR_64         *(r7 + 24) = r22                                                                            // 	bodies[0].vx = px / bodies[0].mass;
+  0352: LOAD_PTR_64          r6 = *(r7 + 48)                                                                             // 	bodies[0].vy = py / bodies[0].mass;
+  0356: DIV_F64              r22, r3, r6                                                                                 // 	bodies[0].vy = py / bodies[0].mass;
+  0360: STORE_PTR_64         *(r7 + 32) = r22                                                                            // 	bodies[0].vy = py / bodies[0].mass;
+  0364: LOAD_PTR_64          r6 = *(r7 + 48)                                                                             // 	bodies[0].vz = pz / bodies[0].mass;
+  0368: DIV_F64              r22, r4, r6                                                                                 // 	bodies[0].vz = pz / bodies[0].mass;
+  0372: STORE_PTR_64         *(r7 + 40) = r22                                                                            // 	bodies[0].vz = pz / bodies[0].mass;
+  0376: MOV_64               r81, r9                                                                                     // 	_ = sum_energy(bodies, pairs);
+  0380: MOV_64               r82, r11                                                                                    // 	_ = sum_energy(bodies, pairs);
+  0384: MOV_64               r84, r10                                                                                    // 	_ = sum_energy(bodies, pairs);
+  0388: MOV_64               r85, r12                                                                                    // 	_ = sum_energy(bodies, pairs);
+  0392: COPY                 dst=688, src=648, size=16                                                                   // 	_ = sum_energy(bodies, pairs);
+  0408: COPY                 dst=704, src=672, size=16                                                                   // 	_ = sum_energy(bodies, pairs);
+  0424: CALL_DIRECT_S        function=4, arg_base=688                                                                    // 	_ = sum_energy(bodies, pairs);
+  0428: MOV_64               r6, r86                                                                                     // 	_ = sum_energy(bodies, pairs);
+  0432: LOAD_CONST_64        r6 = 0x3f847ae147ae147b                                                                     // 	advance(0.01, iters, bodies, pairs);
+  0444: MOV_64               r81, r9                                                                                     // 	advance(0.01, iters, bodies, pairs);
+  0448: MOV_64               r82, r11                                                                                    // 	advance(0.01, iters, bodies, pairs);
+  0452: MOV_64               r84, r10                                                                                    // 	advance(0.01, iters, bodies, pairs);
+  0456: MOV_64               r85, r12                                                                                    // 	advance(0.01, iters, bodies, pairs);
+  0460: MOV_64               r86, r6                                                                                     // 	advance(0.01, iters, bodies, pairs);
+  0464: MOV_32               r87, r0                                                                                     // 	advance(0.01, iters, bodies, pairs);
+  0468: COPY                 dst=704, src=648, size=16                                                                   // 	advance(0.01, iters, bodies, pairs);
+  0484: COPY                 dst=720, src=672, size=16                                                                   // 	advance(0.01, iters, bodies, pairs);
+  0500: CALL_DIRECT_S        function=5, arg_base=688                                                                    // 	advance(0.01, iters, bodies, pairs);
+  0504: MOV_64               r81, r9                                                                                     // 	return sum_energy(bodies, pairs);
+  0508: MOV_64               r82, r11                                                                                    // 	return sum_energy(bodies, pairs);
+  0512: MOV_64               r84, r10                                                                                    // 	return sum_energy(bodies, pairs);
+  0516: MOV_64               r85, r12                                                                                    // 	return sum_energy(bodies, pairs);
+  0520: COPY                 dst=688, src=648, size=16                                                                   // 	return sum_energy(bodies, pairs);
+  0536: COPY                 dst=704, src=672, size=16                                                                   // 	return sum_energy(bodies, pairs);
+  0552: CALL_DIRECT_S        function=4, arg_base=688                                                                    // 	return sum_energy(bodies, pairs);
+  0556: RETURN               src=688, size=8                                                                             // 	return sum_energy(bodies, pairs);
 function 7 main (script, params=0, frame=16, returns=8)
   0000: LOAD_CONST_32        r1 = 0x0007a120                                                                             // 	return sim_system(500000);
   0008: CALL_DIRECT_S        function=6, arg_base=8                                                                      // 	return sim_system(500000);
@@ -402,7 +490,8 @@ function 38 hypot (native, params=8, frame=8, returns=4)
 function 39 hypot_f64 (native, params=16, frame=16, returns=8)
 function 40 fmod (native, params=8, frame=8, returns=4)
 function 41 fmod_f64 (native, params=16, frame=16, returns=8)
-function 42  (script, params=0, frame=16, returns=0)
+function 42 leading_zeros (native, params=4, frame=4, returns=4)
+function 43  (script, params=0, frame=16, returns=0)
   0000: LOAD_CONST_64        r0 = 0x400921fb54442d18                                                                     // const pi = 3.14159265358979323846;
   0012: GLOBAL_PTR           r1, offset=0                                                                                // const pi = 3.14159265358979323846;
   0020: STORE_PTR_64         *(r1 + 0) = r0                                                                              // const pi = 3.14159265358979323846;

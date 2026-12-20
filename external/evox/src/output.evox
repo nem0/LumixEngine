@@ -1,0 +1,100 @@
+// Port of OutputFormatter (utils.h) and the source location table (token.h).
+
+import "capi_types"
+import "token"
+import "list"
+import "base"
+import "ast"
+
+struct Output {
+	host : *ex_host;
+	module : *Module;
+	has_error : bool;
+}
+
+fn print_text(out : *Output, text : ex_string_view) : void {
+	if (out.host.print as cptr) == null { return; }
+	out.host.print(out.host.diagnostics_userdata, text);
+}
+
+fn print_string(out : *Output, text : cstr) : void {
+	print_text(out, string_of(text));
+}
+
+fn print_int(out : *Output, value : i64) : void {
+	var digits : [24]u8 = undefined;
+	var i : i32 = 24;
+	var v : u64 = value < 0 ? (-value) as u64 : value as u64;
+	while true {
+		i -= 1;
+		digits[i] = (48 + v % 10) as u8;
+		v /= 10;
+		if v == 0 { break; }
+	}
+	if value < 0 {
+		i -= 1;
+		digits[i] = 45;
+	}
+	const text = digits[i:24];
+	print_text(out, ex_string_view { ((text as []byte) as cptr) as cstr, text.length as i64 });
+}
+
+fn source_location(module : *Module, token : *Token) : ?*SourceLocEntry {
+	if token.src_loc == EX_INVALID_SOURCE_LOC or token.src_loc >= (module.src_locs.size as u32) { return null; }
+	return vec_at(&module.src_locs, token.src_loc as i32);
+}
+
+fn report_location(out : *Output, token : *Token) : void {
+	var name = empty_string();
+	var line : i64 = 0;
+	var column : i64 = 0;
+	if const location = source_location(out.module, token) {
+		if location.unit_index < (out.module.units.size as u32) {
+			const unit = list_at(&out.module.units, location.unit_index as i32).*;
+			name = unit.path;
+		}
+		line = location.line as i64;
+		column = location.column as i64;
+		if (out.host.diagnostic as cptr) != null {
+			const length = token.value.length > 0 ? token.value.length as u32 : 1;
+			out.host.diagnostic(out.host.diagnostics_userdata, name, location.line, location.column, length);
+		}
+	}
+	if name.length > 0 { print_text(out, name); }
+	print_string(out, ":");
+	print_int(out, line);
+	print_string(out, ":");
+	print_int(out, column);
+	print_string(out, ": ");
+}
+
+// Only the first error is reported, as in OutputFormatter.
+fn error_at(out : *Output, token : Token, message : cstr) : void {
+	if out.has_error { return; }
+	out.has_error = true;
+	var t = token;
+	report_location(out, &t);
+	print_string(out, message);
+	print_string(out, "
+");
+}
+
+fn error_at_name(out : *Output, token : Token, message : cstr, name : ex_string_view) : void {
+	if out.has_error { return; }
+	out.has_error = true;
+	var t = token;
+	report_location(out, &t);
+	print_string(out, message);
+	print_text(out, name);
+	print_string(out, "
+");
+}
+
+fn output_error(out : *Output, message : cstr, name : ex_string_view) : void {
+	if out.has_error { return; }
+	out.has_error = true;
+	print_string(out, message);
+	print_text(out, name);
+	print_string(out, "
+");
+}

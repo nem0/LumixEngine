@@ -10,74 +10,90 @@ function 2 cabs (script, params=16, frame=32, returns=8)
   0004: MADD_F64             r3, r1, r1, r2                                                                              // 	return re * re - im * (-im);
   0012: SQRT_F64             r2, r3                                                                                      // 	return math.sqrt_f64(norm2(re, im));
   0016: RETURN               src=16, size=8                                                                              // 	return math.sqrt_f64(norm2(re, im));
-function 3 level (script, params=16, frame=80, returns=4)
+function 3 level (script, params=16, frame=112, returns=4)
+  0000: LOAD_CONST_64        r4 = 0x4000000000000000                                                                     // 		if cabs(zre, zim) > 2.0 {
+  0012: LOAD_I16             r5 = 0                                                                                      // 	for l in 0..255 {
+  0016: LOAD_I16             r6 = 255                                                                                    // 	for l in 0..255 {
+  0020: MOV_64               r7, r0                                                                                      // 	for l in 0..255 {
+  0024: MOV_64               r8, r1                                                                                      // 	for l in 0..255 {
+  0028: JGE_I32              r5, r6, target=128                                                                          // 	for l in 0..255 {
+  0036: MUL_F64              r9, r7, r7                                                                                  // 		const tre = zre * zre - zim * zim;
+  0040: NMADD_F64            r10, r8, r8, r9                                                                             // 		const tre = zre * zre - zim * zim;
+  0048: MUL_F64              r9, r7, r8                                                                                  // 		const tim = zre * zim + zim * zre;
+  0052: ADD_F64              r11, r9, r9                                                                                 // 		const tim = zre * zim + zim * zre;
+  0056: ADD_F64              r9, r10, r0                                                                                 // 		zre = tre + x;
+  0060: ADD_F64              r10, r11, r1                                                                                // 		zim = tim + y;
+  0064: MUL_F64              r11, r9, r9                                                                                 // 	return re * re - im * (-im);
+  0068: MADD_F64             r12, r10, r10, r11                                                                          // 	return re * re - im * (-im);
+  0076: SQRT_F64             r11, r12                                                                                    // 	return math.sqrt_f64(norm2(re, im));
+  0080: JLE_F64              r11, r4, target=100                                                                         // 		if cabs(zre, zim) > 2.0 {
+  0088: RETURN               src=40, size=4                                                                              // 			return l;
+  0100: MOV_64               r2, r9                                                                                      // 	for l in 0..255 {
+  0104: MOV_64               r3, r10                                                                                     // 	for l in 0..255 {
+  0108: ADD_I32_S8           r13, r5, 1                                                                                  // 	for l in 0..255 {
+  0112: MOV_64               r7, r2                                                                                      // 	for l in 0..255 {
+  0116: MOV_32               r5, r13                                                                                     // 	for l in 0..255 {
+  0120: MOV_64               r8, r3                                                                                      // 	for l in 0..255 {
+  0124: JUMP                 target=28                                                                                   // 	for l in 0..255 {
+  0128: RETURN               src=48, size=4                                                                              // 	return 255;
+function 4 main (script, params=0, frame=208, returns=4)
   0000: LOAD_CONST_64        r5 = 0x4000000000000000                                                                     // 		if cabs(zre, zim) > 2.0 {
-  0012: MOV_64               r2, r0                                                                                      // 	var zre = x;
-  0016: MOV_64               r3, r1                                                                                      // 	var zim = y;
-  0020: LOAD_I16             r4 = 0                                                                                      // 	for l in 0..255 {
-  0024: LOAD_I16             r6 = 255                                                                                    // 	for l in 0..255 {
-  0028: JGE_I32              r4, r6, target=116                                                                          // 	for l in 0..255 {
-  0036: MUL_F64              r7, r2, r2                                                                                  // 		const tre = zre * zre - zim * zim;
-  0040: NMADD_F64            r8, r3, r3, r7                                                                              // 		const tre = zre * zre - zim * zim;
-  0048: MUL_F64              r7, r2, r3                                                                                  // 		const tim = zre * zim + zim * zre;
-  0052: ADD_F64              r9, r7, r7                                                                                  // 		const tim = zre * zim + zim * zre;
-  0056: ADD_F64              r7, r8, r0                                                                                  // 		zre = tre + x;
-  0060: MOV_64               r2, r7                                                                                      // 		zre = tre + x;
-  0064: ADD_F64              r8, r9, r1                                                                                  // 		zim = tim + y;
-  0068: MOV_64               r3, r8                                                                                      // 		zim = tim + y;
-  0072: MUL_F64              r9, r7, r7                                                                                  // 	return re * re - im * (-im);
-  0076: MADD_F64             r7, r8, r8, r9                                                                              // 	return re * re - im * (-im);
-  0084: SQRT_F64             r8, r7                                                                                      // 	return math.sqrt_f64(norm2(re, im));
-  0088: JLE_F64              r8, r5, target=108                                                                          // 		if cabs(zre, zim) > 2.0 {
-  0096: RETURN               src=32, size=4                                                                              // 			return l;
-  0108: INC_JLT_I32          r4, r6, target=36                                                                           // 	for l in 0..255 {
-  0116: RETURN               src=48, size=4                                                                              // 	return 255;
-function 4 main (script, params=0, frame=168, returns=4)
-  0000: LOAD_CONST_64        r8 = 0x4000000000000000                                                                     // 		if cabs(zre, zim) > 2.0 {
-  0012: LOAD_I16             r9 = 0                                                                                      // 	for l in 0..255 {
-  0016: LOAD_I16             r10 = 255                                                                                   // 	for l in 0..255 {
-  0020: LOAD_CONST_64        r11 = 0xc000000000000000                                                                    // 	const xmin = -2.0;
-  0032: LOAD_I16             r12 = 256                                                                                   // 	const n = 256;
-  0036: LOAD_CONST_64        r13 = 0x4010000000000000                                                                    // 	const dx = 4.0 / (n as f64);
-  0048: CAST                 r14, r12, i32 -> f64                                                                        // 	const dx = 4.0 / (n as f64);
-  0056: DIV_F64              r15, r13, r14                                                                               // 	const dx = 4.0 / (n as f64);
-  0060: DIV_F64              r16, r13, r14                                                                               // 	const dy = 4.0 / (n as f64);
-  0064: MOV_32               r0, r9                                                                                      // 	var result : i32 = 0;
-  0068: MOV_32               r1, r9                                                                                      // 	for i in 0..n {
-  0072: JGE_I32              r1, r12, target=256                                                                         // 	for i in 0..n {
-  0080: CAST                 r13, r1, i32 -> f64                                                                         // 		const x = xmin + (i as f64) * dx;
-  0088: MADD_F64             r2, r13, r15, r11                                                                           // 		const x = xmin + (i as f64) * dx;
-  0096: MOV_32               r3, r9                                                                                      // 		for j in 0..n {
-  0100: JGE_I32              r3, r12, target=248                                                                         // 		for j in 0..n {
-  0108: MOV_32               r13, r3                                                                                     // 			const y = ymin + (j as f64) * dy;
-  0112: CAST                 r14, r13, i32 -> f64                                                                        // 			const y = ymin + (j as f64) * dy;
-  0120: MADD_F64             r17, r14, r16, r11                                                                          // 			const y = ymin + (j as f64) * dy;
-  0128: MOV_64               r14, r2                                                                                     // 			result += level(x, y);
-  0132: MOV_64               r4, r14                                                                                     // 	var zre = x;
-  0136: MOV_64               r5, r17                                                                                     // 	var zim = y;
-  0140: MOV_32               r6, r9                                                                                      // 	for l in 0..255 {
-  0144: JGE_I32              r6, r10, target=228                                                                         // 	for l in 0..255 {
-  0152: MUL_F64              r18, r4, r4                                                                                 // 		const tre = zre * zre - zim * zim;
-  0156: NMADD_F64            r19, r5, r5, r18                                                                            // 		const tre = zre * zre - zim * zim;
-  0164: MUL_F64              r18, r4, r5                                                                                 // 		const tim = zre * zim + zim * zre;
-  0168: ADD_F64              r20, r18, r18                                                                               // 		const tim = zre * zim + zim * zre;
-  0172: ADD_F64              r18, r19, r14                                                                               // 		zre = tre + x;
-  0176: MOV_64               r4, r18                                                                                     // 		zre = tre + x;
-  0180: ADD_F64              r19, r20, r17                                                                               // 		zim = tim + y;
-  0184: MOV_64               r5, r19                                                                                     // 		zim = tim + y;
-  0188: MUL_F64              r20, r18, r18                                                                               // 	return re * re - im * (-im);
-  0192: MADD_F64             r18, r19, r19, r20                                                                          // 	return re * re - im * (-im);
-  0200: SQRT_F64             r19, r18                                                                                    // 	return math.sqrt_f64(norm2(re, im));
-  0204: JLE_F64              r19, r8, target=220                                                                         // 		if cabs(zre, zim) > 2.0 {
-  0212: MOV_32               r7, r6                                                                                      // 			return l;
-  0216: JUMP                 target=232                                                                                  // 			return l;
-  0220: INC_JLT_I32          r6, r10, target=152                                                                         // 	for l in 0..255 {
-  0228: MOV_32               r7, r10                                                                                     // 	return 255;
-  0232: ADD_I32              r0, r0, r7                                                                                  // 			result += level(x, y);
-  0236: ADD_I32_S8           r3, r13, 1                                                                                  // 		for j in 0..n {
-  0240: JLT_I32              r3, r12, target=108                                                                         // 		for j in 0..n {
-  0248: INC_JLT_I32          r1, r12, target=80                                                                          // 	for i in 0..n {
-  0256: RETURN_BASE                                                                                                      // 	return result;
+  0012: LOAD_I16             r6 = 0                                                                                      // 	for l in 0..255 {
+  0016: LOAD_I16             r7 = 255                                                                                    // 	for l in 0..255 {
+  0020: LOAD_CONST_64        r8 = 0xc000000000000000                                                                     // 	const xmin = -2.0;
+  0032: LOAD_I16             r9 = 256                                                                                    // 	const n = 256;
+  0036: LOAD_CONST_64        r10 = 0x4010000000000000                                                                    // 	const dx = 4.0 / (n as f64);
+  0048: CAST                 r11, r9, i32 -> f64                                                                         // 	const dx = 4.0 / (n as f64);
+  0056: DIV_F64              r12, r10, r11                                                                               // 	const dx = 4.0 / (n as f64);
+  0060: DIV_F64              r13, r10, r11                                                                               // 	const dy = 4.0 / (n as f64);
+  0064: MOV_32               r14, r6                                                                                     // 	for i in 0..n {
+  0068: MOV_32               r15, r6                                                                                     // 	for i in 0..n {
+  0072: JLT_I32              r15, r9, target=88                                                                          // 	for i in 0..n {
+  0080: MOV_32               r0, r14                                                                                     // 	for i in 0..n {
+  0084: JUMP                 target=292                                                                                  // 	for i in 0..n {
+  0088: CAST                 r10, r15, i32 -> f64                                                                        // 		const x = xmin + (i as f64) * dx;
+  0096: MADD_F64             r11, r10, r12, r8                                                                           // 		const x = xmin + (i as f64) * dx;
+  0104: MOV_32               r16, r14                                                                                    // 		for j in 0..n {
+  0108: MOV_32               r17, r6                                                                                     // 		for j in 0..n {
+  0112: JLT_I32              r17, r9, target=128                                                                         // 		for j in 0..n {
+  0120: MOV_32               r1, r16                                                                                     // 		for j in 0..n {
+  0124: JUMP                 target=276                                                                                  // 		for j in 0..n {
+  0128: CAST                 r10, r17, i32 -> f64                                                                        // 			const y = ymin + (j as f64) * dy;
+  0136: MADD_F64             r18, r10, r13, r8                                                                           // 			const y = ymin + (j as f64) * dy;
+  0144: MOV_64               r10, r11                                                                                    // 	for l in 0..255 {
+  0148: MOV_32               r20, r6                                                                                     // 	for l in 0..255 {
+  0152: MOV_64               r19, r18                                                                                    // 	for l in 0..255 {
+  0156: JGE_I32              r20, r7, target=252                                                                         // 	for l in 0..255 {
+  0164: MUL_F64              r21, r10, r10                                                                               // 		const tre = zre * zre - zim * zim;
+  0168: NMADD_F64            r22, r19, r19, r21                                                                          // 		const tre = zre * zre - zim * zim;
+  0176: MUL_F64              r21, r10, r19                                                                               // 		const tim = zre * zim + zim * zre;
+  0180: ADD_F64              r23, r21, r21                                                                               // 		const tim = zre * zim + zim * zre;
+  0184: ADD_F64              r21, r22, r11                                                                               // 		zre = tre + x;
+  0188: ADD_F64              r22, r23, r18                                                                               // 		zim = tim + y;
+  0192: MUL_F64              r23, r21, r21                                                                               // 	return re * re - im * (-im);
+  0196: MADD_F64             r24, r22, r22, r23                                                                          // 	return re * re - im * (-im);
+  0204: SQRT_F64             r23, r24                                                                                    // 	return math.sqrt_f64(norm2(re, im));
+  0208: JLE_F64              r23, r5, target=224                                                                         // 		if cabs(zre, zim) > 2.0 {
+  0216: MOV_32               r2, r20                                                                                     // 			return l;
+  0220: JUMP                 target=256                                                                                  // 			return l;
+  0224: MOV_64               r3, r21                                                                                     // 	for l in 0..255 {
+  0228: MOV_64               r4, r22                                                                                     // 	for l in 0..255 {
+  0232: ADD_I32_S8           r25, r20, 1                                                                                 // 	for l in 0..255 {
+  0236: MOV_64               r10, r3                                                                                     // 	for l in 0..255 {
+  0240: MOV_32               r20, r25                                                                                    // 	for l in 0..255 {
+  0244: MOV_64               r19, r4                                                                                     // 	for l in 0..255 {
+  0248: JUMP                 target=156                                                                                  // 	for l in 0..255 {
+  0252: MOV_32               r2, r7                                                                                      // 	return 255;
+  0256: ADD_I32              r20, r16, r2                                                                                // 			result += level(x, y);
+  0260: ADD_I32_S8           r25, r17, 1                                                                                 // 		for j in 0..n {
+  0264: MOV_32               r16, r20                                                                                    // 		for j in 0..n {
+  0268: MOV_32               r17, r25                                                                                    // 		for j in 0..n {
+  0272: JUMP                 target=112                                                                                  // 		for j in 0..n {
+  0276: ADD_I32_S8           r16, r15, 1                                                                                 // 	for i in 0..n {
+  0280: MOV_32               r14, r1                                                                                     // 	for i in 0..n {
+  0284: MOV_32               r15, r16                                                                                    // 	for i in 0..n {
+  0288: JUMP                 target=72                                                                                   // 	for i in 0..n {
+  0292: RETURN_BASE                                                                                                      // 	return result;
 function 5 sin (native, params=4, frame=4, returns=4)
 function 6 cos (native, params=4, frame=4, returns=4)
 function 7 sqrt (native, params=4, frame=4, returns=4)
@@ -112,3 +128,4 @@ function 35 hypot (native, params=8, frame=8, returns=4)
 function 36 hypot_f64 (native, params=16, frame=16, returns=8)
 function 37 fmod (native, params=8, frame=8, returns=4)
 function 38 fmod_f64 (native, params=16, frame=16, returns=8)
+function 39 leading_zeros (native, params=4, frame=4, returns=4)

@@ -15,8 +15,8 @@
 #include "renderer/model.h"
 #include "renderer/render_module.h"
 #include "engine/world.h"
-#include "evox/capi.h"
-#include "evox/arena.h"
+#include "evox/evox.h"
+#include "evox/evox.h"
 #include "evox/evox_module.h"
 
 namespace Lumix

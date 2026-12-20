@@ -1,0 +1,426 @@
+// Port of compiler.cpp: unary, binary, ternary and cast expressions.
+
+import "capi_types"
+import "token"
+import "list"
+import "base"
+import "ast"
+import "types"
+import "check/core"
+import "check/concrete"
+import "check/comptime"
+import "check/decl"
+import "check/expr"
+import "check/clone"
+import "check/resolve"
+import "check/interpret"
+import "check/call"
+import "check/stmt"
+
+fn apply_operator_overload(c : *Checker, result : OverloadResult, expr : *Expression, op : TokenType, operator_fn : *?*FunctionExpression, function : ?*FunctionExpression, t : *ResolvedType, stage : EvalStage) : ?*Expression {
+	match result {
+		case OverloadResult.FOUND:
+			operator_fn.* = function;
+			return resolved(expr, t, stage);
+		case OverloadResult.AMBIGUOUS: return error_expr_name(c, expr.token, "Ambiguous operator overload: ", operator_symbol_name(op));
+		case OverloadResult.NOT_FOUND: return error_expr_name(c, expr.token, "No matching operator overload: ", operator_symbol_name(op));
+		case: return null;
+	}
+	return null;
+}
+
+fn struct_host(t : *ResolvedType) : *StructExpression {
+	return cast(t, StructResolvedType).decl;
+}
+
+fn check_negated_literal(c : *Checker, expr : *Expression, literal : *Expression, hint : ?*ResolvedType) : ?*Expression {
+	const lit = cast(literal, IntLiteralExpression);
+	literal.resolved_type = primitive(c, TypeKind.UNTYPED_INT);
+	var int_hint = unresolved_type();
+	if const wanted = hint { int_hint = unwrap_nullable(wanted); }
+	if is_numeric_type(int_hint) {
+		if not negated_int_literal_fits_type(lit.value, int_hint.kind) { return error_type(c, expr.token, "Integer literal does not fit in type ", int_hint); }
+		literal.resolved_type = int_hint;
+		return resolved(expr, int_hint, EvalStage.COMPTIME_VALUE);
+	}
+	// No concrete target: stay untyped until materialization chooses a width.
+	return resolved(expr, literal.resolved_type, EvalStage.COMPTIME_VALUE);
+}
+
+fn check_unary_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, hint : ?*ResolvedType) : ?*Expression {
+	const un = cast(expr, UnaryExpression);
+	if un.op == TokenType.MINUS and un.expression.kind == ExpressionKind.INT_LITERAL { return check_negated_literal(c, expr, un.expression, hint); }
+	// `~` never takes the contextual type: an untyped operand stays untyped.
+	var inner = check_expr(c, unit, ctx, un.expression, un.op == TokenType.TILDE ? no_type() : hint) else { return null; };
+
+	if (un.op == TokenType.MINUS or un.op == TokenType.TILDE) and inner.resolved_type.kind == TypeKind.STRUCT {
+		var overload_result = unresolved_type();
+		var overload_fn : ?*FunctionExpression = null;
+		const host = struct_host(inner.resolved_type);
+		const found = resolve_operator_overload(c, un.op, 1, un.expression, un.expression, inner.resolved_type, inner.resolved_type, host, &overload_result, &overload_fn);
+		return apply_operator_overload(c, found, expr, un.op, &un.operator_fn, overload_fn, overload_result, EvalStage.RUNTIME);
+	}
+
+	match un.op {
+		case TokenType.MINUS:
+			if not is_numeric_or_untyped(inner.resolved_type) { return error_type(c, expr.token, "Cannot apply negation operator to ", inner.resolved_type); }
+			if is_unsigned_kind(inner.resolved_type.kind) { return error_type(c, expr.token, "Cannot apply negation operator to unsigned integer ", inner.resolved_type); }
+			return resolved(expr, inner.resolved_type, un.expression.eval_stage);
+		case TokenType.TILDE:
+			if not is_integer_or_untyped(inner.resolved_type) { return error_type(c, expr.token, "Cannot apply bitwise negation operator to ", inner.resolved_type); }
+			expr.resolved_type = inner.resolved_type;
+			expr.eval_stage = un.expression.eval_stage;
+			// The folded value decides whether the constant fits a concrete type later.
+			if inner.resolved_type.kind == TypeKind.UNTYPED_INT { fold_into(c, unit, expr, ctx); }
+			return expr;
+		case TokenType.NOT:
+			if not types_equal(inner.resolved_type, primitive(c, TypeKind.BOOL)) { return error_type(c, expr.token, "Cannot apply not operator to ", inner.resolved_type); }
+			return resolved(expr, primitive(c, TypeKind.BOOL), value_stage(un.expression));
+		case: return null;
+	}
+	return null;
+}
+
+// Syntax that always denotes a type.
+fn is_type_syntax(expr : *Expression) : bool {
+	match expr.kind {
+		case ExpressionKind.TYPE_LITERAL, ExpressionKind.TYPEOF, ExpressionKind.RESOLVED_TYPE, ExpressionKind.ARRAY_TYPE,
+			ExpressionKind.SLICE_TYPE, ExpressionKind.NULLABLE_TYPE, ExpressionKind.FUNCTION_TYPE, ExpressionKind.UNION_TYPE: return true;
+		case: return false;
+	}
+	return false;
+}
+
+enum NumericMode : i32 {
+	ARITHMETIC,
+	INTEGER,
+	COMPARISON
+}
+
+// Reports `<message><op>, got A and B`.
+fn operand_error(c : *Checker, expr : *Expression, message : cstr, op : TokenType, lhs : *ResolvedType, rhs : *ResolvedType) : ?*ResolvedType {
+	error_format(c, expr.token, `{message}{operator_symbol_name(op)}, got {lhs} and {rhs}`);
+	return no_type();
+}
+
+// Unifies the operands of a numeric operator and pins both to the result type.
+fn resolve_numeric(c : *Checker, expr : *Expression, bin : *BinaryExpression, lhs : *ResolvedType, rhs : *ResolvedType, mode : NumericMode) : ?*ResolvedType {
+	if not is_numeric_or_untyped(lhs) or not is_numeric_or_untyped(rhs) { return operand_error(c, expr, "Expected numeric operands for operator ", bin.op, lhs, rhs); }
+	const unified = unify_numeric(c, lhs, rhs);
+	var integer_ok = false;
+	if const found = unified { integer_ok = is_integer_or_untyped(found); }
+	if mode == NumericMode.INTEGER and not integer_ok { return operand_error(c, expr, "Expected integer operands for operator ", bin.op, lhs, rhs); }
+	const common = unified else {
+		if (is_float_type(lhs) and is_integer_type(rhs)) or (is_integer_type(lhs) and is_float_type(rhs)) {
+			return operand_error(c, expr, "Cannot mix integer and float operands with operator ", bin.op, lhs, rhs);
+		}
+		return operand_error(c, expr, "Cannot apply operator ", bin.op, lhs, rhs);
+	};
+
+	if mode != NumericMode.COMPARISON and is_untyped_numeric(common) { return common; }
+	var concrete : *ResolvedType = common;
+	if mode == NumericMode.COMPARISON {
+		if common.kind == TypeKind.UNTYPED_INT {
+			const type_i32 = primitive(c, TypeKind.I32);
+			const type_i64 = primitive(c, TypeKind.I64);
+			if can_make_concrete(c, bin.lhs, type_i32) and can_make_concrete(c, bin.rhs, type_i32) { concrete = type_i32; }
+			else { concrete = type_i64; }
+		}
+		else if common.kind == TypeKind.UNTYPED_FLOAT { concrete = primitive(c, TypeKind.F64); }
+	}
+	const lhs_pinned = make_concrete(c, bin.lhs, concrete, true) != null;
+	const rhs_pinned = lhs_pinned and make_concrete(c, bin.rhs, concrete, true) != null;
+	if not rhs_pinned { return null; }
+	return concrete;
+}
+
+fn check_is_expr(c : *Checker, unit : *Unit, expr : *Expression, bin : *BinaryExpression, lhs : *ResolvedType, rhs : *ResolvedType) : ?*Expression {
+	if lhs.kind != TypeKind.UNION or rhs.kind != TypeKind.META { return error_expr(c, expr.token, "Union membership test requires a union value and member type"); }
+	const member = unwrap_meta(rhs);
+	const member_index = union_member_index_of(cast(lhs, UnionResolvedType), member);
+	if member_index < 0 {
+		error_format(c, expr.token, `Type {member} is not a member of union {lhs}`);
+		return null;
+	}
+	bin.union_member_index = member_index;
+	return resolved(expr, primitive(c, TypeKind.BOOL), value_stage(bin.lhs));
+}
+
+fn compare_error(c : *Checker, expr : *Expression, lhs : *ResolvedType, rhs : *ResolvedType) : ?*Expression {
+	error_format(c, expr.token, `Cannot compare {lhs} and {rhs}`);
+	return null;
+}
+
+// Returns false after reporting an error.
+fn check_equality(c : *Checker, expr : *Expression, bin : *BinaryExpression, lhs : *ResolvedType, rhs : *ResolvedType) : bool {
+	// Equality also works on non-numerics such as enums; only unify when numeric.
+	if is_numeric_or_untyped(lhs) or is_numeric_or_untyped(rhs) {
+		return resolve_numeric(c, expr, bin, lhs, rhs, NumericMode.COMPARISON) != null;
+	}
+	if lhs.kind == TypeKind.SLICE or rhs.kind == TypeKind.SLICE {
+		// Checked before types_equal, which treats `[]T` and `[]const T` as distinct.
+		if not slice_types_comparable(lhs, rhs) {
+			_ = compare_error(c, expr, lhs, rhs);
+			return false;
+		}
+		return true;
+	}
+	if not types_equal(lhs, rhs) {
+		_ = compare_error(c, expr, lhs, rhs);
+		return false;
+	}
+	var comparable = false;
+	match lhs.kind {
+		case TypeKind.BOOL, TypeKind.ENUM, TypeKind.CSTR, TypeKind.CPTR, TypeKind.POINTER, TypeKind.BYTE, TypeKind.FUNCTION: comparable = true;
+		// Nullable values compare only against the null literal.
+		case TypeKind.NULLABLE: comparable = bin.rhs.kind == ExpressionKind.NULL_LITERAL or bin.lhs.kind == ExpressionKind.NULL_LITERAL;
+		case: comparable = false;
+	}
+	if not comparable {
+		_ = compare_error(c, expr, lhs, rhs);
+		return false;
+	}
+	return true;
+}
+
+fn check_shift(c : *Checker, expr : *Expression, bin : *BinaryExpression, lhs : *ResolvedType, rhs : *ResolvedType, hint : ?*ResolvedType) : ?*ResolvedType {
+	if not is_integer_or_untyped(lhs) or not is_integer_or_untyped(rhs) { return operand_error(c, expr, "Expected integer operands for operator ", bin.op, lhs, rhs); }
+	if is_negative_literal(bin.rhs) {
+		error_line(c, expr.token, "Shift count must not be negative");
+		return no_type();
+	}
+	var value_type = lhs;
+	// a constant shifted by a constant stays untyped
+	if value_type.kind == TypeKind.UNTYPED_INT and rhs.kind == TypeKind.UNTYPED_INT { return value_type; }
+	if value_type.kind == TypeKind.UNTYPED_INT {
+		// an untyped value shifted by a runtime count takes the contextual integer type
+		const type_i32 = primitive(c, TypeKind.I32);
+		const type_i64 = primitive(c, TypeKind.I64);
+		var target = type_i64;
+		var hint_fits = false;
+		if const wanted = hint {
+			if is_integer_type(wanted) and can_make_concrete(c, bin.lhs, wanted) {
+				target = wanted;
+				hint_fits = true;
+			}
+		}
+		if not hint_fits and can_make_concrete(c, bin.lhs, type_i32) { target = type_i32; }
+		const pinned = make_concrete(c, bin.lhs, target, true) else return null;
+		value_type = pinned;
+	}
+	// the VM takes the count as a u64
+	if rhs.kind == TypeKind.UNTYPED_INT {
+		if make_concrete(c, bin.rhs, primitive(c, TypeKind.U64), true) == null { return null; }
+	}
+	return value_type;
+}
+
+fn is_negative_literal(expr : *Expression) : bool {
+	if expr.kind != ExpressionKind.UNARY { return false; }
+	const unary = cast(expr, UnaryExpression);
+	return unary.op == TokenType.MINUS and unary.expression.kind == ExpressionKind.INT_LITERAL;
+}
+
+fn check_binary_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, hint : ?*ResolvedType) : ?*Expression {
+	const bin = cast(expr, BinaryExpression);
+	// lhs is probed first because context-dependent syntax may need rhs as its hint, e.g. .Idle == e
+	c.suppress_errors += 1;
+	var lhs = check_expr(c, unit, ctx, bin.lhs, no_type());
+	c.suppress_errors -= 1;
+	// typeless struct literals are not allowed in operators
+	var lhs_is_struct = false;
+	if const lhs_value = lhs { lhs_is_struct = lhs_value.resolved_type.kind == TypeKind.STRUCT; }
+	// the count of a shift never takes the value's type as a hint
+	const is_shift = bin.op == TokenType.SHIFT_LEFT or bin.op == TokenType.SHIFT_RIGHT;
+	var rhs_hint : ?*ResolvedType = null;
+	if not lhs_is_struct and not is_shift {
+		rhs_hint = hint;
+		if const lhs_value = lhs { rhs_hint = lhs_value.resolved_type; }
+	}
+	var rhs_expr = check_expr(c, unit, ctx, bin.rhs, rhs_hint) else { return null; };
+	var rhs = rhs_expr.resolved_type;
+	if not is_resolved(rhs) { return null; }
+	if bin.op == TokenType.IS and rhs.kind != TypeKind.META and bin.rhs.kind == ExpressionKind.TYPE_LITERAL {
+		rhs = make_meta(unit.arena, rhs);
+		bin.rhs.resolved_type = rhs;
+	}
+	// Retry the lhs once the rhs gives it a non-struct contextual type.
+	if lhs == null {
+		var lhs_hint : ?*ResolvedType = rhs;
+		if is_shift { lhs_hint = hint; }
+		else if rhs.kind == TypeKind.STRUCT { lhs_hint = null; }
+		lhs = check_expr(c, unit, ctx, bin.lhs, lhs_hint);
+	}
+	var typed_lhs = lhs else return null;
+	const lhs_type = typed_lhs.resolved_type;
+	if bin.op == TokenType.IS { return check_is_expr(c, unit, expr, bin, lhs_type, rhs); }
+	if bin.op == TokenType.EQUAL_EQUAL or bin.op == TokenType.BANG_EQUAL {
+		const lhs_type_value = lhs_type.kind == TypeKind.META or is_type_syntax(bin.lhs);
+		const rhs_type_value = rhs.kind == TypeKind.META or is_type_syntax(bin.rhs);
+		if lhs_type_value or rhs_type_value {
+			if not lhs_type_value or not rhs_type_value { return error_expr(c, expr.token, "Type equality requires two compile-time type values"); }
+			expr.resolved_type = primitive(c, TypeKind.BOOL);
+			expr.eval_stage = EvalStage.COMPTIME_VALUE;
+			// Fold now: lowering can not lower type operands as runtime values.
+			fold_into(c, unit, expr, ctx);
+			return expr;
+		}
+		if lhs_type == c.type_kind and rhs == c.type_kind and bin.lhs.eval_stage != EvalStage.RUNTIME and bin.rhs.eval_stage != EvalStage.RUNTIME {
+			return resolved(expr, primitive(c, TypeKind.BOOL), EvalStage.COMPTIME_VALUE);
+		}
+	}
+
+	// operator overload, at least one of operands must be struct
+	if lhs_is_struct or rhs.kind == TypeKind.STRUCT {
+		if operator_symbol_name(bin.op).length == 0 {
+			error_format(c, expr.token, "Operator `", expr.token.value, "` can not be applied to a struct type (", lhs_type, " and ", rhs, ")");
+			return null;
+		}
+		var overload_result = unresolved_type();
+		var overload_fn : ?*FunctionExpression = null;
+		const host = struct_host(lhs_type.kind == TypeKind.STRUCT ? lhs_type : rhs);
+		const found = resolve_operator_overload(c, bin.op, 2, bin.lhs, bin.rhs, lhs_type, rhs, host, &overload_result, &overload_fn);
+		// An overload call never folds, but a comptime-only operand still propagates.
+		const stage = combine_eval_stages(bin.lhs, bin.rhs) == EvalStage.COMPTIME_ONLY ? EvalStage.COMPTIME_ONLY : EvalStage.RUNTIME;
+		return apply_operator_overload(c, found, expr, bin.op, &bin.operator_fn, overload_fn, overload_result, stage);
+	}
+
+	var result : ?*ResolvedType = null;
+	match bin.op {
+		// Arithmetic keeps the result untyped when both operands are untyped.
+		case TokenType.PLUS, TokenType.MINUS, TokenType.STAR, TokenType.SLASH:
+			result = resolve_numeric(c, expr, bin, lhs_type, rhs, NumericMode.ARITHMETIC);
+		case TokenType.PERCENT, TokenType.AMPERSAND, TokenType.PIPE, TokenType.CARET:
+			result = resolve_numeric(c, expr, bin, lhs_type, rhs, NumericMode.INTEGER);
+		case TokenType.SHIFT_LEFT, TokenType.SHIFT_RIGHT: result = check_shift(c, expr, bin, lhs_type, rhs, hint);
+		case TokenType.EQUAL_EQUAL, TokenType.BANG_EQUAL:
+			if not check_equality(c, expr, bin, lhs_type, rhs) { return null; }
+			result = primitive(c, TypeKind.BOOL);
+		case TokenType.LT, TokenType.LT_EQUAL, TokenType.GT, TokenType.GT_EQUAL:
+			if resolve_numeric(c, expr, bin, lhs_type, rhs, NumericMode.COMPARISON) == null { return null; }
+			result = primitive(c, TypeKind.BOOL);
+		case TokenType.AND, TokenType.OR:
+			const bool_type = primitive(c, TypeKind.BOOL);
+			if not types_equal(lhs_type, bool_type) or not types_equal(rhs, bool_type) {
+				_ = operand_error(c, expr, "Logical operator requires bool operands: ", bin.op, lhs_type, rhs);
+				return null;
+			}
+			result = bool_type;
+		case: return null;
+	}
+	const result_type = result else return null;
+	return resolved(expr, result_type, combine_eval_stages(bin.lhs, bin.rhs));
+}
+
+fn check_ternary_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, hint : ?*ResolvedType) : ?*Expression {
+	const tern = cast(expr, TernaryExpression);
+	var cond = check_expr(c, unit, ctx, tern.condition, no_type()) else { return null; };
+	if not types_equal(cond.resolved_type, primitive(c, TypeKind.BOOL)) { return error_type(c, expr.token, "Ternary condition must be bool, got ", cond.resolved_type); }
+
+	var true_expr = check_expr(c, unit, ctx, tern.true_expr, hint) else { return null; };
+	var false_expr = check_expr(c, unit, ctx, tern.false_expr, hint) else { return null; };
+
+	var true_type = true_expr.resolved_type;
+	var false_type = false_expr.resolved_type;
+
+	// A branch can stay untyped while the other is concrete; pin it to the concrete one.
+	if is_untyped_numeric(true_type) != is_untyped_numeric(false_type) {
+		if is_untyped_numeric(true_type) {
+			const pinned = make_concrete(c, tern.true_expr, false_type, true) else return null;
+			true_type = pinned;
+		}
+		else {
+			const pinned = make_concrete(c, tern.false_expr, true_type, true) else return null;
+			false_type = pinned;
+		}
+	}
+	else if is_untyped_numeric(true_type) and is_untyped_numeric(false_type) {
+		const is_float = true_type.kind == TypeKind.UNTYPED_FLOAT or false_type.kind == TypeKind.UNTYPED_FLOAT;
+		true_type = primitive(c, is_float ? TypeKind.UNTYPED_FLOAT : TypeKind.UNTYPED_INT);
+		false_type = true_type;
+		tern.true_expr.resolved_type = true_type;
+		tern.false_expr.resolved_type = false_type;
+	}
+
+	if not types_equal(true_type, false_type) {
+		error_format(c, expr.token, `Ternary branches have different types: {true_type} and {false_type}`);
+		return null;
+	}
+
+	expr.resolved_type = true_type;
+	const known = tern.condition.eval_stage == EvalStage.COMPTIME_VALUE and tern.true_expr.eval_stage == EvalStage.COMPTIME_VALUE and tern.false_expr.eval_stage == EvalStage.COMPTIME_VALUE;
+	expr.eval_stage = known ? EvalStage.COMPTIME_VALUE : EvalStage.RUNTIME;
+	return expr;
+}
+
+// Exactly one side of a slice reinterpret cast must have `byte` elements.
+fn is_slice_reinterpret(src : *ResolvedType, dst : *ResolvedType) : bool {
+	if src.kind != TypeKind.SLICE or dst.kind != TypeKind.SLICE { return false; }
+	const src_element = cast(src, SliceResolvedType).element_type;
+	const dst_element = cast(dst, SliceResolvedType).element_type;
+	return is_kind(src_element, TypeKind.BYTE) != is_kind(dst_element, TypeKind.BYTE);
+}
+
+fn is_slice_bytes_to_cptr(src : *ResolvedType, dst : *ResolvedType) : bool {
+	if src.kind != TypeKind.SLICE or dst.kind != TypeKind.CPTR { return false; }
+	const slice = cast(src, SliceResolvedType);
+	return not slice.is_const and is_kind(slice.element_type, TypeKind.BYTE);
+}
+
+fn is_kind_pair(a : *ResolvedType, b : *ResolvedType, first : TypeKind, second : TypeKind) : bool {
+	return (a.kind == first and b.kind == second) or (a.kind == second and b.kind == first);
+}
+
+fn is_extern_function(t : *ResolvedType) : bool {
+	return t.kind == TypeKind.FUNCTION and cast(t, FunctionResolvedType).is_extern;
+}
+
+fn can_cast_function_to_cptr(src_expr : *Expression, src : *ResolvedType, dst : *ResolvedType) : bool {
+	if src.kind != TypeKind.FUNCTION or dst.kind != TypeKind.CPTR { return false; }
+	if is_extern_function(src) { return true; }
+	if src_expr.kind != ExpressionKind.IDENTIFIER { return false; }
+	const id = cast(src_expr, IdentifierExpression);
+	var function = id.resolved_fn;
+	if function == null { function = as_function_expression(id.symbol); }
+	var target = function else return false;
+	return target.is_export or target.is_extern;
+}
+
+fn is_pointer_nullable(t : *ResolvedType) : bool {
+	return t.kind == TypeKind.NULLABLE and is_pointer_payload(cast(t, NullableResolvedType).inner);
+}
+
+fn check_cast_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression) : ?*Expression {
+	const conversion = cast(expr, CastExpression);
+	const dst_type = eval_type(c, unit, conversion.type_expr, ctx, no_bindings()) else return null;
+
+	// No hint: explicit casts allow out-of-range values, e.g. `-1 as u8`.
+	var src_expr = check_expr(c, unit, ctx, conversion.expression, no_type()) else { return null; };
+	var src_type = src_expr.resolved_type;
+	if is_untyped_numeric(src_type) {
+		const pinned = make_concrete(c, conversion.expression, null, true) else return null;
+		src_type = pinned;
+	}
+	const valid = (is_numeric_type(src_type) and is_numeric_type(dst_type))
+		or (src_type.kind == TypeKind.ENUM and is_integer_type(dst_type))
+		or (is_integer_type(src_type) and dst_type.kind == TypeKind.ENUM)
+		or is_slice_reinterpret(src_type, dst_type)
+		or is_slice_bytes_to_cptr(src_type, dst_type)
+		or is_kind_pair(src_type, dst_type, TypeKind.CPTR, TypeKind.U64)
+		or (src_type.kind == TypeKind.POINTER and dst_type.kind == TypeKind.CPTR)
+		or is_kind_pair(src_type, dst_type, TypeKind.CSTR, TypeKind.CPTR)
+		or can_cast_function_to_cptr(src_expr, src_type, dst_type)
+		or (src_type.kind == TypeKind.CPTR and is_extern_function(dst_type))
+		// A cptr may be null, so it only casts to a nullable pointer.
+		or (src_type.kind == TypeKind.CPTR and is_pointer_nullable(dst_type))
+		or types_equal(src_type, dst_type);
+	if not valid and src_type.kind == TypeKind.CPTR and dst_type.kind == TypeKind.POINTER {
+		error_format(c, expr.token, `Cannot cast cptr to {dst_type}, cast to ?{dst_type} and check for null`);
+		return null;
+	}
+	if not valid {
+		error_format(c, expr.token, `Cannot cast {src_type} to {dst_type}`);
+		return null;
+	}
+	return resolved(expr, dst_type, value_stage(conversion.expression));
+}

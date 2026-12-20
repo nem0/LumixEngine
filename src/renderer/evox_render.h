@@ -4,7 +4,7 @@
 #include "core/hash_map.h"
 #include "core/path.h"
 #include "core/string.h"
-#include "evox/capi.h"
+#include "evox/evox.h"
 #include "evox/evox_module.h"
 #include "renderer/renderer.h"
 

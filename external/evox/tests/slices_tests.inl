@@ -1618,7 +1618,7 @@ TEST(SliceLoopBCEEliminatesSliceRef) {
 	EXPECT_TRUE(rt != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(rt, toLs("main")));
 	EXPECT_EQ(150, ex_task_to_i32(rt, -1));
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	CAPI_END(module);
 	return true;
@@ -1671,7 +1671,7 @@ TEST(SliceLoopBCEGuardedMultiSlice) {
 	EXPECT_TRUE(rt != nullptr);
 	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(rt, toLs("main")));
 	EXPECT_EQ(110, ex_task_to_i32(rt, -1));
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	CAPI_END(module);
 	return true;

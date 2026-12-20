@@ -4,8 +4,8 @@
 #include "core/log.h"
 #include "core/string.h"
 #include "ui/ui_tokenizer.h"
-#include "evox/capi.h"
-#include "evox/arena.h"
+#include "evox/evox.h"
+#include "evox/evox.h"
 #include <string.h> // memcpy of EX_ARG
 
 // A [evox] { ... } block in a .ui file is Evox code that emits markup. It is replaced by the emitted markup when the

@@ -2,17 +2,30 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#ifndef EX_SELF_HOSTED
 #include "../compiler.h"
+#endif
 #include <chrono>
 #include <vector>
 #include <unordered_map>
 
-#include "../arena.h"
-#include "../utils.h"
-#include "../bytecode.h"
-#include "../jit.h"
-#include "../capi.h"
+#include "utils.h"
+#include "../tools/bytecode.h"
+#include "../evox.h"
+#ifndef EX_SELF_HOSTED
 #include "../ssa_ir.h"
+#else
+struct SsaEmitCOptions {
+	bool optimize = true;
+	const char* export_macro = nullptr;
+};
+#endif
+
+// The emit-c entry point of evoxc.c, which every implementation of the compiler exports.
+extern "C" ex_result evoxc_emit_c(ex_module* module, ex_host* host, bool optimize, const char* export_macro, ex_write_fn write, void* userdata);
+static bool testEmitC(ex_module* module, ex_host* host, const SsaEmitCOptions& options, ex_write_fn write, void* userdata) {
+	return evoxc_emit_c(module, host, options.optimize, options.export_macro, write, userdata) == EX_RESULT_OK;
+}
 
 void print(const char* val) { printf("%s", val); }
 void print(int val) { printf("%d", val); }

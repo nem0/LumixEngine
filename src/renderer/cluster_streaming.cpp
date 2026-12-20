@@ -721,9 +721,6 @@ void ClusterStreamer::update() {
 		profiler::pushCounter(wanted_counter, (float)m_pending.size());
 		profiler::pushCounter(reads_counter, (float)m_reads);
 		profiler::pushCounter(staged_counter, float(double(getStagedBytes()) / (1024.0 * 1024.0)));
-		if (m_loads || m_evictions) {
-			logInfo("Cluster streaming: ", m_loads, " pages loaded, ", m_evictions, " evicted, ", loaded_pages, " pages (", u32(bytes >> 10), " KB) streamed in, ", (u32)m_pending.size(), " wanted");
-		}
 	}
 
 	if (m_id_ranges.size > 0 && frame_number % STREAM_READBACK_PERIOD == 0) {

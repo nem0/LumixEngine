@@ -665,3 +665,173 @@ TEST(ssa_reg_cstr_literal_does_not_clobber_next_slot) {
 	}
 	return true;
 }
+
+TEST(ssa_emit_c_export_and_determinism) {
+	const char* source = R"(
+		import "std:math"
+		import "std:mem"
+		extern struct Pair { a : i32; b : i64; }
+		extern fn puts(s : cstr) : i32;
+		export fn add(a : i32, b : i32) : i32 { return a + b; }
+		export fn make_pair(x : i32, y : i64) : Pair { return Pair { x, y }; }
+		export fn sum_slice(nums : []const i32) : i64 {
+			var total : i64 = 0;
+			for v in nums { total += v as i64; }
+			return total;
+		}
+		export fn math_and_mem(x : f64) : f64 {
+			var buf : []byte = alloc(64, 16);
+			free(buf);
+			_ = puts("ok");
+			return sin_f64(x);
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	auto emitToString = [&](const char* export_macro) -> std::string {
+		std::string out;
+		SsaEmitCOptions opts;
+		opts.optimize = true;
+		opts.export_macro = export_macro;
+		bool ok = testEmitC(module, &module_host, opts, [](void* ud, const void* data, u64 size) {
+			static_cast<std::string*>(ud)->append(static_cast<const char*>(data), (size_t)size);
+		}, &out);
+		return ok ? out : std::string();
+	};
+	std::string c1 = emitToString("EVOX_API");
+	std::string c2 = emitToString("EVOX_API");
+	EXPECT_TRUE(!c1.empty());
+	EXPECT_TRUE(c1 == c2);
+	EXPECT_TRUE(c1.find("#define EX_C_EXPORT EVOX_API") != std::string::npos);
+	EXPECT_TRUE(c1.find("EX_C_EXPORT i32 add(") != std::string::npos);
+	EXPECT_TRUE(c1.find("EX_C_EXPORT i64 sum_slice(ex_s") != std::string::npos);
+	EXPECT_TRUE(c1.find("ex_c_mem_alloc(") != std::string::npos);
+	EXPECT_TRUE(c1.find("sin(") != std::string::npos);
+	CAPI_END(module);
+
+	// Reject yield in freestanding C mode
+	const char* yield_source = "export fn bad() : void { yield; }";
+	{
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(ex_module_compile(module, toLs(yield_source), makeStringView(__func__), nullptr, nullptr));
+		std::string out;
+		SsaEmitCOptions opts;
+		bool ok = testEmitC(module, &module_host, opts, [](void* ud, const void* data, u64 size) {
+			static_cast<std::string*>(ud)->append(static_cast<const char*>(data), (size_t)size);
+		}, &out);
+		EXPECT_TRUE(!ok);
+		CAPI_END(module);
+	}
+	return true;
+}
+
+TEST(ssa_emit_c_raw_memory_bridge) {
+	const char* source = R"(
+		import "std:mem"
+		export fn roundtrip_mem(n : i64) : i32 {
+			var a : []byte = alloc(n as isize, 16);
+			var b : []byte = alloc(n as isize, 16);
+			memset(a, 0x2A);
+			memcpy(b, a);
+			memmove(b[1:n], b[0:n - 1]);
+			var p : cptr = a as cptr;
+			if p == null { free(a); free(b); return -1; }
+			var addr : u64 = p as u64;
+			var p2 : cptr = addr as cptr;
+			var view : []byte = bytes_from_ptr(p2, n);
+			var s : cstr = p2 as cstr;
+			var p3 : cptr = s as cptr;
+			var ok : i32 = 0;
+			if p3 == p {
+				if view[0] == b[1] { ok = 1; }
+			}
+			free(a);
+			free(b);
+			return ok;
+		}
+		export fn ptr_cast_roundtrip() : i32 {
+			var x : i32 = 42;
+			var p : cptr = (&x) as cptr;
+			var px = p as ?*i32 else return 0;
+			return px.*;
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	std::string out;
+	SsaEmitCOptions opts;
+	opts.optimize = true;
+	opts.export_macro = "EVOX_API";
+	bool ok = testEmitC(module, &module_host, opts, [](void* ud, const void* data, u64 size) {
+		static_cast<std::string*>(ud)->append(static_cast<const char*>(data), (size_t)size);
+	}, &out);
+	EXPECT_TRUE(ok);
+	EXPECT_TRUE(out.find("ex_c_bytes_from_ptr(") != std::string::npos);
+	EXPECT_TRUE(out.find("ex_c_mem_copy(") != std::string::npos);
+	EXPECT_TRUE(out.find("ex_c_mem_move(") != std::string::npos);
+	EXPECT_TRUE(out.find("ex_c_mem_set(") != std::string::npos);
+	EXPECT_TRUE(out.find("(uintptr_t)") != std::string::npos);
+	CAPI_END(module);
+
+	// Verify only []byte as cptr is allowed (not []const byte or []i32)
+	{
+		const char* bad_const = "fn f(s : []const byte) : cptr { return s as cptr; }";
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(!ex_module_compile(module, toLs(bad_const), makeStringView(__func__), nullptr, nullptr));
+		CAPI_END(module);
+	}
+	{
+		const char* bad_i32 = "fn f(s : []i32) : cptr { return s as cptr; }";
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(!ex_module_compile(module, toLs(bad_i32), makeStringView(__func__), nullptr, nullptr));
+		CAPI_END(module);
+	}
+	return true;
+}
+
+TEST(ssa_emit_c_c_fn_ptr_and_cstr) {
+	const char* source = R"(
+		import "std:mem"
+		extern struct Host {
+			cb : extern fn(i32, i32) : i32;
+		}
+		export fn add_cb(a : i32, b : i32) : i32 {
+			return a + b;
+		}
+		export fn use_host(s : cstr) : i64 {
+			var fp : extern fn(i32, i32) : i32 = (add_cb as cptr) as extern fn(i32, i32) : i32;
+			var empty : extern fn(i32, i32) : i32 = null;
+			var h : Host = Host { fp };
+			var sum : i32 = 0;
+			if empty == null { sum = h.cb(10, 32); }
+			var bytes : []const u8 = cstr_bytes(s);
+			return (sum as i64) + (bytes.length as i64);
+		}
+	)";
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	std::string out;
+	SsaEmitCOptions opts;
+	opts.optimize = true;
+	opts.export_macro = "EVOX_API";
+	bool ok = testEmitC(module, &module_host, opts, [](void* ud, const void* data, u64 size) {
+		static_cast<std::string*>(ud)->append(static_cast<const char*>(data), (size_t)size);
+	}, &out);
+	EXPECT_TRUE(ok);
+	EXPECT_TRUE(out.find("ex_c_cstr_bytes(") != std::string::npos);
+	EXPECT_TRUE(out.find("(void*)(uintptr_t)&add_cb") != std::string::npos);
+	EXPECT_TRUE(out.find("null C function pointer call") != std::string::npos);
+	CAPI_END(module);
+
+	// Internal (non-export/non-extern) fn cannot be cast to cptr
+	{
+		const char* bad_internal = R"(
+			fn helper(x : i32) : i32 { return x; }
+			fn f() : cptr { return helper as cptr; }
+		)";
+		CAPI_BEGIN(module, diagnostics);
+		EXPECT_TRUE(!ex_module_compile(module, toLs(bad_internal), makeStringView(__func__), nullptr, nullptr));
+		CAPI_END(module);
+	}
+	return true;
+}

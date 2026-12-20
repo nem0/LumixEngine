@@ -659,3 +659,41 @@ TEST(BytecodeNullableThreeBytePayloadNullReturnHasFullSize) {
 	CAPI_END(module);
 	return true;
 }
+
+// `?*T` is a plain pointer: a null `*T` is empty, and an address whose low byte is zero is not.
+TEST(NullablePointerIsPlainPointer) {
+	const char* source = R"(
+		struct S { x : i32; }
+		struct H { a : ?*S; b : ?*S; }
+		fn wrap(p : *S) : ?*S { return p; }
+		fn main() : i32 {
+			const none : cptr = null;
+			const low_byte_zero = (256 as u64) as cptr;
+			const h = H { none as ?*S, low_byte_zero as ?*S };
+			var result : i32 = 0;
+			if sizeof(?*S) == 8 { result += 1; }
+			if h.a == null { result += 2; }
+			if h.b != null { result += 4; }
+			if const p = low_byte_zero as ?*S { result += 8; }
+			var s = S { 16 };
+			if const p = wrap(&s) { result += p.x; }
+			return result;
+		}
+	)";
+	EXPECT_EQ(31, inlineRun(source, EX_CALL_RESULT_OK, false));
+	return true;
+}
+
+TEST(CastingCptrToNonNullPointerIsAnError) {
+	TestContext context;
+	context.diagnostics.output_enabled = false;
+	ex_module* module = ex_module_create(&context.host);
+	EXPECT_TRUE(module != nullptr);
+	const bool compiled = ex_module_compile(module,
+		toLs("struct S { x : i32; } fn f(p : cptr) : void { const s = p as *S; } fn main() : void {}"),
+		makeStringView(__func__), nullptr, nullptr);
+	ex_module_destroy(module);
+	EXPECT_TRUE(!compiled);
+	EXPECT_TRUE(context.diagnostics.size > 0);
+	return true;
+}

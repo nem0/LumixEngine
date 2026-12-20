@@ -1533,3 +1533,26 @@ TEST(ImportedComptimeStructArrayField) {
 	CAPI_END(module);
 	return true;
 }
+
+TEST(StdMathLeadingZeros) {
+	const char* source = R"(
+		import "std:math" as math
+
+		fn main() : i32 {
+			var values : [6]u32 = [0, 1, 4, 1024, 2147483648, 4294967295];
+			var expected : [6]u32 = [32, 31, 29, 21, 0, 0];
+			for i in 0..6 {
+				if math.leading_zeros(values[i]) != expected[i] { return i as i32; }
+			}
+			return 100;
+		}
+	)";
+
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(100, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}

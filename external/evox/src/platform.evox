@@ -1,0 +1,97 @@
+// Port of external/evox/platform.cpp (Windows backend)
+// Exports the EVOX_API surface defined in external/evox/platform.h.
+
+extern struct WinSystemInfo {
+	oem_id : u32;
+	page_size : u32;
+	min_app_addr : cptr;
+	max_app_addr : cptr;
+	active_proc_mask : u64;
+	num_processors : u32;
+	processor_type : u32;
+	alloc_granularity : u32;
+	processor_level : u16;
+	processor_revision : u16;
+}
+
+def MEM_COMMIT = 0x1000;
+def MEM_RESERVE = 0x2000;
+def MEM_RELEASE = 0x8000;
+def PAGE_NOACCESS = 0x01;
+def PAGE_READWRITE = 0x04;
+def PAGE_EXECUTE_READ = 0x20;
+
+extern fn GetSystemInfo(info : *WinSystemInfo) : void;
+extern fn VirtualAlloc(address : cptr, size : u64, alloc_type : u32, protect : u32) : cptr;
+extern fn VirtualProtect(address : cptr, size : u64, new_protect : u32, old_protect : *u32) : i32;
+extern fn VirtualFree(address : cptr, size : u64, free_type : u32) : i32;
+extern fn FlushInstructionCache(process : cptr, base_address : cptr, size : u64) : i32;
+extern fn GetCurrentProcess() : cptr;
+extern fn QueryPerformanceFrequency(freq : *i64) : i32;
+extern fn QueryPerformanceCounter(counter : *i64) : i32;
+extern fn _aligned_malloc(size : u64, align : u64) : cptr;
+extern fn _aligned_free(ptr : cptr) : void;
+
+var g_qpc_frequency : i64 = 0;
+var g_qpc_initialized : bool = false;
+
+export fn ex_platform_allocate(size : u64, align : u64) : cptr {
+	var a : u64 = align;
+	if a < 8 { a = 8; }
+	return _aligned_malloc(size, a);
+}
+
+export fn ex_platform_deallocate(ptr : cptr) : void {
+	_aligned_free(ptr);
+}
+
+export fn ex_platform_page_size() : u64 {
+	var info : WinSystemInfo = zero;
+	GetSystemInfo(&info);
+	if info.page_size != 0 { return info.page_size as u64; }
+	return 4096;
+}
+
+export fn ex_platform_reserve(size : u64) : cptr {
+	return VirtualAlloc(null, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+export fn ex_platform_commit(address : cptr, size : u64) : bool {
+	return VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE) != null;
+}
+
+export fn ex_platform_release(address : cptr, size : u64) : void {
+	if address != null {
+		_ = VirtualFree(address, 0, MEM_RELEASE);
+	}
+}
+
+export fn ex_platform_alloc_exec(size : u64) : cptr {
+	return VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+export fn ex_platform_protect_exec(address : cptr, size : u64) : bool {
+	var old_protect : u32 = 0;
+	if VirtualProtect(address, size, PAGE_EXECUTE_READ, &old_protect) == 0 {
+		return false;
+	}
+	_ = FlushInstructionCache(GetCurrentProcess(), address, size);
+	return true;
+}
+
+export fn ex_platform_free_exec(address : cptr, size : u64) : void {
+	if address != null {
+		_ = VirtualFree(address, 0, MEM_RELEASE);
+	}
+}
+
+export fn ex_platform_now_ms() : f64 {
+	var counter : i64 = 0;
+	if not g_qpc_initialized {
+		_ = QueryPerformanceFrequency(&g_qpc_frequency);
+		g_qpc_initialized = true;
+	}
+	_ = QueryPerformanceCounter(&counter);
+	if g_qpc_frequency == 0 { return 0.0; }
+	return (counter as f64) * 1000.0 / (g_qpc_frequency as f64);
+}

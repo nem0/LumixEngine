@@ -4,7 +4,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include "../platform.h"
+#include "../evox.h"
 
 static int fib(int n) {
 	if (n <= 1) {

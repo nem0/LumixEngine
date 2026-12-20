@@ -91,7 +91,7 @@ TEST(JitNestedNativeCallPreservesCallDepth) {
 	EXPECT_EQ(0u, task->call_depth);
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;
@@ -123,7 +123,7 @@ TEST(JitIndirectCallNullFunctionTrapsCleanly) {
 		EXPECT_EQ(2u, ex_debug_stack_depth(task));
 		EXPECT_TRUE(equalStrings(ex_debug_frame_function_name(task, 1), toLs("main")));
 		ex_task_destroy(task);
-		ex_runtime_destroy(rt);
+		test_runtime_destroy(rt);
 		ex_bytecode_destroy(bc);
 		ex_module_destroy(module);
 	}
@@ -166,7 +166,7 @@ TEST(JitIndirectCallNullFunctionTrapsCleanly) {
 	EXPECT_EQ(EX_CALL_RESULT_INVALID_FUNCTION_CALL, ex_call(task, toLs("call_null_fn"), nullptr, 0));
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	return true;
 }
 
@@ -250,7 +250,7 @@ TEST(JitIndirectCallVmCalleeTrapPreservesFrameAndDepth) {
 	EXPECT_TRUE(context.diagnostics.size > 0u && context.diagnostics.size < 96u);
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;
@@ -311,8 +311,8 @@ TEST(JitCastEnumHighBitMatchesVm) {
 
 		ex_task_destroy(tj);
 		ex_task_destroy(tv);
-		ex_runtime_destroy(rt_jit);
-		ex_runtime_destroy(rt_vm);
+		test_runtime_destroy(rt_jit);
+		test_runtime_destroy(rt_vm);
 		return true;
 	};
 
@@ -379,8 +379,8 @@ TEST(JitCastFloatToBoolMatchesVm) {
 
 		ex_task_destroy(tj);
 		ex_task_destroy(tv);
-		ex_runtime_destroy(rt_jit);
-		ex_runtime_destroy(rt_vm);
+		test_runtime_destroy(rt_jit);
+		test_runtime_destroy(rt_vm);
 		return true;
 	};
 
@@ -496,8 +496,8 @@ TEST(JitLoadStorePtr16OverlapMatchesMemmove) {
 
 		ex_task_destroy(tj);
 		ex_task_destroy(tv);
-		ex_runtime_destroy(rt_jit);
-		ex_runtime_destroy(rt_vm);
+		test_runtime_destroy(rt_jit);
+		test_runtime_destroy(rt_vm);
 		return true;
 	};
 
@@ -506,6 +506,7 @@ TEST(JitLoadStorePtr16OverlapMatchesMemmove) {
 	return true;
 }
 
+#ifndef EX_SELF_HOSTED
 // 8. passPruneRegionValues must not leave dangling uses of NOP'd LOOP PARAMs when it prunes
 //    a dead loop-carried value cycle on the final optimizer iteration (iter 7).
 TEST(SsaPruneRegionValuesDeadCycleLeavesValidIr) {
@@ -573,13 +574,14 @@ TEST(SsaPruneRegionValuesDeadCycleLeavesValidIr) {
 		EXPECT_EQ(9, ex_task_to_i32(task, -1));
 
 		ex_task_destroy(task);
-		ex_runtime_destroy(rt);
+		test_runtime_destroy(rt);
 		ex_bytecode_destroy(bc);
 	}
 	ex_default_arena_destroy(&ssa_arena);
 	ex_module_destroy(module);
 	return true;
 }
+#endif
 
 // 9. Deep JIT recursion (> 128 levels) calling a non-JITted script via CALL_INDIRECT must grow
 //    call_stack safely without heap over-read or overflow.
@@ -649,7 +651,7 @@ TEST(JitDeepRecursionIndirectFallbackGrowsCallStackSafely) {
 	EXPECT_TRUE(equalStrings(ex_debug_frame_function_name(task, 152), toLs("main_trap")));
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;
@@ -704,7 +706,7 @@ TEST(VmCallDirectToJitRuntimeErrorPreservesErrorCode) {
 	EXPECT_EQ(EX_CALL_RESULT_RUNTIME_ERROR, ex_call(task, toLs("vm_caller"), nullptr, 0));
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	return true;
 }
 
@@ -847,12 +849,13 @@ TEST(JitPinnedLeafTrapSpillsLocalsForDebugger) {
 	EXPECT_TRUE(fsum_val == 13.5);
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;
 }
 
+#ifndef EX_SELF_HOSTED
 // 13. passPruneRegionValues must not NOP pure values still referenced by uncompacted terminators.
 TEST(SsaPruneRegionValuesPreservesUncompactedTerminatorOperands) {
 	TestContext context;
@@ -950,6 +953,7 @@ TEST(SsaPruneRegionValuesPreservesUncompactedTerminatorOperands) {
 	ex_default_arena_destroy(&ssa_arena);
 	return true;
 }
+#endif
 
 static ex_task* g_jit_native_depth_task = nullptr;
 static u32 g_jit_native_observed_depth = 0;
@@ -1044,7 +1048,7 @@ TEST(JitNativeCallSeesCurrentCallDepth) {
 
 	g_jit_native_depth_task = nullptr;
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;
@@ -1116,7 +1120,7 @@ TEST(JitTrapCallStackAllocFailureCapsDepth) {
 	}
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;
@@ -1253,8 +1257,8 @@ TEST(JitCompilesFormerVmOnlyOpsAndMatchesVm) {
 		ex_task_destroy(task);
 	}
 
-	ex_runtime_destroy(jit_rt);
-	ex_runtime_destroy(vm_rt);
+	test_runtime_destroy(jit_rt);
+	test_runtime_destroy(vm_rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;

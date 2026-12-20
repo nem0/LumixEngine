@@ -372,3 +372,46 @@ TEST(NullablePointerRequiresNullCheck) {
 	EXPECT_COMPILE_FAIL(source);
 	return true;
 }
+
+TEST(PointerEqualityComparesAddresses) {
+	const char* source = R"(
+		struct S { x : i32; }
+
+		fn same_address(a : *S, b : *S) : bool { return a == b; }
+
+		fn main() : i32 {
+			var first : S = S { 1 };
+			var second : S = S { 1 };
+			var result : i32 = 0;
+			if same_address(&first, &first) { result += 1; }
+			if not same_address(&first, &second) { result += 10; }
+			const p = &first;
+			const q = &second;
+			if p != q { result += 100; }
+			if not (p != p) { result += 1000; }
+			return result;
+		}
+	)";
+
+	CAPI_BEGIN(module, diagnostics);
+	EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+	CAPI_RUNTIME(module, runtime);
+	EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+	EXPECT_EQ(1111, ex_task_to_i32(runtime, -1));
+	CAPI_END(module);
+	return true;
+}
+
+TEST(PointerEqualityRequiresSamePointeeType) {
+	const char* source = R"(
+		fn main() : void {
+			var a : i32 = 0;
+			var b : f32 = 0;
+			const p = &a;
+			const q = &b;
+			const x = p == q;
+		}
+	)";
+	EXPECT_COMPILE_FAIL(source);
+	return true;
+}

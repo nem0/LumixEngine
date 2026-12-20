@@ -45,8 +45,8 @@ TEST(AuditBytecodeLoadPreservesReturnTypeIndex) {
 	EXPECT_EQ((int)EX_TYPE_F64, (int)ex_type_get_kind(orig_ret));
 	EXPECT_EQ((int)EX_TYPE_F64, (int)ex_type_get_kind(load_ret));
 
-	ex_runtime_destroy(load_rt);
-	ex_runtime_destroy(orig_rt);
+	test_runtime_destroy(load_rt);
+	test_runtime_destroy(orig_rt);
 	ex_bytecode_destroy(loaded);
 	ex_bytecode_destroy(original);
 	ex_module_destroy(module);
@@ -266,12 +266,13 @@ TEST(AuditDebuggerStepDoesNotBreakSiblingTask) {
 
 	ex_task_destroy(task_b);
 	ex_task_destroy(task_a);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;
 }
 
+#ifndef EX_SELF_HOSTED
 // 9. Structured SSA mem2reg promotes mutable scalars across IF and LOOP into
 //    LOOP PARAMs and REGION_RESULTs, using standalone SsaModule (no ex_bytecode).
 TEST(StructuredSsaMem2RegPromotesLoopAndIfScalars) {
@@ -336,13 +337,15 @@ TEST(StructuredSsaMem2RegPromotesLoopAndIfScalars) {
 	EXPECT_EQ(25, ex_task_to_i32(task, -1));
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_default_arena_destroy(&ssa_arena);
 	ex_module_destroy(module);
 	return true;
 }
+#endif
 
+#ifndef EX_SELF_HOSTED
 // 10. BCE eliminates BOUNDS_CHECK on promoted LOOP PARAM induction variables.
 TEST(StructuredSsaBceEliminatesPromotedLoopBoundsCheck) {
 	TestContext context;
@@ -390,13 +393,15 @@ TEST(StructuredSsaBceEliminatesPromotedLoopBoundsCheck) {
 	EXPECT_EQ(36, ex_task_to_i32(task, -1));
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_default_arena_destroy(&ssa_arena);
 	ex_module_destroy(module);
 	return true;
 }
+#endif
 
+#ifndef EX_SELF_HOSTED
 // 11. Hardened ssa_verify rejects invalid CALL_DIRECT arity, BREAK arity, and REGION_RESULT type.
 TEST(StructuredSsaVerifyRejectsMalformedIr) {
 	ex_arena arena = {};
@@ -495,6 +500,7 @@ TEST(StructuredSsaVerifyRejectsMalformedIr) {
 	ex_default_arena_destroy(&arena);
 	return true;
 }
+#endif
 
 // 12. Aligned direct-call ABI (fast_entry_offset) works identically across direct calls,
 //     indirect calls, host ex_call (packed args), and save/load round-trips.
@@ -561,7 +567,7 @@ TEST(AlignedDirectCallAbiHasFastEntryAndWorksAcrossAllCallPaths) {
 	EXPECT_EQ(62, ex_task_to_i32(task, -1));
 
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(loaded);
 	ex_bytecode_destroy(original);
 	ex_module_destroy(module);
@@ -695,10 +701,10 @@ TEST(ImmutableBytecodeBreakpointsDoNotMutateCodeAndAllowSave) {
 	EXPECT_EQ(42, ex_task_to_i32(ltask, -1));
 
 	ex_task_destroy(ltask);
-	ex_runtime_destroy(lrt);
+	test_runtime_destroy(lrt);
 	ex_bytecode_destroy(loaded);
 	ex_task_destroy(task);
-	ex_runtime_destroy(rt);
+	test_runtime_destroy(rt);
 	ex_bytecode_destroy(bc);
 	ex_module_destroy(module);
 	return true;

@@ -1,0 +1,790 @@
+// Port of external/evox/ssa_emit_c.cpp: C99 from the structured SSA.
+// The preamble and declarations are here; function bodies are in emit_c_body.evox.
+
+import "capi_types"
+import "bytecode"
+import "list"
+import "base"
+import "ast"
+import "ssa/ir"
+import "ssa/typeinfo"
+import "ssa/cwriter"
+import "ssa/emit_c_body"
+
+struct ActiveRegion {
+	kind : SsaOp;
+	region_val : u32;
+	body_block : u32;
+	end_used : bool;
+}
+
+struct UseInfo {
+	uses : u32;
+	unsafe_use : bool;
+	first_user : u32;
+}
+
+struct UsageFlags {
+	slice_type : bool;
+	trap : bool;
+	panic_fn : bool;
+	slice_sub : bool;
+	slice_ptr : bool;
+	slice_eq : bool;
+	mem_alloc : bool;
+	mem_free : bool;
+	bytes_from_ptr : bool;
+	mem_copy : bool;
+	mem_move : bool;
+	mem_set : bool;
+	cstr_bytes : bool;
+	strings : bool;
+	fn_table : bool;
+	math_hdr : bool;
+	leading_zeros : bool;
+}
+
+struct CEmitter {
+	export_macro : cstr;
+	mod : *SsaModule;
+	host : *ex_host;
+	arena : *ex_arena;
+	w : CWriter;
+	ok : bool;
+	active_regions : Vec(ActiveRegion);
+	type_emitted : Vec(bool);
+	use_flags : UsageFlags;
+	val_inlined : Vec(bool);
+	use_info : Vec(UseInfo);
+}
+
+fn primitive_c_type(k : SsaTypeKind) : cstr {
+	match k {
+		case SsaTypeKind.VOID: return "void";
+		case SsaTypeKind.BOOL: return "bool";
+		case SsaTypeKind.I8: return "i8";
+		case SsaTypeKind.I16: return "i16";
+		case SsaTypeKind.I32: return "i32";
+		case SsaTypeKind.I64: return "i64";
+		case SsaTypeKind.U8: return "u8";
+		case SsaTypeKind.U16: return "u16";
+		case SsaTypeKind.U32: return "u32";
+		case SsaTypeKind.U64: return "u64";
+		case SsaTypeKind.F32: return "float";
+		case SsaTypeKind.F64: return "double";
+		case SsaTypeKind.PTR: return "void*";
+		case SsaTypeKind.SLICE: return "ex_s";
+		case: return "void";
+	}
+	return "void";
+}
+
+fn unsigned_c_type(k : SsaTypeKind) : cstr {
+	match k {
+		case SsaTypeKind.I8, SsaTypeKind.U8: return "u8";
+		case SsaTypeKind.I16, SsaTypeKind.U16: return "u16";
+		case SsaTypeKind.I32, SsaTypeKind.U32: return "u32";
+		case: return "u64";
+	}
+	return "u64";
+}
+
+fn int_bit_width(k : SsaTypeKind) : u32 {
+	match k {
+		case SsaTypeKind.I8, SsaTypeKind.U8: return 8;
+		case SsaTypeKind.I16, SsaTypeKind.U16: return 16;
+		case SsaTypeKind.I32, SsaTypeKind.U32: return 32;
+		case: return 64;
+	}
+	return 64;
+}
+
+// C name of a std:math builtin, or an empty view.
+fn builtin_math_c_name(name : ex_string_view) : ex_string_view {
+	const names : cstr = "sin cos tan asin acos atan atan2 sqrt pow exp log hypot fmod floor ceil round";
+	const bytes = string_bytes(string_of(names));
+	var start : i64 = 0;
+	const length = bytes.length as i64;
+	for i in 0..length + 1 {
+		var at_end = i == length;
+		if not at_end { at_end = bytes[i] == 32; }
+		if not at_end { continue; }
+		const word = ex_string_view { offset_text(names, start), i - start };
+		start = i + 1;
+		if strings_equal(name, word) { return suffixed(word, false); }
+		if name.length == word.length + 4 and matches_f64(name, word) { return word; }
+	}
+	if string_is(name, "abs") { return string_of("fabsf"); }
+	if string_is(name, "abs_f64") { return string_of("fabs"); }
+	return empty_string();
+}
+
+fn offset_text(text : cstr, offset : i64) : cstr {
+	return (((text as cptr) as u64 + offset as u64) as cptr) as cstr;
+}
+
+fn matches_f64(name : ex_string_view, word : ex_string_view) : bool {
+	const s = string_bytes(name);
+	const w = string_bytes(word);
+	for i in 0..word.length {
+		if s[i] != w[i] { return false; }
+	}
+	const suffix = string_bytes(string_of("_f64"));
+	for k in 0 as i64..4 {
+		if s[word.length + k] != suffix[k] { return false; }
+	}
+	return true;
+}
+
+// The float variant of a libm function has an `f` suffix.
+fn suffixed(word : ex_string_view, is64 : bool) : ex_string_view {
+	if string_is(word, "sin") { return string_of("sinf"); }
+	if string_is(word, "cos") { return string_of("cosf"); }
+	if string_is(word, "tan") { return string_of("tanf"); }
+	if string_is(word, "asin") { return string_of("asinf"); }
+	if string_is(word, "acos") { return string_of("acosf"); }
+	if string_is(word, "atan") { return string_of("atanf"); }
+	if string_is(word, "atan2") { return string_of("atan2f"); }
+	if string_is(word, "sqrt") { return string_of("sqrtf"); }
+	if string_is(word, "pow") { return string_of("powf"); }
+	if string_is(word, "exp") { return string_of("expf"); }
+	if string_is(word, "log") { return string_of("logf"); }
+	if string_is(word, "hypot") { return string_of("hypotf"); }
+	if string_is(word, "fmod") { return string_of("fmodf"); }
+	if string_is(word, "floor") { return string_of("floorf"); }
+	if string_is(word, "ceil") { return string_of("ceilf"); }
+	if string_is(word, "round") { return string_of("roundf"); }
+	return empty_string();
+}
+
+fn builtin_mem_c_name(name : ex_string_view) : ex_string_view {
+	if string_is(name, "alloc") { return string_of("ex_c_mem_alloc"); }
+	if string_is(name, "free") { return string_of("ex_c_mem_free"); }
+	if string_is(name, "bytes_from_ptr") { return string_of("ex_c_bytes_from_ptr"); }
+	if string_is(name, "memcpy") { return string_of("ex_c_mem_copy"); }
+	if string_is(name, "memmove") { return string_of("ex_c_mem_move"); }
+	if string_is(name, "memset") { return string_of("ex_c_mem_set"); }
+	if string_is(name, "cstr_bytes") { return string_of("ex_c_cstr_bytes"); }
+	return empty_string();
+}
+
+fn emit_type_of(e : *CEmitter, id : u32) : *SsaType { return ssa_get_type(e.mod, id); }
+fn function_at(e : *CEmitter, index : i32) : ?*SsaFunction { return vec_at(&e.mod.functions, index).*; }
+
+fn scan_builtin_call(e : *CEmitter, callee : *SsaFunction) : void {
+	const name = callee.name;
+	if string_is(name, "leading_zeros") { e.use_flags.leading_zeros = true; return; }
+	if builtin_math_c_name(name).length > 0 { e.use_flags.math_hdr = true; return; }
+	if builtin_mem_c_name(name).length == 0 { return; }
+	e.use_flags.slice_type = true;
+	if string_is(name, "alloc") { e.use_flags.mem_alloc = true; }
+	else if string_is(name, "free") { e.use_flags.mem_free = true; }
+	else if string_is(name, "bytes_from_ptr") { e.use_flags.bytes_from_ptr = true; e.use_flags.trap = true; }
+	else if string_is(name, "memcpy") { e.use_flags.mem_copy = true; e.use_flags.trap = true; }
+	else if string_is(name, "memmove") { e.use_flags.mem_move = true; e.use_flags.trap = true; }
+	else if string_is(name, "memset") { e.use_flags.mem_set = true; }
+	else { e.use_flags.cstr_bytes = true; }
+}
+
+fn scan_instruction(e : *CEmitter, f : *SsaFunction, inst : *SsaInst) : void {
+	match inst.op {
+		case SsaOp.CONST_STRING:
+			if e.mod.strings.size > 0 {
+				e.use_flags.strings = true;
+				e.use_flags.slice_type = true;
+			}
+		case SsaOp.CONST_FUNC:
+			if emit_type_of(e, inst.value_type).kind != SsaTypeKind.PTR { e.use_flags.fn_table = true; }
+		case SsaOp.CALL_INDIRECT:
+			e.use_flags.trap = true;
+			const callee_type = ssa_inst_at(f, inst.op0).value_type;
+			if emit_type_of(e, callee_type).kind != SsaTypeKind.PTR { e.use_flags.fn_table = true; }
+		case SsaOp.SLICE_SUB: e.use_flags.slice_sub = true; e.use_flags.slice_type = true; e.use_flags.trap = true;
+		case SsaOp.SLICE_PTR: e.use_flags.slice_ptr = true; e.use_flags.slice_type = true; e.use_flags.trap = true;
+		case SsaOp.SLICE_EQ: e.use_flags.slice_eq = true; e.use_flags.slice_type = true;
+		case SsaOp.BOUNDS_CHECK: e.use_flags.trap = true;
+		case SsaOp.PANIC: e.use_flags.panic_fn = true; e.use_flags.slice_type = true;
+		case SsaOp.UNREACHABLE: e.use_flags.trap = true;
+		case SsaOp.DIV, SsaOp.MOD:
+			if ssa_type_is_int(emit_type_of(e, inst.value_type).kind) { e.use_flags.trap = true; }
+		case SsaOp.CALL_DIRECT:
+			if const callee = function_at(e, inst.aux_u32 as i32) { if callee.is_builtin_native { scan_builtin_call(e, callee); } }
+		case: {}
+	}
+}
+
+fn scan_usage(e : *CEmitter) : void {
+	for i in 0..e.mod.types.size {
+		if vec_at(&e.mod.types, i).*.kind == SsaTypeKind.SLICE { e.use_flags.slice_type = true; }
+	}
+	for fi in 1..e.mod.functions.size {
+		const f = function_at(e, fi) else continue;
+		if f.is_extern or not f.has_body { continue; }
+		for i in 0..f.insts.size { scan_instruction(e, f, vec_at(&f.insts, i)); }
+	}
+}
+
+fn write_type_name(e : *CEmitter, tid : u32) : void {
+	const t = emit_type_of(e, tid);
+	if t.kind == SsaTypeKind.AGGREGATE {
+		put(&e.w, "ex_t");
+		put_u32(&e.w, tid);
+	}
+	else { put(&e.w, primitive_c_type(t.kind)); }
+}
+
+fn put_sanitized(w : *CWriter, text : ex_string_view) : void {
+	const s = string_bytes(text);
+	for i in 0..text.length {
+		const c = s[i];
+		const valid = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95;
+		put_byte(w, valid ? c : 95);
+	}
+}
+
+fn write_func_c_name(e : *CEmitter, f : *SsaFunction) : void {
+	if (f.is_export or f.is_extern) and f.name.length > 0 {
+		put_view(&e.w, f.name);
+		return;
+	}
+	put(&e.w, "f");
+	put_u32(&e.w, f.func_index);
+}
+
+fn emit_opaque_union(e : *CEmitter, t : *SsaType) : void {
+	const w = &e.w;
+	ln(w, "	union {");
+	// An alignment member must not round sizeof up past the exact size (?i32 is 5 bytes):
+	// values are copied with sizeof.
+	if t.alignment >= 8 and t.byte_size % 8 == 0 { ln(w, "		uint64_t _align;"); }
+	else if t.alignment >= 4 and t.byte_size % 4 == 0 { ln(w, "		uint32_t _align;"); }
+	else if t.alignment >= 2 and t.byte_size % 2 == 0 { ln(w, "		uint16_t _align;"); }
+	put(w, "		uint8_t bytes[");
+	put_u32(w, t.byte_size);
+	ln(w, "];");
+	ln(w, "	} u;");
+}
+
+fn put_padding(e : *CEmitter, index : u32, size : u32) : void {
+	const w = &e.w;
+	put(w, "	uint8_t _pad");
+	put_u32(w, index);
+	put(w, "[");
+	put_u32(w, size);
+	ln(w, "];");
+}
+
+fn field_at(e : *CEmitter, index : u32) : *SsaFieldLayout { return vec_at(&e.mod.fields, index as i32); }
+
+fn emit_fields(e : *CEmitter, t : *SsaType) : void {
+	var cur_off : u32 = 0;
+	var layout_ok = true;
+	for i in 0..t.field_count {
+		const f = field_at(e, t.field_start + i);
+		if f.offset < cur_off { layout_ok = false; break; }
+		cur_off = f.offset + emit_type_of(e, f.value_type).byte_size;
+	}
+	if not layout_ok or cur_off > t.byte_size {
+		// Overlapping fields -> aligned byte array
+		emit_opaque_union(e, t);
+		return;
+	}
+	cur_off = 0;
+	var pad_index : u32 = 0;
+	for i in 0..t.field_count {
+		const f = field_at(e, t.field_start + i);
+		const size = emit_type_of(e, f.value_type).byte_size;
+		if f.offset > cur_off {
+			put_padding(e, pad_index, f.offset - cur_off);
+			pad_index += 1;
+		}
+		if size > 0 {
+			put(&e.w, "	");
+			write_type_name(e, f.value_type);
+			put(&e.w, " f");
+			put_u32(&e.w, i);
+			ln(&e.w, ";");
+		}
+		cur_off = f.offset + size;
+	}
+	if cur_off < t.byte_size { put_padding(e, pad_index, t.byte_size - cur_off); }
+}
+
+fn emit_aggregate_type(e : *CEmitter, tid : u32) : void {
+	if tid < SSA_TYPE_FIRST_COMPOUND { return; }
+	const emitted = vec_at(&e.type_emitted, tid as i32);
+	if emitted.* { return; }
+	const t = emit_type_of(e, tid);
+	if t.kind != SsaTypeKind.AGGREGATE {
+		emitted.* = true;
+		return;
+	}
+	// dependencies first
+	if t.field_count > 0 {
+		for i in 0..t.field_count { emit_aggregate_type(e, field_at(e, t.field_start + i).value_type); }
+	}
+	else if t.element_count > 0 and t.element_type != SSA_INVALID_TYPE { emit_aggregate_type(e, t.element_type); }
+	emitted.* = true;
+
+	const w = &e.w;
+	put(w, "typedef struct ex_t");
+	put_u32(w, tid);
+	ln(w, " {");
+	if t.byte_size == 0 { ln(w, "	uint8_t _empty;"); }
+	else if t.field_count > 0 { emit_fields(e, t); }
+	else { emit_opaque_union(e, t); }
+	put(w, "} ex_t");
+	put_u32(w, tid);
+	ln(w, ";");
+}
+
+fn emit_float_compare(w : *CWriter, kind : ex_type_kind, c_type : cstr, size : cstr) : void {
+	put(w, "	if (elem_kind == ");
+	put_i64(w, (kind as i32) as i64);
+	ln(w, ") {");
+	ln(w, "		for (int64_t i = 0; i < a.length; ++i) {");
+	put(w, "			");
+	put(w, c_type);
+	put(w, " l, r; memcpy(&l, a.data + (size_t)i * ");
+	put(w, size);
+	put(w, ", ");
+	put(w, size);
+	put(w, "); memcpy(&r, b.data + (size_t)i * ");
+	put(w, size);
+	put(w, ", ");
+	put(w, size);
+	ln(w, ");");
+	ln(w, "			if (!(l == r)) return false;");
+	ln(w, "		}");
+	ln(w, "		return true;");
+	ln(w, "	}");
+}
+
+fn emit_runtime_helpers(e : *CEmitter) : void {
+	const w = &e.w;
+	const u = &e.use_flags;
+	if u.trap {
+		ln(w, "EX_C_NORETURN static void ex_c_trap(const char* msg) {");
+		lnq(w, "	fprintf(stderr, 'evox trap: %s\n', msg);");
+		ln(w, "	abort();");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.panic_fn {
+		ln(w, "EX_C_NORETURN static void ex_c_panic(ex_c_slice msg) {");
+		lnq(w, "	fprintf(stderr, 'evox panic: %.*s\n', (int)msg.length, msg.data ? (const char*)msg.data : '');");
+		ln(w, "	abort();");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.slice_sub {
+		ln(w, "static ex_c_slice ex_c_slice_sub(uint8_t* base, int64_t src_len, int64_t begin, int64_t end, uint32_t elem_size) {");
+		lnq(w, "	if (begin < 0 || end < begin || end > src_len) ex_c_trap('slice out of bounds');");
+		ln(w, "	ex_c_slice r;");
+		ln(w, "	r.data = base ? (base + (size_t)begin * (size_t)elem_size) : NULL;");
+		ln(w, "	r.length = end - begin;");
+		ln(w, "	return r;");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.slice_ptr {
+		ln(w, "static void* ex_c_slice_ptr(ex_c_slice s, int64_t idx, uint32_t elem_size) {");
+		lnq(w, "	if (!s.data || idx < 0 || idx >= s.length) ex_c_trap('index out of bounds');");
+		ln(w, "	return s.data + (size_t)idx * (size_t)elem_size;");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.slice_eq {
+		ln(w, "static bool ex_c_slice_eq(ex_c_slice a, ex_c_slice b, uint32_t elem_size, uint32_t elem_kind) {");
+		ln(w, "	if (a.length != b.length) return false;");
+		ln(w, "	if (a.length == 0) return true;");
+		ln(w, "	if (!a.data || !b.data) return false;");
+		ln(w, "	if (a.data == b.data) return true;");
+		emit_float_compare(w, ex_type_kind.EX_TYPE_F32, "float", "4");
+		emit_float_compare(w, ex_type_kind.EX_TYPE_F64, "double", "8");
+		ln(w, "	return memcmp(a.data, b.data, (size_t)a.length * (size_t)elem_size) == 0;");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.mem_alloc {
+		ln(w, "static ex_c_slice ex_c_mem_alloc(int64_t size, int64_t align) {");
+		ln(w, "	ex_c_slice r = { NULL, 0 };");
+		ln(w, "	if (size <= 0) return r;");
+		ln(w, "	size_t a = align < (int64_t)sizeof(void*) ? sizeof(void*) : (size_t)align;");
+		ln(w, "#ifdef _MSC_VER");
+		ln(w, "	void* p = _aligned_malloc((size_t)size, a);");
+		ln(w, "#else");
+		ln(w, "	void* p = NULL;");
+		ln(w, "	if (posix_memalign(&p, a, (size_t)size) != 0) p = NULL;");
+		ln(w, "#endif");
+		ln(w, "	if (p) { r.data = (uint8_t*)p; r.length = size; }");
+		ln(w, "	return r;");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.mem_free {
+		ln(w, "static void ex_c_mem_free(ex_c_slice s) {");
+		ln(w, "	if (!s.data) return;");
+		ln(w, "#ifdef _MSC_VER");
+		ln(w, "	_aligned_free(s.data);");
+		ln(w, "#else");
+		ln(w, "	free(s.data);");
+		ln(w, "#endif");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.bytes_from_ptr {
+		ln(w, "static ex_c_slice ex_c_bytes_from_ptr(void* ptr, int64_t len) {");
+		lnq(w, "	if (len < 0 || (!ptr && len > 0)) ex_c_trap('bytes_from_ptr: invalid pointer or length');");
+		ln(w, "	ex_c_slice r = { (uint8_t*)ptr, len };");
+		ln(w, "	return r;");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.mem_copy {
+		ln(w, "static void ex_c_mem_copy(ex_c_slice dst, ex_c_slice src) {");
+		lnq(w, "	if (src.length < 0 || dst.length < 0 || src.length > dst.length) ex_c_trap('memcpy: source slice exceeds destination');");
+		ln(w, "	if (src.length > 0) memcpy(dst.data, src.data, (size_t)src.length);");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.mem_move {
+		ln(w, "static void ex_c_mem_move(ex_c_slice dst, ex_c_slice src) {");
+		lnq(w, "	if (src.length < 0 || dst.length < 0 || src.length > dst.length) ex_c_trap('memmove: source slice exceeds destination');");
+		ln(w, "	if (src.length > 0) memmove(dst.data, src.data, (size_t)src.length);");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.leading_zeros {
+		ln(w, "static inline uint32_t ex_c_leading_zeros(uint32_t value) {");
+		ln(w, "#ifdef _MSC_VER");
+		ln(w, "	unsigned long index;");
+		ln(w, "	return _BitScanReverse(&index, value) ? 31 - index : 32;");
+		ln(w, "#else");
+		ln(w, "	return value ? (uint32_t)__builtin_clz(value) : 32;");
+		ln(w, "#endif");
+		ln(w, "}");
+		nl(w);
+	}
+
+	if u.mem_set {
+		ln(w, "static void ex_c_mem_set(ex_c_slice dst, uint8_t value) {");
+		ln(w, "	if (dst.length > 0 && dst.data) memset(dst.data, (int)value, (size_t)dst.length);");
+		ln(w, "}");
+		nl(w);
+	}
+	if u.cstr_bytes {
+		ln(w, "static ex_c_slice ex_c_cstr_bytes(const char* s) {");
+		ln(w, "	ex_c_slice r = { (uint8_t*)s, s ? (int64_t)strlen(s) : 0 };");
+		ln(w, "	return r;");
+		ln(w, "}");
+		nl(w);
+	}
+}
+
+fn emit_preamble(e : *CEmitter) : void {
+	const w = &e.w;
+	const u = &e.use_flags;
+	ln(w, "/* Generated by Evox SSA -> C99 emitter. Do not edit manually. */");
+	ln(w, "#include <stdint.h>");
+	ln(w, "#include <stddef.h>");
+	ln(w, "#include <stdbool.h>");
+	ln(w, "#include <string.h>");
+	if u.trap or u.panic_fn { ln(w, "#include <stdio.h>"); }
+	if u.trap or u.panic_fn or u.mem_alloc or u.mem_free { ln(w, "#include <stdlib.h>"); }
+	if u.math_hdr { ln(w, "#include <math.h>"); }
+	if u.leading_zeros {
+		ln(w, "#ifdef _MSC_VER");
+		ln(w, "#include <intrin.h>");
+		ln(w, "#endif");
+	}
+	if u.mem_alloc or u.mem_free {
+		ln(w, "#ifdef _MSC_VER");
+		ln(w, "#include <malloc.h>");
+		ln(w, "#endif");
+	}
+	if (e.export_macro as cptr) != null and string_of(e.export_macro).length > 0 {
+		lnq(w, "#include 'api.h'");
+		put(w, "#define EX_C_EXPORT ");
+		ln(w, e.export_macro);
+	}
+	else { ln(w, "#define EX_C_EXPORT"); }
+	ln(w, "#ifdef _MSC_VER");
+	ln(w, "#define EXI static __forceinline");
+	ln(w, "#define EX_C_NORETURN __declspec(noreturn)");
+	ln(w, "#else");
+	ln(w, "#define EXI static inline");
+	ln(w, "#define EX_C_NORETURN __attribute__((noreturn))");
+	ln(w, "#endif");
+	ln(w, "typedef int8_t i8;typedef int16_t i16;typedef int32_t i32;typedef int64_t i64;");
+	ln(w, "typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u64;");
+	ln(w, "#define EX_LD(d,p,o) memcpy(&(d),(const u8*)(p)+(o),sizeof(d))");
+	ln(w, "#define EX_EX(d,s,o) memcpy(&(d),(const u8*)&(s)+(o),sizeof(d))");
+	ln(w, "#define EX_ST(p,o,s) memcpy((u8*)(p)+(o),&(s),sizeof(s))");
+	nl(w);
+	if u.slice_type {
+		ln(w, "typedef struct ex_s{u8* data;i64 length;}ex_s;");
+		ln(w, "typedef ex_s ex_c_slice;");
+		nl(w);
+	}
+	emit_runtime_helpers(e);
+}
+
+fn emit_escaped_string(e : *CEmitter, text : ex_string_view) : void {
+	const w = &e.w;
+	const s = string_bytes(text);
+	put_byte(w, 34);
+	for i in 0..text.length {
+		const c = s[i];
+		if c == 92 { put_byte(w, 92); put_byte(w, 92); }
+		else if c == 34 { put_byte(w, 92); put_byte(w, 34); }
+		else if c == 10 { put_byte(w, 92); put_byte(w, 110); }
+		else if c == 13 { put_byte(w, 92); put_byte(w, 114); }
+		else if c == 9 { put_byte(w, 92); put_byte(w, 116); }
+		else if c >= 32 and c < 127 { put_byte(w, c); }
+		else {
+			put_byte(w, 92);
+			put_byte(w, 120);
+			put_hex(w, c as u64, 2);
+			put_byte(w, 34);
+			put_byte(w, 34);
+		}
+	}
+	put_byte(w, 34);
+}
+
+fn emit_data_sections(e : *CEmitter) : void {
+	const w = &e.w;
+	const mod = e.mod;
+	if mod.global_size > 0 {
+		put(w, "static uint8_t ex_c_globals[");
+		put_u32(w, mod.global_size);
+		ln(w, "];");
+		nl(w);
+	}
+	if mod.const_data.size > 0 {
+		put(w, "static ");
+		if mod.const_relocs.size == 0 { put(w, "const "); }
+		put(w, "uint8_t ex_c_const_data[");
+		put_i64(w, mod.const_data.size as i64);
+		put(w, "] = {");
+		for i in 0..mod.const_data.size {
+			if i % 16 == 0 { put(w, "
+	"); }
+			put(w, "0x");
+			put_hex(w, list_at(&mod.const_data, i).* as u64, 2);
+			put(w, ",");
+		}
+		nl(w);
+		ln(w, "};");
+		nl(w);
+	}
+	if e.use_flags.strings and mod.strings.size > 0 {
+		for i in 0..mod.strings.size {
+			put(w, "static const char ex_c_str_");
+			put_i64(w, i as i64);
+			put(w, "[]=");
+			emit_escaped_string(e, list_at(&mod.strings, i).*);
+			ln(w, ";");
+		}
+		put(w, "static const ex_s ex_c_strings[");
+		put_i64(w, mod.strings.size as i64);
+		ln(w, "]={");
+		for i in 0..mod.strings.size {
+			put(w, "{(u8*)ex_c_str_");
+			put_i64(w, i as i64);
+			put(w, ",");
+			put_i64(w, list_at(&mod.strings, i).*.length);
+			ln(w, "LL},");
+		}
+		ln(w, "};");
+		nl(w);
+	}
+}
+
+fn is_c_keyword(name : ex_string_view) : bool {
+	const words : cstr = " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false NULL ";
+	const all = string_bytes(string_of(words));
+	const s = string_bytes(name);
+	const total = all.length as i64;
+	for start in 0..total - name.length - 1 {
+		if all[start] != 32 or all[start + name.length + 1] != 32 { continue; }
+		var equal = true;
+		for k in 0..name.length {
+			if all[start + 1 + k] != s[k] { equal = false; break; }
+		}
+		if equal { return true; }
+	}
+	return false;
+}
+
+// Names the emitter itself generates: v12, a3, r4.
+fn is_generated_prefix_name(name : ex_string_view) : bool {
+	const s = string_bytes(name);
+	if name.length < 2 or (s[0] != 118 and s[0] != 97 and s[0] != 114) { return false; }
+	for i in 1 as i64..name.length {
+		if s[i] < 48 or s[i] > 57 { return false; }
+	}
+	return true;
+}
+
+fn is_valid_c_start(c : u8) : bool {
+	return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95;
+}
+
+fn write_param_c_name(e : *CEmitter, f : *SsaFunction, index : u32) : void {
+	put(&e.w, "p");
+	put_u32(&e.w, index);
+}
+
+fn write_alloca_c_name(e : *CEmitter, f : *SsaFunction, inst_id : u32) : void {
+	put(&e.w, "a");
+	put_u32(&e.w, inst_id);
+}
+
+fn is_small_leaf_func(f : *SsaFunction) : bool {
+	if f.is_extern or f.is_builtin_native { return true; }
+	if f.is_export or not f.has_body { return false; }
+	var count : i32 = 0;
+	for i in 0..f.insts.size {
+		const op = vec_at(&f.insts, i).op;
+		if op == SsaOp.NOP { continue; }
+		if op == SsaOp.LOOP or op == SsaOp.CALL_DIRECT or op == SsaOp.CALL_INDIRECT { return false; }
+		count += 1;
+		if count > 28 { return false; }
+	}
+	return count > 0;
+}
+
+fn is_small_inline_static(mod : *SsaModule, f : *SsaFunction) : bool {
+	if f.is_extern or f.is_export or not f.has_body { return false; }
+	var count : i32 = 0;
+	for i in 0..f.insts.size {
+		const inst = vec_at(&f.insts, i);
+		const op = inst.op;
+		if op == SsaOp.NOP { continue; }
+		if op == SsaOp.LOOP or op == SsaOp.CALL_INDIRECT { return false; }
+		if op == SsaOp.CALL_DIRECT {
+			if inst.aux_u32 == f.func_index or inst.aux_u32 >= (mod.functions.size as u32) { return false; }
+			const callee_opt = vec_at(&mod.functions, inst.aux_u32 as i32).*;
+			const callee = callee_opt else return false;
+			if not is_small_leaf_func(callee) { return false; }
+		}
+		count += 1;
+		if count > 28 { return false; }
+	}
+	return count > 0;
+}
+
+fn emit_func_signature(e : *CEmitter, f : *SsaFunction, is_proto : bool) : void {
+	const w = &e.w;
+	if f.is_extern { put(w, "extern "); }
+	else if f.is_export { put(w, "EX_C_EXPORT "); }
+	else if is_small_inline_static(e.mod, f) { put(w, "EXI "); }
+	else { put(w, "static "); }
+	write_type_name(e, f.return_type);
+	put(w, " ");
+	write_func_c_name(e, f);
+	put(w, "(");
+	if f.param_types.size == 0 { put(w, "void"); }
+	else {
+		for i in 0..f.param_types.size {
+			if i > 0 { put(w, ","); }
+			write_type_name(e, list_at(&f.param_types, i).*);
+			if not is_proto {
+				put(w, " ");
+				write_param_c_name(e, f, i as u32);
+			}
+		}
+	}
+	put(w, ")");
+	if is_proto { ln(w, ";"); }
+}
+
+fn is_standard_header_func(name : ex_string_view) : bool {
+	const words : cstr = " puts putchar fopen fclose fread fwrite fseek ftell fflush fputs remove malloc calloc realloc free abort exit memcpy memmove memset memcmp strlen strcmp memchr ";
+	const all = string_bytes(string_of(words));
+	const s = string_bytes(name);
+	const total = all.length as i64;
+	for start in 0..total - name.length - 1 {
+		if all[start] != 32 or all[start + name.length + 1] != 32 { continue; }
+		var equal = true;
+		for k in 0..name.length {
+			if all[start + 1 + k] != s[k] { equal = false; break; }
+		}
+		if equal { return true; }
+	}
+	return false;
+}
+
+fn has_export_named(e : *CEmitter, name : ex_string_view) : bool {
+	for i in 1..e.mod.functions.size {
+		const f = function_at(e, i) else continue;
+		if f.is_export and strings_equal(f.name, name) { return true; }
+	}
+	return false;
+}
+
+fn emit_prototypes(e : *CEmitter) : void {
+	const w = &e.w;
+	for i in 1..e.mod.functions.size {
+		const f = function_at(e, i) else continue;
+		if f.is_builtin_native { continue; }
+		if f.is_extern and (is_standard_header_func(f.name) or has_export_named(e, f.name)) { continue; }
+		emit_func_signature(e, f, true);
+	}
+	nl(w);
+
+	// Static function pointer table for CALL_INDIRECT
+	if e.use_flags.fn_table and e.mod.functions.size > 1 {
+		put(w, "static void (* const ex_c_fn_table[");
+		put_i64(w, e.mod.functions.size as i64);
+		ln(w, "])(void) = {");
+		ln(w, "	NULL,");
+		for i in 1..e.mod.functions.size {
+			var target : ?*SsaFunction = null;
+			if const found = function_at(e, i) { if not found.is_builtin_native { target = found; } }
+			if target == null { ln(w, "	NULL,"); }
+			else if const f = target {
+				put(w, "	(void (*)(void))&");
+				write_func_c_name(e, f);
+				ln(w, ",");
+			}
+		}
+		ln(w, "};");
+		nl(w);
+	}
+}
+
+// Returns false if the module uses something freestanding C cannot express.
+fn ssa_emit_c(mod : *SsaModule, host : *ex_host, arena : *ex_arena, export_macro : cstr, out_text : *ex_string_view) : bool {
+	var e : CEmitter = undefined;
+	e.mod = mod;
+	e.host = host;
+	e.arena = arena;
+	e.export_macro = export_macro;
+	cw_init_cap(&e.w, arena, (mod.functions.size as i64) * 2560);
+	e.ok = true;
+	vec_init_cap(&e.active_regions, arena, 16);
+	vec_init_cap(&e.type_emitted, arena, mod.types.size);
+	vec_init_cap(&e.val_inlined, arena, 256);
+	vec_init_cap(&e.use_info, arena, 256);
+	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
+	for i in 0..mod.types.size { _ = vec_push(&e.type_emitted, false); }
+
+	scan_usage(&e);
+	emit_preamble(&e);
+	for i in SSA_TYPE_FIRST_COMPOUND as i32..mod.types.size { emit_aggregate_type(&e, i as u32); }
+	nl(&e.w);
+	emit_data_sections(&e);
+	emit_prototypes(&e);
+	var i : i32 = 1;
+	while i < mod.functions.size and e.ok {
+		if const f = function_at(&e, i) { if not f.is_extern and f.has_body { emit_function_body(&e, f); } }
+		i += 1;
+	}
+	if not e.ok { return false; }
+
+	out_text.* = ex_string_view { e.w.data as cstr, e.w.size };
+	return true;
+}

@@ -1,6 +1,6 @@
 #include <imgui/imgui.h>
 #include <imgui/imgui_user.h>
-#include "evox/capi.h"
+#include "evox/evox.h"
 #include "evox/evox_resource.h"
 #include "core/log.h"
 #include "core/path.h"
@@ -24,8 +24,8 @@
 #include "evox/evox_capi.gen.h"
 #include "core/array.h"
 #include "core/stream.h"
-#include "../../external/evox/capi.h"
-#include "../../external/evox/arena.h"
+#include "../../external/evox/evox.h"
+#include "evox/evox.h"
 
 namespace Lumix {
 

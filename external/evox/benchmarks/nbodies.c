@@ -4,7 +4,7 @@
 
 #include <math.h>
 #include <stdio.h>
-#include "../platform.h"
+#include "../evox.h"
 
 static const double pi = 3.14159265358979323846;
 static const double days_per_year = 365.24;

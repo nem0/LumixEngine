@@ -1,0 +1,144 @@
+// Mirror of public C ABI types from external/evox/evox.h
+
+extern struct ex_string_view {
+	begin : cstr;
+	length : i64;
+}
+
+extern struct ex_definition_location {
+	source_name : ex_string_view;
+	line : u32;
+	column : u32;
+	length : u32;
+}
+
+extern struct ex_slice {
+	data : cptr;
+	length : i64;
+}
+
+enum ex_type_kind : i32 {
+	EX_TYPE_INVALID = 0,
+	EX_TYPE_VOID,
+	EX_TYPE_BOOL,
+	EX_TYPE_I8,
+	EX_TYPE_U8,
+	EX_TYPE_I16,
+	EX_TYPE_U16,
+	EX_TYPE_I32,
+	EX_TYPE_U32,
+	EX_TYPE_I64,
+	EX_TYPE_U64,
+	EX_TYPE_F32,
+	EX_TYPE_F64,
+	EX_TYPE_UNTYPED_INT,
+	EX_TYPE_UNTYPED_FLOAT,
+	EX_TYPE_STRUCT,
+	EX_TYPE_TUPLE,
+	EX_TYPE_TAGGED_UNION,
+	EX_TYPE_ENUM,
+	EX_TYPE_FUNCTION,
+	EX_TYPE_ARRAY,
+	EX_TYPE_SLICE,
+	EX_TYPE_NULLABLE,
+	EX_TYPE_CPTR,
+	EX_TYPE_NAMESPACE,
+	EX_TYPE_ANY
+}
+
+enum ex_result : i32 {
+	EX_RESULT_FAILURE = 0,
+	EX_RESULT_OK,
+	EX_RESULT_INVALID_ARGUMENT
+}
+
+enum ex_call_result : i32 {
+	EX_CALL_RESULT_OK = 0,
+	EX_CALL_RESULT_SUSPENDED,
+	EX_CALL_RESULT_FUNCTION_NOT_FOUND,
+	EX_CALL_RESULT_INVALID_ARGUMENT,
+	EX_CALL_RESULT_INVALID_STATE,
+	EX_CALL_RESULT_ALREADY_EXECUTING,
+	EX_CALL_RESULT_NOT_SUSPENDED,
+	EX_CALL_RESULT_NOT_RESUMABLE,
+	EX_CALL_RESULT_OUT_OF_MEMORY,
+	EX_CALL_RESULT_RUNTIME_ERROR,
+	EX_CALL_RESULT_DIVISION_BY_ZERO,
+	EX_CALL_RESULT_MODULO_BY_ZERO,
+	EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS,
+	EX_CALL_RESULT_INVALID_FUNCTION_CALL,
+	EX_CALL_RESULT_PANIC,
+	EX_CALL_RESULT_INVALID_YIELD_VALUE,
+	EX_CALL_RESULT_STACK_OVERFLOW,
+	EX_CALL_RESULT_CALL_DEPTH
+}
+
+enum ex_task_state : i32 {
+	EX_TASK_READY = 0,
+	EX_TASK_SUSPENDED,
+	EX_TASK_FAILED
+}
+
+enum ex_symbol_kind : i32 {
+	EX_SYM_KIND_INVALID = 0,
+	EX_SYM_KIND_VARIABLE,
+	EX_SYM_KIND_CONST,
+	EX_SYM_KIND_COMPTIME,
+	EX_SYM_KIND_IMPORT
+}
+
+extern struct ex_call_frame {
+	args : cptr;
+	result : cptr;
+	panic : *ex_string_view;
+}
+
+extern struct ex_native_function_desc {
+	unit_path : ex_string_view;
+	name : ex_string_view;
+	bytecode_index : i32;
+	param_size : u32;
+	return_size : u32;
+}
+
+extern struct ex_arena {
+	allocate : extern fn(user_data : cptr, size : u64, align : u64) : cptr;
+	restore : extern fn(user_data : cptr, ptr : cptr) : void;
+	user_data : cptr;
+}
+
+extern struct ex_allocator {
+	user_data : cptr;
+	allocate : extern fn(user_data : cptr, size : u64, align : u64) : cptr;
+	deallocate : extern fn(user_data : cptr, ptr : cptr) : void;
+}
+
+extern struct ex_host {
+	arena : ex_arena;
+	diagnostics_userdata : cptr;
+	print : extern fn(userdata : cptr, msg : ex_string_view) : void;
+	diagnostic : extern fn(userdata : cptr, source_name : ex_string_view, line : u32, column : u32, length : u32) : void;
+	allocator : ex_allocator;
+	native_resolver : extern fn(runtime : cptr, function : ex_native_function_desc, userdata : cptr) : cptr;
+	native_resolver_userdata : cptr;
+}
+
+extern struct ex_attribute {
+	type_handle : cptr;
+	value : cptr;
+}
+
+extern struct ex_symbol_desc {
+	kind : ex_symbol_kind;
+	name : ex_string_view;
+	line : u32;
+	column : u32;
+}
+
+extern struct ex_bytecode_compile_options {
+	optimize : bool;
+}
+
+extern struct ex_runtime_options {
+	enable_jit : bool;
+}

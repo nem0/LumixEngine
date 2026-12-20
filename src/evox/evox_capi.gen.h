@@ -2,7 +2,7 @@
 
 #pragma once
 
-#include "evox/capi.h"
+#include "evox/evox.h"
 #include <string.h>
 #include "core/stream.h"
 #include "engine/reflection.h"

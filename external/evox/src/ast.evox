@@ -1,0 +1,798 @@
+// Port of expressions.h, statements.h, resolved_types.h and the Symbol/Unit part of compiler.h.
+
+import "capi_types"
+import "token"
+import "list"
+import "base"
+
+def NO_INDEX = 0xffffffff;
+
+// ---------------------------------------------------------------- resolved types
+
+enum TypeKind : i32 {
+	INVALID,
+	VOID,
+	BOOL,
+	I8,
+	I16,
+	I32,
+	I64,
+	U8,
+	U16,
+	U32,
+	U64,
+	ISIZE,
+	F32,
+	F64,
+	CSTR,
+	CPTR,
+	BYTE,
+	ANY,
+	UNTYPED_INT,
+	UNTYPED_FLOAT,
+	META, // the type of a type: resolved_type of enum/struct/fn declarations
+	ENUM,
+	STRUCT,
+	FUNCTION,
+	ARRAY,
+	SLICE,
+	NULLABLE,
+	UNION,
+	TUPLE,
+	POINTER
+}
+
+extern struct ResolvedType {
+	kind : TypeKind;
+}
+
+// The type of a node or symbol before it is checked. Fields of type *ResolvedType start as this
+// object, so they are never null; `?*ResolvedType` expresses a type that may be missing.
+var g_unresolved_type : ResolvedType = ResolvedType { TypeKind.INVALID };
+fn unresolved_type() : *ResolvedType { return &g_unresolved_type; }
+fn is_resolved(t : *ResolvedType) : bool { return t.kind != TypeKind.INVALID; }
+fn or_unresolved(t : ?*ResolvedType) : *ResolvedType {
+	if const found = t { return found; }
+	return unresolved_type();
+}
+fn resolved_or_null(t : *ResolvedType) : ?*ResolvedType {
+	if t.kind == TypeKind.INVALID { return null; }
+	return t;
+}
+
+extern struct MetaType {
+	base : ResolvedType;
+	inner : *ResolvedType;
+	// Runtime `type` values occupy one u32 slot.
+	runtime : bool;
+}
+
+extern struct EnumResolvedType {
+	base : ResolvedType;
+	decl : *EnumExpression;
+	backing_type : *ResolvedType;
+}
+
+extern struct ResolvedStructField {
+	value_type : *ResolvedType;
+	offset : u32;
+}
+
+struct StructResolvedType {
+	base : ResolvedType;
+	decl : *StructExpression;
+	fields : List(ResolvedStructField);
+	byte_size : u32;
+	alignment : u32;
+}
+
+extern struct FunctionResolvedParam {
+	name : ex_string_view;
+	value_type : *ResolvedType;
+	is_comptime : bool;
+}
+
+struct FunctionResolvedType {
+	base : ResolvedType;
+	params : List(FunctionResolvedParam);
+	return_type : *ResolvedType;
+	decl : *FunctionExpression;
+	is_variadic : bool;
+	is_extern : bool;
+}
+
+extern struct PointerResolvedType {
+	base : ResolvedType;
+	inner : *ResolvedType;
+	is_const : bool;
+}
+
+extern struct ArrayResolvedType {
+	base : ResolvedType;
+	element_type : *ResolvedType;
+	size : i64;
+}
+
+struct TupleResolvedType {
+	base : ResolvedType;
+	elements : List(*ResolvedType);
+	offsets : List(u32);
+	byte_size : u32;
+	alignment : u32;
+}
+
+extern struct SliceResolvedType {
+	base : ResolvedType;
+	element_type : *ResolvedType;
+	is_const : bool;
+}
+
+extern struct NullableResolvedType {
+	base : ResolvedType;
+	inner : *ResolvedType;
+}
+
+struct UnionResolvedType {
+	base : ResolvedType;
+	members : List(*ResolvedType);
+}
+
+enum ComptimeKind : i32 {
+	FAILURE,
+	VALUE,
+	TYPE,
+	VOID
+}
+
+struct ComptimeValue {
+	kind : ComptimeKind;
+	value_type : *ResolvedType; // value type, or the represented type when kind == TYPE
+	value : ?*u8; // scalar value bytes if kind == VALUE
+}
+
+struct TemplateFunctionInstance {
+	args : List(ComptimeValue);
+	instance : ?*FunctionExpression;
+	function_type : ?*FunctionResolvedType;
+	// Type produced by a `: type` function, recorded when the call is folded.
+	produced_type : *ResolvedType;
+	check_failed : bool;
+}
+
+// ---------------------------------------------------------------- expressions
+
+enum EvalStage : u8 {
+	RUNTIME,
+	COMPTIME_VALUE,
+	COMPTIME_ONLY
+}
+
+enum ExpressionKind : i32 {
+	INVALID,
+	IDENTIFIER,
+	INT_LITERAL,
+	FLOAT_LITERAL,
+	BOOL_LITERAL,
+	STRING_LITERAL,
+	NULL_LITERAL,
+	TYPE_LITERAL,
+	CALL,
+	PANIC,
+	UNARY,
+	BINARY,
+	CAST,
+	MEMBER,
+	TYPE_MEMBER,
+	BRACKET,
+	SLICE,
+	STRUCT_LITERAL,
+	ARRAY_LITERAL,
+	TUPLE_LITERAL,
+	FUNCTION,
+	ENUM,
+	STRUCT,
+	UNDEFINED,
+	ZERO,
+	TYPEOF,
+	SIZEOF,
+	GENERIC_IDENTIFIER,
+	ARRAY_TYPE,
+	SLICE_TYPE,
+	NULLABLE_TYPE,
+	FUNCTION_TYPE,
+	UNION_TYPE,
+	TUPLE_TYPE,
+	RESOLVED_TYPE,
+	CONSTANT,
+	TERNARY,
+	POINTER_TYPE,
+	DEREFERENCE,
+	ADDRESSOF,
+	YIELD,
+	UNPACK_TUPLE
+}
+
+struct Expression {
+	kind : ExpressionKind;
+	resolved_type : *ResolvedType;
+	comptime_value : ComptimeValue;
+	eval_stage : EvalStage;
+	token : Token;
+	parenthesized : bool;
+}
+
+enum StorageKind : u8 {
+	LOCAL,
+	GLOBAL
+}
+
+extern struct StorageSlot {
+	offset : u32;
+	value_type : *ResolvedType;
+	storage : StorageKind;
+}
+
+struct StructFieldDecl {
+	name : Token;
+	attributes : ?*List(Attribute);
+	type_expr : ?*Expression;
+}
+
+struct FunctionParam {
+	name : Token;
+	is_comptime : bool;
+	type_expr : *Expression;
+	resolved_type : *ResolvedType;
+	slot : StorageSlot;
+}
+
+struct UnpackTupleExpression {
+	base : Expression;
+	subject : *Expression;
+}
+struct YieldExpression {
+	base : Expression;
+}
+
+struct IdentifierExpression {
+	base : Expression;
+	name : ex_string_view;
+	symbol : ?*Symbol;
+	declaration_token : ?*Token;
+	resolved_fn : ?*FunctionExpression;
+	slot : ?*StorageSlot;
+	comptime_bytes : ?*u8;
+}
+
+struct GenericIdentifierExpression {
+	base : Expression;
+	name : ex_string_view;
+}
+struct IntLiteralExpression {
+	base : Expression;
+	value : u64;
+}
+struct FloatLiteralExpression {
+	base : Expression;
+	value : f64;
+}
+struct BoolLiteralExpression {
+	base : Expression;
+	value : bool;
+}
+struct StringLiteralExpression {
+	base : Expression;
+	value : ex_string_view;
+}
+struct NullLiteralExpression {
+	base : Expression;
+}
+struct UndefinedExpression {
+	base : Expression;
+}
+struct ZeroExpression {
+	base : Expression;
+}
+struct TypeLiteralExpression {
+	base : Expression;
+	literal : TypeKind;
+}
+struct ArrayTypeExpression {
+	base : Expression;
+	size : *Expression;
+	element_type : *Expression;
+}
+struct TupleTypeExpression {
+	base : Expression;
+	elements : List(*Expression);
+}
+struct SliceTypeExpression {
+	base : Expression;
+	element_type : *Expression;
+	is_const : bool;
+}
+struct DereferenceExpression {
+	base : Expression;
+	subject : *Expression;
+}
+struct AddressOfExpression {
+	base : Expression;
+	subject : *Expression;
+}
+struct PointerTypeExpression {
+	base : Expression;
+	inner : *Expression;
+	is_const : bool;
+}
+struct NullableTypeExpression {
+	base : Expression;
+	inner : *Expression;
+}
+
+struct FunctionTypeParam {
+	name : Token; // empty value for positional-only parameters
+	is_comptime : bool;
+	is_variadic : bool;
+	type_expr : *Expression;
+}
+
+struct FunctionTypeExpression {
+	base : Expression;
+	params : List(FunctionTypeParam);
+	return_type : *Expression;
+	is_extern : bool;
+}
+
+struct UnionTypeExpression {
+	base : Expression;
+	members : List(*Expression);
+}
+struct ResolvedTypeExpression {
+	base : Expression;
+}
+struct SizeofExpression {
+	base : Expression;
+	type_expr : *Expression;
+	is_align : bool;
+	value : u64;
+}
+struct PanicExpression {
+	base : Expression;
+	message : *Expression;
+}
+
+struct CallExpression {
+	base : Expression;
+	callee : *Expression;
+	args : List(*Expression);
+	variadic_args_packed : bool;
+	resolved_fn : ?*FunctionExpression;
+}
+
+struct UnaryExpression {
+	base : Expression;
+	expression : *Expression;
+	op : TokenType;
+	operator_fn : ?*FunctionExpression;
+}
+
+struct BinaryExpression {
+	base : Expression;
+	lhs : *Expression;
+	rhs : *Expression;
+	op : TokenType;
+	union_member_index : i32;
+	operator_fn : ?*FunctionExpression;
+}
+
+struct CastExpression {
+	base : Expression;
+	expression : *Expression;
+	type_expr : *Expression;
+}
+
+struct MemberExpression {
+	base : Expression;
+	expression : ?*Expression; // null for `.Member`
+	name : Token;
+	resolved_fn : ?*FunctionExpression;
+	resolved_symbol : ?*Symbol;
+	enum_member_index : i32;
+	enum_member_value : u64;
+	struct_field_index : i32;
+}
+
+enum TypeMemberKind : i32 {
+	NAME,
+	KIND,
+	RET,
+	PARAMS,
+	FIELDS,
+	VALUES,
+	TYPES,
+	MIN,
+	MAX,
+	CHILD,
+	LENGTH,
+	ATTRIBUTE
+}
+
+struct TypeMemberExpression {
+	base : Expression;
+	expression : *Expression;
+	member : TypeMemberKind;
+	comptime_string : ex_string_view;
+	reflected_type : ?*ResolvedType;
+}
+
+struct BracketExpression {
+	base : Expression;
+	subject : *Expression; // `base` in C++
+	args : List(*Expression);
+	struct_field_name : ex_string_view;
+	tuple_index : i64;
+	is_unpack_element : bool;
+}
+
+struct SliceExpression {
+	base : Expression;
+	subject : *Expression; // `base` in C++
+	begin : ?*Expression;
+	end : ?*Expression;
+}
+
+struct StructLiteralEntry {
+	name : Token; // empty for positional entries
+	value : *Expression;
+	resolved_field_index : i32;
+}
+
+struct StructLiteralExpression {
+	base : Expression;
+	type_expr : ?*Expression;
+	entries : List(StructLiteralEntry);
+	is_designated : bool;
+}
+
+struct Attribute {
+	type_expr : *Expression;
+	value : *StructLiteralExpression;
+	token : Token;
+	resolved_type : *ResolvedType;
+	comptime_bytes : ?*u8;
+	comptime_byte_size : u32;
+}
+
+struct TypeofExpression {
+	base : Expression;
+	operand : *Expression;
+}
+
+struct ArrayLiteralExpression {
+	base : Expression;
+	values : List(*Expression);
+	is_variadic_pack : bool;
+}
+
+struct TupleLiteralExpression {
+	base : Expression;
+	values : List(*Expression);
+}
+
+struct FunctionExpression {
+	base : Expression;
+	params : List(FunctionParam);
+	return_type : *Expression;
+	body : ?*Statement; // null for `extern fn`
+	is_extern : bool;
+	is_export : bool;
+	is_template : bool;
+	is_variadic : bool;
+	template_function_instances : List(TemplateFunctionInstance);
+	bytecode_index : u32;
+}
+
+struct StructOperator {
+	op : TokenType;
+	function : *FunctionExpression;
+}
+
+struct StructExpression {
+	base : Expression;
+	fields : List(StructFieldDecl);
+	attributes : ?*List(Attribute);
+	is_extern : bool;
+	operators : List(StructOperator);
+	cached_name : ex_string_view;
+	cached_owner : ?*Unit;
+}
+
+struct EnumMember {
+	name : Token;
+	value : ?*Expression;
+}
+
+struct EnumExpression {
+	base : Expression;
+	backing_type_expr : ?*Expression;
+	members : List(EnumMember);
+	cached_name : ex_string_view;
+	cached_owner : ?*Unit;
+	cached_values : List(u64);
+}
+
+struct TernaryExpression {
+	base : Expression;
+	condition : *Expression;
+	true_expr : *Expression;
+	false_expr : *Expression;
+}
+
+// ---------------------------------------------------------------- statements
+
+enum StatementKind : i32 {
+	INVALID,
+	BLOCK,
+	EXPRESSION,
+	RETURN,
+	VAR_DECL,
+	ASSIGN,
+	IF,
+	MATCH,
+	WHILE,
+	FOR,
+	BREAK,
+	CONTINUE,
+	DEFER,
+	YIELD,
+	LABEL
+}
+
+extern struct Statement {
+	kind : StatementKind;
+	token : Token;
+}
+
+struct BlockStatement {
+	base : Statement;
+	statements : List(*Statement);
+}
+struct ExpressionStatement {
+	base : Statement;
+	expression : *Expression;
+}
+struct ReturnStatement {
+	base : Statement;
+	expression : ?*Expression;
+}
+
+struct VarDeclStatement {
+	base : Statement;
+	name : ex_string_view;
+	name_token : Token;
+	type_expr : ?*Expression;
+	resolved_type : *ResolvedType;
+	expression : *Expression;
+	else_guard : ?*Statement;
+	guard_residual_type : *ResolvedType;
+	is_immutable : bool;
+	is_comptime : bool;
+	slot : StorageSlot;
+}
+
+struct AssignStatement {
+	base : Statement;
+	lhs : *Expression;
+	rhs : *Expression;
+	op : TokenType;
+	resolved_op_fn : ?*FunctionExpression;
+	discard : bool;
+}
+
+struct IfStatement {
+	base : Statement;
+	nullable_binding : ?*VarDeclStatement;
+	condition : *Expression;
+	body : *BlockStatement;
+	else_branch : ?*Statement;
+	comptime_known : bool;
+	comptime_value : bool;
+}
+
+struct MatchPattern {
+	begin : *Expression;
+	end : ?*Expression;
+	union_member_index : i32;
+}
+
+struct MatchArm {
+	is_fallback : bool;
+	patterns : List(MatchPattern);
+	body : *BlockStatement;
+}
+
+struct MatchStatement {
+	base : Statement;
+	subject : *Expression;
+	arms : List(MatchArm);
+	comptime_known : bool;
+	comptime_arm : i32;
+}
+
+struct WhileStatement {
+	base : Statement;
+	condition : *Expression;
+	body : *BlockStatement;
+}
+
+struct ForStatement {
+	base : Statement;
+	key_var : ex_string_view;
+	value_var : ex_string_view;
+	key_token : Token;
+	value_token : Token;
+	begin : *Expression;
+	end : ?*Expression;
+	body : *BlockStatement;
+	slot : StorageSlot;
+	index_slot : StorageSlot;
+	is_key_value : bool;
+	value_by_reference : bool;
+	is_custom_iterator : bool;
+	iterator_next_field : i32;
+	iterator_element_type : *ResolvedType;
+	is_unroll : bool;
+	is_expanded : bool;
+	unroll_begin : i64;
+	unroll_end : i64;
+	unroll_elements : ?*ArrayLiteralExpression;
+}
+
+struct BreakStatement {
+	base : Statement;
+	label : ex_string_view;
+}
+struct ContinueStatement {
+	base : Statement;
+	label : ex_string_view;
+}
+struct DeferStatement {
+	base : Statement;
+	statement : *Statement;
+}
+struct YieldStatement {
+	base : Statement;
+}
+struct LabelStatement {
+	base : Statement;
+	name : ex_string_view;
+	statement : *Statement;
+}
+
+// ---------------------------------------------------------------- symbols and units
+
+enum CheckState : i32 {
+	UNCHECKED,
+	CHECKING, // re-entry here means a definition cycle
+	FAILED,
+	CHECKED
+}
+
+enum SymbolKind : i32 {
+	VARIABLE,
+	CONST,
+	COMPTIME,
+	IMPORT
+}
+
+struct Symbol {
+	kind : SymbolKind;
+	check_state : CheckState;
+	name : ex_string_view;
+	token : Token;
+	type_expr : ?*Expression;
+	resolved_type : *ResolvedType;
+	expression : ?*Expression;
+	slot : StorageSlot;
+	comptime_bytes : ?*u8;
+	comptime_byte_size : u32;
+	comptime_value : ComptimeValue;
+}
+
+struct Import {
+	path : ex_string_view;
+	alias : ex_string_view; // empty when imported without `as`
+	unit : ?*Unit;
+}
+
+enum ImportState : i32 {
+	PENDING,
+	RESOLVING,
+	DONE
+}
+
+struct Unit {
+	import_state : ImportState;
+	module : *Module;
+	path : ex_string_view;
+	arena : *ex_arena;
+	symbols : List(Symbol);
+	symbol_table : cptr;
+	symbol_table_capacity : u32;
+	symbols_indexed : i32;
+	imports : List(Import);
+	native_symbols : List(*Symbol);
+	anonymous_functions : List(*FunctionExpression);
+}
+
+struct Module {
+	arena : *ex_arena;
+	src_locs : Vec(SourceLocEntry);
+	units : List(*Unit);
+	union_types : List(*UnionResolvedType);
+	function_count : u32;
+}
+
+// ---------------------------------------------------------------- operator names
+
+fn operator_symbol_name(op : TokenType) : ex_string_view {
+	match op {
+		case TokenType.PLUS: return string_of("+");
+		case TokenType.MINUS: return string_of("-");
+		case TokenType.STAR: return string_of("*");
+		case TokenType.SLASH: return string_of("/");
+		case TokenType.PERCENT: return string_of("%");
+		case TokenType.EQUAL_EQUAL: return string_of("==");
+		case TokenType.BANG_EQUAL: return string_of("!=");
+		case TokenType.LT: return string_of("<");
+		case TokenType.LT_EQUAL: return string_of("<=");
+		case TokenType.GT: return string_of(">");
+		case TokenType.GT_EQUAL: return string_of(">=");
+		case TokenType.AMPERSAND: return string_of("&");
+		case TokenType.PIPE: return string_of("|");
+		case TokenType.CARET: return string_of("^");
+		case TokenType.TILDE: return string_of("~");
+		case TokenType.SHIFT_LEFT: return string_of("<<");
+		case TokenType.SHIFT_RIGHT: return string_of(">>");
+		case: return empty_string();
+	}
+	return empty_string();
+}
+
+fn is_operator_symbol(name : ex_string_view) : bool {
+	if name.length == 0 { return false; }
+	const c = string_bytes(name)[0];
+	// operator names are not identifiers, so they cannot collide with user symbols
+	return not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95);
+}
+
+// The initializer of a symbol that has one.
+fn expression_of(symbol : *Symbol) : *Expression {
+	const expression = symbol.expression else panic("symbol without initializer");
+	return expression;
+}
+
+fn expression_of_kind(symbol : *Symbol, kind : ExpressionKind) : ?*Expression {
+	if const expression = symbol.expression {
+		if expression.kind == kind { return expression; }
+	}
+	return null;
+}
+
+fn init_var_decl_types(decl : *VarDeclStatement) : void {
+	decl.resolved_type = unresolved_type();
+	decl.guard_residual_type = unresolved_type();
+	decl.slot.value_type = unresolved_type();
+}
+
+fn init_for_types(fs : *ForStatement) : void {
+	fs.iterator_element_type = unresolved_type();
+	fs.slot.value_type = unresolved_type();
+	fs.index_slot.value_type = unresolved_type();
+}
+
+// The bytes of a compile-time value that has kind VALUE.
+fn bytes_of(value : ComptimeValue) : *u8 {
+	const bytes = value.value else panic("compile-time value without bytes");
+	return bytes;
+}

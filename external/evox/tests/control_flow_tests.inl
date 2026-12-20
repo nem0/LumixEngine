@@ -406,3 +406,73 @@ TEST(NestedFunctionNotGloballyVisible) {
 	EXPECT_COMPILE_FAIL(source);
 	return true;
 }
+
+TEST(BrokenFunctionFirstUsedAsComparisonOperandReportsDiagnostic) {
+	TestContext context;
+	context.diagnostics.output_enabled = false;
+	ex_module* module = ex_module_create(&context.host);
+	EXPECT_TRUE(module != nullptr);
+	const bool compiled = ex_module_compile(module,
+		toLs("fn main() : void { const a = bad() == true; } fn bad() : bool { var x : i32 = true; return true; }"),
+		makeStringView(__func__), nullptr, nullptr);
+	ex_module_destroy(module);
+	EXPECT_TRUE(!compiled);
+	EXPECT_TRUE(context.diagnostics.size > 0);
+	return true;
+}
+
+TEST(BrokenFunctionFirstUsedAsCallArgumentReportsDiagnostic) {
+	TestContext context;
+	context.diagnostics.output_enabled = false;
+	ex_module* module = ex_module_create(&context.host);
+	EXPECT_TRUE(module != nullptr);
+	const bool compiled = ex_module_compile(module,
+		toLs("fn main() : void { take(bad()); } fn take(v : bool) : void {} fn bad() : bool { var x : i32 = true; return true; }"),
+		makeStringView(__func__), nullptr, nullptr);
+	ex_module_destroy(module);
+	EXPECT_TRUE(!compiled);
+	EXPECT_TRUE(context.diagnostics.size > 0);
+	return true;
+}
+
+TEST(BrokenTemplateFirstUsedAsComparisonOperandReportsDiagnostic) {
+	TestContext context;
+	context.diagnostics.output_enabled = false;
+	ex_module* module = ex_module_create(&context.host);
+	EXPECT_TRUE(module != nullptr);
+	const bool compiled = ex_module_compile(module,
+		toLs("fn main() : void { const a = bad(1) == true; } fn bad(v : $T) : bool { var x : bool = v; return true; }"),
+		makeStringView(__func__), nullptr, nullptr);
+	ex_module_destroy(module);
+	EXPECT_TRUE(!compiled);
+	EXPECT_TRUE(context.diagnostics.size > 0);
+	return true;
+}
+
+TEST(BareReturnInComptimeCallReportsDiagnostic) {
+	TestContext context;
+	context.diagnostics.output_enabled = false;
+	ex_module* module = ex_module_create(&context.host);
+	EXPECT_TRUE(module != nullptr);
+	const bool compiled = ex_module_compile(module,
+		toLs("fn g(a : i32) : void { return; } comptime X = g(1); fn main() : void {}"),
+		makeStringView(__func__), nullptr, nullptr);
+	ex_module_destroy(module);
+	EXPECT_TRUE(!compiled);
+	EXPECT_TRUE(context.diagnostics.size > 0);
+	return true;
+}
+
+// The constant index is checked before anything else allocates the comptime stack.
+TEST(ComptimeEvaluationWorksAfterConstantArrayIndex) {
+	const char* source = R"(
+		fn main() : i32 {
+			var a : [2]i32 = undefined;
+			a[0] = 1;
+			comptime n = 41;
+			return a[0] + n;
+		}
+	)";
+	EXPECT_EQ(42, inlineRun(source, EX_CALL_RESULT_OK, false));
+	return true;
+}

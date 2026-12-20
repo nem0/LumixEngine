@@ -3,7 +3,7 @@
  */
 
 #include <stdio.h>
-#include "../platform.h"
+#include "../evox.h"
 
 static int fannkuch(int n, int* perm1, int* perm, int* count) {
 	for (int i = 0; i < n; i++) {

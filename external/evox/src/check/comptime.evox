@@ -1,0 +1,1345 @@
+// Port of compiler.cpp: the compile-time evaluator.
+// comptime.evox evaluates expressions; interpret.evox runs function bodies.
+
+import "std:mem" as mem
+import "capi_types"
+import "token"
+import "list"
+import "base"
+import "ast"
+import "types"
+import "check/core"
+import "check/concrete"
+import "check/resolve"
+import "check/decl"
+import "check/expr"
+import "check/interpret"
+import "check/clone"
+import "check/operators"
+import "check/call"
+import "check/stmt"
+
+// ---------------------------------------------------------------- scratch stack
+
+fn fail_comptime_stack(c : *Checker) : void {
+	if c.comptime_stack_exhausted { return; }
+	c.comptime_stack_exhausted = true;
+	// Exhaustion is fatal even during a speculative, diagnostics-suppressed fold.
+	const previous = c.suppress_errors;
+	c.suppress_errors = 0;
+	error_line(c, Token { TokenType.END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC }, "Compile-time evaluation exhausted its scratch stack");
+	c.suppress_errors = previous;
+}
+
+// Values in the scratch stack may be referenced later, so it is never reallocated.
+fn reserve_comptime_bytes(c : *Checker, size : u64) : ?*u8 {
+	if c.comptime_stack_exhausted { return null; }
+	if c.comptime_stack == null {
+		c.comptime_stack = c.module.arena.allocate(c.module.arena.user_data, COMPTIME_STACK_SIZE, 8);
+		c.comptime_stack_used = 0;
+	}
+	if size > COMPTIME_STACK_SIZE - c.comptime_stack_used {
+		fail_comptime_stack(c);
+		return null;
+	}
+	const result = byte_at(c.comptime_stack, c.comptime_stack_used);
+	c.comptime_stack_used += size;
+	return result;
+}
+
+fn copy_comptime_value(c : *Checker, value_type : *ResolvedType, bytes : cptr, size : u32) : ComptimeValue {
+	var value = reserve_comptime_bytes(c, size as u64) else { return no_value(); };
+	_ = store_bytes(value, bytes, size);
+	return value_of(value_type, value);
+}
+
+fn primitive_value(c : *Checker, kind : TypeKind, bytes : cptr) : ComptimeValue {
+	const t = primitive(c, kind);
+	return copy_comptime_value(c, t, bytes, type_byte_size(t));
+}
+
+fn bool_result(c : *Checker, value : bool) : ComptimeValue {
+	var byte_value : u8 = value ? 1 : 0;
+	return primitive_value(c, TypeKind.BOOL, (&byte_value) as cptr);
+}
+
+fn untyped_int_result(c : *Checker, value : u64) : ComptimeValue {
+	var bits = value;
+	return primitive_value(c, TypeKind.UNTYPED_INT, (&bits) as cptr);
+}
+
+fn untyped_float_result(c : *Checker, value : f64) : ComptimeValue {
+	var bits = value;
+	return primitive_value(c, TypeKind.UNTYPED_FLOAT, (&bits) as cptr);
+}
+
+fn make_comptime_enum_result(c : *Checker, value_type : *ResolvedType, value : u64) : ComptimeValue {
+	var bits = value;
+	return copy_comptime_value(c, value_type, (&bits) as cptr, type_byte_size(value_type));
+}
+
+fn enum_member_value(en : *EnumResolvedType, index : i32) : u64 {
+	if index >= 0 and index < en.decl.cached_values.size { return list_get(&en.decl.cached_values, index); }
+	return index as u64;
+}
+
+// The comptime value stored at `bytes`; a stored type is the type itself.
+fn value_at(value_type : *ResolvedType, bytes : *u8) : ComptimeValue {
+	if value_type.kind != TypeKind.META { return value_of(value_type, bytes); }
+	return type_value(read_type(bytes));
+}
+
+// Writes `value` in the memory representation of `t`.
+fn write_comptime_value(destination : *u8, t : *ResolvedType, value : ComptimeValue) : void {
+	if value.kind == ComptimeKind.TYPE {
+		write_type(destination, value.value_type);
+		return;
+	}
+	if value.kind != ComptimeKind.VALUE { return; }
+	// Implicit array to slice conversion: the slice refers to the array's bytes.
+	if t.kind == TypeKind.SLICE and is_kind(value.value_type, TypeKind.ARRAY) {
+		write_slice(destination, bytes_of(value) as cptr, cast(value.value_type, ArrayResolvedType).size);
+		return;
+	}
+	copy_bytes(destination, bytes_of(value), type_byte_size(t));
+}
+
+fn comptime_value_matches_expected(c : *Checker, value : ComptimeValue, optional : ?*ResolvedType) : bool {
+	const expected = optional else return value.kind == ComptimeKind.TYPE;
+	if expected.kind == TypeKind.META { return value.kind == ComptimeKind.TYPE; }
+	if value.kind == ComptimeKind.TYPE { return false; }
+	if value.value_type == expected { return true; }
+	if not can_implicitly_convert(value.value_type, expected) { return false; }
+	if not is_numeric_or_untyped(value.value_type) or not is_numeric_type(expected) { return types_equal(value.value_type, expected); }
+	const kind = value.value_type.kind;
+	if kind == TypeKind.UNTYPED_INT { return signed_value_fits_type(comptime_to_i64(bytes_of(value), kind), expected.kind); }
+	if kind == TypeKind.UNTYPED_FLOAT { return float_fits_type(comptime_to_f64(bytes_of(value), kind), expected.kind); }
+	return can_implicitly_convert(value.value_type, expected);
+}
+
+fn coerce_to_nullable(c : *Checker, value : ComptimeValue, target : *ResolvedType) : ComptimeValue {
+	const inner = cast(target, NullableResolvedType).inner;
+	var source = value;
+	if value.value_type.kind == TypeKind.NULLABLE {
+		if not types_equal(value.value_type, target) { return no_value(); }
+		if not nullable_has_value(inner, bytes_of(value)) {
+			var bytes = reserve_comptime_bytes(c, type_byte_size(target) as u64) else { return no_value(); };
+			zero_bytes(bytes, type_byte_size(target));
+			return value_of(target, bytes);
+		}
+		const source_inner = cast(value.value_type, NullableResolvedType).inner;
+		source = value_of(source_inner, offset_of(bytes_of(value), nullable_payload_offset(source_inner) as u64));
+	}
+	else if not can_implicitly_convert(value.value_type, target) { return no_value(); }
+
+	const converted = coerce_comptime_value(c, source, inner);
+	if failed(converted) { return no_value(); }
+	var bytes = reserve_comptime_bytes(c, type_byte_size(target) as u64) else { return no_value(); };
+	if not is_pointer_payload(inner) { bytes.* = 1; }
+	copy_bytes(offset_of(bytes, nullable_payload_offset(inner) as u64), bytes_of(converted), type_byte_size(inner));
+	return value_of(target, bytes);
+}
+
+fn read_i32(p : *u8) : i32 {
+	var result : i32 = 0;
+	read_bytes(p, (&result) as cptr, 4);
+	return result;
+}
+
+fn coerce_to_union(c : *Checker, value : ComptimeValue, target : *ResolvedType) : ComptimeValue {
+	const un = cast(target, UnionResolvedType);
+	var source = value;
+	if value.value_type.kind == TypeKind.UNION {
+		if not can_implicitly_convert(value.value_type, target) { return no_value(); }
+		const source_type = cast(value.value_type, UnionResolvedType);
+		const tag = read_i32(bytes_of(value));
+		if tag < 0 or tag >= source_type.members.size { return no_value(); }
+		source = value_of(list_get(&source_type.members, tag), offset_of(bytes_of(value), 4));
+	}
+
+	var matched_index : i32 = -1;
+	for i in 0..un.members.size {
+		const member = list_get(&un.members, i);
+		var matches = false;
+		if is_untyped_numeric(source.value_type) {
+			matches = source.value_type.kind == TypeKind.UNTYPED_INT ? is_integer_type(member) : is_float_type(member);
+		}
+		else { matches = types_equal(source.value_type, member); }
+		if not matches { continue; }
+		if matched_index >= 0 { return no_value(); }
+		matched_index = i;
+	}
+	if matched_index < 0 { return no_value(); }
+
+	const member = list_get(&un.members, matched_index);
+	const converted = coerce_comptime_value(c, source, member);
+	if failed(converted) { return no_value(); }
+
+	var bytes = reserve_comptime_bytes(c, type_byte_size(target) as u64) else { return no_value(); };
+	zero_bytes(bytes, type_byte_size(target));
+	var tag = matched_index;
+	_ = store_bytes(bytes, (&tag) as cptr, 4);
+	copy_bytes(offset_of(bytes, 4), bytes_of(converted), type_byte_size(member));
+	return value_of(target, bytes);
+}
+
+fn coerce_comptime_value(c : *Checker, value : ComptimeValue, target : *ResolvedType) : ComptimeValue {
+	if value.value_type == target { return value; }
+	if target.kind == TypeKind.NULLABLE { return coerce_to_nullable(c, value, target); }
+	if target.kind == TypeKind.UNION { return coerce_to_union(c, value, target); }
+	if types_equal(value.value_type, target) { return value_of(target, bytes_of(value)); }
+	if is_untyped_numeric(value.value_type) and can_implicitly_convert(value.value_type, target) {
+		var bytes = reserve_comptime_bytes(c, type_byte_size(target) as u64) else { return no_value(); };
+		_ = write_comptime_numeric(bytes, bytes_of(value), value.value_type.kind, target.kind);
+		return value_of(target, bytes);
+	}
+	return no_value();
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn as_type_value(c : *Checker, result : ComptimeValue, token : Token) : ?*ResolvedType {
+	if result.kind == ComptimeKind.FAILURE { return no_type(); }
+	if result.kind == ComptimeKind.TYPE { return resolved_or_null(result.value_type); }
+	error_format(c, token, `Expected a type, got a value of type {result.value_type}`);
+	return no_type();
+}
+
+fn eval_type(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings) : ?*ResolvedType {
+	return as_type_value(c, eval_comptime(c, unit, expr, ctx, bindings, no_frame(), no_type()), expr.token);
+}
+
+fn eval_type_in(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ?*ResolvedType {
+	return as_type_value(c, eval_comptime(c, unit, expr, ctx, bindings, frame, no_type()), expr.token);
+}
+
+fn eval_quietly(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext) : ComptimeValue {
+	c.suppress_errors += 1;
+	const value = eval_comptime(c, unit, expr, ctx, no_bindings(), no_frame(), no_type());
+	c.suppress_errors -= 1;
+	return value;
+}
+
+fn eval_quietly_in(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	c.suppress_errors += 1;
+	const value = eval_comptime(c, unit, expr, ctx, bindings, frame, no_type());
+	c.suppress_errors -= 1;
+	return value;
+}
+
+// Folds `expr` without diagnostics into expr.comptime_value, if it folds.
+fn fold_into(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext) : void {
+	c.suppress_errors += 1;
+	const saved = c.comptime_stack_used;
+	const folded = eval_comptime(c, unit, expr, ctx, no_bindings(), no_frame(), no_type());
+	if folded.kind == ComptimeKind.VALUE and is_resolved(folded.value_type) { expr.comptime_value = persist(c.module.arena, folded); }
+	c.comptime_stack_used = saved;
+	c.suppress_errors -= 1;
+}
+
+fn int_value_of(c : *Checker, unit : *Unit, expr : *Expression, out_value : *i64, bindings : ?*TemplateBindings, ctx : ?*FunctionCheckContext) : bool {
+	const saved = c.comptime_stack_used;
+	const t = eval_comptime(c, unit, expr, ctx, bindings, no_frame(), no_type());
+	c.comptime_stack_used = saved;
+	if failed(t) { return false; }
+	if t.kind != ComptimeKind.VALUE {
+		error_line(c, expr.token, "Expected compile-time integer value, got type");
+		return false;
+	}
+	if not is_integer_or_untyped(t.value_type) {
+		_ = error_type(c, expr.token, "Expected compile-time integer value, got ", t.value_type);
+		return false;
+	}
+	out_value.* = comptime_to_i64(bytes_of(t), t.value_type.kind);
+	return true;
+}
+
+fn eval_comptime_int_value(c : *Checker, unit : *Unit, expr : *Expression, out_value : *i64) : bool {
+	return int_value_of(c, unit, expr, out_value, no_bindings(), no_context());
+}
+
+fn check_expr_for_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, target : ?*ResolvedType) : ?*ResolvedType {
+	var t = check_expr(c, unit, ctx, expr, target) else { return no_type(); };
+	var mutable_slice = false;
+	if const wanted = target { mutable_slice = wanted.kind == TypeKind.SLICE and not cast(wanted, SliceResolvedType).is_const; }
+	if mutable_slice and t.resolved_type.kind == TypeKind.ARRAY {
+		var writable = false;
+		c.suppress_errors += 1;
+		const storage = check_assignable_expr(c, unit, ctx, expr, &writable);
+		c.suppress_errors -= 1;
+		if storage != null and not writable {
+			error_line(c, expr.token, "Cannot create a mutable slice from immutable storage");
+			return no_type();
+		}
+	}
+	if (expr.kind == ExpressionKind.UNDEFINED or expr.kind == ExpressionKind.ZERO) and target == null {
+		error_line(c, expr.token, expr.kind == ExpressionKind.ZERO ? "Cannot use zero value without a type hint" : "Cannot use undefined value without a type hint");
+		return no_type();
+	}
+	return make_concrete(c, expr, target, true);
+}
+
+// `sizeof(T)` / `alignof(T)`.
+fn resolve_sizeof_value(c : *Checker, unit : *Unit, sz : *SizeofExpression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings) : bool {
+	const operand = eval_comptime(c, unit, sz.type_expr, ctx, bindings, no_frame(), no_type());
+	if failed(operand) { return false; }
+	var measured = as_type_value(c, operand, sz.type_expr.token) else { return false; };
+	// Preserve the concrete operand for backends that emit a native sizeof.
+	sz.type_expr.resolved_type = measured;
+
+	const byte_size = type_byte_size(measured);
+	if not sz.is_align and byte_size == 0xffffffff {
+		error_line(c, sz.base.token, "Type byte size exceeds the supported maximum");
+		return false;
+	}
+	sz.value = sz.is_align ? type_alignment(measured) as u64 : byte_size as u64;
+	return true;
+}
+
+// ---------------------------------------------------------------- reflection
+
+fn allocate_descriptors(c : *Checker, unit : *Unit, slice_type : *ResolvedType, count : i32, data : *cptr) : ComptimeValue {
+	const element = cast(slice_type, SliceResolvedType).element_type;
+	const byte_size = (count as u64) * (type_byte_size(element) as u64);
+	var memory : cptr = null;
+	if byte_size != 0 { memory = unit.arena.allocate(unit.arena.user_data, byte_size, 8); }
+	data.* = memory;
+	const slice_bytes = arena_bytes(unit.arena, 16);
+	write_slice(slice_bytes, memory, count as i64);
+	return value_of(slice_type, slice_bytes);
+}
+
+fn write_descriptor(data : cptr, descriptor : *StructResolvedType, index : i32, name : ex_string_view, value : cptr, value_size : u32) : void {
+	const at = byte_at(data, (index as u64) * (descriptor.byte_size as u64));
+	const name_field = list_at(&descriptor.fields, 0);
+	const value_field = list_at(&descriptor.fields, 1);
+	write_slice(offset_of(at, name_field.offset as u64), name.begin as cptr, name.length);
+	_ = store_bytes(offset_of(at, value_field.offset as u64), value, value_size);
+}
+
+// The `::fields`/`::values`/`::params` slice of descriptors.
+fn reflect_descriptors(c : *Checker, unit : *Unit, expr : *Expression, member : *TypeMemberExpression) : ComptimeValue {
+	const t = member.reflected_type else return no_value();
+	var count : i32 = 0;
+	if member.member == TypeMemberKind.FIELDS { count = cast(t, StructResolvedType).decl.fields.size; }
+	else if member.member == TypeMemberKind.VALUES { count = cast(t, EnumResolvedType).decl.members.size; }
+	else { count = cast(t, FunctionResolvedType).params.size; }
+
+	var data : cptr = null;
+	expr.comptime_value = allocate_descriptors(c, unit, expr.resolved_type, count, &data);
+	const descriptor = cast(cast(expr.resolved_type, SliceResolvedType).element_type, StructResolvedType);
+	for i in 0..count {
+		if member.member == TypeMemberKind.FIELDS {
+			const st = cast(t, StructResolvedType);
+			const decl_field = list_at(&st.decl.fields, i);
+			const field = list_at(&st.fields, i);
+			var field_type = field.value_type as cptr;
+			write_descriptor(data, descriptor, i, decl_field.name.value, (&field_type) as cptr, 8);
+		}
+		else if member.member == TypeMemberKind.VALUES {
+			const en = cast(t, EnumResolvedType);
+			const decl_member = list_at(&en.decl.members, i);
+			var value = enum_member_value(en, i);
+			write_descriptor(data, descriptor, i, decl_member.name.value, (&value) as cptr, type_byte_size(t));
+		}
+		else {
+			const signature = cast(t, FunctionResolvedType);
+			const param = list_at(&signature.params, i);
+			var param_type = param.value_type as cptr;
+			write_descriptor(data, descriptor, i, param.name, (&param_type) as cptr, 8);
+		}
+	}
+	return expr.comptime_value;
+}
+
+fn is_sequence(t : *ResolvedType) : bool { return t.kind == TypeKind.ARRAY or t.kind == TypeKind.SLICE; }
+
+// `.length` of an array type, or of the slice value stored at `slice_bytes`.
+fn comptime_length(c : *Checker, t : *ResolvedType, slice_bytes : ?*u8) : ComptimeValue {
+	var length : i64 = 0;
+	if t.kind == TypeKind.ARRAY { length = cast(t, ArrayResolvedType).size; }
+	else {
+		const bytes = slice_bytes else return no_value();
+		const slice = read_slice(bytes);
+		length = slice.length;
+	}
+	return primitive_value(c, TypeKind.UNTYPED_INT, (&length) as cptr);
+}
+
+fn type_bound(c : *Checker, kind : TypeKind, is_min : bool) : ComptimeValue {
+	def FLT_MAX = 340282346638528859811704183484516925440.0;
+	def DBL_MAX = 179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.0;
+	const all : u64 = 0xffffffffffffffff;
+	const max_i64 : u64 = 0x7fffffffffffffff;
+	const min_i64 : u64 = 0x8000000000000000;
+	match kind {
+		case TypeKind.I8: return untyped_int_result(c, is_min ? all - 127 : 127);
+		case TypeKind.I16: return untyped_int_result(c, is_min ? all - 32767 : 32767);
+		case TypeKind.I32: return untyped_int_result(c, is_min ? all - 2147483647 : 2147483647);
+		case TypeKind.I64, TypeKind.ISIZE: return untyped_int_result(c, is_min ? min_i64 : max_i64);
+		case TypeKind.U8, TypeKind.BYTE: return untyped_int_result(c, is_min ? 0 : 255);
+		case TypeKind.U16: return untyped_int_result(c, is_min ? 0 : 65535);
+		case TypeKind.U32: return untyped_int_result(c, is_min ? 0 : 4294967295);
+		case TypeKind.U64: return untyped_int_result(c, is_min ? 0 : all);
+		case TypeKind.F32: return untyped_float_result(c, is_min ? -FLT_MAX : FLT_MAX);
+		case TypeKind.F64: return untyped_float_result(c, is_min ? -DBL_MAX : DBL_MAX);
+		case: return no_value();
+	}
+	return no_value();
+}
+
+fn eval_type_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext) : ComptimeValue {
+	if not failed(expr.comptime_value) { return expr.comptime_value; }
+	const member = cast(expr, TypeMemberExpression);
+	// an array size is evaluated before it is type-checked
+	if member.reflected_type == null {
+		if check_type_member_expr(c, unit, ctx, expr) == null { return no_value(); }
+	}
+	const t = member.reflected_type else return no_value();
+	match member.member {
+		case TypeMemberKind.NAME:
+			if member.comptime_string.length == 0 { member.comptime_string = reflected_type_name(unit.arena, t); }
+			const name_bytes = arena_bytes(unit.arena, 16);
+			write_slice(name_bytes, member.comptime_string.begin as cptr, member.comptime_string.length);
+			expr.comptime_value = value_of(c.const_u8_slice, name_bytes);
+			return expr.comptime_value;
+		case TypeMemberKind.TYPES:
+			const un = cast(t, UnionResolvedType);
+			const count = un.members.size;
+			var flat : cptr = null;
+			if count > 0 { flat = unit.arena.allocate(unit.arena.user_data, (count as u64) * 8, 8); }
+			for i in 0..count { write_type(byte_at(flat, (i as u64) * 8), list_get(&un.members, i)); }
+			const types_bytes = arena_bytes(unit.arena, 16);
+			write_slice(types_bytes, flat, count as i64);
+			expr.comptime_value = value_of(expr.resolved_type, types_bytes);
+			return expr.comptime_value;
+		case TypeMemberKind.FIELDS, TypeMemberKind.VALUES, TypeMemberKind.PARAMS: return reflect_descriptors(c, unit, expr, member);
+		case TypeMemberKind.KIND:
+			var kind = t.kind;
+			if kind == TypeKind.UNTYPED_INT { kind = TypeKind.I32; }
+			if kind == TypeKind.UNTYPED_FLOAT { kind = TypeKind.F64; }
+			return make_comptime_enum_result(c, c.type_kind, type_kind_index(kind) as u64);
+		case TypeMemberKind.CHILD:
+			var child = child_type(t) else { return no_value(); };
+			return type_value(child);
+		case TypeMemberKind.LENGTH:
+			if t.kind != TypeKind.ARRAY { return no_value(); }
+			return comptime_length(c, t, null);
+		case TypeMemberKind.RET:
+			if t.kind != TypeKind.FUNCTION { return no_value(); }
+			return type_value(cast(t, FunctionResolvedType).return_type);
+		case TypeMemberKind.MIN, TypeMemberKind.MAX: return type_bound(c, t.kind, member.member == TypeMemberKind.MIN);
+		case: return no_value();
+	}
+	return no_value();
+}
+
+// ---------------------------------------------------------------- calls
+
+// T::attribute()
+fn eval_attribute_call(c : *Checker, unit : *Unit, call : *CallExpression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const member = cast(call.callee, TypeMemberExpression);
+	const requested = eval_comptime(c, unit, list_get(&call.args, 0), ctx, bindings, frame, no_type());
+	if requested.kind != ComptimeKind.TYPE { return no_value(); }
+
+	const result_inner = requested.value_type;
+	const result_type = call.base.resolved_type;
+	const payload_size = type_byte_size(result_inner);
+	var bytes = reserve_comptime_bytes(c, 1 + (payload_size as u64)) else { return no_value(); };
+	zero_bytes(bytes, 1 + payload_size);
+
+	const reflected = member.reflected_type else return no_value();
+	if reflected.kind == TypeKind.STRUCT {
+		const declaration = cast(reflected, StructResolvedType).decl;
+		if const attributes = declaration.attributes {
+			for i in 0..attributes.size {
+				const attribute = list_at(attributes, i);
+				if not types_equal(attribute.resolved_type, result_inner) { continue; }
+				bytes.* = 1;
+				if const attribute_bytes = attribute.comptime_bytes { copy_bytes(offset_of(bytes, 1), attribute_bytes, attribute.comptime_byte_size); }
+				break;
+			}
+		}
+	}
+	return value_of(result_type, bytes);
+}
+
+fn argument_error(c : *Checker, token : Token, index : i32, function_name : ex_string_view, message : cstr, expected : ?*ResolvedType) : ComptimeValue {
+	if const wanted = expected { error_format(c, token, `Argument {index + 1} of {function_name}{message}{wanted}`); }
+	else { error_format(c, token, `Argument {index + 1} of {function_name}{message}`); }
+	return no_value();
+}
+
+// Instantiates a template called at compile time; null if it cannot be folded.
+fn comptime_instance(c : *Checker, unit : *Unit, call : *CallExpression, ref : SymbolRef, function : *FunctionExpression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ?*FunctionExpression {
+	if function.params.size != call.args.size {
+		error_format(c, call.base.token, `{symbol_of(ref).name} expects {function.params.size} arguments, but got {call.args.size}`);
+		return null;
+	}
+	const factory_bindings = new_bindings(unit.arena);
+	for i in 0..function.params.size {
+		const param = list_at(&function.params, i);
+		// A runtime parameter makes the call unfoldable rather than invalid.
+		if not param.is_comptime { return null; }
+		const argument = list_get(&call.args, i);
+		var arg = eval_comptime(c, unit, argument, ctx, bindings, frame, no_type());
+		if failed(arg) { return null; }
+		var is_type_param = false;
+		if param.type_expr.kind == ExpressionKind.TYPE_LITERAL { is_type_param = cast(param.type_expr, TypeLiteralExpression).literal == TypeKind.META; }
+		var expected = no_type();
+		if not is_type_param { expected = eval_type(c, owner_of(ref), param.type_expr, no_context(), bindings); }
+		if expected == null and param.type_expr.kind != ExpressionKind.TYPE_LITERAL { return null; }
+		if not comptime_value_matches_expected(c, arg, expected) {
+			if expected != null { _ = argument_error(c, argument.token, i, symbol_of(ref).name, " must be a compile-time ", expected); }
+			else { _ = argument_error(c, argument.token, i, symbol_of(ref).name, " must be a type", no_type()); }
+			return null;
+		}
+		if const target = expected {
+			if arg.kind == ComptimeKind.VALUE and is_untyped_numeric(arg.value_type) {
+				arg = coerce_comptime_value(c, arg, target);
+				if failed(arg) {
+					_ = argument_error(c, argument.token, i, symbol_of(ref).name, " does not fit in ", target);
+					return null;
+				}
+			}
+		}
+		if not bind_template_arg(c, factory_bindings, param.name.value, arg) { return null; }
+	}
+	return instantiate_function_template(c, owner_of(ref), function, factory_bindings);
+}
+
+fn eval_call(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const call = cast(expr, CallExpression);
+	if call.callee.kind == ExpressionKind.TYPE_MEMBER and cast(call.callee, TypeMemberExpression).member == TypeMemberKind.ATTRIBUTE {
+		return eval_attribute_call(c, unit, call, ctx, bindings, frame);
+	}
+	const ref = resolve_symbol_expr(c, unit, call.callee);
+	if symbol_found(ref) and not check_symbol(c, owner_of(ref), symbol_of(ref)) { return no_value(); }
+	if not symbol_found(ref) {
+		// A bare name that is no symbol at all cannot resolve later either.
+		if call.callee.kind == ExpressionKind.IDENTIFIER {
+			const name = cast(call.callee, IdentifierExpression).name;
+			var is_local = false;
+			if ctx != null { is_local = find_local(ctx, name) != null; }
+			if not is_local { error_name(c, call.callee.token, "Unknown symbol ", name); }
+		}
+		return no_value();
+	}
+	var decl = as_function_expression(ref.symbol) else { return no_value(); };
+	var function = decl;
+	if const resolved = call.resolved_fn { function = resolved; }
+	if function.is_template {
+		var instance = comptime_instance(c, unit, call, ref, function, ctx, bindings, frame) else return no_value();
+		function = instance;
+	}
+	if function.is_extern { return no_value(); }
+	var function_body = function.body else return no_value();
+
+	// Fast path: nullary function whose body is a single `return <expr>`.
+	if call.args.size == 0 {
+		const body = cast(function_body, BlockStatement);
+		if body.statements.size == 1 {
+			const only = list_get(&body.statements, 0);
+			if only.kind == StatementKind.RETURN {
+				const ret = cast(only, ReturnStatement);
+				var result = ret.expression else {
+					error_line(c, expr.token, "Void function cannot be called in comptime context");
+					return no_value();
+				};
+				return eval_comptime(c, owner_of(ref), result, ctx, bindings, frame, no_type());
+			}
+		}
+	}
+	// General path: interpret the body, binding folded arguments as locals.
+	if function.params.size != call.args.size { return no_value(); }
+	if as_function_type(function.base.resolved_type) == null { return no_value(); }
+
+	const callee_frame = new_frame(unit);
+	const args = alloc_zeroed(unit.arena, List(ComptimeValue));
+	list_init(args, unit.arena);
+	for i in 0..call.args.size {
+		const arg = eval_comptime(c, unit, list_get(&call.args, i), ctx, bindings, frame, no_type());
+		if failed(arg) { return no_value(); }
+		_ = list_push(args, arg);
+		const param = list_at(&function.params, i);
+		add_frame_local(callee_frame, param.name.value, arg);
+	}
+
+	const result = eval_statement(c, unit, function_body, callee_frame);
+	if result.kind == ComptimeKind.TYPE and is_resolved(result.value_type) {
+		// Record the produced type so inference can match a factory call pattern.
+		for i in 0..decl.template_function_instances.size {
+			const instance = list_at(&decl.template_function_instances, i);
+			const specialized = instance.instance else continue;
+			if not specialized == function { continue; }
+			instance.produced_type = result.value_type;
+			break;
+		}
+		// A struct produced by a `: type` function is named after the call.
+		if result.value_type.kind == TypeKind.STRUCT {
+			const st = cast(result.value_type, StructResolvedType);
+			if st.decl.cached_name.length == 0 { st.decl.cached_name = factory_type_name(unit.arena, decl, args); }
+		}
+	}
+	return result;
+}
+
+// ---------------------------------------------------------------- member and index
+
+fn eval_enum_access(c : *Checker, t : *ResolvedType, name : ex_string_view) : ComptimeValue {
+	const en = cast(t, EnumResolvedType);
+	const i = find_enum_member(en, name);
+	if i < 0 { return no_value(); }
+	return make_comptime_enum_result(c, t, enum_member_value(en, i));
+}
+
+fn eval_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	if not failed(expr.comptime_value) { return expr.comptime_value; }
+	const member = cast(expr, MemberExpression);
+	// .enum_value
+	var object = member.expression else {
+		if is_kind(expr.resolved_type, TypeKind.ENUM) { return eval_enum_access(c, expr.resolved_type, member.name.value); }
+		return no_value();
+	};
+
+	var base_type = object.resolved_type;
+	const is_length = string_is(member.name.value, "length");
+	if is_resolved(base_type) and is_sequence(base_type) and is_length {
+		if base_type.kind == TypeKind.ARRAY { return comptime_length(c, base_type, null); }
+		const base = eval_comptime(c, unit, object, ctx, bindings, frame, no_type());
+		if base.kind != ComptimeKind.VALUE { return no_value(); }
+		return comptime_length(c, base_type, base.value);
+	}
+	// an array size is evaluated before its expression is type-checked
+	if not is_resolved(base_type) and is_length {
+		const base = eval_quietly_in(c, unit, object, ctx, bindings, frame);
+		if base.kind == ComptimeKind.VALUE and is_resolved(base.value_type) and is_sequence(base.value_type) { return comptime_length(c, base.value_type, base.value); }
+	}
+
+	// struct.field
+	if is_resolved(base_type) and (base_type.kind == TypeKind.STRUCT or base_type.kind == TypeKind.NULLABLE) {
+		const base_value = eval_quietly_in(c, unit, object, ctx, bindings, frame);
+		if base_value.kind == ComptimeKind.VALUE {
+			var actual = base_value.value_type;
+			if not is_resolved(actual) { actual = object.resolved_type; }
+			var offset : u64 = 0;
+			if actual.kind == TypeKind.NULLABLE {
+				const payload = cast(actual, NullableResolvedType).inner;
+				if not nullable_has_value(payload, bytes_of(base_value)) { return no_value(); }
+				offset = nullable_payload_offset(payload) as u64;
+				actual = payload;
+			}
+			if actual.kind != TypeKind.STRUCT { return no_value(); }
+			const st = cast(actual, StructResolvedType);
+			const i = find_field(st, member.name.value);
+			if i >= 0 {
+				const field = list_at(&st.fields, i);
+				return value_at(field.value_type, offset_of(bytes_of(base_value), offset + (field.offset as u64)));
+			}
+		}
+	}
+
+	if object.kind != ExpressionKind.IDENTIFIER {
+		error_line(c, expr.token, "Expected identifier");
+		return no_value();
+	}
+
+	// enum.value
+	const qualifier = cast(object, IdentifierExpression).name;
+	const type_ref = resolve_symbol(c, unit, empty_string(), qualifier, LookupPolicy.CHECKED, no_type());
+	if symbol_found(type_ref) and is_kind(symbol_of(type_ref).resolved_type, TypeKind.META) {
+		const inner = unwrap_meta(symbol_of(type_ref).resolved_type);
+		if inner.kind == TypeKind.ENUM {
+			const value = eval_enum_access(c, inner, member.name.value);
+			if not failed(value) { return value; }
+		}
+	}
+
+	// namespace.*
+	if find_imported_unit_by_alias(c, unit, qualifier) == null {
+		error_name(c, expr.token, "Unknown import alias ", qualifier);
+		return no_value();
+	}
+	const ref = resolve_symbol(c, unit, qualifier, member.name.value, LookupPolicy.CHECKED, no_type());
+	if not symbol_found(ref) {
+		error_name(c, expr.token, "Unknown symbol ", member.name.value);
+		return no_value();
+	}
+	if symbol_of(ref).kind != SymbolKind.COMPTIME {
+		error_name(c, expr.token, "Symbol is not a compile-time value: ", member.name.value);
+		return no_value();
+	}
+	if is_kind(symbol_of(ref).resolved_type, TypeKind.META) { return type_value(unwrap_meta(symbol_of(ref).resolved_type)); }
+	return symbol_of(ref).comptime_value;
+}
+
+fn eval_element(c : *Checker, unit : *Unit, br : *BracketExpression, base_value : ComptimeValue, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const argument = list_get(&br.args, 0);
+	const container = base_value.value_type;
+	const index = eval_comptime(c, unit, argument, ctx, bindings, frame, no_type());
+	var valid = index.kind == ComptimeKind.VALUE;
+	if valid { valid = is_integer_or_untyped(index.value_type); }
+	if not valid {
+		error_line(c, argument.token, "Comptime index must be a compile-time integer");
+		return no_value();
+	}
+	const i = comptime_to_i64(bytes_of(index), index.value_type.kind);
+
+	if container.kind == TypeKind.TUPLE {
+		const tuple_type = cast(container, TupleResolvedType);
+		if i < 0 or i >= tuple_type.elements.size as i64 {
+			error_line(c, br.subject.token, "Comptime tuple index out of bounds");
+			return no_value();
+		}
+		return value_at(list_get(&tuple_type.elements, i as i32), offset_of(bytes_of(base_value), list_get(&tuple_type.offsets, i as i32) as u64));
+	}
+	if i < 0 {
+		error_line(c, br.subject.token, "Comptime index cannot be negative");
+		return no_value();
+	}
+	var element_type = unresolved_type();
+	var data : cptr = null;
+	var length : i64 = 0;
+	if container.kind == TypeKind.ARRAY {
+		const array = cast(container, ArrayResolvedType);
+		element_type = array.element_type;
+		length = array.size;
+		data = bytes_of(base_value) as cptr;
+	}
+	else {
+		const slice = read_slice(bytes_of(base_value));
+		element_type = cast(container, SliceResolvedType).element_type;
+		data = slice.data;
+		length = slice.length;
+	}
+	if i >= length {
+		error_format(c, br.subject.token, `Comptime index {i} out of bounds, must be < {length}`);
+		return no_value();
+	}
+	return value_at(element_type, byte_at(data, (type_byte_size(element_type) as u64) * (i as u64)));
+}
+
+fn eval_bracket(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const br = cast(expr, BracketExpression);
+	// A[i] - array, slice, or struct["field"]
+	if br.args.size == 1 {
+		if br.subject.kind == ExpressionKind.ARRAY_LITERAL {
+			error_line(c, br.subject.token, "Indexing a compile-time array literal directly is not supported");
+			return no_value();
+		}
+		const base_value = eval_comptime(c, unit, br.subject, ctx, bindings, frame, no_type());
+		if base_value.kind == ComptimeKind.VALUE {
+			const kind = base_value.value_type.kind;
+			if br.struct_field_name.length > 0 and kind == TypeKind.STRUCT {
+				const st = cast(base_value.value_type, StructResolvedType);
+				const i = find_field(st, br.struct_field_name);
+				if i < 0 { return no_value(); }
+				const field = list_at(&st.fields, i);
+				return value_at(field.value_type, offset_of(bytes_of(base_value), field.offset as u64));
+			}
+			if kind == TypeKind.TUPLE or kind == TypeKind.SLICE or kind == TypeKind.ARRAY {
+				return eval_element(c, unit, br, base_value, ctx, bindings, frame);
+			}
+		}
+	}
+
+	// `Foo[i32]` used to apply a struct template; diagnose it as such.
+	const subject_value = eval_quietly_in(c, unit, br.subject, ctx, bindings, frame);
+	var base_is_type = subject_value.kind == ComptimeKind.TYPE;
+	if not base_is_type {
+		const ref = resolve_symbol_expr(c, unit, br.subject);
+		if symbol_found(ref) {
+			if const function = as_function_expression(ref.symbol) {
+				const ret = function.return_type;
+				if ret.kind == ExpressionKind.TYPE_LITERAL { base_is_type = cast(ret, TypeLiteralExpression).literal == TypeKind.META; }
+			}
+		}
+	}
+	if base_is_type { error_line(c, br.subject.token, "Type arguments are applied with a call, e.g. `Name(i32)`, not with brackets"); }
+	return no_value();
+}
+
+// ---------------------------------------------------------------- operators
+
+fn is_signed_integer_kind(kind : TypeKind) : bool {
+	return kind == TypeKind.I8 or kind == TypeKind.I16 or kind == TypeKind.I32 or kind == TypeKind.I64 or kind == TypeKind.ISIZE or kind == TypeKind.UNTYPED_INT;
+}
+
+fn read_raw(p : *u8, size : u32) : u64 {
+	var raw : u64 = 0;
+	read_bytes(p, (&raw) as cptr, size as i64);
+	return raw;
+}
+
+// A negative signed count is reported separately so that it is treated as over-wide.
+fn comptime_shift_count(value : ComptimeValue, negative : *bool) : u64 {
+	const size = type_byte_size(value.value_type);
+	var raw = read_raw(bytes_of(value), size);
+	negative.* = false;
+	if not is_signed_integer_kind(value.value_type.kind) { return raw; }
+	if size < 8 {
+		const sign = (1 as u64) << ((size * 8 - 1) as u64);
+		raw = (raw ^ sign) - sign;
+	}
+	if (raw as i64) < 0 { negative.* = true; }
+	return raw;
+}
+
+// Counts >= the bit width are defined: `<<` and logical `>>` give 0, arithmetic `>>` 0 or -1.
+fn comptime_shift(left : bool, is_signed : bool, size : u32, raw_in : u64, negative_count : bool, count : u64) : u64 {
+	const width = (size * 8) as u64;
+	const all : u64 = 0xffffffffffffffff;
+	const mask = size >= 8 ? all : ((1 as u64) << width) - 1;
+	const over = negative_count or count >= width;
+	const raw = raw_in & mask;
+	var bits : u64 = 0;
+	if left {
+		if not over { bits = raw << count; }
+	}
+	else if is_signed {
+		var value = raw as i64;
+		if size < 8 {
+			const sign = (1 as u64) << (width - 1);
+			value = ((raw ^ sign) - sign) as i64;
+		}
+		if over { bits = value < 0 ? all : 0; }
+		else { bits = (value >> count) as u64; }
+	}
+	else if not over { bits = raw >> count; }
+	return bits & mask;
+}
+
+fn binary_type_error(c : *Checker, token : Token, message : cstr, a : *ResolvedType, b : *ResolvedType) : ComptimeValue {
+	error_format(c, token, `{message}{a} and {b}`);
+	return no_value();
+}
+
+fn eval_bitwise(c : *Checker, be : *BinaryExpression, lhs : ComptimeValue, rhs : ComptimeValue) : ComptimeValue {
+	const token = be.base.token;
+	var valid = lhs.kind == ComptimeKind.VALUE and rhs.kind == ComptimeKind.VALUE;
+	if valid { valid = is_integer_or_untyped(lhs.value_type) and is_integer_or_untyped(rhs.value_type); }
+	if not valid { return binary_type_error(c, token, "Operator requires integer values, got ", lhs.value_type, rhs.value_type); }
+	if be.op == TokenType.SHIFT_LEFT or be.op == TokenType.SHIFT_RIGHT {
+		const size = type_byte_size(lhs.value_type);
+		const raw = read_raw(bytes_of(lhs), size);
+		var negative = false;
+		const count = comptime_shift_count(rhs, &negative);
+		var bits = comptime_shift(be.op == TokenType.SHIFT_LEFT, is_signed_integer_kind(lhs.value_type.kind), size, raw, negative, count);
+		return copy_comptime_value(c, lhs.value_type, (&bits) as cptr, size);
+	}
+
+	// & | ^: an untyped operand adopts the type of the other one
+	const lhs_untyped = lhs.value_type.kind == TypeKind.UNTYPED_INT;
+	const rhs_untyped = rhs.value_type.kind == TypeKind.UNTYPED_INT;
+	const t = lhs_untyped ? rhs.value_type : lhs.value_type;
+	if not lhs_untyped and not rhs_untyped and not types_equal(lhs.value_type, rhs.value_type) {
+		return binary_type_error(c, token, "Expected matching integer types, got ", lhs.value_type, rhs.value_type);
+	}
+	const size = type_byte_size(t);
+	const a = read_raw(bytes_of(lhs), type_byte_size(lhs.value_type));
+	const b = read_raw(bytes_of(rhs), type_byte_size(rhs.value_type));
+	var bits : u64 = a ^ b;
+	if be.op == TokenType.AMPERSAND { bits = a & b; }
+	else if be.op == TokenType.PIPE { bits = a | b; }
+	if size < 8 { bits &= ((1 as u64) << ((size * 8) as u64)) - 1; }
+	return copy_comptime_value(c, t, (&bits) as cptr, size);
+}
+
+fn comptime_error(c : *Checker, message : cstr) : ComptimeValue {
+	error_line(c, Token { TokenType.END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC }, message);
+	return no_value();
+}
+
+// Operands already share the type `t`.
+fn arithmetic_op(c : *Checker, op : TokenType, t : *ResolvedType, lhs : *u8, rhs : *u8) : ComptimeValue {
+	const kind = t.kind;
+	if is_float_kind(kind) {
+		const a = comptime_to_f64(lhs, kind);
+		const b = comptime_to_f64(rhs, kind);
+		var result : f64 = 0.0;
+		match op {
+			case TokenType.PLUS: result = a + b;
+			case TokenType.MINUS: result = a - b;
+			case TokenType.STAR: result = a * b;
+			case TokenType.SLASH:
+				if b == 0.0 { return comptime_error(c, "Division by zero"); }
+				result = a / b;
+			case TokenType.PERCENT: return comptime_error(c, "Modulo operator is not defined for floating point types");
+			case TokenType.LT: return bool_result(c, a < b);
+			case TokenType.LT_EQUAL: return bool_result(c, a <= b);
+			case TokenType.GT: return bool_result(c, a > b);
+			case TokenType.GT_EQUAL: return bool_result(c, a >= b);
+			case: return no_value();
+		}
+		if kind == TypeKind.F32 {
+			var narrow = result as f32;
+			return copy_comptime_value(c, t, (&narrow) as cptr, 4);
+		}
+		return copy_comptime_value(c, t, (&result) as cptr, 8);
+	}
+	var bits : u64 = 0;
+	if is_unsigned_kind(kind) {
+		const a = comptime_to_u64(lhs, kind);
+		const b = comptime_to_u64(rhs, kind);
+		match op {
+			case TokenType.PLUS: bits = a + b;
+			case TokenType.MINUS: bits = a - b;
+			case TokenType.STAR: bits = a * b;
+			case TokenType.SLASH:
+				if b == 0 { return comptime_error(c, "Division by zero"); }
+				bits = a / b;
+			case TokenType.PERCENT:
+				if b == 0 { return comptime_error(c, "Modulo by zero"); }
+				bits = a % b;
+			case TokenType.LT: return bool_result(c, a < b);
+			case TokenType.LT_EQUAL: return bool_result(c, a <= b);
+			case TokenType.GT: return bool_result(c, a > b);
+			case TokenType.GT_EQUAL: return bool_result(c, a >= b);
+			case: return no_value();
+		}
+	}
+	else {
+		const a = comptime_to_i64(lhs, kind);
+		const b = comptime_to_i64(rhs, kind);
+		match op {
+			case TokenType.PLUS: bits = (a + b) as u64;
+			case TokenType.MINUS: bits = (a - b) as u64;
+			case TokenType.STAR: bits = (a * b) as u64;
+			case TokenType.SLASH:
+				if b == 0 { return comptime_error(c, "Division by zero"); }
+				bits = (a / b) as u64;
+			case TokenType.PERCENT:
+				if b == 0 { return comptime_error(c, "Modulo by zero"); }
+				var remainder = a % b;
+				if remainder < 0 { remainder += b; }
+				bits = remainder as u64;
+			case TokenType.LT: return bool_result(c, a < b);
+			case TokenType.LT_EQUAL: return bool_result(c, a <= b);
+			case TokenType.GT: return bool_result(c, a > b);
+			case TokenType.GT_EQUAL: return bool_result(c, a >= b);
+			case: return no_value();
+		}
+	}
+	return copy_comptime_value(c, t, (&bits) as cptr, type_byte_size(t));
+}
+
+fn adopts_untyped(t : *ResolvedType) : bool {
+	return t.kind == TypeKind.I32 or t.kind == TypeKind.I64 or t.kind == TypeKind.U32 or t.kind == TypeKind.U64;
+}
+
+fn bool_of(value : ComptimeValue) : bool { return bytes_of(value).* != 0; }
+
+fn eval_binary(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const be = cast(expr, BinaryExpression);
+	const token = expr.token;
+	var lhs = eval_comptime(c, unit, be.lhs, ctx, bindings, frame, no_type());
+	if failed(lhs) { return no_value(); }
+	const logical = be.op == TokenType.AND or be.op == TokenType.OR;
+	if logical and lhs.kind == ComptimeKind.VALUE and lhs.value_type.kind == TypeKind.BOOL {
+		const value = bool_of(lhs);
+		if (be.op == TokenType.AND and not value) or (be.op == TokenType.OR and value) { return lhs; }
+	}
+	var rhs = eval_comptime(c, unit, be.rhs, ctx, bindings, frame, no_type());
+	if failed(rhs) { return no_value(); }
+	if be.op == TokenType.IS {
+		const tag = read_i32(bytes_of(lhs));
+		const un = cast(lhs.value_type, UnionResolvedType);
+		var matches = false;
+		if tag >= 0 and tag < un.members.size { matches = types_equal(list_get(&un.members, tag), rhs.value_type); }
+		return bool_result(c, matches);
+	}
+	if be.op == TokenType.EQUAL_EQUAL { return bool_result(c, comptime_values_equal(c, lhs, rhs)); }
+	if be.op == TokenType.BANG_EQUAL { return bool_result(c, not comptime_values_equal(c, lhs, rhs)); }
+	if logical {
+		if lhs.kind != ComptimeKind.VALUE or rhs.kind != ComptimeKind.VALUE {
+			return binary_type_error(c, token, "Logical operators can only be applied to bool values, got ", lhs.value_type, rhs.value_type);
+		}
+		if be.op == TokenType.AND { return bool_result(c, bool_of(lhs) and bool_of(rhs)); }
+		return bool_result(c, bool_of(lhs) or bool_of(rhs));
+	}
+	if be.op == TokenType.AMPERSAND or be.op == TokenType.PIPE or be.op == TokenType.CARET or be.op == TokenType.SHIFT_LEFT or be.op == TokenType.SHIFT_RIGHT {
+		return eval_bitwise(c, be, lhs, rhs);
+	}
+
+	var numeric = lhs.kind == ComptimeKind.VALUE and rhs.kind == ComptimeKind.VALUE;
+	if numeric { numeric = is_numeric_or_untyped(lhs.value_type) and is_numeric_or_untyped(rhs.value_type); }
+	if not numeric { return binary_type_error(c, token, "Expected numeric values, got ", lhs.value_type, rhs.value_type); }
+
+	if not types_equal(lhs.value_type, rhs.value_type) {
+		const lhs_untyped = lhs.value_type.kind == TypeKind.UNTYPED_INT;
+		const rhs_untyped = rhs.value_type.kind == TypeKind.UNTYPED_INT;
+		if lhs_untyped or rhs_untyped {
+			const numeric_type = lhs_untyped ? rhs.value_type : lhs.value_type;
+			if adopts_untyped(numeric_type) {
+				// narrow the untyped operand's bytes into the adopted type
+				if lhs_untyped { lhs = coerce_comptime_value(c, lhs, numeric_type); }
+				if rhs_untyped { rhs = coerce_comptime_value(c, rhs, numeric_type); }
+				if failed(lhs) or failed(rhs) { return no_value(); }
+			}
+		}
+	}
+	if not types_equal(lhs.value_type, rhs.value_type) { return binary_type_error(c, token, "Expected matching numeric types, got ", lhs.value_type, rhs.value_type); }
+	return arithmetic_op(c, be.op, lhs.value_type, bytes_of(lhs), bytes_of(rhs));
+}
+
+fn negated_literal(c : *Checker, expr : *Expression, value : u64) : ComptimeValue {
+	const t = expr.resolved_type;
+	const kind = t.kind;
+	if kind == TypeKind.F32 {
+		var f = -(value as f32);
+		return copy_comptime_value(c, t, (&f) as cptr, 4);
+	}
+	if kind == TypeKind.F64 {
+		var d = -(value as f64);
+		return copy_comptime_value(c, t, (&d) as cptr, 8);
+	}
+	const zero_value : u64 = 0;
+	var bits = zero_value - value;
+	return copy_comptime_value(c, t, (&bits) as cptr, type_byte_size(t));
+}
+
+fn eval_unary(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const un = cast(expr, UnaryExpression);
+	if un.op == TokenType.MINUS and un.expression.kind == ExpressionKind.INT_LITERAL and is_resolved(expr.resolved_type) {
+		const kind = expr.resolved_type.kind;
+		if kind_in(kind, TypeKind.I8, TypeKind.I64) or kind == TypeKind.ISIZE or kind == TypeKind.F32 or kind == TypeKind.F64 {
+			return negated_literal(c, expr, cast(un.expression, IntLiteralExpression).value);
+		}
+	}
+
+	const operand = eval_comptime(c, unit, un.expression, ctx, bindings, frame, no_type());
+	if failed(operand) { return no_value(); }
+	if operand.kind != ComptimeKind.VALUE {
+		error_line(c, un.expression.token, "Unary operator operand must be a compile-time constant value, got a type");
+		return no_value();
+	}
+	const t = operand.value_type;
+	if un.op == TokenType.NOT {
+		if t.kind != TypeKind.BOOL {
+			_ = error_type(c, expr.token, "Not is only valid for bool, got ", t);
+			return no_value();
+		}
+		return bool_result(c, not bool_of(operand));
+	}
+	if un.op == TokenType.TILDE {
+		if not is_integer_or_untyped(t) {
+			_ = error_type(c, expr.token, "Bitwise negation is only valid for integers, got ", t);
+			return no_value();
+		}
+		const size = type_byte_size(t);
+		var bits = ~read_raw(bytes_of(operand), size);
+		if size < 8 { bits &= ((1 as u64) << ((size * 8) as u64)) - 1; }
+		return copy_comptime_value(c, t, (&bits) as cptr, size);
+	}
+	if t.kind == TypeKind.F32 {
+		var f = -(comptime_to_f64(bytes_of(operand), t.kind) as f32);
+		return copy_comptime_value(c, t, (&f) as cptr, 4);
+	}
+	if is_float_kind(t.kind) {
+		var d = -comptime_to_f64(bytes_of(operand), t.kind);
+		return copy_comptime_value(c, t, (&d) as cptr, 8);
+	}
+	const zero_value : u64 = 0;
+	var negated = zero_value - (comptime_to_i64(bytes_of(operand), t.kind) as u64);
+	return copy_comptime_value(c, t, (&negated) as cptr, type_byte_size(t));
+}
+
+// ---------------------------------------------------------------- literals and types
+
+fn eval_aggregate(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const t = expr.resolved_type;
+	if expr.kind == ExpressionKind.ARRAY_LITERAL {
+		const al = cast(expr, ArrayLiteralExpression);
+		if t.kind == TypeKind.SLICE and al.is_variadic_pack and al.values.size == 0 {
+			var bytes = reserve_comptime_bytes(c, 16) else { return no_value(); };
+			zero_bytes(bytes, 16);
+			return value_of(t, bytes);
+		}
+		if t.kind != TypeKind.ARRAY { return no_value(); }
+	}
+	var data = reserve_comptime_bytes(c, type_byte_size(t) as u64) else { return no_value(); };
+	if expr.kind == ExpressionKind.ARRAY_LITERAL {
+		const al = cast(expr, ArrayLiteralExpression);
+		const element_type = cast(t, ArrayResolvedType).element_type;
+		const element_size = type_byte_size(element_type) as u64;
+		for i in 0..al.values.size {
+			const element = eval_comptime(c, unit, list_get(&al.values, i), ctx, bindings, frame, no_type());
+			if failed(element) { return no_value(); }
+			write_comptime_value(offset_of(data, element_size * (i as u64)), element_type, element);
+		}
+	}
+	else if expr.kind == ExpressionKind.TUPLE_LITERAL {
+		const tl = cast(expr, TupleLiteralExpression);
+		const tuple_type = cast(t, TupleResolvedType);
+		for i in 0..tl.values.size {
+			const element = eval_comptime(c, unit, list_get(&tl.values, i), ctx, bindings, frame, no_type());
+			if failed(element) { return no_value(); }
+			write_comptime_value(offset_of(data, list_get(&tuple_type.offsets, i) as u64), list_get(&tuple_type.elements, i), element);
+		}
+	}
+	else {
+		const sl = cast(expr, StructLiteralExpression);
+		const st = cast(t, StructResolvedType);
+		for i in 0..sl.entries.size {
+			const entry = list_at(&sl.entries, i);
+			const field = eval_comptime(c, unit, entry.value, ctx, bindings, frame, no_type());
+			if failed(field) { return no_value(); }
+			const target = list_at(&st.fields, entry.resolved_field_index);
+			write_comptime_value(offset_of(data, target.offset as u64), target.value_type, field);
+		}
+	}
+	return value_of(t, data);
+}
+
+fn eval_type_syntax(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const arena = c.module.arena;
+	match expr.kind {
+		case ExpressionKind.FUNCTION_TYPE:
+			const ft = cast(expr, FunctionTypeExpression);
+			const fn_type = new_function_resolved_type(unit.arena);
+			fn_type.is_extern = ft.is_extern;
+			if ft.params.size > 0 {
+				const last = list_at(&ft.params, ft.params.size - 1);
+				fn_type.is_variadic = last.is_variadic;
+			}
+			for i in 0..ft.params.size {
+				const param = list_at(&ft.params, i);
+				var param_type = eval_type(c, unit, param.type_expr, ctx, bindings) else { return no_value(); };
+				_ = list_push(&fn_type.params, FunctionResolvedParam { param.name.value, param_type, param.is_comptime });
+			}
+			const returned = eval_type(c, unit, ft.return_type, ctx, bindings) else return no_value();
+			fn_type.return_type = returned;
+			return type_value(as_type(fn_type));
+		case ExpressionKind.UNION_TYPE:
+			const ut = cast(expr, UnionTypeExpression);
+			const members = new_type_list(arena);
+			for i in 0..ut.members.size {
+				const member_expr = list_get(&ut.members, i);
+				var member_type = eval_type_in(c, unit, member_expr, ctx, bindings, frame) else { return no_value(); };
+				if member_type.kind == TypeKind.VOID {
+					error_line(c, member_expr.token, "Union cannot contain void");
+					return no_value();
+				}
+				_ = list_push(members, member_type);
+			}
+			return type_value(get_union_type(c, members));
+		case ExpressionKind.SLICE_TYPE:
+			const st = cast(expr, SliceTypeExpression);
+			var slice_element = eval_type_in(c, unit, st.element_type, ctx, bindings, frame) else { return no_value(); };
+			return type_value(make_slice_type(arena, slice_element, st.is_const));
+		case ExpressionKind.NULLABLE_TYPE:
+			var nullable_inner = eval_type_in(c, unit, cast(expr, NullableTypeExpression).inner, ctx, bindings, frame) else { return no_value(); };
+			return type_value(make_nullable_type(arena, nullable_inner));
+		case ExpressionKind.POINTER_TYPE:
+			const pt = cast(expr, PointerTypeExpression);
+			var pointee = eval_type_in(c, unit, pt.inner, ctx, bindings, frame) else { return no_value(); };
+			return type_value(make_pointer_type(arena, pointee, pt.is_const));
+		case ExpressionKind.TUPLE_TYPE:
+			const tt = cast(expr, TupleTypeExpression);
+			const tuple_type = new_tuple_type(arena);
+			for i in 0..tt.elements.size {
+				var element = eval_type_in(c, unit, list_get(&tt.elements, i), ctx, bindings, frame) else { return no_value(); };
+				_ = list_push(&tuple_type.elements, element);
+			}
+			var size : u32 = 0;
+			for i in 0..tuple_type.elements.size {
+				const element = list_get(&tuple_type.elements, i);
+				const a = type_alignment(element);
+				if a > tuple_type.alignment { tuple_type.alignment = a; }
+				size = align_to(size, a);
+				_ = list_push(&tuple_type.offsets, size);
+				size += type_byte_size(element);
+			}
+			tuple_type.byte_size = size != 0 ? align_to(size, tuple_type.alignment) : 1;
+			return type_value(as_type(tuple_type));
+		case ExpressionKind.ARRAY_TYPE:
+			const at = cast(expr, ArrayTypeExpression);
+			var array_element = eval_type_in(c, unit, at.element_type, ctx, bindings, frame) else { return no_value(); };
+			var count : i64 = 0;
+			if not int_value_of(c, unit, at.size, &count, bindings, ctx) { return no_value(); }
+			if count <= 0 {
+				error_line(c, at.size.token, "Static array size must be greater than zero");
+				return no_value();
+			}
+			return type_value(make_array_type(arena, array_element, count));
+		case: return no_value();
+	}
+	return no_value();
+}
+
+fn eval_identifier(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
+	const id = cast(expr, IdentifierExpression);
+	const token = expr.token;
+	if ctx != null {
+		if const local = find_local(ctx, id.name) {
+			if id.slot == null or same_slot(local.slot, id.slot) {
+				if local.is_comptime { return local.comptime_value; }
+				error_name(c, token, "Symbol is not a compile-time value: ", id.name);
+				return no_value();
+			}
+		}
+	}
+
+	if const binding = find_template_binding(bindings, id.name) {
+		if binding.arg.kind == ComptimeKind.TYPE { expr.resolved_type = binding.arg.value_type; }
+		if binding.arg.kind == ComptimeKind.VALUE {
+			return copy_comptime_value(c, binding.arg.value_type, bytes_of(binding.arg) as cptr, type_byte_size(binding.arg.value_type));
+		}
+		return binding.arg;
+	}
+
+	if frame != null {
+		if const local = find_frame_local(frame, id.name) {
+			if not failed(local.value) and local.value.kind != ComptimeKind.VALUE { return local.value; }
+			return copy_comptime_value(c, local.value_type, storage_of(local) as cptr, type_byte_size(local.value_type));
+		}
+	}
+
+	const ref = resolve_symbol(c, unit, empty_string(), id.name, LookupPolicy.CHECKED, no_type());
+	if not symbol_found(ref) {
+		error_name(c, token, "Unknown symbol ", id.name);
+		return no_value();
+	}
+	const symbol = symbol_of(ref);
+	var symbol_bytes : cptr = null;
+	if const stored = symbol.comptime_bytes {
+		symbol_bytes = stored as cptr;
+		if c.allow_runtime_const and symbol.kind == SymbolKind.CONST { return copy_comptime_value(c, symbol.resolved_type, symbol_bytes, symbol.comptime_byte_size); }
+	}
+	if symbol.kind != SymbolKind.COMPTIME {
+		error_name(c, token, "Symbol is not a compile-time value: ", id.name);
+		return no_value();
+	}
+
+	id.symbol = symbol;
+	if symbol.comptime_value.kind == ComptimeKind.TYPE { return symbol.comptime_value; }
+	if not is_resolved(symbol.resolved_type) {
+		// A template has no type of its own until it is instantiated.
+		error_name(c, token, "A template has no value until it is called: ", id.name);
+		return no_value();
+	}
+	if symbol.resolved_type.kind == TypeKind.META { return type_value(cast(symbol.resolved_type, MetaType).inner); }
+	if const function = as_function_expression(symbol) {
+		if symbol.resolved_type.kind == TypeKind.FUNCTION and not is_type_factory(function) {
+			var index = function_index(c, function);
+			return copy_comptime_value(c, symbol.resolved_type, (&index) as cptr, 4);
+		}
+	}
+	return copy_comptime_value(c, symbol.resolved_type, symbol_bytes, symbol.comptime_byte_size);
+}
+
+fn eval_comptime(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame, hint : ?*ResolvedType) : ComptimeValue {
+	if reserve_comptime_bytes(c, 0) == null { return no_value(); }
+	match expr.kind {
+		case ExpressionKind.CONSTANT:
+			return copy_comptime_value(c, expr.comptime_value.value_type, bytes_of(expr.comptime_value) as cptr, type_byte_size(expr.comptime_value.value_type));
+		case ExpressionKind.TYPE_MEMBER: return eval_type_member(c, unit, expr, ctx);
+		case ExpressionKind.CALL: return eval_call(c, unit, expr, ctx, bindings, frame);
+		case ExpressionKind.STRUCT:
+			if not is_kind(expr.resolved_type, TypeKind.META) { return no_value(); }
+			return type_value(cast(expr.resolved_type, MetaType).inner);
+		case ExpressionKind.MEMBER: return eval_member(c, unit, expr, ctx, bindings, frame);
+		case ExpressionKind.BRACKET: return eval_bracket(c, unit, expr, ctx, bindings, frame);
+		// this is rechecked with check_expr later
+		case ExpressionKind.GENERIC_IDENTIFIER: return no_value();
+		case ExpressionKind.BINARY: return eval_binary(c, unit, expr, ctx, bindings, frame);
+		case ExpressionKind.STRING_LITERAL:
+			const text = cast(expr, StringLiteralExpression).value;
+			var string_bytes_value = reserve_comptime_bytes(c, 16) else { return no_value(); };
+			write_slice(string_bytes_value, text.begin as cptr, text.length);
+			return value_of(c.const_u8_slice, string_bytes_value);
+		case ExpressionKind.TUPLE_LITERAL, ExpressionKind.ARRAY_LITERAL, ExpressionKind.STRUCT_LITERAL:
+			return eval_aggregate(c, unit, expr, ctx, bindings, frame);
+		case ExpressionKind.CAST:
+			const ce = cast(expr, CastExpression);
+			const source = eval_comptime(c, unit, ce.expression, ctx, bindings, frame, no_type());
+			if failed(source) { return no_value(); }
+			if source.kind != ComptimeKind.VALUE {
+				error_line(c, ce.expression.token, "Cast source must be a value, got a type");
+				return no_value();
+			}
+			var target = eval_type_in(c, unit, ce.type_expr, ctx, bindings, frame) else { return no_value(); };
+			const source_size = type_byte_size(source.value_type);
+			const target_size = type_byte_size(target);
+			var converted = reserve_comptime_bytes(c, (source_size > target_size ? source_size : target_size) as u64) else { return no_value(); };
+			copy_bytes(converted, bytes_of(source), source_size);
+			const source_kind = numeric_storage_kind(source.value_type);
+			const target_kind = numeric_storage_kind(target);
+			if source_kind != target_kind and kind_in(source_kind, TypeKind.BOOL, TypeKind.F64) and kind_in(target_kind, TypeKind.I8, TypeKind.F64) {
+				_ = write_comptime_numeric(converted, bytes_of(source), source_kind, target_kind);
+			}
+			return value_of(target, converted);
+		case ExpressionKind.NULL_LITERAL:
+			if not is_resolved(expr.resolved_type) {
+				error_line(c, expr.token, "Null literal must have a type");
+				return no_value();
+			}
+			const null_size = type_byte_size(expr.resolved_type);
+			var null_bytes = reserve_comptime_bytes(c, null_size as u64) else { return no_value(); };
+			zero_bytes(null_bytes, null_size);
+			return value_of(expr.resolved_type, null_bytes);
+		case ExpressionKind.TYPEOF: return type_value(cast(expr, TypeofExpression).operand.resolved_type);
+		case ExpressionKind.UNION_TYPE, ExpressionKind.FUNCTION_TYPE, ExpressionKind.SLICE_TYPE, ExpressionKind.NULLABLE_TYPE,
+			ExpressionKind.POINTER_TYPE, ExpressionKind.TUPLE_TYPE, ExpressionKind.ARRAY_TYPE:
+			return eval_type_syntax(c, unit, expr, ctx, bindings, frame);
+		case ExpressionKind.TERNARY:
+			const te = cast(expr, TernaryExpression);
+			const condition = eval_comptime(c, unit, te.condition, ctx, bindings, frame, no_type());
+			if failed(condition) { return no_value(); }
+			if condition.kind != ComptimeKind.VALUE or condition.value_type.kind != TypeKind.BOOL {
+				error_line(c, te.condition.token, "Ternary condition must be a compile-time constant bool");
+				return no_value();
+			}
+			return eval_comptime(c, unit, bool_of(condition) ? te.true_expr : te.false_expr, ctx, bindings, frame, no_type());
+		case ExpressionKind.RESOLVED_TYPE: return type_value(expr.resolved_type);
+		case ExpressionKind.IDENTIFIER: return eval_identifier(c, unit, expr, ctx, bindings, frame);
+		case ExpressionKind.TYPE_LITERAL:
+			const kind = cast(expr, TypeLiteralExpression).literal;
+			if kind_in(kind, TypeKind.VOID, TypeKind.ANY) { return type_value(primitive(c, kind)); }
+			if kind == TypeKind.META { return type_value(make_meta(c.module.arena, unresolved_type())); }
+			error_line(c, expr.token, "Type literal is not a compile-time constant");
+			return no_value();
+		case ExpressionKind.UNARY: return eval_unary(c, unit, expr, ctx, bindings, frame);
+		case ExpressionKind.INT_LITERAL:
+			if not is_resolved(expr.resolved_type) { expr.resolved_type = primitive(c, TypeKind.UNTYPED_INT); }
+			var int_bytes = reserve_comptime_bytes(c, type_byte_size(expr.resolved_type) as u64) else { return no_value(); };
+			var int_value = cast(expr, IntLiteralExpression).value;
+			_ = write_comptime_numeric(int_bytes, cast((&int_value), u8), TypeKind.U64, expr.resolved_type.kind);
+			return value_of(expr.resolved_type, int_bytes);
+		case ExpressionKind.SIZEOF:
+			const sz = cast(expr, SizeofExpression);
+			if not resolve_sizeof_value(c, unit, sz, ctx, bindings) { return no_value(); }
+			return untyped_int_result(c, sz.value);
+		case ExpressionKind.FLOAT_LITERAL:
+			if not is_resolved(expr.resolved_type) { expr.resolved_type = primitive(c, TypeKind.UNTYPED_FLOAT); }
+			var float_bytes = reserve_comptime_bytes(c, type_byte_size(expr.resolved_type) as u64) else { return no_value(); };
+			var float_value = cast(expr, FloatLiteralExpression).value;
+			_ = write_comptime_numeric(float_bytes, cast((&float_value), u8), TypeKind.F64, expr.resolved_type.kind);
+			return value_of(expr.resolved_type, float_bytes);
+		case ExpressionKind.BOOL_LITERAL: return bool_result(c, cast(expr, BoolLiteralExpression).value);
+		case ExpressionKind.FUNCTION:
+			// A function literal's value is its bytecode index.
+			const function = cast(expr, FunctionExpression);
+			if function.is_template {
+				error_line(c, expr.token, "A template function literal has no value until it is called");
+				return no_value();
+			}
+			if check_expr(c, unit, ctx, expr, hint) == null { return no_value(); }
+			if is_type_factory(function) {
+				error_line(c, expr.token, "A type factory literal is not a compile-time function value");
+				return no_value();
+			}
+			var index = function_index(c, function);
+			return copy_comptime_value(c, expr.resolved_type, (&index) as cptr, 4);
+		case ExpressionKind.UNDEFINED:
+			error_line(c, expr.token, "`undefined` is not a compile-time constant");
+			return no_value();
+		case ExpressionKind.ZERO:
+			error_line(c, expr.token, "`zero` is not a compile-time constant");
+			return no_value();
+		case:
+			error_line(c, expr.token, "Expression is not a compile-time constant");
+			return no_value();
+	}
+	return no_value();
+}

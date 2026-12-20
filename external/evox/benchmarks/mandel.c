@@ -4,7 +4,7 @@
 
 #include <math.h>
 #include <stdio.h>
-#include "../platform.h"
+#include "../evox.h"
 
 static double norm2(double re, double im) {
 	return re * re - im * (-im);

@@ -1,77 +1,90 @@
 function 0  (script, params=0, frame=16, returns=0)
   0000: STRING_SLICE         dst=0, string=0
   0012: PANIC                message=0
-function 1 main (script, params=0, frame=264, returns=4)
-  0000: LOAD_I16             r11 = 1                                                                                     // 	for i in 0..n {
-  0004: LOAD_I16             r12 = 0                                                                                     // 	while r > 0 {
-  0008: LOAD_I16             r13 = 2                                                                                     // 			for j in 0..(k + 1) / 2 {
-  0012: LOAD_I16             r14 = 9                                                                                     // 	const n = 9;
-  0016: MOV_32               r0, r12                                                                                     // 	for i in 0..n {
-  0020: JGE_I32_S8           r0, 9, target=48                                                                            // 	for i in 0..n {
-  0028: STORE_INDEXED_32     r0, idx=r0, elem=4, base=152, len=0                                                         // 		perm1[i] = i;
-  0036: INC_I32              r0                                                                                          // 	for i in 0..n {
-  0040: JLT_I32_S8           r0, 9, target=28                                                                            // 	for i in 0..n {
-  0048: MOV_32               r1, r12                                                                                     // 	var flips = 0;
-  0052: MOV_32               r2, r12                                                                                     // 	var nperm = 0;
-  0056: MOV_32               r3, r12                                                                                     // 	var checksum = 0;
-  0060: MOV_32               r4, r14                                                                                     // 	var r = n;
-  0064: JLE_I32_S8           r4, 0, target=424                                                                           // 	while r > 0 {
-  0072: MOV_32               r5, r4                                                                                      // 		var i = r;
-  0076: JLE_I32_S8           r5, 0, target=108                                                                           // 		while i > 0 {
-  0084: ADD_I32_S8           r15, r5, -1                                                                                 // 			count[i - 1] = i;
-  0088: STORE_INDEXED_32     r5, idx=r15, elem=4, base=224, len=9                                                        // 			count[i - 1] = i;
-  0096: MOV_32               r5, r15                                                                                     // 			i -= 1;
-  0100: JGT_I32_S8           r5, 0, target=84                                                                            // 		while i > 0 {
-  0108: MOV_32               r6, r12                                                                                     // 		for j in 0..n {
-  0112: JGE_I32_S8           r6, 9, target=148                                                                           // 		for j in 0..n {
-  0120: LOAD_INDEXED_32      r15, idx=r6, elem=4, base=152, len=0                                                        // 			perm[j] = perm1[j];
-  0128: STORE_INDEXED_32     r15, idx=r6, elem=4, base=188, len=0                                                        // 			perm[j] = perm1[j];
-  0136: INC_I32              r6                                                                                          // 		for j in 0..n {
-  0140: JLT_I32_S8           r6, 9, target=120                                                                           // 		for j in 0..n {
-  0148: MOV_32               r7, r12                                                                                     // 		var f = 0;
-  0152: LOAD_F32             r8 = frame[188]                                                                             // 		var k = perm[0];
-  0156: JE_I32_S8            r8, 0, target=244                                                                           // 		while k != 0 {
-  0164: MOV_32               r9, r12                                                                                     // 			for j in 0..(k + 1) / 2 {
-  0168: ADD_I32_S8           r15, r8, 1                                                                                  // 			for j in 0..(k + 1) / 2 {
-  0172: DIV_I32              r16, r15, r13                                                                               // 			for j in 0..(k + 1) / 2 {
-  0176: JGE_I32              r9, r16, target=228                                                                         // 			for j in 0..(k + 1) / 2 {
-  0184: LOAD_INDEXED_32      r15, idx=r9, elem=4, base=188, len=9                                                        // 				const t = perm[j];
-  0192: SUB_I32              r17, r8, r9                                                                                 // 				perm[j] = perm[k - j];
-  0196: LOAD_INDEXED_32      r18, idx=r17, elem=4, base=188, len=9                                                       // 				perm[j] = perm[k - j];
-  0204: STORE_INDEXED_32     r18, idx=r9, elem=4, base=188, len=9                                                        // 				perm[j] = perm[k - j];
-  0212: STORE_INDEXED_32     r15, idx=r17, elem=4, base=188, len=9                                                       // 				perm[k - j] = t;
-  0220: INC_JLT_I32          r9, r16, target=184                                                                         // 			for j in 0..(k + 1) / 2 {
-  0228: LOAD_F32             r8 = frame[188]                                                                             // 			k = perm[0];
-  0232: INC_I32              r7                                                                                          // 			f += 1;
-  0236: JNE_I32_S8           r8, 0, target=164                                                                           // 		while k != 0 {
-  0244: MOV_32               r15, r7                                                                                     // 		if f > flips {
-  0248: JLE_I32              r15, r1, target=260                                                                         // 		if f > flips {
-  0256: MOV_32               r1, r15                                                                                     // 			flips = f;
-  0260: BAND_32              r15, r2, r11                                                                                // 		if (nperm & 1) == 0 {
-  0264: JNE_I32_S8           r15, 0, target=280                                                                          // 		if (nperm & 1) == 0 {
-  0272: ADD_I32              r3, r3, r7                                                                                  // 			checksum += f;
-  0276: JUMP                 target=284                                                                                  // 		if (nperm & 1) == 0 {
-  0280: SUB_I32              r3, r3, r7                                                                                  // 			checksum -= f;
-  0284: MOV_32               r4, r11                                                                                     // 		r = 1;
-  0288: JNE_I32_S8           r4, 9, target=308                                                                           // 			if r == n {
-  0296: RETURN               src=8, size=4                                                                               // 				return flips;
-  0308: MOV_32               r15, r19                                                                                    // 			const p0 = perm1[0];
-  0312: MOV_32               r10, r12                                                                                    // 			for j in 0..r {
-  0316: MOV_32               r16, r4                                                                                     // 			for j in 0..r {
-  0320: JGE_I32              r10, r16, target=360                                                                        // 			for j in 0..r {
-  0328: ADD_I32_S8           r17, r10, 1                                                                                 // 				perm1[j] = perm1[j + 1];
-  0332: LOAD_INDEXED_32      r18, idx=r17, elem=4, base=152, len=9                                                       // 				perm1[j] = perm1[j + 1];
-  0340: STORE_INDEXED_32     r18, idx=r10, elem=4, base=152, len=9                                                       // 				perm1[j] = perm1[j + 1];
-  0348: MOV_32               r10, r17                                                                                    // 			for j in 0..r {
-  0352: JLT_I32              r10, r16, target=328                                                                        // 			for j in 0..r {
-  0360: STORE_INDEXED_32     r15, idx=r4, elem=4, base=152, len=9                                                        // 			perm1[r] = p0;
-  0368: LOAD_INDEXED_32      r15, idx=r4, elem=4, base=224, len=0                                                        // 			count[r] -= 1;
-  0376: ADD_I32_S8           r16, r15, -1                                                                                // 			count[r] -= 1;
-  0380: STORE_INDEXED_32     r16, idx=r4, elem=4, base=224, len=0                                                        // 			count[r] -= 1;
-  0388: LOAD_INDEXED_32      r15, idx=r4, elem=4, base=224, len=0                                                        // 			if count[r] > 0 {
-  0396: JGT_I32_S8           r15, 0, target=412                                                                          // 			if count[r] > 0 {
-  0404: INC_I32              r4                                                                                          // 			r += 1;
-  0408: JUMP                 target=288                                                                                  // 		while true {
-  0412: INC_I32              r2                                                                                          // 		nperm += 1;
-  0416: JGT_I32_S8           r4, 0, target=72                                                                            // 	while r > 0 {
-  0424: RETURN               src=8, size=4                                                                               // 	return flips;
+function 1 main (script, params=0, frame=256, returns=4)
+  0000: LOAD_I16             r4 = 1                                                                                      // 	for i in 0..n {
+  0004: LOAD_I16             r5 = 0                                                                                      // 	while r > 0 {
+  0008: LOAD_I16             r6 = 2                                                                                      // 			for j in 0..(k + 1) / 2 {
+  0012: LOAD_I16             r7 = 9                                                                                      // 	const n = 9;
+  0016: MOV_32               r8, r5                                                                                      // 	for i in 0..n {
+  0020: JGE_I32_S8           r8, 9, target=48                                                                            // 	for i in 0..n {
+  0028: STORE_INDEXED_32     r8, idx=r8, elem=4, base=144, len=0                                                         // 		perm1[i] = i;
+  0036: ADD_I32_S8           r9, r8, 1                                                                                   // 	for i in 0..n {
+  0040: MOV_32               r8, r9                                                                                      // 	for i in 0..n {
+  0044: JUMP                 target=20                                                                                   // 	for i in 0..n {
+  0048: MOV_32               r8, r5                                                                                      // 	while r > 0 {
+  0052: MOV_32               r10, r7                                                                                     // 	while r > 0 {
+  0056: MOV_32               r9, r5                                                                                      // 	while r > 0 {
+  0060: JGT_I32_S8           r10, 0, target=76                                                                           // 	while r > 0 {
+  0068: MOV_32               r0, r8                                                                                      // 	while r > 0 {
+  0072: JUMP                 target=448                                                                                  // 	while r > 0 {
+  0076: MOV_32               r11, r10                                                                                    // 		while i > 0 {
+  0080: JLE_I32_S8           r11, 0, target=108                                                                          // 		while i > 0 {
+  0088: ADD_I32_S8           r12, r11, -1                                                                                // 			count[i - 1] = i;
+  0092: STORE_INDEXED_32     r11, idx=r12, elem=4, base=216, len=9                                                       // 			count[i - 1] = i;
+  0100: MOV_32               r11, r12                                                                                    // 		while i > 0 {
+  0104: JUMP                 target=80                                                                                   // 		while i > 0 {
+  0108: MOV_32               r11, r5                                                                                     // 		for j in 0..n {
+  0112: JGE_I32_S8           r11, 9, target=148                                                                          // 		for j in 0..n {
+  0120: LOAD_INDEXED_32      r12, idx=r11, elem=4, base=144, len=0                                                       // 			perm[j] = perm1[j];
+  0128: STORE_INDEXED_32     r12, idx=r11, elem=4, base=180, len=0                                                       // 			perm[j] = perm1[j];
+  0136: ADD_I32_S8           r12, r11, 1                                                                                 // 		for j in 0..n {
+  0140: MOV_32               r11, r12                                                                                    // 		for j in 0..n {
+  0144: JUMP                 target=112                                                                                  // 		for j in 0..n {
+  0148: LOAD_F32             r12 = frame[180]                                                                            // 		var k = perm[0];
+  0152: MOV_32               r11, r5                                                                                     // 		while k != 0 {
+  0156: JNE_I32_S8           r12, 0, target=172                                                                          // 		while k != 0 {
+  0164: MOV_32               r1, r11                                                                                     // 		while k != 0 {
+  0168: JUMP                 target=260                                                                                  // 		while k != 0 {
+  0172: ADD_I32_S8           r13, r12, 1                                                                                 // 			for j in 0..(k + 1) / 2 {
+  0176: DIV_I32              r14, r13, r6                                                                                // 			for j in 0..(k + 1) / 2 {
+  0180: MOV_32               r13, r5                                                                                     // 			for j in 0..(k + 1) / 2 {
+  0184: JGE_I32              r13, r14, target=240                                                                        // 			for j in 0..(k + 1) / 2 {
+  0192: LOAD_INDEXED_32      r15, idx=r13, elem=4, base=180, len=9                                                       // 				const t = perm[j];
+  0200: SUB_I32              r16, r12, r13                                                                               // 				perm[j] = perm[k - j];
+  0204: LOAD_INDEXED_32      r17, idx=r16, elem=4, base=180, len=9                                                       // 				perm[j] = perm[k - j];
+  0212: STORE_INDEXED_32     r17, idx=r13, elem=4, base=180, len=9                                                       // 				perm[j] = perm[k - j];
+  0220: STORE_INDEXED_32     r15, idx=r16, elem=4, base=180, len=9                                                       // 				perm[k - j] = t;
+  0228: ADD_I32_S8           r15, r13, 1                                                                                 // 			for j in 0..(k + 1) / 2 {
+  0232: MOV_32               r13, r15                                                                                    // 			for j in 0..(k + 1) / 2 {
+  0236: JUMP                 target=184                                                                                  // 			for j in 0..(k + 1) / 2 {
+  0240: LOAD_F32             r15 = frame[180]                                                                            // 			k = perm[0];
+  0244: ADD_I32_S8           r13, r11, 1                                                                                 // 			f += 1;
+  0248: MOV_32               r11, r13                                                                                    // 		while k != 0 {
+  0252: MOV_32               r12, r15                                                                                    // 		while k != 0 {
+  0256: JUMP                 target=156                                                                                  // 		while k != 0 {
+  0260: JLE_I32              r1, r8, target=276                                                                          // 		if f > flips {
+  0268: MOV_32               r2, r1                                                                                      // 		if f > flips {
+  0272: JUMP                 target=280                                                                                  // 		if f > flips {
+  0276: MOV_32               r2, r8                                                                                      // 		if f > flips {
+  0280: BAND_32              r11, r9, r4                                                                                 // 		if (nperm & 1) == 0 {
+  0284: JNE_I32_S8           r11, 0, target=296                                                                          // 		if (nperm & 1) == 0 {
+  0292: JUMP                 target=296                                                                                  // 		if (nperm & 1) == 0 {
+  0296: MOV_32               r11, r4                                                                                     // 		while true {
+  0300: JNE_I32_S8           r11, 9, target=320                                                                          // 			if r == n {
+  0308: RETURN               src=16, size=4                                                                              // 				return flips;
+  0320: MOV_32               r12, r18                                                                                    // 			const p0 = perm1[0];
+  0324: MOV_32               r13, r5                                                                                     // 			for j in 0..r {
+  0328: JGE_I32              r13, r11, target=364                                                                        // 			for j in 0..r {
+  0336: ADD_I32_S8           r14, r13, 1                                                                                 // 				perm1[j] = perm1[j + 1];
+  0340: LOAD_INDEXED_32      r15, idx=r14, elem=4, base=144, len=9                                                       // 				perm1[j] = perm1[j + 1];
+  0348: STORE_INDEXED_32     r15, idx=r13, elem=4, base=144, len=9                                                       // 				perm1[j] = perm1[j + 1];
+  0356: MOV_32               r13, r14                                                                                    // 			for j in 0..r {
+  0360: JUMP                 target=328                                                                                  // 			for j in 0..r {
+  0364: STORE_INDEXED_32     r12, idx=r11, elem=4, base=144, len=9                                                       // 			perm1[r] = p0;
+  0372: LOAD_INDEXED_32      r12, idx=r11, elem=4, base=216, len=0                                                       // 			count[r] -= 1;
+  0380: ADD_I32_S8           r13, r12, -1                                                                                // 			count[r] -= 1;
+  0384: STORE_INDEXED_32     r13, idx=r11, elem=4, base=216, len=0                                                       // 			count[r] -= 1;
+  0392: LOAD_INDEXED_32      r12, idx=r11, elem=4, base=216, len=0                                                       // 			if count[r] > 0 {
+  0400: JLE_I32_S8           r12, 0, target=416                                                                          // 			if count[r] > 0 {
+  0408: MOV_32               r3, r11                                                                                     // 				break;
+  0412: JUMP                 target=428                                                                                  // 				break;
+  0416: ADD_I32_S8           r12, r11, 1                                                                                 // 			r += 1;
+  0420: MOV_32               r11, r12                                                                                    // 		while true {
+  0424: JUMP                 target=300                                                                                  // 		while true {
+  0428: ADD_I32_S8           r11, r9, 1                                                                                  // 		nperm += 1;
+  0432: MOV_32               r8, r2                                                                                      // 	while r > 0 {
+  0436: MOV_32               r10, r3                                                                                     // 	while r > 0 {
+  0440: MOV_32               r9, r11                                                                                     // 	while r > 0 {
+  0444: JUMP                 target=60                                                                                   // 	while r > 0 {
+  0448: RETURN_BASE                                                                                                      // 	return flips;

@@ -3455,6 +3455,7 @@ void execute(CommandStream& stream) {
 						// Each command is 24 bytes: { draw_id (DX12 b6), indexCount, instanceCount, firstIndex, vertexOffset, firstInstance (= draw_id) }
 						vkCmdDrawIndexedIndirect(cmd, vk->current_indirect_buffer->buffer, (VkDeviceSize)data.indirect_buffer_offset + 4, data.count, 24);
 					}
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::DRAW_INDIRECT_COUNT: {
@@ -3468,6 +3469,7 @@ void execute(CommandStream& stream) {
 						vkCmdBindIndexBuffer(cmd, vk->current_index_buffer->buffer, 0, idx_type);
 						vkCmdDrawIndexedIndirectCount(cmd, vk->current_indirect_buffer->buffer, (VkDeviceSize)data.indirect_buffer_offset + 4, data.count_buffer->buffer, data.count_buffer_offset, data.max_count, 24);
 					}
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::UAV_BARRIER: {
@@ -3571,6 +3573,7 @@ void execute(CommandStream& stream) {
 				case Instruction::DRAW_ARRAYS: {
 					READ(cmd::DrawArrays, data);
 					if (prepareGraphicsDraw()) vkCmdDraw(currentFrame().cmd, data.count, 1, data.offset, 0);
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::REQUEST_DISASSEMBLY: {
@@ -3587,6 +3590,7 @@ void execute(CommandStream& stream) {
 				case Instruction::DRAW_ARRAYS_INSTANCED: {
 					READ(cmd::DrawArraysInstanced, data);
 					if (prepareGraphicsDraw()) vkCmdDraw(currentFrame().cmd, data.indices_count, data.instances_count, 0, 0);
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::DRAW_INDEXED: {
@@ -3598,6 +3602,7 @@ void execute(CommandStream& stream) {
 						vkCmdBindIndexBuffer(cmd, vk->current_index_buffer->buffer, 0, idx_type);
 						vkCmdDrawIndexed(cmd, data.count, 1, first_index, 0, 0);
 					}
+					++num_drawcalls;
 					break;
 				}
 				case Instruction::SET_CURRENT_WINDOW: {

@@ -1,0 +1,91 @@
+// Port of external/evox/arena.h (virtual-memory-backed bump arena)
+
+import "capi_types"
+import "platform"
+import "base"
+
+extern fn malloc(size : u64) : cptr;
+extern fn free(ptr : cptr) : void;
+
+extern struct ex_default_arena {
+	arena : ex_arena;
+	base : cptr;
+	reserve_size : u64;
+	committed_size : u64;
+	cursor : u64;
+	page_size : u64;
+}
+
+def DEFAULT_ARENA_RESERVE_SIZE = 1024 * 1024 * 1024;
+def DEFAULT_ARENA_COMMIT_GRANULARITY = 1024 * 1024;
+
+fn align_up_u64(value : u64, align : u64) : u64 {
+	return (value + (align - 1)) & ~(align - 1);
+}
+
+export fn ex_default_arena_allocate(user_data : cptr, size : u64, align : u64) : cptr {
+	if user_data == null { return null; }
+	if size == 0 { return null; }
+
+	var a : u64 = align;
+	if a == 0 { a = 1; }
+	if (a & (a - 1)) != 0 { return null; }
+
+	var arena : *ex_default_arena = from_cptr(user_data, ex_default_arena);
+	var base_addr : u64 = arena.*.base as u64;
+	var start : u64 = align_up_u64(base_addr + arena.*.cursor, a) - base_addr;
+	var end : u64 = start + size;
+	if end < start or end > arena.*.reserve_size { return null; }
+
+	var committed_end : u64 = align_up_u64(end, arena.*.page_size);
+	if committed_end > arena.*.reserve_size { return null; }
+	if committed_end > arena.*.committed_size {
+		committed_end = align_up_u64(committed_end, DEFAULT_ARENA_COMMIT_GRANULARITY);
+		if committed_end > arena.*.reserve_size { committed_end = arena.*.reserve_size; }
+		var commit_base : cptr = (base_addr + arena.*.committed_size) as cptr;
+		var commit_size : u64 = committed_end - arena.*.committed_size;
+		if not ex_platform_commit(commit_base, commit_size) { return null; }
+		arena.*.committed_size = committed_end;
+	}
+	arena.*.cursor = end;
+	return (base_addr + start) as cptr;
+}
+
+export fn ex_default_arena_restore(user_data : cptr, ptr : cptr) : void {
+	if user_data == null { return; }
+	var arena : *ex_default_arena = from_cptr(user_data, ex_default_arena);
+	var new_cursor : u64 = 0;
+	if ptr != null {
+		var base_addr : u64 = arena.*.base as u64;
+		var ptr_addr : u64 = ptr as u64;
+		if ptr_addr < base_addr or ptr_addr > base_addr + arena.*.reserve_size { return; }
+		new_cursor = ptr_addr - base_addr;
+	}
+	arena.*.cursor = new_cursor;
+}
+
+export fn ex_default_arena_create(out : *ex_arena) : void {
+	var raw : cptr = malloc(sizeof(ex_default_arena) as u64);
+	var arena : *ex_default_arena = from_cptr(raw, ex_default_arena);
+	arena.*.page_size = ex_platform_page_size();
+	arena.*.reserve_size = DEFAULT_ARENA_RESERVE_SIZE;
+	arena.*.committed_size = 0;
+	arena.*.cursor = 0;
+	arena.*.base = ex_platform_reserve(DEFAULT_ARENA_RESERVE_SIZE);
+	arena.*.arena.allocate = (ex_default_arena_allocate as cptr) as extern fn(cptr, u64, u64) : cptr;
+	arena.*.arena.restore = (ex_default_arena_restore as cptr) as extern fn(cptr, cptr) : void;
+	arena.*.arena.user_data = raw;
+	out.* = arena.*.arena;
+}
+
+export fn ex_default_arena_destroy(arena : *ex_arena) : void {
+	if (arena as cptr) == null { return; }
+	var raw : cptr = arena.*.user_data;
+	if raw != null {
+		var impl : *ex_default_arena = from_cptr(raw, ex_default_arena);
+		if impl.*.base != null {
+			ex_platform_release(impl.*.base, impl.*.reserve_size);
+		}
+		free(raw);
+	}
+}

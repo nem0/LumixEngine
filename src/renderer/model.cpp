@@ -814,18 +814,6 @@ bool Model::parseClusters(InputMemoryStream& file, Span<const u8> resident) {
 			return false;
 		}
 		streamer.registerStream(stream);
-		{
-			u32 permanent_pages = 0;
-			u64 permanent_bytes = 0, total_bytes = 0;
-			for (u32 p = 0; p < (u32)stream->pages.size(); ++p) {
-				total_bytes += stream->pageBytes(p);
-				if (stream->pages[p].permanent) {
-					++permanent_pages;
-					permanent_bytes += stream->pageBytes(p);
-				}
-			}
-			logInfo(m_path, " (", mesh_count, " submeshes): ", mc.cluster_count, " clusters, ", group_count, " groups, ", (u32)stream->pages.size(), " pages (", permanent_pages, " permanent, ", u32(permanent_bytes >> 10), " of ", u32(total_bytes >> 10), " KB, roots ", u32(stream->root_bytes >> 10), " KB), feedback ids of the pages from ", stream->global_base == ClusterStream::NONE ? 0xffFFffFFu : stream->global_base);
-		}
 	}
 
 	// the rest of the data that was read with the model is the payloads of the permanent pages, they are loaded

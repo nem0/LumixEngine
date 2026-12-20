@@ -4,7 +4,7 @@
 #include "engine/engine.h"
 #include "engine/resource_manager.h"
 #include "engine/world.h"
-#include "evox/capi.h"
+#include "evox/evox.h"
 #include "evox/evox_resource.h"
 #include "renderer/pipeline.h"
 #include "renderer/render_module.h"
