@@ -13,7 +13,7 @@ import "check/comptime"
 import "ssa/ir"
 
 struct TypeInfoBuilder {
-	host : *ex_host;
+	str_arena : *ex_arena;
 	scratch : *ex_arena;
 	mod : *SsaModule;
 	sources : List(*ResolvedType);
@@ -22,13 +22,18 @@ struct TypeInfoBuilder {
 	attributes : List(ex_type_attribute_info);
 	member_indices : List(u32);
 	enum_values : List(ex_type_enum_value_info);
+	// Open-addressing table from a ResolvedType pointer to its index in `sources`; key 0 is empty.
+	ptr_keys : cptr;
+	ptr_vals : cptr;
+	ptr_cap : u32;
+	ptr_count : u32;
 }
 
 def EX_TYPE_INDEX_NONE_VALUE = 0xffffffff;
 
-fn new_type_info_builder(host : *ex_host, scratch : *ex_arena, mod : *SsaModule) : *TypeInfoBuilder {
+fn new_type_info_builder(str_arena : *ex_arena, scratch : *ex_arena, mod : *SsaModule) : *TypeInfoBuilder {
 	const b = alloc_zeroed(scratch, TypeInfoBuilder);
-	b.host = host;
+	b.str_arena = str_arena;
 	b.scratch = scratch;
 	b.mod = mod;
 	b.sources.init(scratch);
@@ -127,7 +132,7 @@ fn add_attributes(b : *TypeInfoBuilder, optional : ?*List(Attribute), types : *L
 		const attribute = attributes.at(i);
 		if not has_value(attribute) { continue; }
 		const size = type_byte_size(attribute.resolved_type);
-		const value = host_alloc(b.host, size as u64, 1);
+		const value = b.str_arena.allocate(b.str_arena.user_data, size as u64, 1);
 		var attribute_bytes = attribute.comptime_bytes else continue;
 		_ = store_bytes(from_cptr(value, u8), attribute_bytes as cptr, size);
 		const type_index = types.at(next.*).*;
@@ -144,7 +149,7 @@ fn intern_struct(b : *TypeInfoBuilder, st : *StructResolvedType, self_index : i3
 	}
 	{
 		const entry = b.types.at(self_index);
-		entry.name = view_of(copy_qualified_name(&b.host.arena, owner_path, decl.cached_name));
+		entry.name = view_of(copy_qualified_name(b.str_arena, owner_path, decl.cached_name));
 	}
 	var struct_attr_types : List(u32) = undefined;
 	struct_attr_types.init(b.scratch);
@@ -174,7 +179,7 @@ fn intern_struct(b : *TypeInfoBuilder, st : *StructResolvedType, self_index : i3
 		const layout = st.fields.at(i);
 		const first_attr = b.attributes.size as u32;
 		add_attributes(b, decl_field.attributes, &field_attr_types, &next_field_attr);
-		const name = view_of(copy_to_arena(&b.host.arena, decl_field.name.value));
+		const name = view_of(copy_to_arena(b.str_arena, decl_field.name.value));
 		_ = b.fields.push(ex_type_field_info { name, EX_TYPE_INDEX_NONE_VALUE, layout.offset, first_attr, (b.attributes.size as u32) - first_attr });
 	}
 	{
@@ -199,12 +204,83 @@ fn set_element(b : *TypeInfoBuilder, self_index : i32, element : *ResolvedType, 
 	entry.is_const = is_const;
 }
 
+fn intern_hash(p : cptr) : u32 {
+	const x = (p as u64) >> 4;
+	return ((x ^ (x >> 16)) * 2654435761) as u32;
+}
+
+fn intern_ptr_find(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
+	if b.ptr_cap == 0 { return 0xffffffff; }
+	const key = t as cptr as u64;
+	const mask = b.ptr_cap - 1;
+	const keys = mem.bytes_from_ptr(b.ptr_keys, (b.ptr_cap as i64) * 8) as []u64;
+	const vals = mem.bytes_from_ptr(b.ptr_vals, (b.ptr_cap as i64) * 4) as []u32;
+	var slot = intern_hash(t as cptr) & mask;
+	while keys[slot] != 0 {
+		if keys[slot] == key { return vals[slot]; }
+		slot = (slot + 1) & mask;
+	}
+	return 0xffffffff;
+}
+
+fn intern_ptr_insert(b : *TypeInfoBuilder, t : *ResolvedType, index : u32) : void {
+	if b.ptr_cap == 0 or b.ptr_count * 2 >= b.ptr_cap {
+		const old_cap = b.ptr_cap;
+		const old_keys = b.ptr_keys;
+		const old_vals = b.ptr_vals;
+		const ncap : u32 = old_cap > 0 ? old_cap * 2 : 1024;
+		const nkeys_ptr = b.scratch.allocate(b.scratch.user_data, (ncap as u64) * 8, 8);
+		const nvals_ptr = b.scratch.allocate(b.scratch.user_data, (ncap as u64) * 4, 4);
+		mem.memset(mem.bytes_from_ptr(nkeys_ptr, (ncap as i64) * 8), 0);
+		b.ptr_keys = nkeys_ptr;
+		b.ptr_vals = nvals_ptr;
+		b.ptr_cap = ncap;
+		if old_cap > 0 {
+			const ok = mem.bytes_from_ptr(old_keys, (old_cap as i64) * 8) as []u64;
+			const ov = mem.bytes_from_ptr(old_vals, (old_cap as i64) * 4) as []u32;
+			const nk = mem.bytes_from_ptr(nkeys_ptr, (ncap as i64) * 8) as []u64;
+			const nv = mem.bytes_from_ptr(nvals_ptr, (ncap as i64) * 4) as []u32;
+			const nmask = ncap - 1;
+			for i in 0..old_cap {
+				const k = ok[i];
+				if k == 0 { continue; }
+				var s = intern_hash(k as cptr) & nmask;
+				while nk[s] != 0 { s = (s + 1) & nmask; }
+				nk[s] = k;
+				nv[s] = ov[i];
+			}
+		}
+	}
+	const key = t as cptr as u64;
+	const mask = b.ptr_cap - 1;
+	const keys = mem.bytes_from_ptr(b.ptr_keys, (b.ptr_cap as i64) * 8) as []u64;
+	const vals = mem.bytes_from_ptr(b.ptr_vals, (b.ptr_cap as i64) * 4) as []u32;
+	var slot = intern_hash(t as cptr) & mask;
+	while keys[slot] != 0 {
+		if keys[slot] == key {
+			vals[slot] = index;
+			return;
+		}
+		slot = (slot + 1) & mask;
+	}
+	keys[slot] = key;
+	vals[slot] = index;
+	b.ptr_count += 1;
+}
+
+// Structurally equal types share one index; the pointer table only skips the scan for pointers already seen.
 fn intern_type(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
+	const known = intern_ptr_find(b, t);
+	if known != 0xffffffff { return known; }
 	for i in 0..b.sources.size {
-		if types_equal(b.sources.at(i).*, t) { return i as u32; }
+		if types_equal(b.sources.at(i).*, t) {
+			intern_ptr_insert(b, t, i as u32);
+			return i as u32;
+		}
 	}
 	const self_index = b.types.size;
 	_ = b.sources.push(t);
+	intern_ptr_insert(b, t, self_index as u32);
 	const entry = b.types.push(ex_type {
 		null,
 		to_ex_type_kind(t.kind),
@@ -244,11 +320,11 @@ fn intern_type(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
 			if const owner = en.decl.cached_owner {
 				owner_path = owner.path;
 			}
-			entry.name = view_of(copy_qualified_name(&b.host.arena, owner_path, en.decl.cached_name));
+			entry.name = view_of(copy_qualified_name(b.str_arena, owner_path, en.decl.cached_name));
 			const first_value = b.enum_values.size;
 			for i in 0..en.decl.members.size {
 				const member = en.decl.members.at(i);
-				_ = b.enum_values.push(ex_type_enum_value_info { view_of(copy_to_arena(&b.host.arena, member.name.value)), enum_member_value(en, i) });
+				_ = b.enum_values.push(ex_type_enum_value_info { view_of(copy_to_arena(b.str_arena, member.name.value)), enum_member_value(en, i) });
 			}
 			entry.value_count = (b.enum_values.size - first_value) as u32;
 		case .ARRAY:

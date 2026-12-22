@@ -136,22 +136,58 @@ enum SsaOp : u8 {
 
 fn ssa_op_is_terminator(op : SsaOp) : bool { return op >= SsaOp.YIELD_BLOCK and op <= SsaOp.UNREACHABLE; }
 fn ssa_op_is_region(op : SsaOp) : bool { return op == .IF or op == .LOOP or op == .BLOCK; }
+def SSA_EXTRA_VALS_MASK : u64 =
+	((1 as u64) << (SsaOp.CALL_DIRECT as u64)) |
+	((1 as u64) << (SsaOp.CALL_INDIRECT as u64)) |
+	((1 as u64) << (SsaOp.YIELD_BLOCK as u64)) |
+	((1 as u64) << (SsaOp.BREAK as u64)) |
+	((1 as u64) << (SsaOp.CONTINUE as u64)) |
+	((1 as u64) << (SsaOp.LOOP as u64));
+
+def SSA_PURE_MASK : u64 =
+	((1 as u64) << (SsaOp.CONST_INT as u64)) |
+	((1 as u64) << (SsaOp.CONST_FLOAT as u64)) |
+	((1 as u64) << (SsaOp.CONST_BOOL as u64)) |
+	((1 as u64) << (SsaOp.CONST_ZERO as u64)) |
+	((1 as u64) << (SsaOp.CONST_BYTES as u64)) |
+	((1 as u64) << (SsaOp.CONST_STRING as u64)) |
+	((1 as u64) << (SsaOp.CONST_FUNC as u64)) |
+	((1 as u64) << (SsaOp.GLOBAL_PTR as u64)) |
+	((1 as u64) << (SsaOp.CONST_PTR as u64)) |
+	((1 as u64) << (SsaOp.PTR_OFFSET as u64)) |
+	((1 as u64) << (SsaOp.INDEX_PTR as u64)) |
+	((1 as u64) << (SsaOp.EXTRACT as u64)) |
+	((1 as u64) << (SsaOp.INSERT as u64)) |
+	((1 as u64) << (SsaOp.ADD as u64)) |
+	((1 as u64) << (SsaOp.SUB as u64)) |
+	((1 as u64) << (SsaOp.MUL as u64)) |
+	((1 as u64) << (SsaOp.NEG as u64)) |
+	((1 as u64) << (SsaOp.SQRT as u64)) |
+	((1 as u64) << (SsaOp.NOT as u64)) |
+	((1 as u64) << (SsaOp.BIT_AND as u64)) |
+	((1 as u64) << (SsaOp.BIT_OR as u64)) |
+	((1 as u64) << (SsaOp.BIT_XOR as u64)) |
+	((1 as u64) << (SsaOp.BIT_NOT as u64)) |
+	((1 as u64) << (SsaOp.SHL as u64)) |
+	((1 as u64) << (SsaOp.SHR as u64)) |
+	((1 as u64) << (SsaOp.EQ as u64)) |
+	((1 as u64) << (SsaOp.NE as u64)) |
+	((1 as u64) << (SsaOp.LT as u64)) |
+	((1 as u64) << (SsaOp.LE as u64)) |
+	((1 as u64) << (SsaOp.GT as u64)) |
+	((1 as u64) << (SsaOp.GE as u64)) |
+	((1 as u64) << (SsaOp.CAST as u64)) |
+	((1 as u64) << (SsaOp.SELECT as u64)) |
+	((1 as u64) << (SsaOp.SLICE_MAKE as u64)) |
+	((1 as u64) << (SsaOp.SLICE_LEN as u64)) |
+	((1 as u64) << (SsaOp.SLICE_EQ as u64));
+
 fn ssa_op_has_extra_vals(op : SsaOp) : bool {
-	return op == .CALL_DIRECT or op == .CALL_INDIRECT or op == .YIELD_BLOCK or op == .BREAK
-		or op == .CONTINUE or op == .LOOP;
+	return (SSA_EXTRA_VALS_MASK & ((1 as u64) << (op as u64))) != 0;
 }
 
 fn ssa_op_is_pure(op : SsaOp) : bool {
-	match op {
-		case .CONST_INT, .CONST_FLOAT, .CONST_BOOL, .CONST_ZERO, .CONST_BYTES,
-			.CONST_STRING, .CONST_FUNC, .GLOBAL_PTR, .CONST_PTR, .PTR_OFFSET,
-			.INDEX_PTR, .EXTRACT, .INSERT, .ADD, .SUB, .MUL, .NEG,
-			.SQRT, .NOT, .BIT_AND, .BIT_OR, .BIT_XOR, .BIT_NOT, .SHL,
-			.SHR, .EQ, .NE, .LT, .LE, .GT, .GE, .CAST,
-			.SELECT, .SLICE_MAKE, .SLICE_LEN, .SLICE_EQ:
-			return true;
-		case: return false;
-	}
+	return (SSA_PURE_MASK & ((1 as u64) << (op as u64))) != 0;
 }
 
 def SSA_SLICE_SOURCE_IS_ARRAY = 1;
@@ -237,24 +273,41 @@ struct SsaModule {
 	type_enum_values : List(ex_type_enum_value_info);
 	global_size : u32;
 	has_global_init : bool;
+	uses_fn_table : bool;
 }
 
-fn ssa_new_function(arena : *ex_arena) : *SsaFunction {
+// `vec_arena` backs the growing instruction tables; see ssa_compact_function.
+fn ssa_new_function(arena : *ex_arena, vec_arena : *ex_arena) : *SsaFunction {
 	const f = alloc_zeroed(arena, SsaFunction);
 	f.name = empty_string();
 	f.unit_path = empty_string();
 	f.return_type = SSA_TYPE_VOID;
 	f.return_ex_type_index = 0xffffffff;
 	f.entry_block = SSA_INVALID_BLOCK;
-	f.insts.init_cap(arena, 64);
-	f.locs.init_cap(arena, 64);
-	f.blocks.init_cap(arena, 4);
-	f.extra_vals.init_cap(arena, 32);
-	f.region_result_types.init(arena);
+	f.insts.init_cap(vec_arena, 64);
+	f.locs.init_cap(vec_arena, 64);
+	f.blocks.init_cap(vec_arena, 4);
+	f.extra_vals.init_cap(vec_arena, 32);
+	f.region_result_types.init(vec_arena);
 	f.param_types.init(arena);
 	f.param_names.init(arena);
 	f.allocas.init(arena);
 	return f;
+}
+
+// Lowering grows these tables by doubling in a reusable arena; this moves a finished function's
+// tables into `arena` at their exact size, so no abandoned buffers or slack stay behind.
+fn ssa_compact_function(f : *SsaFunction, arena : *ex_arena) : void {
+	for i in 0..f.blocks.size {
+		const b = f.blocks.at(i);
+		b.params.compact(arena);
+		b.insts.compact(arena);
+	}
+	f.blocks.compact(arena);
+	f.insts.compact(arena);
+	f.locs.compact(arena);
+	f.extra_vals.compact(arena);
+	f.region_result_types.compact(arena);
 }
 
 fn ssa_add_type_entry(mod : *SsaModule, kind : SsaTypeKind, size : u32, alignment : u32) : u32 {

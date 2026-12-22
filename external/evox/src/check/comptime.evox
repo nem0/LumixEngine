@@ -25,7 +25,7 @@ fn fail_comptime_stack(c : *Checker) : void {
 	// Exhaustion is fatal even during a speculative, diagnostics-suppressed fold.
 	const previous = c.suppress_errors;
 	c.suppress_errors = 0;
-	error_line(c, Token { .END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC }, "Compile-time evaluation exhausted its scratch stack");
+	error_line(c, Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC }, "Compile-time evaluation exhausted its scratch stack");
 	c.suppress_errors = previous;
 }
 
@@ -228,7 +228,7 @@ fn fold_into(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionChe
 	c.suppress_errors += 1;
 	const saved = c.comptime_stack_used;
 	const folded = eval_comptime(c, unit, expr, ctx, no_bindings(), no_frame(), no_type());
-	if folded.kind == .VALUE and is_resolved(folded.value_type) { expr.comptime_value = persist(c.module.arena, folded); }
+	if folded.kind == .VALUE and is_resolved(folded.value_type) { set_expr_comptime_value(c.module.arena, expr, persist(c.module.arena, folded)); }
 	c.comptime_stack_used = saved;
 	c.suppress_errors -= 1;
 }
@@ -320,7 +320,7 @@ fn reflect_descriptors(c : *Checker, unit : *Unit, expr : *Expression, member : 
 	else { count = cast(t, FunctionResolvedType).params.size; }
 
 	var data : cptr = null;
-	expr.comptime_value = allocate_descriptors(c, unit, expr.resolved_type, count, &data);
+	set_expr_comptime_value(unit.arena, expr, allocate_descriptors(c, unit, expr.resolved_type, count, &data));
 	const descriptor = cast(cast(expr.resolved_type, SliceResolvedType).element_type, StructResolvedType);
 	for i in 0..count {
 		if member.member == .FIELDS {
@@ -343,7 +343,7 @@ fn reflect_descriptors(c : *Checker, unit : *Unit, expr : *Expression, member : 
 			write_descriptor(data, descriptor, i, param.name, (&param_type) as cptr, 8);
 		}
 	}
-	return expr.comptime_value;
+	return expr_comptime_value(expr);
 }
 
 fn is_sequence(t : *ResolvedType) : bool { return t.kind == .ARRAY or t.kind == .SLICE; }
@@ -382,7 +382,8 @@ fn type_bound(c : *Checker, kind : TypeKind, is_min : bool) : ComptimeValue {
 }
 
 fn eval_type_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext) : ComptimeValue {
-	if not failed(expr.comptime_value) { return expr.comptime_value; }
+	const existing_cv = expr_comptime_value(expr);
+	if not failed(existing_cv) { return existing_cv; }
 	const member = cast(expr, TypeMemberExpression);
 	// an array size is evaluated before it is type-checked
 	if member.reflected_type == null {
@@ -394,8 +395,9 @@ fn eval_type_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Func
 			if member.comptime_string.length == 0 { member.comptime_string = reflected_type_name(unit.arena, t); }
 			const name_bytes = arena_bytes(unit.arena, 16);
 			write_slice(name_bytes, ((member.comptime_string as []byte) as cptr), member.comptime_string.length as i64);
-			expr.comptime_value = value_of(c.const_u8_slice, name_bytes);
-			return expr.comptime_value;
+			const cv_name = value_of(c.const_u8_slice, name_bytes);
+			set_expr_comptime_value(unit.arena, expr, cv_name);
+			return cv_name;
 		case .TYPES:
 			const un = cast(t, UnionResolvedType);
 			const count = un.members.size;
@@ -404,8 +406,9 @@ fn eval_type_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Func
 			for i in 0..count { write_type(byte_at(flat, (i as u64) * 8), un.members.get(i)); }
 			const types_bytes = arena_bytes(unit.arena, 16);
 			write_slice(types_bytes, flat, count as i64);
-			expr.comptime_value = value_of(expr.resolved_type, types_bytes);
-			return expr.comptime_value;
+			const cv_types = value_of(expr.resolved_type, types_bytes);
+			set_expr_comptime_value(unit.arena, expr, cv_types);
+			return cv_types;
 		case .FIELDS, .VALUES, .PARAMS: return reflect_descriptors(c, unit, expr, member);
 		case .KIND:
 			var kind = t.kind;
@@ -582,7 +585,8 @@ fn eval_enum_access(c : *Checker, t : *ResolvedType, name : []const u8) : Compti
 }
 
 fn eval_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
-	if not failed(expr.comptime_value) { return expr.comptime_value; }
+	const existing_cv = expr_comptime_value(expr);
+	if not failed(existing_cv) { return existing_cv; }
 	const member = cast(expr, MemberExpression);
 	// .enum_value
 	var object = member.expression else {
@@ -832,7 +836,7 @@ fn eval_bitwise(c : *Checker, be : *BinaryExpression, lhs : ComptimeValue, rhs :
 }
 
 fn comptime_error(c : *Checker, message : []const u8) : ComptimeValue {
-	error_line(c, Token { .END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC }, message);
+	error_line(c, Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC }, message);
 	return no_value();
 }
 
@@ -1114,14 +1118,14 @@ fn eval_type_syntax(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Func
 		case .SLICE_TYPE:
 			const st = cast(expr, SliceTypeExpression);
 			var slice_element = eval_type_in(c, unit, st.element_type, ctx, bindings, frame) else { return no_value(); };
-			return type_value(make_slice_type(arena, slice_element, st.is_const));
+			return type_value(get_slice_type(c, slice_element, st.is_const));
 		case .NULLABLE_TYPE:
 			var nullable_inner = eval_type_in(c, unit, cast(expr, NullableTypeExpression).inner, ctx, bindings, frame) else { return no_value(); };
-			return type_value(make_nullable_type(arena, nullable_inner));
+			return type_value(get_nullable_type(c, nullable_inner));
 		case .POINTER_TYPE:
 			const pt = cast(expr, PointerTypeExpression);
 			var pointee = eval_type_in(c, unit, pt.inner, ctx, bindings, frame) else { return no_value(); };
-			return type_value(make_pointer_type(arena, pointee, pt.is_const));
+			return type_value(get_pointer_type(c, pointee, pt.is_const));
 		case .TUPLE_TYPE:
 			const tt = cast(expr, TupleTypeExpression);
 			const tuple_type = new_tuple_type(arena);
@@ -1149,7 +1153,7 @@ fn eval_type_syntax(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Func
 				error_line(c, at.size.token, "Static array size must be greater than zero");
 				return no_value();
 			}
-			return type_value(make_array_type(arena, array_element, count));
+			return type_value(get_array_type(c, array_element, count));
 		case: return no_value();
 	}
 }
@@ -1219,7 +1223,8 @@ fn eval_comptime(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Functio
 	if reserve_comptime_bytes(c, 0) == null { return no_value(); }
 	match expr.kind {
 		case .CONSTANT:
-			return copy_comptime_value(c, expr.comptime_value.value_type, bytes_of(expr.comptime_value) as cptr, type_byte_size(expr.comptime_value.value_type));
+			const ecv = expr_comptime_value(expr);
+			return copy_comptime_value(c, ecv.value_type, bytes_of(ecv) as cptr, type_byte_size(ecv.value_type));
 		case .TYPE_MEMBER: return eval_type_member(c, unit, expr, ctx);
 		case .CALL: return eval_call(c, unit, expr, ctx, bindings, frame);
 		case .STRUCT:

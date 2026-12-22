@@ -41,6 +41,133 @@ typedef struct evoxc_context {
 	ex_task* task;
 } evoxc_context;
 
+#ifdef _WIN32
+typedef struct evoxc_worker_arg {
+	struct evoxc_pool* pool;
+	u32 worker_index;
+} evoxc_worker_arg;
+
+typedef struct evoxc_pool {
+	CRITICAL_SECTION lock;
+	CONDITION_VARIABLE cv_start;
+	CONDITION_VARIABLE cv_done;
+	HANDLE threads[16];
+	evoxc_worker_arg args[16];
+	u32 num_workers;
+	u32 generation;
+	u32 active_workers;
+	int shutdown;
+	ex_parallel_task_fn task;
+	void* task_userdata;
+	u32 count;
+	volatile LONG next;
+} evoxc_pool;
+
+static void evoxc_pool_run_chunk(evoxc_pool* pool, u32 worker_index) {
+	const u32 count = pool->count;
+	const ex_parallel_task_fn task = pool->task;
+	void* ud = pool->task_userdata;
+	const LONG step = count >= pool->num_workers * 8u ? 8 : 1;
+	for (;;) {
+		LONG start = InterlockedExchangeAdd(&pool->next, step);
+		if (start >= (LONG)count) break;
+		u32 end = (u32)(start + step);
+		if (end > count) end = count;
+		for (u32 i = (u32)start; i < end; ++i) {
+			task(ud, i, worker_index);
+		}
+	}
+}
+
+static DWORD WINAPI evoxc_worker_proc(LPVOID param) {
+	evoxc_worker_arg* arg = (evoxc_worker_arg*)param;
+	evoxc_pool* pool = arg->pool;
+	const u32 wi = arg->worker_index;
+	u32 seen_gen = 0;
+	for (;;) {
+		EnterCriticalSection(&pool->lock);
+		while (!pool->shutdown && pool->generation == seen_gen) {
+			SleepConditionVariableCS(&pool->cv_start, &pool->lock, INFINITE);
+		}
+		if (pool->shutdown) {
+			LeaveCriticalSection(&pool->lock);
+			return 0;
+		}
+		seen_gen = pool->generation;
+		LeaveCriticalSection(&pool->lock);
+
+		evoxc_pool_run_chunk(pool, wi);
+
+		EnterCriticalSection(&pool->lock);
+		pool->active_workers -= 1;
+		if (pool->active_workers == 0) {
+			WakeConditionVariable(&pool->cv_done);
+		}
+		LeaveCriticalSection(&pool->lock);
+	}
+}
+
+static void evoxc_pool_init(evoxc_pool* pool) {
+	memset(pool, 0, sizeof(*pool));
+	SYSTEM_INFO si;
+	GetSystemInfo(&si);
+	u32 n = si.dwNumberOfProcessors;
+	if (n < 1) n = 1;
+	if (n > 16) n = 16;
+	pool->num_workers = n;
+	if (n <= 1) return;
+	InitializeCriticalSection(&pool->lock);
+	InitializeConditionVariable(&pool->cv_start);
+	InitializeConditionVariable(&pool->cv_done);
+	for (u32 i = 1; i < n; ++i) {
+		pool->args[i].pool = pool;
+		pool->args[i].worker_index = i;
+		pool->threads[i] = CreateThread(NULL, 0, evoxc_worker_proc, &pool->args[i], 0, NULL);
+	}
+}
+
+static void evoxc_pool_destroy(evoxc_pool* pool) {
+	if (pool->num_workers <= 1) return;
+	EnterCriticalSection(&pool->lock);
+	pool->shutdown = 1;
+	WakeAllConditionVariable(&pool->cv_start);
+	LeaveCriticalSection(&pool->lock);
+	for (u32 i = 1; i < pool->num_workers; ++i) {
+		if (pool->threads[i]) {
+			WaitForSingleObject(pool->threads[i], INFINITE);
+			CloseHandle(pool->threads[i]);
+			pool->threads[i] = NULL;
+		}
+	}
+	DeleteCriticalSection(&pool->lock);
+}
+
+static void evoxc_parallel_for(void* userdata, u32 count, ex_parallel_task_fn task, void* task_userdata) {
+	evoxc_pool* pool = (evoxc_pool*)userdata;
+	if (!pool || pool->num_workers <= 1 || count <= 1) {
+		for (u32 i = 0; i < count; ++i) task(task_userdata, i, 0);
+		return;
+	}
+	EnterCriticalSection(&pool->lock);
+	pool->task = task;
+	pool->task_userdata = task_userdata;
+	pool->count = count;
+	pool->next = 0;
+	pool->active_workers = pool->num_workers - 1;
+	pool->generation += 1;
+	WakeAllConditionVariable(&pool->cv_start);
+	LeaveCriticalSection(&pool->lock);
+
+	evoxc_pool_run_chunk(pool, 0);
+
+	EnterCriticalSection(&pool->lock);
+	while (pool->active_workers > 0) {
+		SleepConditionVariableCS(&pool->cv_done, &pool->lock, INFINITE);
+	}
+	LeaveCriticalSection(&pool->lock);
+}
+#endif
+
 static const ex_host g_host_template = {
 	.arena = {NULL, NULL, NULL},
 	.diagnostics_userdata = NULL,
@@ -596,7 +723,6 @@ int main(int argc, char** argv) {
 		char* input_source = input_size >= 0 ? (char*)malloc((size_t)input_size + 1) : NULL;
 		if (!input_source) { fclose(input); return 1; }
 		size_t input_read = fread(input_source, 1, (size_t)input_size, input); fclose(input);
-		ex_default_arena format_arena_storage;
 		ex_arena format_arena;
 		ex_default_arena_create(&format_arena);
 		ex_string_view formatted = {0};
@@ -626,6 +752,10 @@ int main(int argc, char** argv) {
 	}
 
 	evoxc_context ctx;
+#ifdef _WIN32
+	evoxc_pool pool;
+	int pool_initialized = 0;
+#endif
 	u8* call_args = NULL;
 	u32 call_args_size = 0u;
 	memset(&ctx, 0, sizeof(ctx));
@@ -725,6 +855,18 @@ int main(int argc, char** argv) {
 	if (!ctx.source) {
 		fprintf(stderr, "Error: Cannot read file '%s'\n", script_path);
 		goto cleanup;
+	}
+
+	if (emit_c_path) {
+#ifdef _WIN32
+		evoxc_pool_init(&pool);
+		pool_initialized = 1;
+		if (pool.num_workers > 1) {
+			ctx.host.parallel_for = &evoxc_parallel_for;
+			ctx.host.parallel_for_userdata = &pool;
+			ctx.host.max_workers = pool.num_workers;
+		}
+#endif
 	}
 
 	ctx.module = ex_module_create(&ctx.host);
@@ -949,6 +1091,7 @@ cleanup:
 	if (ctx.task) ex_task_destroy(ctx.task);
 	if (ctx.runtime) ex_runtime_destroy(ctx.runtime);
 #ifdef _WIN32
+	if (pool_initialized) evoxc_pool_destroy(&pool);
 	if (aot_dll_handle) FreeLibrary(aot_dll_handle);
 #endif
 	if (ctx.bytecode) ex_bytecode_destroy(ctx.bytecode);

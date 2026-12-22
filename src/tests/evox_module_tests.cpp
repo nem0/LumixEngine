@@ -1,8 +1,10 @@
 #include "evox/evox.h"
 #include "core/crt.h"
+#include "core/job_system.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/stream.h"
+#include "core/sync.h"
 #include "engine/engine.h"
 #include "engine/file_system.h"
 #include "engine/resource.h"
@@ -1139,6 +1141,112 @@ bool testEvoxNativeAbiValidation() {
 	return true;
 }
 
+bool testEvoxParallelCompileInJobSystem() {
+	ASSERT_TRUE(jobs::init(4, getGlobalAllocator()));
+
+	struct JobCtx {
+		Semaphore done{0, 1};
+		bool ok = false;
+		i32 result = 0;
+	} ctx;
+
+	jobs::run(&ctx, [](void* ptr) {
+		JobCtx& c = *(JobCtx*)ptr;
+
+		EvoxTestHost host;
+		host.host.parallel_for = [](void*, u32 count, ex_parallel_task_fn task, void* task_userdata) {
+			if (count == 0) return;
+			const u32 workers = (u32)jobs::getWorkersCount();
+			const u32 num_jobs = count < workers ? count : workers;
+			if (num_jobs <= 1) {
+				for (u32 i = 0; i < count; ++i) task(task_userdata, i, 0);
+				return;
+			}
+			struct Data {
+				ex_parallel_task_fn task;
+				void* task_userdata;
+				AtomicI32 next_index = 0;
+				AtomicI32 next_worker = 1;
+				u32 count;
+			} data = { task, task_userdata, 0, 1, count };
+			jobs::Counter counter;
+			jobs::runN(&data, [](void* p) {
+				Data* d = (Data*)p;
+				const u32 w = (u32)d->next_worker.inc();
+				for (;;) {
+					const u32 i = (u32)d->next_index.inc();
+					if (i >= d->count) break;
+					d->task(d->task_userdata, i, w);
+				}
+			}, &counter, num_jobs - 1);
+			for (;;) {
+				const u32 i = (u32)data.next_index.inc();
+				if (i >= count) break;
+				task(task_userdata, i, 0);
+			}
+			jobs::wait(&counter);
+		};
+		host.host.max_workers = (u32)jobs::getWorkersCount();
+
+		static const char* u1 = "fn f1(x:i32):i32{return x+1;} fn f2(x:i32):i32{return f1(x)+2;} fn f3(x:i32):i32{return f2(x)+3;} fn f4(x:i32):i32{return f3(x)+4;} fn f5(x:i32):i32{return f4(x)+5;} fn f6(x:i32):i32{return f5(x)+6;}";
+		static const char* u2 = "fn g1(x:i32):i32{return x+1;} fn g2(x:i32):i32{return g1(x)+2;} fn g3(x:i32):i32{return g2(x)+3;} fn g4(x:i32):i32{return g3(x)+4;} fn g5(x:i32):i32{return g4(x)+5;} fn g6(x:i32):i32{return g5(x)+6;}";
+		static const char* u3 = "fn h1(x:i32):i32{return x+1;} fn h2(x:i32):i32{return h1(x)+2;} fn h3(x:i32):i32{return h2(x)+3;} fn h4(x:i32):i32{return h3(x)+4;} fn h5(x:i32):i32{return h4(x)+5;} fn h6(x:i32):i32{return h5(x)+6;}";
+		static const char* u4 = "fn k1(x:i32):i32{return x+1;} fn k2(x:i32):i32{return k1(x)+2;} fn k3(x:i32):i32{return k2(x)+3;} fn k4(x:i32):i32{return k3(x)+4;} fn k5(x:i32):i32{return k4(x)+5;} fn k6(x:i32):i32{return k5(x)+6;}";
+		static const char* root = R"(
+			import "u1" as u1
+			import "u2" as u2
+			import "u3" as u3
+			import "u4" as u4
+			fn main() : i32 {
+				return u1.f6(1) + u2.g6(2) + u3.h6(3) + u4.k6(4);
+			}
+		)";
+		auto resolver = [](void*, ex_string_view path, ex_string_view, ex_string_view* src) -> int {
+			const StringView p(path.begin, (u64)path.length);
+			const char* s = nullptr;
+			if (p == "u1") s = u1;
+			else if (p == "u2") s = u2;
+			else if (p == "u3") s = u3;
+			else if (p == "u4") s = u4;
+			if (!s) return 0;
+			*src = {s, (i64)stringLength(s)};
+			return 1;
+		};
+
+		ex_module* mod = ex_module_create(&host.host);
+		if (mod && ex_module_compile(mod, {root, (i64)stringLength(root)}, {"parallel.evox", 13}, resolver, nullptr) == EX_RESULT_OK) {
+			ex_bytecode_compile_options opts = { true };
+			if (ex_bytecode* bc = ex_bytecode_compile(mod, &host.host, &opts)) {
+				OutputMemoryStream image(getGlobalAllocator());
+			const ex_result saved = ex_bytecode_save(bc, [](void* userdata, const void* data, u64 size) {
+				((OutputMemoryStream*)userdata)->write(data, size);
+			}, &image);
+			ex_bytecode* loaded = saved == EX_RESULT_OK ? ex_bytecode_load(&host.host, image.data(), image.size()) : nullptr;
+			if (ex_runtime* rt = loaded ? ex_runtime_create(loaded, &host.host, nullptr) : nullptr) {
+					if (ex_task* task = ex_task_create(rt)) {
+						if (ex_call(task, {"main", 4}, nullptr, 0) == EX_CALL_RESULT_OK) {
+							c.result = ex_task_to_i32(task, -1);
+							c.ok = true;
+						}
+						ex_task_destroy(task);
+					}
+					ex_runtime_destroy(rt);
+				}
+				if (loaded) ex_bytecode_destroy(loaded);
+			ex_bytecode_destroy(bc);
+			}
+		}
+		if (mod) ex_module_destroy(mod);
+		c.done.signal();
+	}, nullptr);
+
+	ctx.done.wait();
+	jobs::shutdown();
+	ASSERT_TRUE(ctx.ok);
+	ASSERT_EQ(22 + 23 + 24 + 25, ctx.result);
+	return true;
+}
+
 } // namespace
 
 void runEvoxModuleTests() {
@@ -1156,4 +1264,5 @@ void runEvoxModuleTests() {
 	RUN_TEST(testEvoxRenderDefaults);
 	RUN_TEST(testEvoxCanvasGeometryCompiles);
 	RUN_TEST(testEvoxNativeAbiValidation);
+	RUN_TEST(testEvoxParallelCompileInJobSystem);
 }

@@ -5,6 +5,7 @@ import "std:mem" as mem
 import "capi_types"
 import "token"
 import "list"
+import "vec"
 import "base"
 import "ast"
 
@@ -192,10 +193,7 @@ fn is_type_factory(function : *FunctionExpression) : bool {
 	return return_type.kind == .META and not cast(return_type, MetaType).runtime;
 }
 
-fn types_equal(a : *ResolvedType, b : *ResolvedType) : bool {
-	if a == b { return true; }
-	if a.kind != b.kind { return false; }
-	if a.kind < TypeKind.META { return true; }
+fn types_equal_compound(a : *ResolvedType, b : *ResolvedType) : bool {
 	match a.kind {
 		case .META: return true;
 		case .FUNCTION:
@@ -238,7 +236,14 @@ fn types_equal(a : *ResolvedType, b : *ResolvedType) : bool {
 	}
 }
 
-fn contains_type(types : *List(*ResolvedType), t : *ResolvedType) : bool {
+fn types_equal(a : *ResolvedType, b : *ResolvedType) : bool {
+	if a == b { return true; }
+	if a.kind != b.kind { return false; }
+	if a.kind < TypeKind.META { return true; }
+	return types_equal_compound(a, b);
+}
+
+fn contains_type(types : *Vec(*ResolvedType), t : *ResolvedType) : bool {
 	for i in 0..types.size {
 		if types_equal(types.at(i).*, t) { return true; }
 	}

@@ -835,3 +835,58 @@ TEST(ssa_emit_c_c_fn_ptr_and_cstr) {
 	}
 	return true;
 }
+
+// VM .NOT read 4 bytes (rd_u32) instead of 1 byte (rd_u8), so `not s.active` on a 1-byte bool
+// with non-zero bytes in the upper 3 bytes of the register returned false instead of true.
+TEST(ssa_reg_not_bool_ignores_upper_bytes) {
+	const char* source = R"(
+		struct State {
+			active : bool;
+			b1 : u8;
+			b2 : u8;
+			b3 : u8;
+		}
+		var g_sink : u32 = 0;
+		fn check(p : *State, seed : u32) : i32 {
+			// Dirty registers with non-zero upper bytes before loading 1-byte bools.
+			var a : u32 = seed + 0x11223300;
+			var b : u32 = a ^ 0x44556600;
+			var c : u32 = b + 0x77889900;
+			var d : u32 = c ^ 0xAABBCC00;
+			g_sink = a ^ b ^ c ^ d;
+
+			var out : i32 = 0;
+			if not p.active { out += 10; }
+			if p.active { out += 100; }
+
+			var local : State = p.*;
+			if not local.active { out += 1; }
+			if local.active { out += 100; }
+			return out;
+		}
+		fn main() : i32 {
+			var s : State = State { .active = false, .b1 = 0xAA, .b2 = 0xBB, .b3 = 0xCC };
+			return check(&s, 0x01020300);
+		}
+	)";
+	for (bool optimize : {false, true}) {
+		for (bool enable_jit : {false, true}) {
+			CAPI_BEGIN(module, diagnostics);
+			EXPECT_TRUE(ex_module_compile(module, toLs(source), makeStringView(__func__), nullptr, nullptr));
+			ex_bytecode_compile_options compile_opts = {};
+			compile_opts.optimize = optimize;
+			ex_bytecode* bytecode = ex_bytecode_compile(module, &module_host, &compile_opts);
+			EXPECT_TRUE(bytecode != nullptr);
+			ex_runtime_options rt_opts = {};
+			rt_opts.enable_jit = enable_jit;
+			ex_runtime* runtime = ex_runtime_create(bytecode, &module_host, &rt_opts);
+			EXPECT_TRUE(runtime != nullptr);
+			EXPECT_EQ(EX_CALL_RESULT_OK, test_call(runtime, toLs("main")));
+			EXPECT_EQ(11, ex_task_to_i32(runtime, -1));
+			test_runtime_destroy(runtime);
+			ex_bytecode_destroy(bytecode);
+			CAPI_END(module);
+		}
+	}
+	return true;
+}

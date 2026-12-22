@@ -1,6 +1,7 @@
 // C99 from the structured SSA.
 // The preamble and declarations are here; function bodies are in emit_c_body.evox.
 
+import "std:mem" as mem
 import "capi_types"
 import "bytecode"
 import "vec"
@@ -22,6 +23,7 @@ struct UseInfo {
 	uses : u32;
 	unsafe_use : bool;
 	first_user : u32;
+	block_pos : i32;
 }
 
 struct UsageFlags {
@@ -56,6 +58,8 @@ struct CEmitter {
 	use_flags : UsageFlags;
 	val_inlined : Vec(bool);
 	use_info : Vec(UseInfo);
+	prim_writers : [13]CWriter;
+	prim_on_line : [13]i32;
 }
 
 fn primitive_c_type(k : SsaTypeKind) : []const u8 {
@@ -197,13 +201,17 @@ fn scan_instruction(e : *CEmitter, f : *SsaFunction, inst : *SsaInst) : void {
 }
 
 fn scan_usage(e : *CEmitter) : void {
-	for i in 0..e.mod.types.size {
-		if e.mod.types.at(i).kind == .SLICE { e.use_flags.slice_type = true; }
-	}
+	e.use_flags.slice_type = true;
+	e.use_flags.trap = true;
+	e.use_flags.panic_fn = true;
+	e.use_flags.slice_sub = true;
+	e.use_flags.slice_ptr = true;
+	e.use_flags.slice_eq = true;
+	if e.mod.strings.size > 0 { e.use_flags.strings = true; }
+	if e.mod.uses_fn_table and e.mod.functions.size > 1 { e.use_flags.fn_table = true; }
 	for fi in 1..e.mod.functions.size {
 		const f = function_at(e, fi) else continue;
-		if f.is_extern or not f.has_body { continue; }
-		for i in 0..f.insts.size { scan_instruction(e, f, f.insts.at(i)); }
+		if f.is_builtin_native { scan_builtin_call(e, f); }
 	}
 }
 
@@ -622,18 +630,37 @@ fn write_alloca_c_name(e : *CEmitter, f : *SsaFunction, inst_id : u32) : void {
 	put_u32(&e.w, inst_id);
 }
 
-fn is_small_leaf_func(f : *SsaFunction) : bool {
+fn is_small_leaf_func(mod : *SsaModule, f : *SsaFunction) : bool {
 	if f.is_extern or f.is_builtin_native { return true; }
 	if f.is_export or not f.has_body { return false; }
 	var count : i32 = 0;
 	for i in 0..f.insts.size {
-		const op = f.insts.at(i).op;
+		const inst = f.insts.at(i);
+		const op = inst.op;
 		if op == .NOP { continue; }
-		if op == .LOOP or op == .CALL_DIRECT or op == .CALL_INDIRECT { return false; }
+		if op == .LOOP or op == .CALL_INDIRECT { return false; }
+		if op == .CALL_DIRECT {
+			if inst.aux_u32 >= (mod.functions.size as u32) { return false; }
+			const callee = mod.functions.at(inst.aux_u32 as i32).* else return false;
+			if not callee.is_builtin_native { return false; }
+		}
 		count += 1;
 		if count > 28 { return false; }
 	}
 	return count > 0;
+}
+
+fn is_non_inline_slow_path(f : *SsaFunction) : bool {
+	if f.is_export or not f.has_body { return true; }
+	var count : i32 = 0;
+	for i in 0..f.insts.size {
+		const op = f.insts.at(i).op;
+		if op == .NOP { continue; }
+		if op == .LOOP or op == .CALL_INDIRECT { return true; }
+		count += 1;
+		if count > 28 { return true; }
+	}
+	return count == 0;
 }
 
 fn is_small_inline_static(mod : *SsaModule, f : *SsaFunction) : bool {
@@ -648,7 +675,7 @@ fn is_small_inline_static(mod : *SsaModule, f : *SsaFunction) : bool {
 			if inst.aux_u32 == f.func_index or inst.aux_u32 >= (mod.functions.size as u32) { return false; }
 			const callee_opt = mod.functions.at(inst.aux_u32 as i32).*;
 			const callee = callee_opt else return false;
-			if not is_small_leaf_func(callee) { return false; }
+			if not is_small_leaf_func(mod, callee) and not is_non_inline_slow_path(callee) { return false; }
 		}
 		count += 1;
 		if count > 28 { return false; }
@@ -725,6 +752,129 @@ fn emit_prototypes(e : *CEmitter) : void {
 	}
 }
 
+struct EmitCChunk {
+	worker : u32;
+	offset : i64;
+	length : i64;
+}
+
+struct EmitCParallelCtx {
+	mod : *SsaModule;
+	workers : *CEmitter;
+	worker_count : u32;
+	chunks : *EmitCChunk;
+}
+
+export fn ex_self_ssa_emit_c_task(ud : cptr, index : u32, worker_idx : u32) : void {
+	const ctx = from_cptr(ud, EmitCParallelCtx);
+	const fi = (index + 1) as i32;
+	const f = ctx.mod.functions.at(fi).* else return;
+	if f.is_extern or not f.has_body { return; }
+	const w = worker_idx < ctx.worker_count ? worker_idx : 0;
+	const we = raw_element_at(ctx.workers as cptr, w, CEmitter);
+	const start = we.w.size;
+	emit_function_body(we, f);
+	const chunk = raw_element_at(ctx.chunks as cptr, fi, EmitCChunk);
+	chunk.* = EmitCChunk { w, start, we.w.size - start };
+}
+
+fn ssa_emit_c_stream(
+	mod : *SsaModule,
+	host : *ex_host,
+	arena : *ex_arena,
+	worker_out : ?*ex_arena,
+	worker_count : u32,
+	export_macro : cstr,
+	write_fn : cptr,
+	userdata : cptr
+) : bool {
+	const write_out = write_fn as extern fn(cptr, cptr, u64) : void;
+	const use_parallel = host.parallel_for != null and worker_count > 1 and worker_out != null and mod.functions.size > 16;
+
+	var e : CEmitter = undefined;
+	e.mod = mod;
+	e.host = host;
+	e.arena = arena;
+	e.export_macro = (export_macro as cptr) == null ? "" : string_of(export_macro);
+	const init_cap : i64 = use_parallel ? 262144 : (mod.functions.size as i64) * 2560;
+	cw_init_cap(&e.w, arena, init_cap);
+	e.ok = true;
+	e.active_regions.init_cap(arena, 16);
+	e.type_emitted.init_cap(arena, mod.types.size);
+	e.val_inlined.init_cap(arena, 256);
+	e.use_info.init_cap(arena, 256);
+	for pt in 1..13 {
+		cw_init_cap(&e.prim_writers[pt], arena, 256);
+		e.prim_on_line[pt] = 0;
+	}
+	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
+	for i in 0..mod.types.size { _ = e.type_emitted.push(false); }
+
+	scan_usage(&e);
+	emit_preamble(&e);
+	for i in SSA_TYPE_FIRST_COMPOUND as i32..mod.types.size { emit_aggregate_type(&e, i as u32); }
+	nl(&e.w);
+	emit_data_sections(&e);
+	emit_prototypes(&e);
+
+	if not use_parallel {
+		var i : i32 = 1;
+		while i < mod.functions.size and e.ok {
+			if const f = function_at(&e, i) { if not f.is_extern and f.has_body { emit_function_body(&e, f); } }
+			i += 1;
+		}
+		if not e.ok { return false; }
+		if e.w.size > 0 { write_out(userdata, e.w.data, e.w.size as u64); }
+		return true;
+	}
+
+	const wout = worker_out else return false;
+	const workers_mem = arena.allocate(arena.user_data, array_bytes(CEmitter, worker_count), alignof(CEmitter));
+	const workers = from_cptr(workers_mem, CEmitter);
+	const per_worker_cap : i64 = ((mod.functions.size as i64) * 2560) / (worker_count as i64) + 65536;
+	for wi in 0..worker_count {
+		const wa = raw_element_at(wout as cptr, wi, ex_arena);
+		const we = raw_element_at(workers_mem, wi, CEmitter);
+		we.mod = mod;
+		we.host = host;
+		we.arena = wa;
+		we.export_macro = e.export_macro;
+		cw_init_cap(&we.w, wa, per_worker_cap);
+		we.ok = true;
+		we.active_regions.init_cap(wa, 16);
+		we.type_emitted = e.type_emitted;
+		we.val_inlined.init_cap(wa, 256);
+		we.use_info.init_cap(wa, 256);
+		for pt in 1..13 {
+			cw_init_cap(&we.prim_writers[pt], wa, 256);
+			we.prim_on_line[pt] = 0;
+		}
+		we.use_flags = e.use_flags;
+	}
+
+	const chunks_bytes = array_bytes(EmitCChunk, mod.functions.size);
+	const chunks_mem = arena.allocate(arena.user_data, chunks_bytes, alignof(EmitCChunk));
+	mem.memset(mem.bytes_from_ptr(chunks_mem, chunks_bytes as i64), 0);
+	const chunks = from_cptr(chunks_mem, EmitCChunk);
+
+	var pctx = EmitCParallelCtx { mod, workers, worker_count, chunks };
+	host.parallel_for(host.parallel_for_userdata, (mod.functions.size - 1) as u32, ex_self_ssa_emit_c_task as cptr, (&pctx) as cptr);
+
+	for wi in 0..worker_count {
+		if not raw_element_at(workers_mem, wi, CEmitter).ok { return false; }
+	}
+
+	if e.w.size > 0 { write_out(userdata, e.w.data, e.w.size as u64); }
+	for fi in 1..mod.functions.size {
+		const chunk = raw_element_at(chunks_mem, fi, EmitCChunk);
+		if chunk.length > 0 {
+			const we = raw_element_at(workers_mem, chunk.worker, CEmitter);
+			write_out(userdata, offset_ptr(we.w.data, chunk.offset), chunk.length as u64);
+		}
+	}
+	return true;
+}
+
 // Returns false if the module uses something freestanding C cannot express.
 fn ssa_emit_c(mod : *SsaModule, host : *ex_host, arena : *ex_arena, export_macro : cstr, out_text : *ex_string_view) : bool {
 	var e : CEmitter = undefined;
@@ -738,6 +888,10 @@ fn ssa_emit_c(mod : *SsaModule, host : *ex_host, arena : *ex_arena, export_macro
 	e.type_emitted.init_cap(arena, mod.types.size);
 	e.val_inlined.init_cap(arena, 256);
 	e.use_info.init_cap(arena, 256);
+	for pt in 1..13 {
+		cw_init_cap(&e.prim_writers[pt], arena, 256);
+		e.prim_on_line[pt] = 0;
+	}
 	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
 	for i in 0..mod.types.size { _ = e.type_emitted.push(false); }
 

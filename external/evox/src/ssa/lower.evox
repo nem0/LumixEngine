@@ -44,6 +44,8 @@ struct TypeCacheEntry {
 struct Lowerer {
 	host : *ex_host;
 	scratch : *ex_arena;
+	// Where the current function's growing tables live: `scratch`, or a reusable arena while lowering one.
+	vec_arena : *ex_arena;
 	mod : *SsaModule;
 	type_info : *TypeInfoBuilder;
 	fn_out : *SsaFunction;
@@ -58,10 +60,15 @@ struct Lowerer {
 	unpack_base : ?*Expression;
 	unpack_alloca : u32;
 	type_cache : Vec(TypeCacheEntry);
+	ssa_type_to_ast : Vec(?*ResolvedType);
 	type_ptr_keys : cptr;
 	type_ptr_vals : cptr;
 	type_ptr_cap : u32;
 	type_ptr_count : u32;
+	str_hashes : cptr;
+	str_vals : cptr;
+	str_cap : u32;
+	str_count : u32;
 	structural_types : bool; // share one id between structurally equal types
 	isize_type : *ResolvedType;
 	i32_type : *ResolvedType;
@@ -71,6 +78,7 @@ fn new_lowerer(host : *ex_host, scratch : *ex_arena, mod : *SsaModule, type_info
 	const l = alloc_zeroed(scratch, Lowerer);
 	l.host = host;
 	l.scratch = scratch;
+	l.vec_arena = scratch;
 	l.mod = mod;
 	l.type_info = type_info;
 	l.cur_block = SSA_INVALID_BLOCK;
@@ -81,6 +89,7 @@ fn new_lowerer(host : *ex_host, scratch : *ex_arena, mod : *SsaModule, type_info
 	l.defers.init_cap(scratch, 8);
 	l.regions.init_cap(scratch, 16);
 	l.type_cache.init_cap(scratch, 128);
+	l.ssa_type_to_ast.init_cap(scratch, 128);
 	const isize_type = alloc_zeroed(scratch, ResolvedType);
 	isize_type.kind = .ISIZE;
 	l.isize_type = isize_type;
@@ -167,10 +176,17 @@ fn find_cached_type(l : *Lowerer, rt : *ResolvedType) : u32 {
 	return SSA_INVALID_TYPE;
 }
 
+fn record_ssa_type_ast(l : *Lowerer, id : u32, rt : *ResolvedType) : void {
+	while l.ssa_type_to_ast.size <= (id as i32) { _ = l.ssa_type_to_ast.push(null); }
+	const slot = l.ssa_type_to_ast.at(id as i32);
+	slot.* = rt;
+}
+
 fn cache_aggregate(l : *Lowerer, rt : *ResolvedType) : u32 {
 	const id = ssa_add_aggregate_type(l.mod, type_byte_size(rt), type_alignment(rt));
 	_ = l.type_cache.push(TypeCacheEntry { rt, id });
 	type_ptr_insert(l, rt, id);
+	record_ssa_type_ast(l, id, rt);
 	return id;
 }
 
@@ -189,31 +205,21 @@ fn set_field(l : *Lowerer, index : i32, offset : u32, value_type : u32) : void {
 	field.value_type = value_type;
 }
 
-fn lower_type(l : *Lowerer, optional : ?*ResolvedType) : u32 {
-	const rt = optional else return SSA_TYPE_VOID;
-	if not is_resolved(rt) { return SSA_TYPE_VOID; }
+fn lower_type_compound(l : *Lowerer, rt : *ResolvedType) : u32 {
 	match rt.kind {
-		case .VOID: return SSA_TYPE_VOID;
-		case .BOOL: return SSA_TYPE_BOOL;
-		case .I8: return SSA_TYPE_I8;
-		case .I16: return SSA_TYPE_I16;
-		case .I32: return SSA_TYPE_I32;
-		case .I64, .ISIZE, .UNTYPED_INT: return SSA_TYPE_I64;
-		case .U8, .BYTE: return SSA_TYPE_U8;
-		case .U16: return SSA_TYPE_U16;
-		case .U32: return SSA_TYPE_U32;
-		case .U64: return SSA_TYPE_U64;
-		case .F32: return SSA_TYPE_F32;
-		case .F64, .UNTYPED_FLOAT: return SSA_TYPE_F64;
-		case .POINTER, .CPTR, .CSTR: return SSA_TYPE_PTR;
 		case .FUNCTION: return cast(rt, FunctionResolvedType).is_extern ? SSA_TYPE_PTR : SSA_TYPE_U32;
 		case .META: return SSA_TYPE_U32; // runtime type id
 		case .ENUM:
 			const en = cast(rt, EnumResolvedType);
 			return is_resolved(en.backing_type) ? lower_type(l, en.backing_type) : SSA_TYPE_I32;
 		case .SLICE:
+			const cached_slice = find_cached_type(l, rt);
+			if cached_slice != SSA_INVALID_TYPE { return cached_slice; }
 			const element = lower_type(l, cast(rt, SliceResolvedType).element_type);
-			return ssa_add_slice_type(l.mod, element);
+			const slice_id = ssa_add_slice_type(l.mod, element);
+			type_ptr_insert(l, rt, slice_id);
+			record_ssa_type_ast(l, slice_id, rt);
+			return slice_id;
 		case .STRUCT:
 			const cached = find_cached_type(l, rt);
 			if cached != SSA_INVALID_TYPE { return cached; }
@@ -260,6 +266,25 @@ fn lower_type(l : *Lowerer, optional : ?*ResolvedType) : u32 {
 	}
 }
 
+fn lower_type(l : *Lowerer, optional : ?*ResolvedType) : u32 {
+	const rt = optional else return SSA_TYPE_VOID;
+	const k = rt.kind;
+	if k == .POINTER or k == .CPTR or k == .CSTR { return SSA_TYPE_PTR; }
+	if k == .I32 { return SSA_TYPE_I32; }
+	if k == .U32 { return SSA_TYPE_U32; }
+	if k == .BOOL { return SSA_TYPE_BOOL; }
+	if k == .VOID or not is_resolved(rt) { return SSA_TYPE_VOID; }
+	if k == .I64 or k == .ISIZE or k == .UNTYPED_INT { return SSA_TYPE_I64; }
+	if k == .U8 or k == .BYTE { return SSA_TYPE_U8; }
+	if k == .U64 { return SSA_TYPE_U64; }
+	if k == .F64 or k == .UNTYPED_FLOAT { return SSA_TYPE_F64; }
+	if k == .F32 { return SSA_TYPE_F32; }
+	if k == .I8 { return SSA_TYPE_I8; }
+	if k == .I16 { return SSA_TYPE_I16; }
+	if k == .U16 { return SSA_TYPE_U16; }
+	return lower_type_compound(l, rt);
+}
+
 fn emit(l : *Lowerer, inst : SsaInst) : u32 {
 	if l.block_terminated { return SSA_INVALID_VAL; }
 	const v = ssa_add_inst(l.fn_out, l.cur_block, inst, l.cur_loc);
@@ -298,11 +323,13 @@ fn emit_alloca(l : *Lowerer, value_type : u32, name : []const u8, ast_type : ?*R
 	const target = entry.insts.at(pos);
 	target.* = v;
 
-	var type_index : u32 = 0xffffffff;
-	if const declared = ast_type {
-		if is_resolved(declared) { type_index = intern_type(l.type_info, declared); }
+	if not l.structural_types {
+		var type_index : u32 = 0xffffffff;
+		if const declared = ast_type {
+			if is_resolved(declared) { type_index = intern_type(l.type_info, declared); }
+		}
+		_ = l.fn_out.allocas.push(SsaAllocaMeta { v, copy_to_arena(&l.host.arena, name), type_index });
 	}
-	_ = l.fn_out.allocas.push(SsaAllocaMeta { v, copy_to_arena(&l.host.arena, name), type_index });
 	return v;
 }
 
@@ -367,12 +394,64 @@ fn materialize_to_ptr(l : *Lowerer, value : u32, value_type : u32) : u32 {
 	return slot;
 }
 
+fn hash_str_bytes(text : []const u8) : u32 {
+	var h : u32 = 2166136261;
+	for i in 0..text.length {
+		h = (h ^ (text[i] as u32)) * 16777619;
+	}
+	return h == 0 ? 1 : h;
+}
+
+fn str_table_grow(l : *Lowerer) : void {
+	const old_cap = l.str_cap;
+	const old_hashes = l.str_hashes;
+	const old_vals = l.str_vals;
+	const ncap : u32 = old_cap > 0 ? old_cap * 2 : 512;
+	const nh_ptr = l.scratch.allocate(l.scratch.user_data, (ncap as u64) * 4, 4);
+	const nv_ptr = l.scratch.allocate(l.scratch.user_data, (ncap as u64) * 4, 4);
+	mem.memset(mem.bytes_from_ptr(nh_ptr, (ncap as i64) * 4), 0);
+	l.str_hashes = nh_ptr;
+	l.str_vals = nv_ptr;
+	l.str_cap = ncap;
+	if old_cap > 0 {
+		const oh = mem.bytes_from_ptr(old_hashes, (old_cap as i64) * 4) as []u32;
+		const ov = mem.bytes_from_ptr(old_vals, (old_cap as i64) * 4) as []u32;
+		const nh = mem.bytes_from_ptr(nh_ptr, (ncap as i64) * 4) as []u32;
+		const nv = mem.bytes_from_ptr(nv_ptr, (ncap as i64) * 4) as []u32;
+		const mask = ncap - 1;
+		for i in 0..old_cap {
+			const h = oh[i];
+			if h == 0 { continue; }
+			var slot = h & mask;
+			while nh[slot] != 0 { slot = (slot + 1) & mask; }
+			nh[slot] = h;
+			nv[slot] = ov[i];
+		}
+	}
+}
+
 fn intern_string(l : *Lowerer, text : []const u8) : u32 {
-	for i in 0..l.mod.strings.size {
-		if string_from_view(l.mod.strings.at(i).*) == text { return i as u32; }
+	if l.str_cap == 0 or l.str_count * 2 >= l.str_cap { str_table_grow(l); }
+	const h = hash_str_bytes(text);
+	const mask = l.str_cap - 1;
+	const hashes = mem.bytes_from_ptr(l.str_hashes, (l.str_cap as i64) * 4) as []u32;
+	const vals = mem.bytes_from_ptr(l.str_vals, (l.str_cap as i64) * 4) as []u32;
+	var slot = h & mask;
+	while true {
+		const sh = hashes[slot];
+		if sh == 0 { break; }
+		if sh == h {
+			const idx = vals[slot];
+			if string_from_view(l.mod.strings.at(idx as i32).*) == text { return idx; }
+		}
+		slot = (slot + 1) & mask;
 	}
 	const index = l.mod.strings.size as u32;
-	_ = l.mod.strings.push(view_of(copy_to_arena(&l.host.arena, text)));
+	const stored = l.structural_types ? text : copy_to_arena(&l.host.arena, text);
+	_ = l.mod.strings.push(view_of(stored));
+	hashes[slot] = h;
+	vals[slot] = index;
+	l.str_count += 1;
 	return index;
 }
 
@@ -522,9 +601,9 @@ struct IfBlocks {
 // Emits an IF with `result_type` results (or none when SSA_TYPE_VOID).
 fn open_if(l : *Lowerer, cond : u32, result_type : u32, has_else : bool) : IfBlocks {
 	const if_val = l.fn_out.insts.size as u32;
-	const then_block = ssa_create_block(l.scratch, l.fn_out, l.cur_block, if_val);
+	const then_block = ssa_create_block(l.vec_arena, l.fn_out, l.cur_block, if_val);
 	var else_block : u32 = SSA_INVALID_BLOCK;
-	if has_else { else_block = ssa_create_block(l.scratch, l.fn_out, l.cur_block, if_val); }
+	if has_else { else_block = ssa_create_block(l.vec_arena, l.fn_out, l.cur_block, if_val); }
 	var inst = ssa_inst(.IF, SSA_TYPE_VOID);
 	inst.op0 = cond;
 	if result_type != SSA_TYPE_VOID {
@@ -540,7 +619,7 @@ fn open_if(l : *Lowerer, cond : u32, result_type : u32, has_else : bool) : IfBlo
 // Emits a LOOP or BLOCK and returns its body block.
 fn open_region(l : *Lowerer, op : SsaOp) : u32 {
 	const region_val = l.fn_out.insts.size as u32;
-	const body = ssa_create_block(l.scratch, l.fn_out, l.cur_block, region_val);
+	const body = ssa_create_block(l.vec_arena, l.fn_out, l.cur_block, region_val);
 	var inst = ssa_inst(op, SSA_TYPE_VOID);
 	inst.block0 = body;
 	_ = emit(l, inst);

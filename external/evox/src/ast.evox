@@ -80,7 +80,7 @@ struct ResolvedStructField {
 struct StructResolvedType {
 	base : ResolvedType;
 	decl : *StructExpression;
-	fields : List(ResolvedStructField);
+	fields : Vec(ResolvedStructField);
 	byte_size : u32;
 	alignment : u32;
 }
@@ -93,7 +93,7 @@ struct FunctionResolvedParam {
 
 struct FunctionResolvedType {
 	base : ResolvedType;
-	params : List(FunctionResolvedParam);
+	params : Vec(FunctionResolvedParam);
 	return_type : *ResolvedType;
 	decl : *FunctionExpression;
 	is_variadic : bool;
@@ -114,8 +114,8 @@ struct ArrayResolvedType {
 
 struct TupleResolvedType {
 	base : ResolvedType;
-	elements : List(*ResolvedType);
-	offsets : List(u32);
+	elements : Vec(*ResolvedType);
+	offsets : Vec(u32);
 	byte_size : u32;
 	alignment : u32;
 }
@@ -133,7 +133,7 @@ struct NullableResolvedType {
 
 struct UnionResolvedType {
 	base : ResolvedType;
-	members : List(*ResolvedType);
+	members : Vec(*ResolvedType);
 }
 
 enum ComptimeKind : i32 {
@@ -211,11 +211,30 @@ enum ExpressionKind : i32 {
 
 struct Expression {
 	kind : ExpressionKind;
-	resolved_type : *ResolvedType;
-	comptime_value : ComptimeValue;
 	eval_stage : EvalStage;
-	token : Token;
 	parenthesized : bool;
+	resolved_type : *ResolvedType;
+	comptime_value : ?*ComptimeValue;
+	token : Token;
+}
+
+fn expr_comptime_value(expr : *const Expression) : ComptimeValue {
+	const cv = expr.comptime_value else return ComptimeValue { .FAILURE, unresolved_type(), null };
+	return cv.*;
+}
+
+fn set_expr_comptime_value(arena : *ex_arena, expr : *Expression, value : ComptimeValue) : void {
+	if value.kind == .FAILURE {
+		expr.comptime_value = null;
+		return;
+	}
+	if const existing = expr.comptime_value {
+		existing.* = value;
+		return;
+	}
+	const slot = alloc_zeroed(arena, ComptimeValue);
+	slot.* = value;
+	expr.comptime_value = slot;
 }
 
 enum StorageKind : u8 {
@@ -301,7 +320,7 @@ struct ArrayTypeExpression {
 }
 struct TupleTypeExpression {
 	base : Expression;
-	elements : List(*Expression);
+	elements : Vec(*Expression);
 }
 struct SliceTypeExpression {
 	base : Expression;
@@ -335,14 +354,14 @@ struct FunctionTypeParam {
 
 struct FunctionTypeExpression {
 	base : Expression;
-	params : List(FunctionTypeParam);
+	params : Vec(FunctionTypeParam);
 	return_type : *Expression;
 	is_extern : bool;
 }
 
 struct UnionTypeExpression {
 	base : Expression;
-	members : List(*Expression);
+	members : Vec(*Expression);
 }
 struct ResolvedTypeExpression {
 	base : Expression;
@@ -361,7 +380,7 @@ struct PanicExpression {
 struct CallExpression {
 	base : Expression;
 	callee : *Expression;
-	args : List(*Expression);
+	args : Vec(*Expression);
 	variadic_args_packed : bool;
 	resolved_fn : ?*FunctionExpression;
 }
@@ -425,7 +444,7 @@ struct TypeMemberExpression {
 struct BracketExpression {
 	base : Expression;
 	subject : *Expression;
-	args : List(*Expression);
+	args : Vec(*Expression);
 	struct_field_name : []const u8;
 	tuple_index : i64;
 	is_unpack_element : bool;
@@ -447,7 +466,7 @@ struct StructLiteralEntry {
 struct StructLiteralExpression {
 	base : Expression;
 	type_expr : ?*Expression;
-	entries : List(StructLiteralEntry);
+	entries : Vec(StructLiteralEntry);
 	is_designated : bool;
 }
 
@@ -467,18 +486,18 @@ struct TypeofExpression {
 
 struct ArrayLiteralExpression {
 	base : Expression;
-	values : List(*Expression);
+	values : Vec(*Expression);
 	is_variadic_pack : bool;
 }
 
 struct TupleLiteralExpression {
 	base : Expression;
-	values : List(*Expression);
+	values : Vec(*Expression);
 }
 
 struct FunctionExpression {
 	base : Expression;
-	params : List(FunctionParam);
+	params : Vec(FunctionParam);
 	return_type : *Expression;
 	body : ?*Statement; // null for `extern fn`
 	is_extern : bool;
@@ -515,7 +534,7 @@ struct EnumExpression {
 	members : List(EnumMember);
 	cached_name : []const u8;
 	cached_owner : ?*Unit;
-	cached_values : List(u64);
+	cached_values : Vec(u64);
 }
 
 struct TernaryExpression {
@@ -550,7 +569,7 @@ struct Statement {
 
 struct BlockStatement {
 	base : Statement;
-	statements : List(*Statement);
+	statements : Vec(*Statement);
 }
 struct ExpressionStatement {
 	base : Statement;
@@ -714,16 +733,32 @@ struct Unit {
 	symbol_table_capacity : u32;
 	symbols_indexed : i32;
 	imports : List(Import);
-	native_symbols : List(*Symbol);
-	anonymous_functions : List(*FunctionExpression);
+	native_symbols : Vec(*Symbol);
+	anonymous_functions : Vec(*FunctionExpression);
+	src_locs : Vec(SourceLocEntry);
 }
 
 struct Module {
 	arena : *ex_arena;
 	src_locs : Vec(SourceLocEntry);
-	units : List(*Unit);
-	union_types : List(*UnionResolvedType);
+	units : Vec(*Unit);
+	union_types : Vec(*UnionResolvedType);
+	worker_arenas : Vec(ex_arena);
 	function_count : u32;
+}
+
+fn module_src_loc(module : *Module, loc : u32) : ?*SourceLocEntry {
+	if loc == EX_INVALID_SOURCE_LOC { return null; }
+	if (loc & 0x80000000) != 0 {
+		const ui = ((loc >> 20) & 0x7ff) as i32;
+		const li = (loc & 0xfffff) as i32;
+		if ui < 0 or ui >= module.units.size { return null; }
+		const u = module.units.get(ui);
+		if li < 0 or li >= u.src_locs.size { return null; }
+		return u.src_locs.at(li);
+	}
+	if loc >= (module.src_locs.size as u32) { return null; }
+	return module.src_locs.at(loc as i32);
 }
 
 fn operator_symbol_name(op : TokenType) : []const u8 {

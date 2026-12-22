@@ -144,9 +144,10 @@ fn can_make_concrete(c : *Checker, expr : *Expression, concrete : *ResolvedType)
 		case .FLOAT_LITERAL: return is_float_type(concrete) and float_fits_type(cast(expr, FloatLiteralExpression).value, concrete.kind);
 		case .UNARY:
 			const un = cast(expr, UnaryExpression);
-			if un.op == .TILDE and expr.comptime_value.kind == .VALUE and is_kind(expr.comptime_value.value_type, .UNTYPED_INT) {
+			const un_cv = expr_comptime_value(expr);
+			if un.op == .TILDE and un_cv.kind == .VALUE and is_kind(un_cv.value_type, .UNTYPED_INT) {
 				// the folded constant -a - 1 decides, not the operand
-				return signed_value_fits_type(comptime_to_i64(bytes_of(expr.comptime_value), .UNTYPED_INT), concrete.kind);
+				return signed_value_fits_type(comptime_to_i64(bytes_of(un_cv), .UNTYPED_INT), concrete.kind);
 			}
 			if un.op == .MINUS and un.expression.resolved_type.kind == .UNTYPED_INT {
 				var value : u64 = 0;
@@ -244,11 +245,11 @@ fn make_concrete(c : *Checker, expr : *Expression, target : ?*ResolvedType, chec
 	}
 
 	expr.resolved_type = concrete;
-	const folded = expr.comptime_value;
+	const folded = expr_comptime_value(expr);
 	if folded.kind == .VALUE and is_resolved(folded.value_type) and not folded.value_type == concrete {
 		const coerced = coerce_comptime_value(c, folded, concrete);
 		if not failed(coerced) {
-			expr.comptime_value = coerced.kind == .VALUE ? persist(c.module.arena, coerced) : coerced;
+			set_expr_comptime_value(c.module.arena, expr, coerced.kind == .VALUE ? persist(c.module.arena, coerced) : coerced);
 		}
 	}
 	match expr.kind {

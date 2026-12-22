@@ -3,6 +3,7 @@
 import "capi_types"
 import "token"
 import "list"
+import "vec"
 import "base"
 import "ast"
 import "check/core"
@@ -16,13 +17,8 @@ struct DefinitionQuery {
 	found : bool;
 }
 
-fn location_valid(q : *DefinitionQuery, token : Token) : bool {
-	return token.src_loc != EX_INVALID_SOURCE_LOC and token.src_loc < (q.module.src_locs.size as u32);
-}
-
 fn covers(q : *DefinitionQuery, token : Token) : bool {
-	if not location_valid(q, token) { return false; }
-	const l = q.module.src_locs.at(token.src_loc as i32);
+	const l = module_src_loc(q.module, token.src_loc) else return false;
 	if l.unit_index != q.unit_index or l.line != q.line + 1 { return false; }
 	const start : u32 = l.column != 0 ? l.column - 1 : 0;
 	const length : u32 = token.value.length > 0 ? token.value.length as u32 : 1;
@@ -30,8 +26,8 @@ fn covers(q : *DefinitionQuery, token : Token) : bool {
 }
 
 fn set_target(q : *DefinitionQuery, usage : Token, declaration : Token, length : u32) : void {
-	if not covers(q, usage) or not location_valid(q, declaration) { return; }
-	const l = q.module.src_locs.at(declaration.src_loc as i32);
+	if not covers(q, usage) { return; }
+	const l = module_src_loc(q.module, declaration.src_loc) else return;
 	if l.unit_index >= (q.module.units.size as u32) { return; }
 	q.result.source_name = view_of(q.module.units.get(l.unit_index as i32).path);
 	q.result.line = l.line != 0 ? l.line - 1 : 0;
@@ -120,7 +116,7 @@ fn visit_member(q : *DefinitionQuery, x : *MemberExpression) : void {
 	visit_optional(q, x.expression);
 }
 
-fn visit_expressions(q : *DefinitionQuery, list : *List(*Expression)) : void {
+fn visit_expressions(q : *DefinitionQuery, list : *Vec(*Expression)) : void {
 	for i in 0..list.size { visit_expression(q, list.get(i)); }
 }
 

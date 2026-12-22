@@ -6,6 +6,7 @@ import "capi_types"
 import "token"
 import "tokenizer"
 import "list"
+import "vec"
 import "base"
 import "ast"
 import "types"
@@ -111,8 +112,9 @@ fn check_call_candidate(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext
 		var arg_type = check_expr_for_target(c, unit, ctx, arg, param_type) else { return null; };
 		// A compile-time type value can be materialized when the destination is a runtime `type`.
 		const runtime_type = is_runtime_meta(param_type);
-		if runtime_type and arg.comptime_value.kind == .TYPE and arg_type.kind != .META {
-			arg.resolved_type = runtime_meta_type(c, unit, arg.comptime_value.value_type);
+		const arg_cv = expr_comptime_value(arg);
+		if runtime_type and arg_cv.kind == .TYPE and arg_type.kind != .META {
+			arg.resolved_type = runtime_meta_type(c, unit, arg_cv.value_type);
 			arg.eval_stage = .COMPTIME_VALUE;
 			arg_type = arg.resolved_type;
 		}
@@ -208,7 +210,7 @@ fn resolve_attributes(c : *Checker, unit : *Unit, optional : ?*List(Attribute)) 
 	return true;
 }
 
-fn contains_struct_by_value(t : *ResolvedType, target : *ResolvedType, visited : *List(*ResolvedType)) : bool {
+fn contains_struct_by_value(t : *ResolvedType, target : *ResolvedType, visited : *Vec(*ResolvedType)) : bool {
 	if t == target { return true; }
 	if t.kind == .ARRAY { return contains_struct_by_value(cast(t, ArrayResolvedType).element_type, target, visited); }
 	if t.kind == .NULLABLE { return contains_struct_by_value(cast(t, NullableResolvedType).inner, target, visited); }
@@ -684,7 +686,7 @@ fn fold_runtime_constant(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?
 	if value.kind == .VALUE and value.value_type.kind == .FUNCTION { return no_value(); }
 	if value.kind == .VALUE {
 		value = persist(unit.arena, value);
-		expr.comptime_value = value;
+		set_expr_comptime_value(unit.arena, expr, value);
 	}
 	return value;
 }

@@ -89,15 +89,19 @@ fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext,
 			callee = check_identifier_expr(c, unit, ctx, call.callee, no_type(), no_type(), null);
 		}
 		else {
-			// ADL needs the first argument's type before the parameter hint is known.
-			var first_arg_type = no_type();
-			if call.args.size > 0 {
+			var ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, no_type());
+			if not symbol_found(ref) and not ref.ambiguous and not ref.check_failed and call.args.size > 0 {
+				// ADL applies only when no local or unaliased-import match exists.
 				c.suppress_errors += 1;
 				const first_arg = check_expr(c, unit, ctx, call.args.get(0), no_type());
 				c.suppress_errors -= 1;
-				if const first_arg_value = first_arg { first_arg_type = resolved_or_null(first_arg_value.resolved_type); }
+				if const first_arg_value = first_arg {
+					const first_arg_type = resolved_or_null(first_arg_value.resolved_type);
+					if first_arg_type != null {
+						ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, first_arg_type);
+					}
+				}
 			}
-			var ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, first_arg_type);
 			callee = check_identifier_expr(c, unit, ctx, call.callee, no_type(), no_type(), &ref);
 			if callee == null { return zero; }
 			const function = as_function_expression(ref.symbol);
@@ -185,7 +189,7 @@ fn check_attribute_call(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext
 	var attribute_type = no_type();
 	if value.kind == .TYPE { attribute_type = value.value_type; }
 	const reflected = attribute_type else return error_expr(c, argument.token, "::attribute argument must be a compile-time type");
-	call.base.resolved_type = make_nullable_type(unit.arena, reflected);
+	call.base.resolved_type = get_nullable_type(c, reflected);
 	call.base.eval_stage = .COMPTIME_ONLY;
 	return cast(call, Expression);
 }

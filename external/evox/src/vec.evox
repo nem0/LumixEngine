@@ -29,12 +29,29 @@ fn next_pow2(v : i32) : i32 {
 
 fn reserve(v : *Vec($T), needed : i32) : void {
 	if needed <= v.cap { return; }
-	const cap = math.max(next_pow2(needed), 16);
+	const cap = math.max(next_pow2(needed), 4);
 	const data = v.arena.allocate(v.arena.user_data, array_bytes(T, cap), alignof(T));
 	if v.size > 0 {
 		const bytes = (v.size as i64) * (sizeof(T) as i64);
 		mem.memcpy(mem.bytes_from_ptr(data, bytes), mem.bytes_from_ptr(v.data, bytes));
 	}
+	v.data = data;
+	v.cap = cap;
+}
+
+// Moves the contents into an exactly-fitting buffer (plus a little slack) allocated from `arena`.
+// The old buffer is left to its arena.
+fn compact(v : *Vec($T), arena : *ex_arena) : void {
+	v.arena = arena;
+	if v.size == 0 {
+		v.data = null;
+		v.cap = 0;
+		return;
+	}
+	const cap = v.size + (v.size >> 2) + 2;
+	const data = arena.allocate(arena.user_data, array_bytes(T, cap), alignof(T));
+	const bytes = (v.size as i64) * (sizeof(T) as i64);
+	mem.memcpy(mem.bytes_from_ptr(data, bytes), mem.bytes_from_ptr(v.data, bytes));
 	v.data = data;
 	v.cap = cap;
 }
@@ -66,3 +83,6 @@ fn push(v : *Vec($T), value : T) : *T {
 fn truncate(v : *Vec($T), new_size : i32) : void {
 	if new_size < v.size { v.size = new_size; }
 }
+
+fn back(v : *const Vec($T)) : *T { return v.at(v.size - 1); }
+fn get(v : *const Vec($T), index : i32) : T { return v.at(index).*; }

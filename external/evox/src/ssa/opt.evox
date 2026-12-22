@@ -710,17 +710,40 @@ struct Gvn {
 	changed : bool;
 }
 
+def CAN_GVN_MASK : u64 =
+	((1 as u64) << (SsaOp.CONST_INT as u64)) |
+	((1 as u64) << (SsaOp.CONST_FLOAT as u64)) |
+	((1 as u64) << (SsaOp.CONST_BOOL as u64)) |
+	((1 as u64) << (SsaOp.CONST_FUNC as u64)) |
+	((1 as u64) << (SsaOp.GLOBAL_PTR as u64)) |
+	((1 as u64) << (SsaOp.CONST_PTR as u64)) |
+	((1 as u64) << (SsaOp.PTR_OFFSET as u64)) |
+	((1 as u64) << (SsaOp.INDEX_PTR as u64)) |
+	((1 as u64) << (SsaOp.ADD as u64)) |
+	((1 as u64) << (SsaOp.SUB as u64)) |
+	((1 as u64) << (SsaOp.MUL as u64)) |
+	((1 as u64) << (SsaOp.BIT_AND as u64)) |
+	((1 as u64) << (SsaOp.BIT_OR as u64)) |
+	((1 as u64) << (SsaOp.BIT_XOR as u64)) |
+	((1 as u64) << (SsaOp.SHL as u64)) |
+	((1 as u64) << (SsaOp.SHR as u64)) |
+	((1 as u64) << (SsaOp.NEG as u64)) |
+	((1 as u64) << (SsaOp.SQRT as u64)) |
+	((1 as u64) << (SsaOp.NOT as u64)) |
+	((1 as u64) << (SsaOp.BIT_NOT as u64)) |
+	((1 as u64) << (SsaOp.EQ as u64)) |
+	((1 as u64) << (SsaOp.NE as u64)) |
+	((1 as u64) << (SsaOp.LT as u64)) |
+	((1 as u64) << (SsaOp.LE as u64)) |
+	((1 as u64) << (SsaOp.GT as u64)) |
+	((1 as u64) << (SsaOp.GE as u64)) |
+	((1 as u64) << (SsaOp.CAST as u64)) |
+	((1 as u64) << (SsaOp.EXTRACT as u64)) |
+	((1 as u64) << (SsaOp.SLICE_PTR as u64)) |
+	((1 as u64) << (SsaOp.SLICE_LEN as u64));
+
 fn can_gvn(op : SsaOp) : bool {
-	match op {
-		case .CONST_INT, .CONST_FLOAT, .CONST_BOOL, .CONST_FUNC, .GLOBAL_PTR,
-			.CONST_PTR, .PTR_OFFSET, .INDEX_PTR, .ADD, .SUB, .MUL, .BIT_AND,
-			.BIT_OR, .BIT_XOR, .SHL, .SHR, .NEG, .SQRT, .NOT, .BIT_NOT,
-			.EQ, .NE, .LT, .LE, .GT, .GE, .CAST, .EXTRACT,
-			.SLICE_PTR, .SLICE_LEN:
-			return true;
-		case: return false;
-	}
-	return false;
+	return (CAN_GVN_MASK & ((1 as u64) << (op as u64))) != 0;
 }
 
 fn is_commutative(op : SsaOp) : bool {
@@ -2904,6 +2927,77 @@ fn ssa_optimize_module_opts(mod : *SsaModule, run_inline : bool) : void {
 	}
 	mod.opt_scratch = null;
 	ex_default_arena_destroy(&scratch);
+}
+
+fn rebind_function_arena(f : *SsaFunction, arena : *ex_arena) : void {
+	f.insts.arena = arena;
+	f.locs.arena = arena;
+	f.blocks.arena = arena;
+	f.extra_vals.arena = arena;
+	f.region_result_types.arena = arena;
+	for bi in 0..f.blocks.size {
+		const blk = f.blocks.at(bi);
+		blk.insts.arena = arena;
+		blk.params.arena = arena;
+	}
+}
+
+struct OptParallelCtx {
+	mod : *SsaModule;
+	worker_out : *ex_arena;
+	worker_scratch : *ex_arena;
+	worker_count : u32;
+}
+
+export fn ex_self_ssa_opt_task(ud : cptr, index : u32, worker_idx : u32) : void {
+	const ctx = from_cptr(ud, OptParallelCtx);
+	const f = ctx.mod.functions.at(index as i32).* else return;
+	if not f.has_body { return; }
+	const w = worker_idx < ctx.worker_count ? worker_idx : 0;
+	const out_arena = raw_element_at(ctx.worker_out as cptr, w, ex_arena);
+	const scratch_arena = raw_element_at(ctx.worker_scratch as cptr, w, ex_arena);
+	rebind_function_arena(f, out_arena);
+	var local_mod = ctx.mod.*;
+	local_mod.arena = out_arena;
+	local_mod.opt_scratch = scratch_arena;
+	ssa_optimize_function(&local_mod, f);
+	scratch_arena.restore(scratch_arena.user_data, null);
+}
+
+fn ssa_optimize_module_parallel(
+	mod : *SsaModule,
+	host : *ex_host,
+	worker_out : ?*ex_arena,
+	worker_scratch : ?*ex_arena,
+	worker_count : u32,
+	run_inline : bool
+) : void {
+	if host.parallel_for == null or worker_count <= 1 or mod.functions.size <= 16 {
+		ssa_optimize_module_opts(mod, run_inline);
+		return;
+	}
+	const wout = worker_out else {
+		ssa_optimize_module_opts(mod, run_inline);
+		return;
+	};
+	const wscratch = worker_scratch else {
+		ssa_optimize_module_opts(mod, run_inline);
+		return;
+	};
+	var ctx = OptParallelCtx { mod, wout, wscratch, worker_count };
+	host.parallel_for(host.parallel_for_userdata, mod.functions.size as u32, ex_self_ssa_opt_task as cptr, (&ctx) as cptr);
+	if run_inline {
+		mod.opt_scratch = wscratch;
+		for i in 0..mod.functions.size {
+			const f = mod.functions.at(i).*;
+			if const function = f {
+				const inlined = pass_inline(mod, function);
+				reset_opt_scratch(mod);
+				if inlined { ssa_optimize_function(mod, function); }
+			}
+		}
+		mod.opt_scratch = null;
+	}
 }
 
 fn ssa_optimize_module(mod : *SsaModule) : void {

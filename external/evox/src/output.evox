@@ -35,8 +35,7 @@ fn print_int(out : *Output, value : i64) : void {
 }
 
 fn source_location(module : *Module, token : *Token) : ?*SourceLocEntry {
-	if token.src_loc == EX_INVALID_SOURCE_LOC or token.src_loc >= (module.src_locs.size as u32) { return null; }
-	return module.src_locs.at(token.src_loc as i32);
+	return module_src_loc(module, token.src_loc);
 }
 
 fn report_location(out : *Output, token : *Token) : void {

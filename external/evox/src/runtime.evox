@@ -1488,7 +1488,7 @@ fn vm_execute(task : *ex_task, entry_fn : *ex_function_bc, resume_frame : cptr, 
 			case .SQRT_F64:
 				wr_f64(reg_addr(frame, a), math.sqrt_f64(rd_f64(reg_addr(frame, b))));
 			case .NOT:
-				var nv : u32 = rd_u32(reg_addr(frame, b));
+				var nv : u8 = rd_u8(reg_addr(frame, b));
 				if nv == 0 { wr_u32(reg_addr(frame, a), 1); } else { wr_u32(reg_addr(frame, a), 0); }
 			case .ADD_I32_S8:
 				wr_i32(reg_addr(frame, a), rd_i32(reg_addr(frame, b)) + (vm_dec_s8c(insn) as i32));

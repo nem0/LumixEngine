@@ -30,6 +30,8 @@ extern fn QueryPerformanceFrequency(freq : *i64) : i32;
 extern fn QueryPerformanceCounter(counter : *i64) : i32;
 extern fn _aligned_malloc(size : u64, align : u64) : cptr;
 extern fn _aligned_free(ptr : cptr) : void;
+extern fn AcquireSRWLockExclusive(lock : *cptr) : void;
+extern fn ReleaseSRWLockExclusive(lock : *cptr) : void;
 
 var g_qpc_frequency : i64 = 0;
 var g_qpc_initialized : bool = false;

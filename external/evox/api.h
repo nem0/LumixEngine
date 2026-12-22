@@ -16,3 +16,11 @@
 		#define EVOX_API
 	#endif
 #endif
+
+static inline int ex_is_debug_build(void) {
+#if !defined(NDEBUG) || defined(EX_TESTS)
+	return 1;
+#else
+	return 0;
+#endif
+}

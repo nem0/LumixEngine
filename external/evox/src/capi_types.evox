@@ -121,6 +121,9 @@ extern struct ex_host {
 	allocator : ex_allocator;
 	native_resolver : extern fn(runtime : cptr, function : ex_native_function_desc, userdata : cptr) : cptr;
 	native_resolver_userdata : cptr;
+	parallel_for : extern fn(userdata : cptr, count : u32, task : cptr, task_userdata : cptr) : void;
+	parallel_for_userdata : cptr;
+	max_workers : u32;
 }
 
 extern struct ex_attribute {

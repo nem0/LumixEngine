@@ -78,7 +78,7 @@ fn check_type_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckConte
 		case .VALUES:
 			if t.kind != .ENUM { return error_expr(c, expr.token, "::values requires an enum type"); }
 			const descriptor = make_struct_type(unit.arena, "name", c.const_u8_slice, "value", t);
-			expr.resolved_type = make_slice_type(unit.arena, descriptor, false);
+			expr.resolved_type = get_slice_type(c, descriptor, false);
 			return expr;
 		case .PARAMS:
 			if t.kind != .FUNCTION { return error_expr(c, expr.token, "::params requires a function type"); }
@@ -154,7 +154,7 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 			// Carry the value on the expression so that pinning an untyped numeric re-encodes it.
 			if symbol_of(sym).kind == .COMPTIME and symbol_of(sym).comptime_value.kind == .VALUE
 				and is_resolved(expr.resolved_type) and is_untyped_numeric(expr.resolved_type) {
-				expr.comptime_value = symbol_of(sym).comptime_value;
+				set_expr_comptime_value(unit.arena, expr, symbol_of(sym).comptime_value);
 			}
 			if const found = expression_of_kind(symbol_of(sym), .FUNCTION) {
 				member.resolved_fn = cast(found, FunctionExpression);
@@ -173,7 +173,7 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 		expr.eval_stage = known ? .COMPTIME_VALUE : .RUNTIME;
 		if expr.eval_stage != .RUNTIME {
 			const value = eval_quietly(c, unit, expr, ctx);
-			if not failed(value) { expr.comptime_value = value; }
+			if not failed(value) { set_expr_comptime_value(unit.arena, expr, value); }
 		}
 		return expr;
 	}
@@ -196,7 +196,7 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 			if object.eval_stage != .RUNTIME {
 				const value = eval_quietly(c, unit, expr, ctx);
 				if not failed(value) {
-					expr.comptime_value = value;
+					set_expr_comptime_value(unit.arena, expr, value);
 					expr.eval_stage = comptime_stage_for_type(c, field_type);
 				}
 			}
@@ -327,7 +327,7 @@ fn check_address_of_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 	const address = cast(expr, AddressOfExpression);
 	var writable = false;
 	var base = check_assignable_expr(c, unit, ctx, address.subject, &writable) else { return null; };
-	return resolved(expr, make_pointer_type(unit.arena, base.resolved_type, not writable), .RUNTIME);
+	return resolved(expr, get_pointer_type(c, base.resolved_type, not writable), .RUNTIME);
 }
 
 fn slice_bounds_error(c : *Checker, token : Token, message : []const u8, value : i64, size : i64) : ?*Expression {
@@ -357,7 +357,7 @@ fn check_slice_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, ex
 		const source = check_assignable_expr(c, unit, ctx, sl.subject, &writable);
 		c.suppress_errors -= 1;
 		if source == null { return error_expr(c, expr.token, "Cannot create a slice from non-addressable storage"); }
-		return resolved(expr, make_slice_type(unit.arena, base_type, not writable), .RUNTIME);
+		return resolved(expr, get_slice_type(c, base_type, not writable), .RUNTIME);
 	}
 
 	var source_writable = true;
@@ -372,8 +372,8 @@ fn check_slice_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, ex
 	if not check_slice_bound(c, unit, ctx, sl.begin, expr.token) { return null; }
 	if not check_slice_bound(c, unit, ctx, sl.end, expr.token) { return null; }
 
-	const slice = new_type(unit.arena, SliceResolvedType, .SLICE);
-	expr.resolved_type = as_type(slice);
+	var slice_element : *ResolvedType = unresolved_type();
+	var slice_is_const = false;
 
 	if base_type.kind == .ARRAY {
 		const array = cast(base_type, ArrayResolvedType);
@@ -388,14 +388,15 @@ fn check_slice_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, ex
 		if has_begin and (begin < 0 or begin > array.size) { return slice_bounds_error(c, expr.token, "Array slice begin index out of bounds: ", begin, array.size); }
 		if has_end and (end < 0 or end > array.size) { return slice_bounds_error(c, expr.token, "Array slice end index out of bounds: ", end, array.size); }
 		if has_begin and has_end and begin > end { return error_expr(c, expr.token, "Array slice begin index is greater than end index"); }
-		slice.element_type = array.element_type;
-		slice.is_const = not source_writable;
+		slice_element = array.element_type;
+		slice_is_const = not source_writable;
 	}
 	else {
 		const source = cast(base_type, SliceResolvedType);
-		slice.element_type = source.element_type;
-		slice.is_const = source.is_const;
+		slice_element = source.element_type;
+		slice_is_const = source.is_const;
 	}
+	expr.resolved_type = get_slice_type(c, slice_element, slice_is_const);
 	return expr;
 }
 
@@ -528,7 +529,7 @@ fn check_array_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCon
 	}
 
 	const common_element = element_type else return null;
-	const array = make_array_type(unit.arena, common_element, lit.values.size as i64);
+	const array = get_array_type(c, common_element, lit.values.size as i64);
 	expr.resolved_type = array;
 	expr.eval_stage = comptime_stage_for_type(c, array);
 	for i in 0..lit.values.size {
@@ -570,7 +571,7 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 				id.declaration_token = local.declaration_token;
 				id.slot = local.slot;
 				if local.is_comptime {
-					expr.comptime_value = local.comptime_value;
+					set_expr_comptime_value(unit.arena, expr, local.comptime_value);
 					if local.comptime_value.kind == .VALUE {
 						const size = type_byte_size(local.value_type);
 						const bytes = arena_bytes(unit.arena, size as u64);

@@ -15,17 +15,55 @@ fn is_compare_op(op : SsaOp) : bool {
 
 fn is_wrapping_op(op : SsaOp) : bool { return op == .ADD or op == .SUB or op == .MUL; }
 
+def INLINEABLE_BIN_OP_MASK : u64 =
+	((1 as u64) << (SsaOp.ADD as u64)) |
+	((1 as u64) << (SsaOp.SUB as u64)) |
+	((1 as u64) << (SsaOp.MUL as u64)) |
+	((1 as u64) << (SsaOp.EQ as u64)) |
+	((1 as u64) << (SsaOp.NE as u64)) |
+	((1 as u64) << (SsaOp.LT as u64)) |
+	((1 as u64) << (SsaOp.LE as u64)) |
+	((1 as u64) << (SsaOp.GT as u64)) |
+	((1 as u64) << (SsaOp.GE as u64)) |
+	((1 as u64) << (SsaOp.BIT_AND as u64)) |
+	((1 as u64) << (SsaOp.BIT_OR as u64)) |
+	((1 as u64) << (SsaOp.BIT_XOR as u64)) |
+	((1 as u64) << (SsaOp.CAST as u64)) |
+	((1 as u64) << (SsaOp.PTR_OFFSET as u64));
+
+def SAFE_CONSUMER_MASK : u64 =
+	INLINEABLE_BIN_OP_MASK |
+	((1 as u64) << (SsaOp.SHL as u64)) |
+	((1 as u64) << (SsaOp.SHR as u64)) |
+	((1 as u64) << (SsaOp.IF as u64)) |
+	((1 as u64) << (SsaOp.RETURN as u64)) |
+	((1 as u64) << (SsaOp.CALL_DIRECT as u64)) |
+	((1 as u64) << (SsaOp.CALL_INDIRECT as u64)) |
+	((1 as u64) << (SsaOp.LOAD as u64)) |
+	((1 as u64) << (SsaOp.INDEX_PTR as u64)) |
+	((1 as u64) << (SsaOp.SLICE_PTR as u64)) |
+	((1 as u64) << (SsaOp.SLICE_LEN as u64)) |
+	((1 as u64) << (SsaOp.SLICE_EQ as u64)) |
+	((1 as u64) << (SsaOp.SLICE_MAKE as u64)) |
+	((1 as u64) << (SsaOp.SELECT as u64)) |
+	((1 as u64) << (SsaOp.NOT as u64)) |
+	((1 as u64) << (SsaOp.NEG as u64)) |
+	((1 as u64) << (SsaOp.BIT_NOT as u64)) |
+	((1 as u64) << (SsaOp.SQRT as u64)) |
+	((1 as u64) << (SsaOp.YIELD_BLOCK as u64)) |
+	((1 as u64) << (SsaOp.BREAK as u64)) |
+	((1 as u64) << (SsaOp.CONTINUE as u64)) |
+	((1 as u64) << (SsaOp.LOOP as u64)) |
+	((1 as u64) << (SsaOp.PANIC as u64)) |
+	((1 as u64) << (SsaOp.MEMCPY as u64)) |
+	((1 as u64) << (SsaOp.MEMZERO as u64));
+
 fn is_inlineable_bin_op(op : SsaOp) : bool {
-	return is_wrapping_op(op) or is_compare_op(op) or op == .BIT_AND or op == .BIT_OR or op == .BIT_XOR or op == .CAST or op == .PTR_OFFSET;
+	return (INLINEABLE_BIN_OP_MASK & ((1 as u64) << (op as u64))) != 0;
 }
 
 fn is_safe_consumer(op : SsaOp) : bool {
-	return is_inlineable_bin_op(op) or op == .SHL or op == .SHR or op == .IF or op == .RETURN
-		or op == .CALL_DIRECT or op == .CALL_INDIRECT or op == .LOAD or op == .INDEX_PTR
-		or op == .SLICE_PTR or op == .SLICE_LEN or op == .SLICE_EQ or op == .SLICE_MAKE
-		or op == .SELECT or op == .NOT or op == .NEG or op == .BIT_NOT or op == .SQRT
-		or op == .YIELD_BLOCK or op == .BREAK or op == .CONTINUE or op == .LOOP
-		or op == .PANIC or op == .MEMCPY or op == .MEMZERO;
+	return (SAFE_CONSUMER_MASK & ((1 as u64) << (op as u64))) != 0;
 }
 
 fn add_use(info : *Vec(UseInfo), value : u32, user : u32, safe : bool) : void {
@@ -62,7 +100,18 @@ fn prepare_inlining(e : *CEmitter, f : *SsaFunction) : void {
 	e.use_info.size = n;
 	for i in 0..n {
 		const slot = e.use_info.at(i);
-		slot.* = UseInfo { 0, false, SSA_INVALID_VAL };
+		slot.* = UseInfo { 0, false, SSA_INVALID_VAL, -1 };
+	}
+
+	for bi in 0..f.blocks.size {
+		const blk = f.blocks.at(bi);
+		for k in 0..blk.insts.size {
+			const id = blk.insts.at(k).*;
+			if id < (n as u32) {
+				const slot = e.use_info.at(id as i32);
+				slot.block_pos = k;
+			}
+		}
 	}
 
 	for i in 0..n {
@@ -70,14 +119,14 @@ fn prepare_inlining(e : *CEmitter, f : *SsaFunction) : void {
 		if inst.op == .NOP { continue; }
 		const user = i as u32;
 		const op = inst.op;
-		const op0_safe = op == .STORE or op == .INSERT or op == .DIV or op == .MOD or op == .BOUNDS_CHECK or op == .SLICE_SUB or is_safe_consumer(op);
-		const op1_safe = op != .STORE and op != .INSERT and (op == .DIV or op == .MOD or op == .SLICE_SUB or is_safe_consumer(op));
-		const op2_safe = op == .SLICE_SUB or is_safe_consumer(op);
+		const safe_c = is_safe_consumer(op);
+		const op0_safe = safe_c or op == .STORE or op == .INSERT or op == .DIV or op == .MOD or op == .BOUNDS_CHECK or op == .SLICE_SUB;
+		const op1_safe = op != .STORE and op != .INSERT and (safe_c or op == .DIV or op == .MOD or op == .SLICE_SUB);
+		const op2_safe = safe_c or op == .SLICE_SUB;
 		if op != .REGION_RESULT { add_use(&e.use_info, inst.op0, user, op0_safe); }
 		add_use(&e.use_info, inst.op1, user, op1_safe);
 		add_use(&e.use_info, inst.op2, user, op2_safe);
-		const extra_safe = is_safe_consumer(op);
-		for k in 0..(inst.extra_count as u32) { add_use(&e.use_info, extra_val(f, inst, k), user, extra_safe); }
+		for k in 0..(inst.extra_count as u32) { add_use(&e.use_info, extra_val(f, inst, k), user, safe_c); }
 	}
 
 	// Entry-block PARAMs are immutable C lvalues: always inline to p<idx>
@@ -106,15 +155,16 @@ fn prepare_inlining(e : *CEmitter, f : *SsaFunction) : void {
 		if user == SSA_INVALID_VAL { continue; }
 		const consumer = ssa_inst_at(f, user);
 		if consumer.block != inst.block or not is_safe_consumer(consumer.op) { continue; }
+		const start_k = usage.block_pos;
+		if start_k < 0 { continue; }
 		const block = ssa_block_at(f, inst.block);
-		var seen_def = false;
 		var safe = true;
-		for k in 0..block.insts.size {
+		var k = start_k + 1;
+		while k < block.insts.size {
 			const current = block.insts.at(k).*;
-			if current == i as u32 { seen_def = true; continue; }
-			if not seen_def { continue; }
 			if current == user { break; }
 			if not is_inlined(e, current) { safe = false; break; }
+			k += 1;
 		}
 		if safe { mark_inlined(e, i as u32); }
 	}
@@ -1108,49 +1158,25 @@ fn emit_local_decl(e : *CEmitter, value_type : u32) : void {
 	put(&e.w, " ");
 }
 
-fn emit_grouped_prim_decls(e : *CEmitter, f : *SsaFunction, tid : u32) : void {
-	const w = &e.w;
+fn prim_decl_begin(e : *CEmitter, tid : u32) : *CWriter {
+	const pw = &e.prim_writers[tid];
 	const is_ptr = tid == SSA_TYPE_PTR;
-	var on_line : i32 = 0;
-	for i in 0..f.insts.size {
-		const inst = f.insts.at(i);
-		if inst.op == .NOP { continue; }
-		if inst.op == .ALLOCA and inst.aux_u32 == tid {
-			if on_line == 0 {
-				if is_ptr { put(w, "void "); }
-				else { write_type_name(e, tid); put(w, " "); }
-			} else { put(w, ","); }
-			if is_ptr { put(w, "*"); }
-			write_alloca_c_name(e, f, i as u32);
-			on_line += 1;
-			if on_line == 16 { ln(w, ";"); on_line = 0; }
-		}
-		if inst.value_type == tid and not is_inlined(e, i as u32) {
-			if on_line == 0 {
-				if is_ptr { put(w, "void "); }
-				else { write_type_name(e, tid); put(w, " "); }
-			} else { put(w, ","); }
-			if is_ptr { put(w, "*"); }
-			put_v(e, i as u32);
-			on_line += 1;
-			if on_line == 16 { ln(w, ";"); on_line = 0; }
-		}
-		if ssa_op_is_region(inst.op) and inst.result_count > 0 {
-			for r in 0..(inst.result_count as u32) {
-				if f.region_result_types.at((inst.result_start + r) as i32).* == tid {
-					if on_line == 0 {
-						if is_ptr { put(w, "void "); }
-						else { write_type_name(e, tid); put(w, " "); }
-					} else { put(w, ","); }
-					if is_ptr { put(w, "*"); }
-					put_result_slot(e, i as u32, r);
-					on_line += 1;
-					if on_line == 16 { ln(w, ";"); on_line = 0; }
-				}
-			}
-		}
+	if e.prim_on_line[tid] == 0 {
+		if is_ptr { put(pw, "void "); }
+		else { put(pw, primitive_c_type(emit_type_of(e, tid).kind)); put(pw, " "); }
+	} else {
+		put(pw, ",");
 	}
-	if on_line > 0 { ln(w, ";"); }
+	if is_ptr { put(pw, "*"); }
+	return pw;
+}
+
+fn prim_decl_end(e : *CEmitter, tid : u32) : void {
+	e.prim_on_line[tid] += 1;
+	if e.prim_on_line[tid] == 16 {
+		ln(&e.prim_writers[tid], ";");
+		e.prim_on_line[tid] = 0;
+	}
 }
 
 fn emit_function_body(e : *CEmitter, f : *SsaFunction) : void {
@@ -1161,23 +1187,46 @@ fn emit_function_body(e : *CEmitter, f : *SsaFunction) : void {
 
 	prepare_inlining(e, f);
 
-	// Track which primitive types (1..12) appear, and emit compound declarations inline.
+	// Single-pass declaration collection: compound types go straight to `w`,
+	// primitive types (1..12) bucket into `e.prim_writers` and flush grouped.
 	var prim_mask : u32 = 0;
 	for i in 0..f.insts.size {
 		const inst = f.insts.at(i);
 		if inst.op == .NOP { continue; }
 		if inst.op == .ALLOCA {
-			if inst.aux_u32 >= SSA_TYPE_BOOL and inst.aux_u32 <= SSA_TYPE_PTR { prim_mask |= 1 << inst.aux_u32; }
-			else {
-				emit_local_decl(e, inst.aux_u32);
+			const tid = inst.aux_u32;
+			if tid >= SSA_TYPE_BOOL and tid <= SSA_TYPE_PTR {
+				const bit : u32 = 1 << tid;
+				if (prim_mask & bit) == 0 {
+					prim_mask |= bit;
+					e.prim_writers[tid].size = 0;
+					e.prim_on_line[tid] = 0;
+				}
+				const pw = prim_decl_begin(e, tid);
+				put(pw, "a");
+				put_u32(pw, i as u32);
+				prim_decl_end(e, tid);
+			} else {
+				emit_local_decl(e, tid);
 				write_alloca_c_name(e, f, i as u32);
 				ln(w, ";");
 			}
 		}
 		if inst.value_type != SSA_TYPE_VOID and not is_inlined(e, i as u32) {
-			if inst.value_type >= SSA_TYPE_BOOL and inst.value_type <= SSA_TYPE_PTR { prim_mask |= 1 << inst.value_type; }
-			else {
-				emit_local_decl(e, inst.value_type);
+			const tid = inst.value_type;
+			if tid >= SSA_TYPE_BOOL and tid <= SSA_TYPE_PTR {
+				const bit : u32 = 1 << tid;
+				if (prim_mask & bit) == 0 {
+					prim_mask |= bit;
+					e.prim_writers[tid].size = 0;
+					e.prim_on_line[tid] = 0;
+				}
+				const pw = prim_decl_begin(e, tid);
+				put(pw, "v");
+				put_u32(pw, i as u32);
+				prim_decl_end(e, tid);
+			} else {
+				emit_local_decl(e, tid);
 				put_v(e, i as u32);
 				ln(w, ";");
 			}
@@ -1185,8 +1234,20 @@ fn emit_function_body(e : *CEmitter, f : *SsaFunction) : void {
 		if ssa_op_is_region(inst.op) and inst.result_count > 0 {
 			for r in 0..(inst.result_count as u32) {
 				const rtid = f.region_result_types.at((inst.result_start + r) as i32).*;
-				if rtid >= SSA_TYPE_BOOL and rtid <= SSA_TYPE_PTR { prim_mask |= 1 << rtid; }
-				else {
+				if rtid >= SSA_TYPE_BOOL and rtid <= SSA_TYPE_PTR {
+					const bit : u32 = 1 << rtid;
+					if (prim_mask & bit) == 0 {
+						prim_mask |= bit;
+						e.prim_writers[rtid].size = 0;
+						e.prim_on_line[rtid] = 0;
+					}
+					const pw = prim_decl_begin(e, rtid);
+					put(pw, "r");
+					put_u32(pw, i as u32);
+					put(pw, "_");
+					put_u32(pw, r);
+					prim_decl_end(e, rtid);
+				} else {
 					emit_local_decl(e, rtid);
 					put_result_slot(e, i as u32, r);
 					ln(w, ";");
@@ -1196,7 +1257,11 @@ fn emit_function_body(e : *CEmitter, f : *SsaFunction) : void {
 	}
 	var ptid : u32 = SSA_TYPE_BOOL;
 	while ptid <= SSA_TYPE_PTR {
-		if (prim_mask & (1 << ptid)) != 0 { emit_grouped_prim_decls(e, f, ptid); }
+		if (prim_mask & (1 << ptid)) != 0 {
+			const pw = &e.prim_writers[ptid];
+			if e.prim_on_line[ptid] > 0 { ln(pw, ";"); }
+			if pw.size > 0 { put_view(w, mem.bytes_from_ptr(pw.data, pw.size) as []const u8); }
+		}
 		ptid += 1;
 	}
 

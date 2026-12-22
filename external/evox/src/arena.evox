@@ -19,6 +19,13 @@ def DEFAULT_ARENA_RESERVE_SIZE = 1024 * 1024 * 1024;
 def DEFAULT_ARENA_COMMIT_GRANULARITY = 1024 * 1024;
 // Allocations start after the control block.
 def DEFAULT_ARENA_HEADER_SIZE = 64;
+def ARENA_POOL_MAX_COUNT = 48;
+def ARENA_POOL_MAX_BYTES = 128 * 1024 * 1024;
+
+var g_arena_pool_lock : cptr = null;
+var g_arena_pool : [48]cptr = zero;
+var g_arena_pool_count : i32 = 0;
+var g_arena_pool_bytes : u64 = 0;
 
 fn align_up_u64(value : u64, align : u64) : u64 {
 	return (value + (align - 1)) & ~(align - 1);
@@ -36,12 +43,9 @@ export fn ex_default_arena_allocate(user_data : cptr, size : u64, align : u64) :
 	var base_addr : u64 = arena.base as u64;
 	var start : u64 = align_up_u64(base_addr + arena.cursor, a) - base_addr;
 	var end : u64 = start + size;
-	if end < start or end > arena.reserve_size { return null; }
-
-	var committed_end : u64 = align_up_u64(end, arena.page_size);
-	if committed_end > arena.reserve_size { return null; }
-	if committed_end > arena.committed_size {
-		committed_end = align_up_u64(committed_end, DEFAULT_ARENA_COMMIT_GRANULARITY);
+	if end > arena.committed_size {
+		if end < start or end > arena.reserve_size { return null; }
+		var committed_end : u64 = align_up_u64(end, DEFAULT_ARENA_COMMIT_GRANULARITY);
 		if committed_end > arena.reserve_size { committed_end = arena.reserve_size; }
 		var commit_base : cptr = (base_addr + arena.committed_size) as cptr;
 		var commit_size : u64 = committed_end - arena.committed_size;
@@ -69,6 +73,25 @@ export fn ex_default_arena_create(out : *ex_arena) : void {
 	out.allocate = null;
 	out.restore = null;
 	out.user_data = null;
+
+	AcquireSRWLockExclusive(&g_arena_pool_lock);
+	var recycled : cptr = null;
+	if g_arena_pool_count > 0 {
+		g_arena_pool_count -= 1;
+		recycled = g_arena_pool[g_arena_pool_count];
+		const impl = from_cptr(recycled, ex_default_arena);
+		if g_arena_pool_bytes >= impl.committed_size { g_arena_pool_bytes -= impl.committed_size; }
+		else { g_arena_pool_bytes = 0; }
+	}
+	ReleaseSRWLockExclusive(&g_arena_pool_lock);
+
+	if recycled != null {
+		var arena : *ex_default_arena = from_cptr(recycled, ex_default_arena);
+		arena.cursor = DEFAULT_ARENA_HEADER_SIZE;
+		out.* = arena.arena;
+		return;
+	}
+
 	const base = ex_platform_reserve(DEFAULT_ARENA_RESERVE_SIZE);
 	if base == null { return; }
 	const page_size = ex_platform_page_size();
@@ -93,11 +116,25 @@ export fn ex_default_arena_destroy(maybe_arena : ?*ex_arena) : void {
 	const arena = maybe_arena else return;
 	const raw = arena.user_data;
 	if raw == null { return; }
-	// The control block is inside the region it describes: read the size before releasing it.
-	const impl = from_cptr(raw, ex_default_arena);
-	const reserve_size = impl.reserve_size;
-	ex_platform_release(raw, reserve_size);
 	arena.user_data = null;
 	arena.allocate = null;
 	arena.restore = null;
+	const impl = from_cptr(raw, ex_default_arena);
+	const committed = impl.committed_size;
+	var pooled = false;
+	if committed <= (16 * 1024 * 1024) {
+		AcquireSRWLockExclusive(&g_arena_pool_lock);
+		if g_arena_pool_count < ARENA_POOL_MAX_COUNT and g_arena_pool_bytes + committed <= ARENA_POOL_MAX_BYTES {
+			impl.cursor = DEFAULT_ARENA_HEADER_SIZE;
+			g_arena_pool[g_arena_pool_count] = raw;
+			g_arena_pool_count += 1;
+			g_arena_pool_bytes += committed;
+			pooled = true;
+		}
+		ReleaseSRWLockExclusive(&g_arena_pool_lock);
+	}
+	if not pooled {
+		const reserve_size = impl.reserve_size;
+		ex_platform_release(raw, reserve_size);
+	}
 }

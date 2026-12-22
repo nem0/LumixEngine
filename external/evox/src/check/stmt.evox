@@ -457,13 +457,13 @@ struct Narrowing {
 	slot : ?*StorageSlot;
 }
 
-fn narrowed_binding_type(unit : *Unit, narrowing : *Narrowing, t : *ResolvedType) : *ResolvedType {
+fn narrowed_binding_type(c : *Checker, unit : *Unit, narrowing : *Narrowing, t : *ResolvedType) : *ResolvedType {
 	const pointer = narrowing.pointer else return t;
-	return make_pointer_type(unit.arena, t, pointer.is_const);
+	return get_pointer_type(c, t, pointer.is_const);
 }
 
 // Detects `x is T` to narrow x inside the respective branch.
-fn find_narrowing(unit : *Unit, ctx : *FunctionCheckContext, condition : *Expression, n : *Narrowing) : void {
+fn find_narrowing(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, condition : *Expression, n : *Narrowing) : void {
 	if condition.kind != .BINARY { return; }
 	const bin = cast(condition, BinaryExpression);
 	if bin.op != .IS { return; }
@@ -485,7 +485,7 @@ fn find_narrowing(unit : *Unit, ctx : *FunctionCheckContext, condition : *Expres
 	if not is_resolved(member) { return; }
 	n.name = id.name;
 	n.member = member;
-	n.narrowed_type = narrowed_binding_type(unit, n, member);
+	n.narrowed_type = narrowed_binding_type(c, unit, n, member);
 	if const local = find_local(ctx, id.name) {
 		n.is_immutable = local.is_immutable;
 		n.slot = local.slot;
@@ -573,7 +573,7 @@ fn check_if_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, i
 	fold_condition(c, unit, ctx, ifst);
 
 	var narrowing = Narrowing { empty_string(), no_type(), no_type(), unresolved_type(), false, false, null, null };
-	find_narrowing(unit, ctx, ifst.condition, &narrowing);
+	find_narrowing(c, unit, ctx, ifst.condition, &narrowing);
 
 	var residual_type : ?*ResolvedType = null;
 	var excluded = unresolved_type();
@@ -586,7 +586,7 @@ fn check_if_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, i
 			if not types_equal(candidate, excluded) { _ = residual.push(candidate); }
 		}
 		if residual.size == 0 { return stmt_error(c, token, "Union narrowing leaves no members"); }
-		residual_type = narrowed_binding_type(unit, &narrowing, union_or_single(c, residual));
+		residual_type = narrowed_binding_type(c, unit, &narrowing, union_or_single(c, residual));
 	}
 
 	var info = IfBranches { ifst, payload_type, &narrowing };

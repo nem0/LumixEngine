@@ -13,7 +13,7 @@ struct CWriter {
 }
 
 fn cw_init_cap(w : *CWriter, arena : *ex_arena, initial_cap : i64) : void {
-	const cap = initial_cap > 65536 ? initial_cap : 65536;
+	const cap = initial_cap > 64 ? initial_cap : 64;
 	w.arena = arena;
 	w.size = 0;
 	w.cap = cap;
@@ -23,7 +23,7 @@ fn cw_init_cap(w : *CWriter, arena : *ex_arena, initial_cap : i64) : void {
 fn cw_init(w : *CWriter, arena : *ex_arena) : void { cw_init_cap(w, arena, 65536); }
 
 fn cw_grow(w : *CWriter, needed : i64) : void {
-	var ncap = w.cap > 0 ? w.cap * 2 : 65536;
+	var ncap = w.cap > 0 ? w.cap * 2 : 256;
 	while ncap < needed { ncap *= 2; }
 	const ndata = w.arena.allocate(w.arena.user_data, ncap as u64, 8);
 	if w.size > 0 {
@@ -81,14 +81,37 @@ fn lnq(w : *CWriter, text : []const u8) : void {
 }
 
 fn put_u64(w : *CWriter, value : u64) : void {
+	if value < 10 {
+		put_byte(w, (48 + value) as u8);
+		return;
+	}
+	if value < 100 {
+		cw_reserve(w, 2);
+		const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), 2) as []u8;
+		dst[0] = (48 + value / 10) as u8;
+		dst[1] = (48 + value % 10) as u8;
+		w.size += 2;
+		return;
+	}
+	const pairs = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 	var digits : [24]u8 = undefined;
 	var i : i32 = 24;
 	var v = value;
-	while true {
+	while v >= 100 {
+		const rem = (v % 100) * 2;
+		v /= 100;
+		i -= 2;
+		digits[i] = pairs[rem as i64];
+		digits[i + 1] = pairs[(rem + 1) as i64];
+	}
+	if v < 10 {
 		i -= 1;
-		digits[i] = (48 + v % 10) as u8;
-		v /= 10;
-		if v == 0 { break; }
+		digits[i] = (48 + v) as u8;
+	} else {
+		const rem = v * 2;
+		i -= 2;
+		digits[i] = pairs[rem as i64];
+		digits[i + 1] = pairs[(rem + 1) as i64];
 	}
 	const count = (24 - i) as i64;
 	cw_reserve(w, count);

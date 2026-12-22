@@ -1,9 +1,11 @@
 // SSA lowering: statements, functions and the module.
 
+import "arena"
 import "capi_types"
 import "bytecode"
 import "token"
 import "list"
+import "vec"
 import "base"
 import "ast"
 import "types"
@@ -378,6 +380,7 @@ fn for_condition(l : *Lowerer, state : *ForState) : u32 {
 		args.init(l.scratch);
 		_ = args.push(state.it_slot);
 		_ = args.push(state.val_slot);
+		l.mod.uses_fn_table = true;
 		return emit_call(l, .CALL_INDIRECT, SSA_TYPE_BOOL, 0, next_fn, &args);
 	}
 	const current = emit_load(l, state.counter, state.counter_type, 0);
@@ -605,7 +608,7 @@ fn lower_function(l : *Lowerer, out_fn : *SsaFunction, function : *FunctionExpre
 	}
 	if function.body == null { return; }
 
-	out_fn.entry_block = ssa_create_block(l.scratch, out_fn, SSA_INVALID_BLOCK, SSA_INVALID_VAL);
+	out_fn.entry_block = ssa_create_block(l.vec_arena, out_fn, SSA_INVALID_BLOCK, SSA_INVALID_VAL);
 	l.cur_block = out_fn.entry_block;
 	l.block_terminated = false;
 
@@ -690,9 +693,11 @@ fn layout_globals(l : *Lowerer, module : *Module, backings : *List(GlobalSliceBa
 				_ = backings.push(GlobalSliceBacking { s, mod.global_size, array });
 				mod.global_size += type_byte_size(as_type(array));
 			}
-			const name = view_of(copy_to_arena(&l.host.arena, s.name));
-			const type_index = intern_type(l.type_info, s.resolved_type);
-			_ = mod.global_debug.push(ex_bytecode_global_debug_entry { name, ui as u32, s.slot.offset, size, type_index });
+			if not l.structural_types {
+				const name = view_of(copy_to_arena(&l.host.arena, s.name));
+				const type_index = intern_type(l.type_info, s.resolved_type);
+				_ = mod.global_debug.push(ex_bytecode_global_debug_entry { name, ui as u32, s.slot.offset, size, type_index });
+			}
 		}
 	}
 }
@@ -744,7 +749,7 @@ fn assign_function_indices(module : *Module) : void {
 }
 
 fn add_trap_function(l : *Lowerer) : void {
-	const trap = ssa_new_function(l.scratch);
+	const trap = ssa_new_function(l.scratch, l.scratch);
 	trap.func_index = 0;
 	begin_synthetic_function(l, trap);
 	const slice_type = ssa_add_slice_type(l.mod, SSA_TYPE_U8);
@@ -765,7 +770,7 @@ fn is_builtin_unit(path : []const u8) : bool {
 }
 
 fn lower_global_init(l : *Lowerer, module : *Module, backings : *List(GlobalSliceBacking)) : void {
-	const ginit = ssa_new_function(l.scratch);
+	const ginit = ssa_new_function(l.scratch, l.scratch);
 	ginit.func_index = l.mod.functions.size as u32;
 	begin_synthetic_function(l, ginit);
 	for ui in 0..module.units.size {
@@ -800,18 +805,138 @@ fn lower_global_init(l : *Lowerer, module : *Module, backings : *List(GlobalSlic
 	_ = l.mod.functions.push(ginit_slot);
 }
 
-// Produces a self-contained SsaModule from a checked AST module.
-fn ssa_lower_module(module : *Module, host : *ex_host, arena : *ex_arena, structural_types : bool) : *SsaModule {
-	const mod = ssa_new_module(arena);
-	collect_units(module, host, mod);
+struct LowerTask {
+	func_index : u32;
+	function : *FunctionExpression;
+	name : []const u8;
+	unit_path : []const u8;
+	is_builtin_native : bool;
+	result_fn : ?*SsaFunction;
+	worker_id : u32;
+	needs_serial : bool;
+}
 
-	const type_info = new_type_info_builder(host, arena, mod);
+struct LowerWorker {
+	lowerer : *Lowerer;
+	out_arena : *ex_arena;
+	grow_arena : *ex_arena;
+	type_map : Vec(u32);
+	str_map : Vec(u32);
+}
+
+struct LowerParallelCtx {
+	tasks : *LowerTask;
+	workers : *LowerWorker;
+	worker_count : u32;
+}
+
+export fn ex_self_ssa_lower_task(ud : cptr, index : u32, worker_idx : u32) : void {
+	const ctx = from_cptr(ud, LowerParallelCtx);
+	const task = raw_element_at(ctx.tasks as cptr, index, LowerTask);
+	const w = worker_idx < ctx.worker_count ? worker_idx : 0;
+	const wk = raw_element_at(ctx.workers as cptr, w, LowerWorker);
+	const wl = wk.lowerer;
+	const before_cd = wl.mod.const_data.size;
+	const before_ti = wl.type_info.sources.size;
+
+	const f = ssa_new_function(wk.out_arena, wk.grow_arena);
+	f.func_index = task.func_index;
+	f.name = task.name;
+	f.unit_path = task.unit_path;
+	f.is_builtin_native = task.is_builtin_native;
+	wl.vec_arena = wk.grow_arena;
+	lower_function(wl, f, task.function);
+	wl.vec_arena = wk.out_arena;
+	ssa_compact_function(f, wk.out_arena);
+	wk.grow_arena.restore(wk.grow_arena.user_data, null);
+
+	if wl.mod.const_data.size != before_cd or wl.type_info.sources.size != before_ti {
+		task.needs_serial = true;
+		task.result_fn = null;
+	} else {
+		task.needs_serial = false;
+		task.result_fn = f;
+		task.worker_id = w;
+	}
+}
+
+fn remap_worker_type(main_l : *Lowerer, wk : *LowerWorker, tid : u32) : u32 {
+	if tid < SSA_TYPE_FIRST_COMPOUND or tid == SSA_INVALID_TYPE { return tid; }
+	const idx = tid as i32;
+	if idx >= wk.type_map.size { return tid; }
+	const cached = wk.type_map.at(idx).*;
+	if cached != SSA_INVALID_TYPE { return cached; }
+	var mapped = tid;
+	if idx < wk.lowerer.ssa_type_to_ast.size {
+		if const rt = wk.lowerer.ssa_type_to_ast.at(idx).* {
+			mapped = lower_type(main_l, rt);
+		}
+	}
+	const slot = wk.type_map.at(idx);
+	slot.* = mapped;
+	return mapped;
+}
+
+fn remap_worker_string(main_l : *Lowerer, wk : *LowerWorker, sid : u32) : u32 {
+	const idx = sid as i32;
+	if idx < 0 or idx >= wk.str_map.size { return sid; }
+	const cached = wk.str_map.at(idx).*;
+	if cached != SSA_INVALID_VAL { return cached; }
+	const text = string_from_view(wk.lowerer.mod.strings.at(idx).*);
+	const mapped = intern_string(main_l, text);
+	const slot = wk.str_map.at(idx);
+	slot.* = mapped;
+	return mapped;
+}
+
+fn remap_lowered_function(main_l : *Lowerer, wk : *LowerWorker, f : *SsaFunction) : void {
+	f.return_type = remap_worker_type(main_l, wk, f.return_type);
+	for i in 0..f.param_types.size {
+		const slot = f.param_types.at(i);
+		slot.* = remap_worker_type(main_l, wk, slot.*);
+	}
+	for i in 0..f.region_result_types.size {
+		const slot = f.region_result_types.at(i);
+		slot.* = remap_worker_type(main_l, wk, slot.*);
+	}
+	for i in 0..f.insts.size {
+		const inst = f.insts.at(i);
+		if inst.op == .NOP { continue; }
+		if inst.value_type >= SSA_TYPE_FIRST_COMPOUND {
+			inst.value_type = remap_worker_type(main_l, wk, inst.value_type);
+		}
+		if inst.op == .ALLOCA and inst.aux_u32 >= SSA_TYPE_FIRST_COMPOUND {
+			inst.aux_u32 = remap_worker_type(main_l, wk, inst.aux_u32);
+		} else if inst.op == .CONST_STRING {
+			inst.aux_u32 = remap_worker_string(main_l, wk, inst.aux_u32);
+		}
+	}
+}
+
+// Produces a self-contained SsaModule from a checked AST module.
+fn ssa_lower_module_parallel(
+	module : *Module,
+	host : *ex_host,
+	arena : *ex_arena,
+	worker_out : ?*ex_arena,
+	worker_scratch : ?*ex_arena,
+	worker_count : u32,
+	structural_types : bool
+) : *SsaModule {
+	const mod = ssa_new_module(arena);
+	if not structural_types { collect_units(module, host, mod); }
+
+	var grow : ex_arena = undefined;
+	ex_default_arena_create(&grow);
+
+	const str_arena = structural_types ? arena : &host.arena;
+	const type_info = new_type_info_builder(str_arena, arena, mod);
 	const l = new_lowerer(host, arena, mod, type_info);
 	l.structural_types = structural_types;
 	var backings : List(GlobalSliceBacking) = undefined;
 	backings.init(arena);
 	layout_globals(l, module, &backings);
-	intern_named_structs(l, module);
+	if not structural_types { intern_named_structs(l, module); }
 	assign_function_indices(module);
 	const has_global_init = mod.global_size > 0;
 	mod.has_global_init = has_global_init;
@@ -822,38 +947,172 @@ fn ssa_lower_module(module : *Module, host : *ex_host, arena : *ex_arena, struct
 	mod.functions.reserve(count);
 	for i in 1..count { _ = mod.functions.push(null); }
 
-	for ui in 0..module.units.size {
-		const u = module.units.get(ui);
-		for i in 0..u.symbols.size {
-			const s = u.symbols.at(i);
-			var function = runtime_function_of(s) else { continue; };
-			const f = ssa_new_function(arena);
-			f.func_index = function.bytecode_index;
-			f.name = copy_to_arena(&host.arena, s.name);
-			f.unit_path = copy_to_arena(&host.arena, u.path);
-			f.is_builtin_native = function.is_extern and is_builtin_unit(u.path);
-			lower_function(l, f, function);
-			set_function(mod, f);
+	const use_parallel = structural_types and host.parallel_for != null and worker_count > 1 and worker_out != null and worker_scratch != null and count > 16;
+
+	if not use_parallel {
+		for ui in 0..module.units.size {
+			const u = module.units.get(ui);
+			for i in 0..u.symbols.size {
+				const s = u.symbols.at(i);
+				var function = runtime_function_of(s) else { continue; };
+				const f = ssa_new_function(arena, &grow);
+				f.func_index = function.bytecode_index;
+				f.name = structural_types ? s.name : copy_to_arena(&host.arena, s.name);
+				f.unit_path = structural_types ? u.path : copy_to_arena(&host.arena, u.path);
+				f.is_builtin_native = function.is_extern and is_builtin_unit(u.path);
+				l.vec_arena = &grow;
+				lower_function(l, f, function);
+				l.vec_arena = arena;
+				ssa_compact_function(f, arena);
+				grow.restore(grow.user_data, null);
+				set_function(mod, f);
+			}
 		}
-	}
-	for ui in 0..module.units.size {
-		const u = module.units.get(ui);
-		for i in 0..u.anonymous_functions.size {
-			const function = u.anonymous_functions.get(i);
-			if function.is_template or is_type_factory(function) { continue; }
-			const f = ssa_new_function(arena);
-			f.func_index = function.bytecode_index;
-			lower_function(l, f, function);
-			set_function(mod, f);
+		for ui in 0..module.units.size {
+			const u = module.units.get(ui);
+			for i in 0..u.anonymous_functions.size {
+				const function = u.anonymous_functions.get(i);
+				if function.is_template or is_type_factory(function) { continue; }
+				const f = ssa_new_function(arena, &grow);
+				f.func_index = function.bytecode_index;
+				l.vec_arena = &grow;
+				lower_function(l, f, function);
+				l.vec_arena = arena;
+				ssa_compact_function(f, arena);
+				grow.restore(grow.user_data, null);
+				set_function(mod, f);
+			}
+		}
+	} else {
+		var tasks : Vec(LowerTask) = undefined;
+		tasks.init_cap(arena, count);
+		for ui in 0..module.units.size {
+			const u = module.units.get(ui);
+			for i in 0..u.symbols.size {
+				const s = u.symbols.at(i);
+				var function = runtime_function_of(s) else { continue; };
+				_ = tasks.push(LowerTask {
+					function.bytecode_index,
+					function,
+					s.name,
+					u.path,
+					function.is_extern and is_builtin_unit(u.path),
+					null,
+					0,
+					false
+				});
+			}
+		}
+		for ui in 0..module.units.size {
+			const u = module.units.get(ui);
+			for i in 0..u.anonymous_functions.size {
+				const function = u.anonymous_functions.get(i);
+				if function.is_template or is_type_factory(function) { continue; }
+				_ = tasks.push(LowerTask {
+					function.bytecode_index,
+					function,
+					empty_string(),
+					empty_string(),
+					false,
+					null,
+					0,
+					false
+				});
+			}
+		}
+
+		const wout = worker_out else return mod;
+		const wscratch = worker_scratch else return mod;
+		const workers_mem = arena.allocate(arena.user_data, array_bytes(LowerWorker, worker_count), alignof(LowerWorker));
+		const workers = from_cptr(workers_mem, LowerWorker);
+		for wi in 0..worker_count {
+			const wa = raw_element_at(wout as cptr, wi, ex_arena);
+			const wg = raw_element_at(wscratch as cptr, wi, ex_arena);
+			const wmod = ssa_new_module(wa);
+			const wti = new_type_info_builder(wa, wa, wmod);
+			const wl = new_lowerer(host, wa, wmod, wti);
+			wl.structural_types = true;
+			const wk = raw_element_at(workers_mem, wi, LowerWorker);
+			wk.lowerer = wl;
+			wk.out_arena = wa;
+			wk.grow_arena = wg;
+			wk.type_map.init(arena);
+			wk.str_map.init(arena);
+		}
+
+		var pctx = LowerParallelCtx { from_cptr(tasks.data, LowerTask), workers, worker_count };
+		host.parallel_for(host.parallel_for_userdata, tasks.size as u32, ex_self_ssa_lower_task as cptr, (&pctx) as cptr);
+
+		for wi in 0..worker_count {
+			const wk = raw_element_at(workers_mem, wi, LowerWorker);
+			if wk.lowerer.mod.uses_fn_table { mod.uses_fn_table = true; }
+			const tcount = wk.lowerer.mod.types.size;
+			wk.type_map.reserve(tcount);
+			for ti in 0..tcount { _ = wk.type_map.push(SSA_INVALID_TYPE); }
+			const scount = wk.lowerer.mod.strings.size;
+			wk.str_map.reserve(scount);
+			for si in 0..scount { _ = wk.str_map.push(SSA_INVALID_VAL); }
+		}
+
+		for ti in 0..tasks.size {
+			const task = tasks.at(ti);
+			if task.needs_serial {
+				const f = ssa_new_function(arena, &grow);
+				f.func_index = task.func_index;
+				f.name = task.name;
+				f.unit_path = task.unit_path;
+				f.is_builtin_native = task.is_builtin_native;
+				l.vec_arena = &grow;
+				lower_function(l, f, task.function);
+				l.vec_arena = arena;
+				ssa_compact_function(f, arena);
+				grow.restore(grow.user_data, null);
+				set_function(mod, f);
+			} else if const f = task.result_fn {
+				const wk = raw_element_at(workers_mem, task.worker_id, LowerWorker);
+				remap_lowered_function(l, wk, f);
+				set_function(mod, f);
+			}
 		}
 	}
 
 	if has_global_init { lower_global_init(l, module, &backings); }
 
-	for i in 0..module.src_locs.size {
-		const src = module.src_locs.at(i);
-		_ = mod.locations.push(ex_bytecode_location { src.unit_index, src.line, src.column });
+	if not structural_types {
+		for i in 0..module.src_locs.size {
+			const src = module.src_locs.at(i);
+			_ = mod.locations.push(ex_bytecode_location { src.unit_index, src.line, src.column });
+		}
+		// Parallel parsing tags locations with a unit and a unit-local index.
+		// Keep the serial indices and append each unit's locations to the bytecode table.
+		var unit_location_bases : List(u32) = undefined;
+		unit_location_bases.init(arena);
+		for i in 0..module.units.size {
+			const unit = module.units.get(i);
+			_ = unit_location_bases.push(mod.locations.size as u32);
+			for j in 0..unit.src_locs.size {
+				const src = unit.src_locs.at(j);
+				_ = mod.locations.push(ex_bytecode_location { src.unit_index, src.line, src.column });
+			}
+		}
+		if mod.locations.size > module.src_locs.size {
+			for i in 0..mod.functions.size {
+				const f = mod.functions.at(i).* else continue;
+				for j in 0..f.locs.size {
+					const loc = f.locs.at(j);
+					if loc.* != SSA_INVALID_LOC and (loc.* & 0x80000000) != 0 {
+						const unit = ((loc.* >> 20) & 0x7ff) as i32;
+						loc.* = unit_location_bases.at(unit).* + (loc.* & 0xfffff);
+					}
+				}
+			}
+		}
 	}
 	commit_type_info(type_info);
+	ex_default_arena_destroy(&grow);
 	return mod;
+}
+
+fn ssa_lower_module(module : *Module, host : *ex_host, arena : *ex_arena, structural_types : bool) : *SsaModule {
+	return ssa_lower_module_parallel(module, host, arena, null, null, 0, structural_types);
 }

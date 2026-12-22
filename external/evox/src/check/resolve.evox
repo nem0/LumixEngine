@@ -1,6 +1,8 @@
 // Symbol lookup, imports, check_symbol and the typecheck driver.
 
 import "capi_types"
+import "arena"
+import "vec"
 import "token"
 import "base"
 import "ast"
@@ -274,13 +276,13 @@ extern struct ImportResolver {
 }
 
 fn import_error(c : *Checker, message : []const u8, name : []const u8) : bool {
-	var token = Token { .END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC };
+	var token = Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC };
 	error_name(c, token, message, name);
 	return false;
 }
 
 fn import_not_found(c : *Checker, path : []const u8, importer : []const u8) : bool {
-	var token = Token { .END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC };
+	var token = Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC };
 	error_format(c, token, `Import not found: {path} (while importing from {importer})`);
 	return false;
 }
@@ -341,6 +343,152 @@ fn resolve_imports_for_unit(c : *Checker, unit : *Unit, resolver : ?*ImportResol
 	return true;
 }
 
+struct WaveImport {
+	path : []const u8;
+	alias : []const u8;
+	requester_path : []const u8;
+}
+
+struct WaveParseResult {
+	unit : ?*Unit;
+	missing : bool;
+	no_resolver : bool;
+}
+
+struct WaveParseCtx {
+	module : *Module;
+	host : *ex_host;
+	resolver : ?*ImportResolver;
+	items : *WaveImport;
+	results : *WaveParseResult;
+	base_unit_index : u32;
+	worker_count : u32;
+}
+
+export fn ex_self_parse_import_task(ud : cptr, index : u32, worker_idx : u32) : void {
+	const ctx = from_cptr(ud, WaveParseCtx);
+	const item = raw_element_at(ctx.items as cptr, index, WaveImport);
+	const res = raw_element_at(ctx.results as cptr, index, WaveParseResult);
+	res.unit = null;
+	res.missing = false;
+	res.no_resolver = false;
+
+	var source = builtin_source(item.path);
+	if source.length == 0 {
+		const handler = ctx.resolver else { res.no_resolver = true; return; };
+		var resolved : ex_string_view = view_of("");
+		if not handler.resolve(handler.user_data, view_of(item.path), view_of(item.alias), &resolved) {
+			res.missing = true;
+			return;
+		}
+		source = string_from_view(resolved);
+	}
+	const w = worker_idx < ctx.worker_count ? worker_idx : 0;
+	const wa = ctx.module.worker_arenas.at(w as i32);
+	res.unit = parse_unit_detached(ctx.module, ctx.host, wa, source, item.path, ctx.base_unit_index + index);
+}
+
+fn find_unit_by_path(module : *Module, path : []const u8) : ?*Unit {
+	for k in 0..module.units.size {
+		const candidate = module.units.get(k);
+		if same_unit_path(candidate.path, path) { return candidate; }
+	}
+	return null;
+}
+
+fn resolve_imports_parallel(c : *Checker, resolver : ?*ImportResolver) : bool {
+	const host = c.out.host;
+	if host.parallel_for == null or host.max_workers <= 1 {
+		var i : i32 = 0;
+		while i < c.module.units.size {
+			if not resolve_imports_for_unit(c, c.module.units.get(i), resolver) { return false; }
+			i += 1;
+		}
+		return true;
+	}
+
+	const worker_count : u32 = host.max_workers > 32 ? 32 : host.max_workers;
+	if c.module.worker_arenas.size == 0 {
+		for wi in 0..worker_count {
+			var wa : ex_arena = undefined;
+			ex_default_arena_create(&wa);
+			_ = c.module.worker_arenas.push(wa);
+		}
+	}
+
+	var wave_items : Vec(WaveImport) = undefined;
+	wave_items.init_cap(c.module.arena, 64);
+
+	var scanned : i32 = 0;
+	while scanned < c.module.units.size {
+		const wave_end = c.module.units.size;
+		wave_items.size = 0;
+
+		for ui in scanned..wave_end {
+			const u = c.module.units.get(ui);
+			if u.import_state == .DONE { continue; }
+			for i in 0..u.imports.size {
+				const a = u.imports.at(i);
+				const next = i + 1;
+				for j in next..u.imports.size {
+					const b = u.imports.at(j);
+					if a.alias.length > 0 and a.alias == b.alias { return import_error(c, "Duplicate import alias: ", a.alias); }
+					if a.path == b.path { return import_error(c, "Duplicate import: ", a.path); }
+				}
+			}
+			for i in 0..u.imports.size {
+				const entry = u.imports.at(i);
+				if entry.unit != null { continue; }
+				if const existing = find_unit_by_path(c.module, entry.path) {
+					entry.unit = existing;
+					continue;
+				}
+				var dup = false;
+				for k in 0..wave_items.size {
+					if same_unit_path(wave_items.at(k).path, entry.path) {
+						dup = true;
+						break;
+					}
+				}
+				if not dup {
+					_ = wave_items.push(WaveImport { entry.path, entry.alias, u.path });
+				}
+			}
+		}
+
+		if wave_items.size > 0 {
+			const count = wave_items.size as u32;
+			const base_idx = c.module.units.size as u32;
+			const res_mem = c.module.arena.allocate(c.module.arena.user_data, array_bytes(WaveParseResult, count), alignof(WaveParseResult));
+			const results = from_cptr(res_mem, WaveParseResult);
+			var ctx = WaveParseCtx { c.module, host, resolver, from_cptr(wave_items.data, WaveImport), results, base_idx, worker_count };
+			host.parallel_for(host.parallel_for_userdata, count, ex_self_parse_import_task as cptr, (&ctx) as cptr);
+
+			for k in 0..wave_items.size {
+				const item = wave_items.at(k);
+				const r = raw_element_at(res_mem, k, WaveParseResult);
+				if r.no_resolver { return import_error(c, "No import resolver for: ", item.path); }
+				if r.missing { return import_not_found(c, item.path, item.requester_path); }
+				const parsed = r.unit else return false;
+				_ = c.module.units.push(parsed);
+			}
+		}
+
+		for ui in scanned..wave_end {
+			const u = c.module.units.get(ui);
+			for i in 0..u.imports.size {
+				const entry = u.imports.at(i);
+				if entry.unit == null {
+					entry.unit = find_unit_by_path(c.module, entry.path);
+				}
+			}
+			u.import_state = .DONE;
+		}
+		scanned = wave_end;
+	}
+	return true;
+}
+
 fn attach_operator(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 	const op = token_from_operator_name(sym.name);
 	if op == .ERROR { return true; }
@@ -384,7 +532,7 @@ fn promote_template_instances(unit : *Unit) : void {
 				}
 			}
 			if promoted { continue; }
-			const no_token_value = Token { .END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC };
+			const no_token_value = Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC };
 			var new_sym = new_symbol(.COMPTIME, empty_string(), no_token_value, null, expr);
 			new_sym.check_state = .CHECKED;
 			if const signature = instance.function_type { new_sym.resolved_type = as_type(signature); }

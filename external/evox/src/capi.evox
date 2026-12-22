@@ -50,6 +50,9 @@ export fn ex_module_create(optional : ?*ex_host) : ?*CModule {
 
 export fn ex_module_destroy(optional : ?*CModule) : void {
 	const m = optional else return;
+	for wi in 0..m.ast.worker_arenas.size {
+		ex_default_arena_destroy(m.ast.worker_arenas.at(wi));
+	}
 	ex_platform_deallocate(m as cptr);
 }
 
@@ -108,8 +111,7 @@ export fn ex_unit_get_symbol(optional : ?*Unit, index : i32) : ex_symbol_desc {
 		case .IMPORT: desc.kind = .EX_SYM_KIND_IMPORT;
 	}
 	desc.name = view_of(sym.name);
-	if sym.token.src_loc != EX_INVALID_SOURCE_LOC and sym.token.src_loc < (u.module.src_locs.size as u32) {
-		const loc = u.module.src_locs.at(sym.token.src_loc as i32);
+	if const loc = module_src_loc(u.module, sym.token.src_loc) {
 		desc.line = loc.line;
 		desc.column = loc.column;
 	}
@@ -140,11 +142,7 @@ export fn ex_module_add_root(optional : ?*CModule, source : ex_string_view, sour
 	resolver.user_data = (&context) as cptr;
 	var active : ?*ImportResolver = null;
 	if import_resolver != null { active = &resolver; }
-	var i : i32 = 0;
-	while i < m.ast.units.size {
-		if not resolve_imports_for_unit(&m.checker, m.ast.units.get(i), active) { return .EX_RESULT_FAILURE; }
-		i += 1;
-	}
+	if not resolve_imports_parallel(&m.checker, active) { return .EX_RESULT_FAILURE; }
 	return .EX_RESULT_OK;
 }
 
@@ -174,8 +172,11 @@ export fn ex_module_definition_at(optional : ?*CModule, source_name : ex_string_
 	return .EX_RESULT_OK;
 }
 
-// Verifies the lowered IR, and again after optimizing it.
+extern fn ex_is_debug_build() : i32;
+
+// Verifies the lowered IR, and again after optimizing it (debug/test builds only).
 fn verify_or_dump(mod : *SsaModule, host : *ex_host) : bool {
+	if ex_is_debug_build() == 0 { return true; }
 	if ssa_verify_module(mod, host) { return true; }
 	for i in 0..mod.functions.size {
 		const f = mod.functions.at(i).*;
@@ -202,14 +203,38 @@ export fn evoxc_emit_c(module : ?*CModule, target : ?*ex_host, optimize : bool, 
 	if write_fn == null { return .EX_RESULT_FAILURE; }
 	var scratch : ex_arena = undefined;
 	ex_default_arena_create(&scratch);
-	const mod = ssa_lower_module(&m.ast, host, &scratch, true);
+	var worker_count : u32 = 0;
+	var worker_out : ?*ex_arena = null;
+	var worker_scratch : ?*ex_arena = null;
+	if host.parallel_for != null and host.max_workers > 1 {
+		worker_count = host.max_workers > 32 ? 32 : host.max_workers;
+		const wo_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, worker_count), alignof(ex_arena));
+		const ws_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, worker_count), alignof(ex_arena));
+		for wi in 0..worker_count {
+			ex_default_arena_create(raw_element_at(wo_mem, wi, ex_arena));
+			ex_default_arena_create(raw_element_at(ws_mem, wi, ex_arena));
+		}
+		worker_out = from_cptr(wo_mem, ex_arena);
+		worker_scratch = from_cptr(ws_mem, ex_arena);
+	}
+	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, worker_out, worker_scratch, worker_count, true);
 	var result = ex_result.EX_RESULT_FAILURE;
-	if lower_and_optimize_opts(mod, host, optimize, false) {
-		var text = view_of("");
-		if ssa_emit_c(mod, host, &scratch, export_macro, &text) {
-			const write_out = write_fn as extern fn(cptr, cptr, u64) : void;
-			write_out(userdata, text.begin as cptr, text.length as u64);
+	var verified = verify_or_dump(mod, host);
+	if verified and optimize {
+		ssa_optimize_module_parallel(mod, host, worker_out, worker_scratch, worker_count, false);
+		verified = verify_or_dump(mod, host);
+	}
+	if verified {
+		if ssa_emit_c_stream(mod, host, &scratch, worker_out, worker_count, export_macro, write_fn, userdata) {
 			result = .EX_RESULT_OK;
+		}
+	}
+	if worker_count > 0 {
+		if const wo = worker_out {
+			for wi in 0..worker_count { ex_default_arena_destroy(raw_element_at(wo as cptr, wi, ex_arena)); }
+		}
+		if const ws = worker_scratch {
+			for wi in 0..worker_count { ex_default_arena_destroy(raw_element_at(ws as cptr, wi, ex_arena)); }
 		}
 	}
 	ex_default_arena_destroy(&scratch);
@@ -234,11 +259,38 @@ export fn ex_bytecode_compile(module : ?*CModule, target : ?*ex_host, options : 
 	const host = target else return null;
 	var scratch : ex_arena = undefined;
 	ex_default_arena_create(&scratch);
+	var worker_count : u32 = 0;
+	var worker_out : ?*ex_arena = null;
+	var worker_scratch : ?*ex_arena = null;
+	if host.parallel_for != null and host.max_workers > 1 {
+		worker_count = host.max_workers > 32 ? 32 : host.max_workers;
+		const wo_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, worker_count), alignof(ex_arena));
+		const ws_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, worker_count), alignof(ex_arena));
+		for wi in 0..worker_count {
+			ex_default_arena_create(raw_element_at(wo_mem, wi, ex_arena));
+			ex_default_arena_create(raw_element_at(ws_mem, wi, ex_arena));
+		}
+		worker_out = from_cptr(wo_mem, ex_arena);
+		worker_scratch = from_cptr(ws_mem, ex_arena);
+	}
 	const mod = ssa_lower_module(&m.ast, host, &scratch, false);
 	var bc : ?*ex_bytecode = null;
 	var optimize = false;
 	if const requested = options { optimize = requested.optimize; }
-	if lower_and_optimize(mod, host, optimize) { bc = ssa_emit_bytecode(mod, host, &scratch, optimize); }
+	var verified = verify_or_dump(mod, host);
+	if verified and optimize {
+		ssa_optimize_module_parallel(mod, host, worker_out, worker_scratch, worker_count, true);
+		verified = verify_or_dump(mod, host);
+	}
+	if verified { bc = ssa_emit_bytecode(mod, host, &scratch, optimize); }
+	if worker_count > 0 {
+		if const wo = worker_out {
+			for wi in 0..worker_count { ex_default_arena_destroy(raw_element_at(wo as cptr, wi, ex_arena)); }
+		}
+		if const ws = worker_scratch {
+			for wi in 0..worker_count { ex_default_arena_destroy(raw_element_at(ws as cptr, wi, ex_arena)); }
+		}
+	}
 	ex_default_arena_destroy(&scratch);
 	return bc;
 }

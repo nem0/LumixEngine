@@ -246,6 +246,19 @@ typedef struct ex_allocator {
 	void (*deallocate)(void* user_data, void* ptr);
 } ex_allocator;
 
+// Parallel compilation hook.
+//
+// `task(task_userdata, index, worker_index)` is invoked for every index in [0, count).
+// `worker_index` must be in [0, min(max_workers, 32)) and unique among concurrently running workers.
+// `ex_parallel_for_fn` must block until all `count` tasks have completed.
+typedef void (*ex_parallel_task_fn)(void* task_userdata, u32 index, u32 worker_index);
+typedef void (*ex_parallel_for_fn)(
+	void* userdata,
+	u32 count,
+	ex_parallel_task_fn task,
+	void* task_userdata
+);
+
 typedef struct ex_host {
 	ex_arena arena;
 
@@ -258,6 +271,11 @@ typedef struct ex_host {
 	// (they can call extern functions). ex_runtime_set_native_resolver replaces it for a single runtime.
 	ex_native_resolver_fn native_resolver;
 	void* native_resolver_userdata;
+
+	// Optional parallel-for callback. If NULL (or max_workers <= 1), compilation runs sequentially.
+	ex_parallel_for_fn parallel_for;
+	void* parallel_for_userdata;
+	u32 max_workers;
 } ex_host;
 
 // Opaque module/runtime handles.
@@ -759,114 +777,10 @@ EVOX_API void* ex_platform_alloc_exec(size_t size);
 EVOX_API bool ex_platform_protect_exec(void* address, size_t size);
 EVOX_API void ex_platform_free_exec(void* address, size_t size);
 
-// The control block lives at the start of the reserved region, so creating an arena needs no heap
-// allocation; allocations start after it.
-typedef struct ex_default_arena {
-	ex_arena arena;
-	void* base;
-	size_t reserve_size;
-	size_t committed_size;
-	size_t cursor;
-	size_t page_size;
-} ex_default_arena;
-
-#define EX_DEFAULT_ARENA_HEADER_SIZE 64
-
-static inline uintptr ex_default_arena_align_up_uintptr(uintptr value, size_t align) {
-	return (value + (uintptr)(align - 1)) & ~(uintptr)(align - 1);
-}
-
-static inline void* ex_default_arena_allocate(void* userdata, size_t size, size_t align) {
-	ex_default_arena* arena = (ex_default_arena*)userdata;
-	if (!arena) return NULL;
-	if (size == 0) return NULL;
-	if (align == 0) align = 1;
-	if (align & (align - 1)) return NULL;
-
-	uintptr base_addr = (uintptr)arena->base;
-	size_t start = (size_t)(ex_default_arena_align_up_uintptr(base_addr + (uintptr)arena->cursor, align) - base_addr);
-	size_t end = start + size;
-	if (end < start || end > arena->reserve_size) {
-		EX_ASSERT(false);
-		return NULL;
-	}
-
-	size_t committed_end = (size_t)ex_default_arena_align_up_uintptr((uintptr)end, arena->page_size);
-	if (committed_end > arena->reserve_size) {
-		EX_ASSERT(false);
-		return NULL;
-	}
-	if (committed_end > arena->committed_size) {
-		// commit in 1 MB steps: a kernel call per page dominated compile time
-		const size_t commit_granularity = 1024 * 1024;
-		committed_end = (size_t)ex_default_arena_align_up_uintptr((uintptr)committed_end, commit_granularity);
-		if (committed_end > arena->reserve_size) committed_end = arena->reserve_size;
-		void* commit_base = (char*)arena->base + arena->committed_size;
-		size_t commit_size = committed_end - arena->committed_size;
-		void* committed = ex_platform_commit(commit_base, commit_size) ? commit_base : NULL;
-		if (!committed) {
-			EX_ASSERT(false);
-			return NULL;
-		}
-		arena->committed_size = committed_end;
-	}
-	arena->cursor = end;
-	return (char*)arena->base + start;
-}
-
-static inline void ex_default_arena_restore(void* userdata, void* ptr) {
-	ex_default_arena* arena = (ex_default_arena*)userdata;
-	if (!arena) return;
-
-	size_t new_cursor = EX_DEFAULT_ARENA_HEADER_SIZE;
-	if (ptr) {
-		uintptr base_addr = (uintptr)arena->base;
-		uintptr ptr_addr = (uintptr)ptr;
-		if (ptr_addr < base_addr + EX_DEFAULT_ARENA_HEADER_SIZE || ptr_addr > base_addr + (uintptr)arena->reserve_size) return;
-		new_cursor = (size_t)(ptr_addr - base_addr);
-	}
-
-	arena->cursor = new_cursor;
-}
-
-// On failure `out` is zeroed (`out->allocate` is NULL).
-static inline void ex_default_arena_create(ex_arena* out) {
-	out->allocate = NULL;
-	out->restore = NULL;
-	out->user_data = NULL;
-	const size_t reserve_size = 1024ull * 1024ull * 1024ull;
-	void* base = ex_platform_reserve(reserve_size);
-	if (!base) return;
-	const size_t page_size = ex_platform_page_size();
-	const size_t committed = (size_t)ex_default_arena_align_up_uintptr(EX_DEFAULT_ARENA_HEADER_SIZE, page_size);
-	if (!ex_platform_commit(base, committed)) {
-		ex_platform_release(base, reserve_size);
-		return;
-	}
-	EX_ASSERT(sizeof(ex_default_arena) <= EX_DEFAULT_ARENA_HEADER_SIZE);
-	ex_default_arena* arena = (ex_default_arena*)base;
-	arena->page_size = page_size;
-	arena->reserve_size = reserve_size;
-	arena->committed_size = committed;
-	arena->cursor = EX_DEFAULT_ARENA_HEADER_SIZE;
-	arena->base = base;
-	arena->arena.allocate = &ex_default_arena_allocate;
-	arena->arena.restore = &ex_default_arena_restore;
-	arena->arena.user_data = arena;
-	*out = arena->arena;
-}
-
-static inline void ex_default_arena_destroy(ex_arena* arena) {
-	if (!arena) return;
-	ex_default_arena* impl = (ex_default_arena*)arena->user_data;
-	if (!impl) return;
-	// The control block is inside the region it describes: read the size before releasing it.
-	const size_t reserve_size = impl->reserve_size;
-	ex_platform_release(impl, reserve_size);
-	arena->user_data = NULL;
-	arena->allocate = NULL;
-	arena->restore = NULL;
-}
+// A virtual-memory-backed bump arena. Its control block lives at the start of the reserved region,
+// so creating one needs no heap allocation. `ex_default_arena_destroy` releases the region and clears `*arena`.
+EVOX_API void ex_default_arena_create(ex_arena* out);
+EVOX_API void ex_default_arena_destroy(ex_arena* arena);
 
 #ifdef __cplusplus
 }

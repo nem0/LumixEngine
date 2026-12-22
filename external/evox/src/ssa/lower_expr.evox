@@ -4,6 +4,7 @@ import "capi_types"
 import "bytecode"
 import "token"
 import "list"
+import "vec"
 import "base"
 import "ast"
 import "types"
@@ -26,6 +27,7 @@ fn load_or_addr(l : *Lowerer, addr : u32, t : *ResolvedType, as_rvalue : bool) :
 }
 
 fn emit_const_func(l : *Lowerer, index : u32, value_type : u32) : u32 {
+	if value_type != SSA_TYPE_PTR { l.mod.uses_fn_table = true; }
 	return emit_op(l, .CONST_FUNC, value_type, SSA_INVALID_VAL, SSA_INVALID_VAL, index);
 }
 
@@ -79,7 +81,8 @@ fn emit_bounds_check(l : *Lowerer, index : u32, length : u64) : void {
 
 fn represented_type(expr : *Expression) : ?*ResolvedType {
 	var represented = cast(expr.resolved_type, MetaType).inner;
-	if not is_resolved(represented) and expr.comptime_value.kind == .TYPE { represented = expr.comptime_value.value_type; }
+	const ecv = expr_comptime_value(expr);
+	if not is_resolved(represented) and ecv.kind == .TYPE { represented = ecv.value_type; }
 	if not is_resolved(represented) and expr.kind == .IDENTIFIER {
 		const id = cast(expr, IdentifierExpression);
 		if const symbol = id.symbol { if symbol.comptime_value.kind == .TYPE { represented = symbol.comptime_value.value_type; } }
@@ -297,7 +300,7 @@ fn lower_call(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	var index : u32 = 0;
 	var callee = callee_value;
 	// A compile-time function value holds the callee's bytecode index: call it directly.
-	const folded = call.callee.comptime_value;
+	const folded = expr_comptime_value(call.callee);
 	if folded.kind == .VALUE {
 		var constant : u32 = 0;
 		read_bytes(bytes_of(folded), (&constant) as cptr, 4);
@@ -306,6 +309,9 @@ fn lower_call(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 			index = constant;
 			callee = SSA_INVALID_VAL;
 		}
+	}
+	if op == .CALL_INDIRECT and callee != SSA_INVALID_VAL and ssa_inst_at(l.fn_out, callee).value_type != SSA_TYPE_PTR {
+		l.mod.uses_fn_table = true;
 	}
 	const result = emit_call(l, op, result_type, index, callee, &args);
 	if as_rvalue or result_type == SSA_TYPE_VOID { return result; }
@@ -338,7 +344,7 @@ fn lower_sequence_literal(l : *Lowerer, expr : *Expression, as_rvalue : bool) : 
 	const t = expr.resolved_type;
 	const tid = lower_type(l, t);
 	const is_tuple = expr.kind == .TUPLE_LITERAL;
-	var elements : ?*List(*Expression) = null;
+	var elements : ?*Vec(*Expression) = null;
 	if is_tuple {
 		const literal = cast(expr, TupleLiteralExpression);
 		elements = &literal.values;
@@ -577,8 +583,9 @@ fn lower_expr(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 fn lower_expr_inner(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	if l.block_terminated { return SSA_INVALID_VAL; }
 
-	if expr.comptime_value.kind == .VALUE and is_resolved(expr.resolved_type) {
-		return emit_comptime_bytes(l, bytes_of(expr.comptime_value), type_byte_size(expr.resolved_type), expr.resolved_type, as_rvalue);
+	const ecv = expr_comptime_value(expr);
+	if ecv.kind == .VALUE and is_resolved(expr.resolved_type) {
+		return emit_comptime_bytes(l, bytes_of(ecv), type_byte_size(expr.resolved_type), expr.resolved_type, as_rvalue);
 	}
 	if as_rvalue and is_runtime_meta(expr.resolved_type) {
 		const represented = represented_type(expr);

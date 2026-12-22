@@ -5,6 +5,7 @@ import "std:mem" as mem
 import "capi_types"
 import "token"
 import "list"
+import "vec"
 import "base"
 import "ast"
 import "types"
@@ -43,6 +44,10 @@ struct Checker {
 	comptime_stack_exhausted : bool;
 	// lets `const` globals be read while folding runtime constants
 	allow_runtime_const : bool;
+	// Canonical pointer/slice/array/nullable types: open-addressing table of types, null is empty.
+	canon_slots : cptr;
+	canon_cap : u32;
+	canon_count : u32;
 }
 
 struct TemplateBinding {
@@ -76,14 +81,14 @@ struct FunctionCheckContext {
 	in_defer : i32;
 }
 
-fn expr_list(arena : *ex_arena) : *List(*Expression) {
-	const list = alloc_zeroed(arena, List(*Expression));
+fn expr_list(arena : *ex_arena) : *Vec(*Expression) {
+	const list = alloc_zeroed(arena, Vec(*Expression));
 	list.init(arena);
 	return list;
 }
 
-fn new_type_list(arena : *ex_arena) : *List(*ResolvedType) {
-	const list = alloc_zeroed(arena, List(*ResolvedType));
+fn new_type_list(arena : *ex_arena) : *Vec(*ResolvedType) {
+	const list = alloc_zeroed(arena, Vec(*ResolvedType));
 	list.init(arena);
 	return list;
 }
@@ -183,15 +188,14 @@ fn err_type(c : *Checker, optional : ?*ResolvedType) : void {
 			else { err_view(c, en.decl.cached_name); }
 		case .STRUCT:
 			const st = cast(t, StructResolvedType);
-			if st.decl.cached_name.length == 0 { err(c, "<anonymous>"); }
-			else { err_view(c, st.decl.cached_name); }
 			if const owner = st.decl.cached_owner {
 				if owner.path.length > 0 {
-					err(c, " [");
 					err_view(c, owner.path);
-					err(c, "]");
+					err(c, ":");
 				}
 			}
+			if st.decl.cached_name.length == 0 { err(c, "<anonymous>"); }
+			else { err_view(c, st.decl.cached_name); }
 		case .FUNCTION:
 			const function = cast(t, FunctionResolvedType);
 			err(c, "fn(");
@@ -255,7 +259,7 @@ fn make_struct_type(arena : *ex_arena, first_name : []const u8, first : *Resolve
 
 fn add_struct_field(decl : *StructExpression, result : *StructResolvedType, name : []const u8, value_type : *ResolvedType) : void {
 	var field : StructFieldDecl = undefined;
-	field.name = Token { .IDENTIFIER, name, EX_INVALID_SOURCE_LOC };
+	field.name = Token { name, .IDENTIFIER, EX_INVALID_SOURCE_LOC };
 	field.attributes = null;
 	field.type_expr = null;
 	_ = decl.fields.push(field);
@@ -267,6 +271,9 @@ fn init_checker(c : *Checker, module : *Module, host : *ex_host) : void {
 	c.module = module;
 	c.out = Output { host, module, false };
 	c.suppress_errors = 0;
+	c.canon_slots = null;
+	c.canon_cap = 0;
+	c.canon_count = 0;
 	c.comptime_stack = null;
 	c.comptime_stack_used = 0;
 	c.comptime_stack_exhausted = false;
@@ -284,7 +291,7 @@ fn init_checker(c : *Checker, module : *Module, host : *ex_host) : void {
 	decl.cached_name = "TypeKind";
 	for i in 0..27 {
 		var member : EnumMember = undefined;
-		member.name = Token { .IDENTIFIER, type_kind_member_name(i), EX_INVALID_SOURCE_LOC };
+		member.name = Token { type_kind_member_name(i), .IDENTIFIER, EX_INVALID_SOURCE_LOC };
 		member.value = null;
 		_ = decl.members.push(member);
 	}
@@ -295,12 +302,12 @@ fn init_checker(c : *Checker, module : *Module, host : *ex_host) : void {
 	c.type_kind = as_type(type_kind);
 
 	c.meta_value_type = make_meta(arena, unresolved_type());
-	c.const_u8_slice = make_slice_type(arena, primitive(c, .U8), true);
-	c.slice_of_types = make_slice_type(arena, c.meta_value_type, false);
+	c.const_u8_slice = get_slice_type(c, primitive(c, .U8), true);
+	c.slice_of_types = get_slice_type(c, c.meta_value_type, false);
 	c.field_descriptor_type = make_struct_type(arena, "name", c.const_u8_slice, "type", c.meta_value_type);
 	c.param_descriptor_type = make_struct_type(arena, "name", c.const_u8_slice, "type", c.meta_value_type);
-	c.slice_of_fields = make_slice_type(arena, c.field_descriptor_type, false);
-	c.slice_of_params = make_slice_type(arena, c.param_descriptor_type, false);
+	c.slice_of_fields = get_slice_type(c, c.field_descriptor_type, false);
+	c.slice_of_params = get_slice_type(c, c.param_descriptor_type, false);
 }
 
 fn type_kind_member_name(index : i32) : []const u8 {
@@ -542,7 +549,103 @@ fn comptime_values_equal(c : *Checker, a : ComptimeValue, b : ComptimeValue) : b
 }
 
 // Union types are interned so `union { A, B }` is the same type as `union { B, A }`.
-fn get_union_type(c : *Checker, members : *List(*ResolvedType)) : *ResolvedType {
+// ---- canonical pointer, slice, array and nullable types: equal types share one instance.
+// Entries are keyed by (kind, inner type pointer, extra); `inner` is only canonical itself for
+// canonical element types, which is all the fast path needs: types_equal stays the fallback.
+
+fn canon_inner(t : *ResolvedType) : *ResolvedType {
+	match t.kind {
+		case .POINTER: return cast(t, PointerResolvedType).inner;
+		case .SLICE: return cast(t, SliceResolvedType).element_type;
+		case .ARRAY: return cast(t, ArrayResolvedType).element_type;
+		case: return cast(t, NullableResolvedType).inner;
+	}
+}
+
+fn canon_extra(t : *ResolvedType) : i64 {
+	match t.kind {
+		case .POINTER: return cast(t, PointerResolvedType).is_const ? 1 : 0;
+		case .SLICE: return cast(t, SliceResolvedType).is_const ? 1 : 0;
+		case .ARRAY: return cast(t, ArrayResolvedType).size;
+		case: return 0;
+	}
+}
+
+fn canon_hash(kind : TypeKind, inner : *ResolvedType, extra : i64) : u32 {
+	const x = ((inner as cptr as u64) >> 4) ^ ((kind as i32 as u64) << 56) ^ ((extra as u64) * 0x9e3779b97f4a7c15);
+	return ((x ^ (x >> 29)) * 2654435761) as u32;
+}
+
+fn canon_slot_at(c : *Checker, index : u32) : *?*ResolvedType {
+	return from_cptr((c.canon_slots as u64 + (index as u64) * 8) as cptr, ?*ResolvedType);
+}
+
+fn canon_find(c : *Checker, kind : TypeKind, inner : *ResolvedType, extra : i64) : ?*ResolvedType {
+	if c.canon_cap == 0 { return null; }
+	const mask = c.canon_cap - 1;
+	var index = canon_hash(kind, inner, extra) & mask;
+	while true {
+		const entry = canon_slot_at(c, index).*;
+		const t = entry else return null;
+		if t.kind == kind and canon_inner(t) == inner and canon_extra(t) == extra { return t; }
+		index = (index + 1) & mask;
+	}
+	return null;
+}
+
+fn canon_insert(c : *Checker, t : *ResolvedType) : void {
+	if c.canon_cap == 0 or c.canon_count * 2 >= c.canon_cap {
+		const old_cap = c.canon_cap;
+		const old_slots = c.canon_slots;
+		const new_cap : u32 = old_cap > 0 ? old_cap * 2 : 512;
+		const bytes = (new_cap as u64) * 8;
+		const memory = c.module.arena.allocate(c.module.arena.user_data, bytes, 8);
+		mem.memset(mem.bytes_from_ptr(memory, bytes as i64), 0);
+		c.canon_slots = memory;
+		c.canon_cap = new_cap;
+		c.canon_count = 0;
+		for i in 0..old_cap {
+			const entry = from_cptr((old_slots as u64 + (i as u64) * 8) as cptr, ?*ResolvedType).*;
+			if const existing = entry { canon_insert(c, existing); }
+		}
+	}
+	const mask = c.canon_cap - 1;
+	var index = canon_hash(t.kind, canon_inner(t), canon_extra(t)) & mask;
+	while canon_slot_at(c, index).* != null { index = (index + 1) & mask; }
+	const slot = canon_slot_at(c, index);
+	slot.* = t;
+	c.canon_count += 1;
+}
+
+fn get_pointer_type(c : *Checker, inner : *ResolvedType, is_const : bool) : *ResolvedType {
+	if const found = canon_find(c, .POINTER, inner, is_const ? 1 : 0) { return found; }
+	const t = make_pointer_type(c.module.arena, inner, is_const);
+	canon_insert(c, t);
+	return t;
+}
+
+fn get_slice_type(c : *Checker, element_type : *ResolvedType, is_const : bool) : *ResolvedType {
+	if const found = canon_find(c, .SLICE, element_type, is_const ? 1 : 0) { return found; }
+	const t = make_slice_type(c.module.arena, element_type, is_const);
+	canon_insert(c, t);
+	return t;
+}
+
+fn get_array_type(c : *Checker, element_type : *ResolvedType, size : i64) : *ResolvedType {
+	if const found = canon_find(c, .ARRAY, element_type, size) { return found; }
+	const t = make_array_type(c.module.arena, element_type, size);
+	canon_insert(c, t);
+	return t;
+}
+
+fn get_nullable_type(c : *Checker, inner : *ResolvedType) : *ResolvedType {
+	if const found = canon_find(c, .NULLABLE, inner, 0) { return found; }
+	const t = make_nullable_type(c.module.arena, inner);
+	canon_insert(c, t);
+	return t;
+}
+
+fn get_union_type(c : *Checker, members : *Vec(*ResolvedType)) : *ResolvedType {
 	const unique = new_type_list(c.module.arena);
 	for i in 0..members.size {
 		const member = members.get(i);
@@ -576,7 +679,7 @@ fn get_union_type(c : *Checker, members : *List(*ResolvedType)) : *ResolvedType 
 	return as_type(result);
 }
 
-fn union_or_single(c : *Checker, members : *List(*ResolvedType)) : *ResolvedType {
+fn union_or_single(c : *Checker, members : *Vec(*ResolvedType)) : *ResolvedType {
 	return members.size == 1 ? members.get(0) : get_union_type(c, members);
 }
 

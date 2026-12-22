@@ -81,7 +81,7 @@ fn tok_make_range(t : *Tokenizer, kind : TokenType, beg : i64, end_pos : i64) : 
 	if t.start_line > 0 and t.start_column > 0 {
 		packed_loc = ((t.start_line as u32) << 12) | ((t.start_column as u32) & 0xfff);
 	}
-	return Token { kind, value, packed_loc };
+	return Token { value, kind, packed_loc };
 }
 
 fn tok_make(t : *Tokenizer, kind : TokenType) : Token {
@@ -89,21 +89,42 @@ fn tok_make(t : *Tokenizer, kind : TokenType) : Token {
 }
 
 fn tok_skip_ws(t : *Tokenizer) : void {
-	var n : i64 = t.src.length as i64;
-	while t.pos < n {
-		while t.pos < n and tok_is_ws(tok_peek(t)) {
-			_ = tok_advance(t);
+	const src = t.src;
+	const n : i64 = src.length as i64;
+	var pos : i64 = t.pos;
+	var line : i32 = t.line;
+	var col : i32 = t.column;
+	while pos < n {
+		while pos < n {
+			const c = src[pos];
+			if c == 32 or c == 9 {
+				pos += 1;
+				col += 1;
+			} else if c == 10 {
+				pos += 1;
+				line += 1;
+				col = 1;
+			} else if c == 13 or c == 12 or c == 11 {
+				pos += 1;
+				col += 1;
+			} else {
+				break;
+			}
 		}
-		if t.pos + 1 < n and tok_peek(t) == 47 and tok_peek_next(t) == 47 {
-			_ = tok_advance(t);
-			_ = tok_advance(t);
-			while t.pos < n and tok_peek(t) != 10 {
-				_ = tok_advance(t);
+		if pos + 1 < n and src[pos] == 47 and src[pos + 1] == 47 {
+			pos += 2;
+			col += 2;
+			while pos < n and src[pos] != 10 {
+				pos += 1;
+				col += 1;
 			}
 		} else {
 			break;
 		}
 	}
+	t.pos = pos;
+	t.line = line;
+	t.column = col;
 }
 
 fn tok_number_digits(t : *Tokenizer, hex : bool) : bool {
@@ -148,14 +169,28 @@ fn tok_number(t : *Tokenizer) : Token {
 }
 
 fn tok_string(t : *Tokenizer) : Token {
-	var n : i64 = t.src.length as i64;
-	var val_beg : i64 = t.pos;
-	while t.pos < n and tok_peek(t) != 34 {
-		_ = tok_advance(t);
+	const src = t.src;
+	const n : i64 = src.length as i64;
+	const val_beg : i64 = t.pos;
+	var pos : i64 = val_beg;
+	var line : i32 = t.line;
+	var col : i32 = t.column;
+	while pos < n {
+		const c = src[pos];
+		if c == 34 { break; }
+		pos += 1;
+		if c == 10 { line += 1; col = 1; } else { col += 1; }
 	}
-	if t.pos >= n { return tok_make(t, .ERROR); }
-	var val_end : i64 = t.pos;
-	_ = tok_advance(t);
+	if pos >= n {
+		t.pos = pos;
+		t.line = line;
+		t.column = col;
+		return tok_make(t, .ERROR);
+	}
+	const val_end : i64 = pos;
+	t.pos = pos + 1;
+	t.line = line;
+	t.column = col + 1;
 	return tok_make_range(t, .STRING, val_beg, val_end);
 }
 
@@ -207,70 +242,141 @@ fn tok_interpolated(t : *Tokenizer, continuation : bool) : Token {
 	return tok_make(t, .ERROR);
 }
 
-fn tok_eq(t : *Tokenizer, s : []const u8) : bool {
-	var len : i64 = t.pos - t.start;
-	if len != (s.length as i64) { return false; }
-	return t.src[t.start:t.pos] == s;
+fn tok_check_kw(t : *Tokenizer, start_off : i64, rest : []const u8, kind : TokenType) : TokenType {
+	if t.pos - t.start != start_off + (rest.length as i64) { return .IDENTIFIER; }
+	if t.src[t.start + start_off:t.pos] != rest { return .IDENTIFIER; }
+	return kind;
 }
 
 fn tok_keyword_or_ident(t : *Tokenizer) : TokenType {
-	if tok_eq(t, "fn") { return .FN; }
-	if tok_eq(t, "var") { return .VAR; }
-	if tok_eq(t, "const") { return .CONST; }
-	if tok_eq(t, "def") { return .DEF; }
-	if tok_eq(t, "comptime") { return .COMPTIME; }
-	if tok_eq(t, "return") { return .RETURN; }
-	if tok_eq(t, "if") { return .IF; }
-	if tok_eq(t, "else") { return .ELSE; }
-	if tok_eq(t, "while") { return .WHILE; }
-	if tok_eq(t, "for") { return .FOR; }
-	if tok_eq(t, "in") { return .IN_KW; }
-	if tok_eq(t, "match") { return .MATCH; }
-	if tok_eq(t, "case") { return .CASE; }
-	if tok_eq(t, "break") { return .BREAK; }
-	if tok_eq(t, "continue") { return .CONTINUE; }
-	if tok_eq(t, "struct") { return .STRUCT; }
-	if tok_eq(t, "enum") { return .ENUM; }
-	if tok_eq(t, "union") { return .UNION; }
-	if tok_eq(t, "tuple") { return .TUPLE; }
-	if tok_eq(t, "extern") { return .EXTERN; }
-	if tok_eq(t, "export") { return .EXPORT; }
-	if tok_eq(t, "import") { return .IMPORT; }
-	if tok_eq(t, "operator") { return .OPERATOR; }
-	if tok_eq(t, "defer") { return .DEFER; }
-	if tok_eq(t, "yield") { return .YIELD; }
-	if tok_eq(t, "unroll") { return .UNROLL; }
-	if tok_eq(t, "as") { return .AS; }
-	if tok_eq(t, "is") { return .IS; }
-	if tok_eq(t, "true") { return .TRUE; }
-	if tok_eq(t, "false") { return .FALSE; }
-	if tok_eq(t, "null") { return .NULL_KW; }
-	if tok_eq(t, "undefined") { return .UNDEFINED; }
-	if tok_eq(t, "zero") { return .ZERO; }
-	if tok_eq(t, "and") { return .AND; }
-	if tok_eq(t, "or") { return .OR; }
-	if tok_eq(t, "not") { return .NOT; }
-	if tok_eq(t, "void") { return .VOID; }
-	if tok_eq(t, "bool") { return .BOOL; }
-	if tok_eq(t, "i8") { return .I8; }
-	if tok_eq(t, "i16") { return .I16; }
-	if tok_eq(t, "i32") { return .I32; }
-	if tok_eq(t, "i64") { return .I64; }
-	if tok_eq(t, "u8") { return .U8; }
-	if tok_eq(t, "u16") { return .U16; }
-	if tok_eq(t, "u32") { return .U32; }
-	if tok_eq(t, "u64") { return .U64; }
-	if tok_eq(t, "isize") { return .ISIZE; }
-	if tok_eq(t, "f32") { return .F32; }
-	if tok_eq(t, "f64") { return .F64; }
-	if tok_eq(t, "cptr") { return .CPTR; }
-	if tok_eq(t, "cstr") { return .CSTR; }
-	if tok_eq(t, "byte") { return .BYTE; }
-	if tok_eq(t, "any") { return .ANY; }
-	if tok_eq(t, "sizeof") { return .SIZEOF; }
-	if tok_eq(t, "alignof") { return .ALIGNOF; }
-	if tok_eq(t, "type") { return .TYPE_KW; }
-	if tok_eq(t, "typeof") { return .TYPEOF; }
+	const len = t.pos - t.start;
+	if len < 2 or len > 9 { return .IDENTIFIER; }
+	const s = t.start;
+	const c0 = t.src[s];
+	const c1 = t.src[s + 1];
+	match c0 {
+		case 97: // 'a'
+			match c1 {
+				case 108: return tok_check_kw(t, 2, "ignof", .ALIGNOF); // 'l'
+				case 110: // 'n'
+					if len == 3 {
+						if t.src[s + 2] == 100 { return .AND; } // 'd'
+						if t.src[s + 2] == 121 { return .ANY; } // 'y'
+					}
+				case 115: if len == 2 { return .AS; } // 's'
+				case:
+			}
+		case 98: // 'b'
+			match c1 {
+				case 111: return tok_check_kw(t, 2, "ol", .BOOL); // 'o'
+				case 114: return tok_check_kw(t, 2, "eak", .BREAK); // 'r'
+				case 121: return tok_check_kw(t, 2, "te", .BYTE); // 'y'
+				case:
+			}
+		case 99: // 'c'
+			match c1 {
+				case 97: return tok_check_kw(t, 2, "se", .CASE); // 'a'
+				case 111: // 'o'
+					if len >= 5 {
+						match t.src[s + 2] {
+							case 109: return tok_check_kw(t, 3, "ptime", .COMPTIME); // 'm'
+							case 110: // 'n'
+								if len == 5 { return tok_check_kw(t, 3, "st", .CONST); }
+								if len == 8 { return tok_check_kw(t, 3, "tinue", .CONTINUE); }
+							case:
+						}
+					}
+				case 112: return tok_check_kw(t, 2, "tr", .CPTR); // 'p'
+				case 115: return tok_check_kw(t, 2, "tr", .CSTR); // 's'
+				case:
+			}
+		case 100: // 'd'
+			if c1 == 101 { // 'e'
+				if len == 3 and t.src[s + 2] == 102 { return .DEF; } // 'f'
+				if len == 5 { return tok_check_kw(t, 2, "fer", .DEFER); }
+			}
+		case 101: // 'e'
+			match c1 {
+				case 108: return tok_check_kw(t, 2, "se", .ELSE); // 'l'
+				case 110: return tok_check_kw(t, 2, "um", .ENUM); // 'n'
+				case 120: // 'x'
+					if len == 6 {
+						if t.src[s + 2] == 116 { return tok_check_kw(t, 3, "ern", .EXTERN); } // 't'
+						if t.src[s + 2] == 112 { return tok_check_kw(t, 3, "ort", .EXPORT); } // 'p'
+					}
+				case:
+			}
+		case 102: // 'f'
+			match c1 {
+				case 51: if len == 3 and t.src[s + 2] == 50 { return .F32; } // '3', '2'
+				case 54: if len == 3 and t.src[s + 2] == 52 { return .F64; } // '6', '4'
+				case 97: return tok_check_kw(t, 2, "lse", .FALSE); // 'a'
+				case 110: if len == 2 { return .FN; } // 'n'
+				case 111: if len == 3 and t.src[s + 2] == 114 { return .FOR; } // 'o', 'r'
+				case:
+			}
+		case 105: // 'i'
+			match c1 {
+				case 49: if len == 3 and t.src[s + 2] == 54 { return .I16; } // '1', '6'
+				case 51: if len == 3 and t.src[s + 2] == 50 { return .I32; } // '3', '2'
+				case 54: if len == 3 and t.src[s + 2] == 52 { return .I64; } // '6', '4'
+				case 56: if len == 2 { return .I8; } // '8'
+				case 102: if len == 2 { return .IF; } // 'f'
+				case 109: return tok_check_kw(t, 2, "port", .IMPORT); // 'm'
+				case 110: if len == 2 { return .IN_KW; } // 'n'
+				case 115: // 's'
+					if len == 2 { return .IS; }
+					if len == 5 { return tok_check_kw(t, 2, "ize", .ISIZE); }
+				case:
+			}
+		case 109: // 'm'
+			return tok_check_kw(t, 1, "atch", .MATCH);
+		case 110: // 'n'
+			match c1 {
+				case 111: if len == 3 and t.src[s + 2] == 116 { return .NOT; } // 'o', 't'
+				case 117: return tok_check_kw(t, 2, "ll", .NULL_KW); // 'u'
+				case:
+			}
+		case 111: // 'o'
+			if c1 == 114 and len == 2 { return .OR; } // 'r'
+			if c1 == 112 { return tok_check_kw(t, 2, "erator", .OPERATOR); } // 'p'
+		case 114: // 'r'
+			return tok_check_kw(t, 1, "eturn", .RETURN);
+		case 115: // 's'
+			if c1 == 105 { return tok_check_kw(t, 2, "zeof", .SIZEOF); } // 'i'
+			if c1 == 116 { return tok_check_kw(t, 2, "ruct", .STRUCT); } // 't'
+		case 116: // 't'
+			match c1 {
+				case 114: return tok_check_kw(t, 2, "ue", .TRUE); // 'r'
+				case 117: return tok_check_kw(t, 2, "ple", .TUPLE); // 'u'
+				case 121: // 'y'
+					if len == 4 { return tok_check_kw(t, 2, "pe", .TYPE_KW); }
+					if len == 6 { return tok_check_kw(t, 2, "peof", .TYPEOF); }
+				case:
+			}
+		case 117: // 'u'
+			match c1 {
+				case 49: if len == 3 and t.src[s + 2] == 54 { return .U16; } // '1', '6'
+				case 51: if len == 3 and t.src[s + 2] == 50 { return .U32; } // '3', '2'
+				case 54: if len == 3 and t.src[s + 2] == 52 { return .U64; } // '6', '4'
+				case 56: if len == 2 { return .U8; } // '8'
+				case 110: // 'n'
+					if len == 5 { return tok_check_kw(t, 2, "ion", .UNION); }
+					if len == 6 { return tok_check_kw(t, 2, "roll", .UNROLL); }
+					if len == 9 { return tok_check_kw(t, 2, "defined", .UNDEFINED); }
+				case:
+			}
+		case 118: // 'v'
+			if c1 == 97 and len == 3 and t.src[s + 2] == 114 { return .VAR; } // 'a', 'r'
+			if c1 == 111 { return tok_check_kw(t, 2, "id", .VOID); } // 'o'
+		case 119: // 'w'
+			return tok_check_kw(t, 1, "hile", .WHILE);
+		case 121: // 'y'
+			return tok_check_kw(t, 1, "ield", .YIELD);
+		case 122: // 'z'
+			return tok_check_kw(t, 1, "ero", .ZERO);
+		case:
+	}
 	return .IDENTIFIER;
 }
 
@@ -301,7 +407,19 @@ fn tok_next(t : *Tokenizer) : Token {
 	}
 	if tok_is_digit(c) { return tok_number(t); }
 	if tok_is_ident_start(c) {
-		while tok_is_ident_char(tok_peek(t)) { _ = tok_advance(t); }
+		const src = t.src;
+		const n : i64 = src.length as i64;
+		var pos : i64 = t.pos;
+		while pos < n {
+			const ch = src[pos];
+			if (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95 {
+				pos += 1;
+			} else {
+				break;
+			}
+		}
+		t.column += (pos - t.pos) as i32;
+		t.pos = pos;
 		return tok_make(t, tok_keyword_or_ident(t));
 	}
 	match c {

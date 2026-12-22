@@ -23,7 +23,10 @@
 #include "evox/evox_import.h"
 #include "evox/evox_capi.gen.h"
 #include "core/array.h"
+#include "core/atomic.h"
+#include "core/job_system.h"
 #include "core/stream.h"
+#include "core/sync.h"
 #include "../../external/evox/evox.h"
 #include "evox/evox.h"
 
@@ -33,6 +36,75 @@ static bool isDebuggerSuspended(ex_task& task) {
 	if (ex_task_get_state(&task) != EX_TASK_SUSPENDED) return false;
 	ex_debug_event event = {};
 	return ex_debug_pause_event(&task, &event) == EX_RESULT_OK && event.reason != EX_DEBUG_PAUSE_YIELD;
+}
+
+static void evoxJobsParallelFor(void*, u32 count, ex_parallel_task_fn task, void* task_userdata) {
+	if (count == 0) return;
+	const u32 num_workers = (u32)jobs::getWorkersCount();
+	if (count == 1 || num_workers <= 1) {
+		for (u32 i = 0; i < count; ++i) task(task_userdata, i, 0);
+		return;
+	}
+
+	const u32 max_workers = num_workers > 32 ? 32 : num_workers;
+	const u32 step = count >= max_workers * 16 ? 8 : 1;
+	const u32 steps = (count + step - 1) / step;
+	const u32 num_jobs = steps < max_workers ? steps : max_workers;
+
+	if (num_jobs <= 1) {
+		for (u32 i = 0; i < count; ++i) task(task_userdata, i, 0);
+		return;
+	}
+
+	struct Data {
+		ex_parallel_task_fn task;
+		void* task_userdata;
+		AtomicI32 next_index = 0;
+		AtomicI32 next_worker = 1;
+		u32 step;
+		u32 count;
+	} data = {
+		.task = task,
+		.task_userdata = task_userdata,
+		.step = step,
+		.count = count
+	};
+
+	jobs::Counter counter;
+	jobs::runN(&data, [](void* user_ptr) {
+		Data* d = (Data*)user_ptr;
+		const u32 worker_index = (u32)d->next_worker.inc();
+		const u32 count = d->count;
+		const u32 step = d->step;
+		for (;;) {
+			const u32 start = (u32)d->next_index.add((i32)step);
+			if (start >= count) break;
+			const u32 end = start + step < count ? start + step : count;
+			for (u32 i = start; i < end; ++i) {
+				d->task(d->task_userdata, i, worker_index);
+			}
+		}
+	}, &counter, num_jobs - 1);
+
+	for (;;) {
+		const u32 start = (u32)data.next_index.add((i32)step);
+		if (start >= count) break;
+		const u32 end = start + step < count ? start + step : count;
+		for (u32 i = start; i < end; ++i) {
+			task(task_userdata, i, 0);
+		}
+	}
+
+	jobs::wait(&counter);
+}
+
+static void enableEvoxParallelCompile(ex_host& host) {
+	const u32 workers = (u32)jobs::getWorkersCount();
+	if (workers > 1) {
+		host.parallel_for = &evoxJobsParallelFor;
+		host.parallel_for_userdata = nullptr;
+		host.max_workers = workers > 32 ? 32 : workers;
+	}
 }
 
 
@@ -515,6 +587,7 @@ struct EvoxSymbolIndex {
 		if (!m_app.getEngine().getFileSystem().getContentSync(path, m_main_source)) return nullptr;
 
 		ex_default_arena_create(&m_host.arena);
+		enableEvoxParallelCompile(m_host);
 		m_module = ex_module_create(&m_host);
 		const ex_string_view source = {(const char*)m_main_source.data(), (i64)m_main_source.size()};
 		const ex_string_view name = {path.c_str(), (i64)stringLength(path.c_str())};
@@ -536,12 +609,13 @@ struct EvoxSymbolIndex {
 private:
 	static int resolveImport(void* userdata, ex_string_view path, ex_string_view, ex_string_view* source) {
 		EvoxSymbolIndex& index = *(EvoxSymbolIndex*)userdata;
-		OutputMemoryStream& blob = index.m_imports.emplace(index.m_app.getAllocator());
-		if (!index.m_app.getEngine().getFileSystem().getContentSync(evoxSourcePath(StringView(path.begin, path.length)), blob)) {
-			index.m_imports.pop();
+		UniquePtr<OutputMemoryStream> blob = UniquePtr<OutputMemoryStream>::create(index.m_app.getAllocator(), index.m_app.getAllocator());
+		if (!index.m_app.getEngine().getFileSystem().getContentSync(evoxSourcePath(StringView(path.begin, path.length)), *blob)) {
 			return 0;
 		}
-		*source = {(const char*)blob.data(), (i64)blob.size()};
+		*source = {(const char*)blob->data(), (i64)blob->size()};
+		MutexGuard lock(index.m_imports_mutex);
+		index.m_imports.push(blob.move());
 		return 1;
 	}
 
@@ -549,7 +623,8 @@ private:
 	ex_host m_host = {};
 	ex_module* m_module = nullptr;
 	OutputMemoryStream m_main_source;
-	Array<OutputMemoryStream> m_imports;
+	Mutex m_imports_mutex;
+	Array<UniquePtr<OutputMemoryStream>> m_imports;
 };
 
 struct EvoxEditorWindow final : AssetEditorWindow {
@@ -590,7 +665,8 @@ struct EvoxEditorWindow final : AssetEditorWindow {
 		struct ImportContext {
 			FileSystem* filesystem;
 			IAllocator* allocator;
-			Array<OutputMemoryStream> sources;
+			Mutex mutex;
+			Array<UniquePtr<OutputMemoryStream>> sources;
 
 			ImportContext(FileSystem& filesystem, IAllocator& allocator)
 				: filesystem(&filesystem)
@@ -608,32 +684,39 @@ struct EvoxEditorWindow final : AssetEditorWindow {
 			StringView path_view(path.begin, path.length);
 			Path file_path;
 			file_path = getEvoxImportPath(path_view);
-			OutputMemoryStream& import_blob = ctx->import_ctx->sources.emplace(*ctx->import_ctx->allocator);
-			if (!ctx->import_ctx->filesystem->getContentSync(file_path, import_blob)) {
-				ctx->import_ctx->sources.pop();
+			UniquePtr<OutputMemoryStream> import_blob = UniquePtr<OutputMemoryStream>::create(*ctx->import_ctx->allocator, *ctx->import_ctx->allocator);
+			if (!ctx->import_ctx->filesystem->getContentSync(file_path, *import_blob)) {
 				return 0;
 			}
-			*source = ex_string_view{(const char*)import_blob.data(), (i64)import_blob.size()};
+			*source = ex_string_view{(const char*)import_blob->data(), (i64)import_blob->size()};
+			MutexGuard lock(ctx->import_ctx->mutex);
+			ctx->import_ctx->sources.push(import_blob.move());
 			return 1;
 		};
 		ImportContext import_ctx(m_app.getEngine().getFileSystem(), m_app.getAllocator());
 		ImportResolverContext resolver_ctx = {};
 		struct DiagnosticContext {
+			Mutex mutex;
 			String* message;
 			ex_string_view source;
 			u32 line = 0;
 			u32 column = 0;
 			u32 length = 0;
 		};
-		DiagnosticContext diagnostic_context{&diagnostics_message};
+		DiagnosticContext diagnostic_context;
+		diagnostic_context.message = &diagnostics_message;
 		ex_host host = {};
 		ex_default_arena_create(&host.arena);
+		enableEvoxParallelCompile(host);
 		host.diagnostics_userdata = &diagnostic_context;
 		host.print = [](void* userdata, ex_string_view msg) {
-			((DiagnosticContext*)userdata)->message->append(StringView(msg.begin, msg.length));
+			DiagnosticContext* ctx = (DiagnosticContext*)userdata;
+			MutexGuard lock(ctx->mutex);
+			ctx->message->append(StringView(msg.begin, msg.length));
 		};
 		host.diagnostic = [](void* userdata, ex_string_view source, u32 line, u32 column, u32 length) {
 			DiagnosticContext* ctx = (DiagnosticContext*)userdata;
+			MutexGuard lock(ctx->mutex);
 			ctx->source = source;
 			ctx->line = line;
 			ctx->column = column;
@@ -825,10 +908,12 @@ struct EvoxEditorWindow final : AssetEditorWindow {
 		const ex_string_view source_name{m_path.c_str(), (i64)stringLength(m_path.c_str())};
 		ex_host host = {};
 		ex_default_arena_create(&host.arena);
+		enableEvoxParallelCompile(host);
 		struct ImportContext {
 			FileSystem* filesystem;
 			IAllocator* allocator;
-			Array<OutputMemoryStream> sources;
+			Mutex mutex;
+			Array<UniquePtr<OutputMemoryStream>> sources;
 			ImportContext(FileSystem& fs, IAllocator& allocator)
 				: filesystem(&fs)
 				, allocator(&allocator)
@@ -840,12 +925,13 @@ struct EvoxEditorWindow final : AssetEditorWindow {
 			StringView path(import_path.begin, import_path.length);
 			Path file_path;
 			file_path = getEvoxImportPath(path);
-			OutputMemoryStream& blob = ctx->sources.emplace(*ctx->allocator);
-			if (!ctx->filesystem->getContentSync(file_path, blob)) {
-				ctx->sources.pop();
+			UniquePtr<OutputMemoryStream> blob = UniquePtr<OutputMemoryStream>::create(*ctx->allocator, *ctx->allocator);
+			if (!ctx->filesystem->getContentSync(file_path, *blob)) {
 				return 0;
 			}
-			*imported_source = {(const char*)blob.data(), (i64)blob.size()};
+			*imported_source = {(const char*)blob->data(), (i64)blob->size()};
+			MutexGuard lock(ctx->mutex);
+			ctx->sources.push(blob.move());
 			return 1;
 		};
 		ex_module* module = ex_module_create(&host);
@@ -950,7 +1036,8 @@ struct EvoxAssetPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 
 		FileSystem& filesystem;
 		IAllocator& allocator;
-		Array<OutputMemoryStream> sources; // imported sources must outlive the module
+		Mutex mutex;
+		Array<UniquePtr<OutputMemoryStream>> sources; // imported sources must outlive the module
 		String diagnostics;
 		String unresolved_imports;
 		String location_source;
@@ -963,9 +1050,9 @@ struct EvoxAssetPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 		const StringView import_path(path.begin, path.length);
 		Path file_path;
 		file_path = getEvoxImportPath(import_path);
-		OutputMemoryStream& blob = ctx.sources.emplace(ctx.allocator);
-		if (!ctx.filesystem.getContentSync(file_path, blob)) {
-			ctx.sources.pop();
+		UniquePtr<OutputMemoryStream> blob = UniquePtr<OutputMemoryStream>::create(ctx.allocator, ctx.allocator);
+		if (!ctx.filesystem.getContentSync(file_path, *blob)) {
+			MutexGuard lock(ctx.mutex);
 			if (ctx.unresolved_imports.length() > 0) ctx.unresolved_imports.append(", ");
 			ctx.unresolved_imports.append("\"");
 			ctx.unresolved_imports.append(import_path);
@@ -974,7 +1061,9 @@ struct EvoxAssetPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 			ctx.unresolved_imports.append(")");
 			return 0;
 		}
-		*source = {(const char*)blob.data(), (i64)blob.size()};
+		*source = {(const char*)blob->data(), (i64)blob->size()};
+		MutexGuard lock(ctx.mutex);
+		ctx.sources.push(blob.move());
 		return 1;
 	}
 
@@ -992,13 +1081,17 @@ struct EvoxAssetPlugin final : AssetBrowser::IPlugin, AssetCompiler::IPlugin {
 		CompileContext ctx(fs, allocator);
 		ex_host host = {};
 		ex_default_arena_create(&host.arena);
+		enableEvoxParallelCompile(host);
 		host.diagnostics_userdata = &ctx;
 		host.print = [](void* userdata, ex_string_view msg) {
-			((CompileContext*)userdata)->diagnostics.append(StringView(msg.begin, msg.length));
+			CompileContext* c = (CompileContext*)userdata;
+			MutexGuard lock(c->mutex);
+			c->diagnostics.append(StringView(msg.begin, msg.length));
 		};
 
 		host.diagnostic = [](void* userdata, ex_string_view source, u32 line, u32 column, u32) {
 			CompileContext* c = (CompileContext*)userdata;
+			MutexGuard lock(c->mutex);
 			c->location_source = StringView(source.begin, source.length);
 			c->line = line;
 			c->column = column;

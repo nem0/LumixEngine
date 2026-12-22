@@ -3,6 +3,7 @@
 import "capi_types"
 import "token"
 import "list"
+import "vec"
 import "base"
 import "ast"
 import "types"
@@ -29,7 +30,7 @@ fn make_comptime_value_expression(c : *Checker, unit : *Unit, arg : ComptimeValu
 			expr.resolved_type = arg.value_type;
 			expr.eval_stage = comptime_stage_for_type(c, arg.value_type);
 			// Freeze the existing value instead of decoding it into literal syntax.
-			expr.comptime_value = persist(unit.arena, arg);
+			set_expr_comptime_value(unit.arena, expr, persist(unit.arena, arg));
 			return expr;
 		case: return new_expr_in(unit.arena, Expression, .INVALID);
 	}
@@ -43,7 +44,6 @@ fn new_expr_in(arena : *ex_arena, T : comptime type, kind : ExpressionKind) : *T
 	header.token.value = empty_string();
 	header.token.src_loc = EX_INVALID_SOURCE_LOC;
 	header.resolved_type = unresolved_type();
-	header.comptime_value.value_type = unresolved_type();
 	return node;
 }
 
@@ -56,7 +56,7 @@ fn new_statement_in(arena : *ex_arena, T : comptime type, kind : StatementKind) 
 	return node;
 }
 
-fn clone_list(c : *Checker, unit : *Unit, to : *List(*Expression), from : *List(*Expression), bindings : ?*TemplateBindings) : void {
+fn clone_list(c : *Checker, unit : *Unit, to : *Vec(*Expression), from : *Vec(*Expression), bindings : ?*TemplateBindings) : void {
 	to.init(unit.arena);
 	for i in 0..from.size { _ = to.push(clone_expression(c, unit, from.get(i), bindings)); }
 }
@@ -137,7 +137,7 @@ fn clone_expression(c : *Checker, unit : *Unit, src : *Expression, bindings : ?*
 	const arena = unit.arena;
 	var out : ?*Expression = null;
 	match src.kind {
-		case .CONSTANT: out = make_comptime_value_expression(c, unit, src.comptime_value);
+		case .CONSTANT: out = make_comptime_value_expression(c, unit, expr_comptime_value(src));
 		case .IDENTIFIER, .GENERIC_IDENTIFIER: out = clone_name(c, unit, src, bindings);
 		case .UNION_TYPE:
 			const union_source = cast(src, UnionTypeExpression);

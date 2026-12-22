@@ -277,6 +277,12 @@ struct Runner final
 		m_engine->startGame(*m_world);
 
 		if (!m_hidden) os::showWindow(m_window);
+		// the window may have started in the background: do not trap the mouse until we really get the focus
+		// (a FOCUS event captures it then)
+		if (!m_hidden && os::getFocused() != m_window) {
+			m_focused = false;
+			captureMouse(false);
+		}
 		m_imgui.init();
 	}
 
@@ -288,7 +294,8 @@ struct Runner final
 	}
 
 	void captureMouse(bool capture) {
-		m_mouse_captured = capture;
+		// never hold the mouse while another window has the focus
+		m_mouse_captured = capture && m_focused;
 		if (m_focused) {
 			os::Rect r = os::getWindowScreenRect(m_engine->getMainWindow());
 			os::clipCursor(m_engine->getMainWindow(), r);
@@ -341,7 +348,7 @@ struct Runner final
 
 
 	void onIdle() {
-		if (m_mouse_captured) {
+		if (m_mouse_captured && m_focused) {
 			os::Rect r = os::getWindowScreenRect(m_engine->getMainWindow());
 			os::clipCursor(m_engine->getMainWindow(), r);
 		}

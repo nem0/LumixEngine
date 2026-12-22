@@ -127,7 +127,7 @@ extern struct SourceLocEntry {
 }
 
 extern struct Token {
-	type : TokenType;
 	value : []const u8;
+	type : TokenType;
 	src_loc : u32;
 }

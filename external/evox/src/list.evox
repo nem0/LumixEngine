@@ -8,7 +8,8 @@ import "base"
 
 fn List(T : comptime type) : type {
 	return struct {
-		bins : [28]cptr;
+		bin0 : cptr;
+		extra_bins : cptr;
 		arena : *ex_arena;
 		size : i32;
 		num_bins : i32;
@@ -16,6 +17,8 @@ fn List(T : comptime type) : type {
 }
 
 fn init(list : *List($T), arena : *ex_arena) : void {
+	list.bin0 = null;
+	list.extra_bins = null;
 	list.arena = arena;
 	list.size = 0;
 	list.num_bins = 0;
@@ -26,26 +29,49 @@ fn list_bin_of(index : i32) : i32 {
 	return 29 - (math.leading_zeros((index as u32) + 4) as i32);
 }
 
+fn list_extra_bin_slot(extra_bins : cptr, bin : i32) : *cptr {
+	return from_cptr(offset_ptr(extra_bins, ((bin - 1) as u64) * 8), cptr);
+}
+
+fn list_grow(list : *List($T), bin : i32) : cptr {
+	const count = 4 << (bin as u32);
+	const mem_ptr = list.arena.allocate(list.arena.user_data, array_bytes(T, count), alignof(T));
+	if bin == 0 {
+		list.bin0 = mem_ptr;
+	} else {
+		if list.extra_bins == null {
+			list.extra_bins = list.arena.allocate(list.arena.user_data, 27 * 8, 8);
+		}
+		list_extra_bin_slot(list.extra_bins, bin).* = mem_ptr;
+	}
+	list.num_bins += 1;
+	return mem_ptr;
+}
+
 fn at(list : *const List($T), index : i32) : *T {
 	if (index as u32) >= (list.size as u32) { panic("list index out of bounds"); }
+	if (index as u32) < 4 {
+		return from_cptr(((list.bin0 as u64) + array_bytes(T, index)) as cptr, T);
+	}
 	const bin = list_bin_of(index);
 	const inner = index + 4 - (4 << (bin as u32));
-	const address = (list.bins[bin] as u64) + array_bytes(T, inner);
-	return from_cptr(address as cptr, T);
+	const base = list_extra_bin_slot(list.extra_bins, bin).*;
+	return from_cptr(((base as u64) + array_bytes(T, inner)) as cptr, T);
 }
 
 fn push(list : *List($T), value : T) : *T {
 	const index = list.size;
-	const bin = list_bin_of(index);
-	if bin == list.num_bins {
-		const count = 4 << (bin as u32);
-		list.bins[bin] = list.arena.allocate(list.arena.user_data, array_bytes(T, count), alignof(T));
-		list.num_bins += 1;
+	var base : cptr = null;
+	var inner : i32 = index;
+	if (index as u32) < 4 {
+		base = list.num_bins == 0 ? list_grow(list, 0) : list.bin0;
+	} else {
+		const bin = list_bin_of(index);
+		base = bin == list.num_bins ? list_grow(list, bin) : list_extra_bin_slot(list.extra_bins, bin).*;
+		inner = index + 4 - (4 << (bin as u32));
 	}
 	list.size = index + 1;
-	const inner = index + 4 - (4 << (bin as u32));
-	const address = (list.bins[bin] as u64) + array_bytes(T, inner);
-	const slot = from_cptr(address as cptr, T);
+	const slot = from_cptr(((base as u64) + array_bytes(T, inner)) as cptr, T);
 	slot.* = value;
 	return slot;
 }

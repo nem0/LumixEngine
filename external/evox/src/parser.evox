@@ -5,6 +5,7 @@ import "capi_types"
 import "token"
 import "tokenizer"
 import "list"
+import "vec"
 import "base"
 import "ast"
 import "output"
@@ -16,6 +17,8 @@ enum ExprMode : u8 {
 
 struct Parser {
 	unit : *Unit;
+	src_locs : *Vec(SourceLocEntry);
+	src_loc_tag : u32;
 	tokenizer : Tokenizer;
 	current : Token;
 	out : Output;
@@ -23,14 +26,13 @@ struct Parser {
 	for_index_counter : i32;
 }
 
-// Turns the packed line/column of the tokenizer into an index into the module's location table.
+// Turns the packed line/column of the tokenizer into an index into the location table.
 fn lex(p : *Parser) : Token {
 	var token = tok_next(&p.tokenizer);
 	if token.src_loc != EX_INVALID_SOURCE_LOC {
-		const module = p.unit.module;
-		const index = module.src_locs.size as u32;
-		_ = module.src_locs.push(SourceLocEntry { p.tokenizer.unit_index, token.src_loc >> 12, token.src_loc & 0xfff });
-		token.src_loc = index;
+		const index = p.src_locs.size as u32;
+		_ = p.src_locs.push(SourceLocEntry { p.tokenizer.unit_index, token.src_loc >> 12, token.src_loc & 0xfff });
+		token.src_loc = p.src_loc_tag | index;
 	}
 	return token;
 }
@@ -79,7 +81,6 @@ fn new_node(p : *Parser, T : comptime type, kind : ExpressionKind, token : Token
 	header.kind = kind;
 	header.token = token;
 	header.resolved_type = unresolved_type();
-	header.comptime_value.value_type = unresolved_type();
 	return node;
 }
 
@@ -93,7 +94,7 @@ fn new_stmt(p : *Parser, T : comptime type, kind : StatementKind, token : Token)
 
 fn upcast(node : *$T) : *Expression { return cast(node, Expression); }
 fn upcast_stmt(node : *$T) : *Statement { return cast(node, Statement); }
-fn no_token() : Token { return Token { .END_OF_FILE, empty_string(), EX_INVALID_SOURCE_LOC }; }
+fn no_token() : Token { return Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC }; }
 
 fn new_call(p : *Parser, paren : Token, callee : *Expression) : *CallExpression {
 	const call = new_node(p, CallExpression, .CALL, paren);
@@ -188,6 +189,11 @@ fn hash_string_view(s : []const u8) : u32 {
 	return h;
 }
 
+struct SymbolSlot {
+	hash : u32;
+	sym : ?*Symbol;
+}
+
 fn ensure_symbol_table(unit : *Unit) : void {
 	const total = unit.symbols.size;
 	if unit.symbols_indexed >= total { return; }
@@ -197,23 +203,25 @@ fn ensure_symbol_table(unit : *Unit) : void {
 	if rebuild {
 		var ncap : u32 = cap > 0 ? cap * 2 : 64;
 		while (total as u32) * 2 >= ncap { ncap *= 2; }
-		const mem_ptr = unit.arena.allocate(unit.arena.user_data, (ncap as u64) * 4, 4);
-		mem.memset(mem.bytes_from_ptr(mem_ptr, (ncap as i64) * 4), 255);
+		const bytes = (ncap as u64) * sizeof(SymbolSlot);
+		const mem_ptr = unit.arena.allocate(unit.arena.user_data, bytes, alignof(SymbolSlot));
+		mem.memset(mem.bytes_from_ptr(mem_ptr, bytes as i64), 0);
 		unit.symbol_table = mem_ptr;
 		unit.symbol_table_capacity = ncap;
 		unit.symbols_indexed = 0;
 		cap = ncap;
 	}
 	const mask = cap - 1;
-	const table = mem.bytes_from_ptr(unit.symbol_table, (cap as i64) * 4) as []u32;
+	const table = mem.bytes_from_ptr(unit.symbol_table, (cap as i64) * (sizeof(SymbolSlot) as i64)) as []SymbolSlot;
 	var i = unit.symbols_indexed;
 	while i < total {
 		const sym = unit.symbols.at(i);
-		var slot = hash_string_view(sym.name) & mask;
-		while table[slot] != 0xffffffff {
+		const h = hash_string_view(sym.name);
+		var slot = h & mask;
+		while table[slot].sym != null {
 			slot = (slot + 1) & mask;
 		}
-		table[slot] = i as u32;
+		table[slot] = SymbolSlot { h, sym };
 		i += 1;
 	}
 	unit.symbols_indexed = total;
@@ -221,19 +229,16 @@ fn ensure_symbol_table(unit : *Unit) : void {
 
 fn find_symbol_in(unit : *Unit, name : []const u8) : ?*Symbol {
 	if unit.symbols.size == 0 { return null; }
-
-	ensure_symbol_table(unit);
+	if unit.symbols_indexed < unit.symbols.size { ensure_symbol_table(unit); }
 	const cap = unit.symbol_table_capacity;
 	const mask = cap - 1;
-	const table = mem.bytes_from_ptr(unit.symbol_table, (cap as i64) * 4) as []u32;
-	var slot = hash_string_view(name) & mask;
+	const table = mem.bytes_from_ptr(unit.symbol_table, (cap as i64) * (sizeof(SymbolSlot) as i64)) as []SymbolSlot;
+	const h = hash_string_view(name);
+	var slot = h & mask;
 	while true {
-		const idx = table[slot];
-		if idx == 0xffffffff { return null; }
-
-		const symbol = unit.symbols.at(idx as i32);
-		if symbol.name == name { return symbol; }
-
+		const entry = table[slot];
+		const symbol = entry.sym else return null;
+		if entry.hash == h and symbol.name == name { return symbol; }
 		slot = (slot + 1) & mask;
 	}
 	return null;
@@ -1510,7 +1515,7 @@ fn function_signature(p : *Parser, function : *FunctionExpression) : bool {
 	return true;
 }
 
-fn any_generic(list : *List(*Expression)) : bool {
+fn any_generic(list : *Vec(*Expression)) : bool {
 	for i in 0..list.size {
 		if is_generic(list.at(i).*) { return true; }
 	}
@@ -1938,6 +1943,7 @@ fn module_init(module : *Module, arena : *ex_arena) : void {
 	module.src_locs.init_cap(arena, 4096);
 	module.units.init(arena);
 	module.union_types.init(arena);
+	module.worker_arenas.init(arena);
 	module.function_count = 1;
 }
 
@@ -1948,16 +1954,37 @@ fn copy_string(arena : *ex_arena, text : []const u8) : []const u8 {
 	return make_string(memory, text.length);
 }
 
-fn new_unit(module : *Module, path : []const u8) : *Unit {
-	const unit = alloc_zeroed(module.arena, Unit);
+fn new_unit_in(module : *Module, arena : *ex_arena, path : []const u8) : *Unit {
+	const unit = alloc_zeroed(arena, Unit);
 	unit.module = module;
-	unit.arena = module.arena;
+	unit.arena = arena;
 	unit.path = path;
-	unit.symbols.init(module.arena);
-	unit.imports.init(module.arena);
-	unit.native_symbols.init(module.arena);
-	unit.anonymous_functions.init(module.arena);
+	unit.symbols.init(arena);
+	unit.imports.init(arena);
+	unit.native_symbols.init(arena);
+	unit.anonymous_functions.init(arena);
+	unit.src_locs.init(arena);
+	return unit;
+}
+
+fn new_unit(module : *Module, path : []const u8) : *Unit {
+	const unit = new_unit_in(module, module.arena, path);
 	_ = module.units.push(unit);
+	return unit;
+}
+
+// Thread-safe detached unit parse into `arena` (does not mutate `module`).
+fn parse_unit_detached(module : *Module, host : *ex_host, arena : *ex_arena, source : []const u8, source_name : []const u8, unit_index : u32) : ?*Unit {
+	const unit = new_unit_in(module, arena, copy_string(arena, source_name));
+	unit.src_locs.reserve((source.length / 4 + 64) as i32);
+	const owned = copy_string(arena, source);
+	var parser : Parser = undefined;
+	parser.unit = unit;
+	parser.src_locs = &unit.src_locs;
+	parser.src_loc_tag = 0x80000000 | ((unit_index & 0x7ff) << 20);
+	parser.out = Output { host, module, false };
+	parser.for_index_counter = 0;
+	if not parse_source(&parser, owned, unit_index) { return null; }
 	return unit;
 }
 
@@ -1967,6 +1994,8 @@ fn module_parse(module : *Module, host : *ex_host, source : []const u8, source_n
 	const owned = copy_string(module.arena, source);
 	var parser : Parser = undefined;
 	parser.unit = unit;
+	parser.src_locs = &module.src_locs;
+	parser.src_loc_tag = 0;
 	parser.out = Output { host, module, false };
 	parser.for_index_counter = 0;
 	return parse_source(&parser, owned, (module.units.size - 1) as u32);
