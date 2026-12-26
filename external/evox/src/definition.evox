@@ -86,11 +86,11 @@ fn visit_member(q : *DefinitionQuery, x : *MemberExpression) : void {
 				const unit = q.module.units.get(u);
 				for i in 0..unit.imports.size {
 					const imp = unit.imports.at(i);
-					if not imp.alias == base.name { continue; }
+					if not imp.alias == base.base.token.value { continue; }
 					if base.symbol == null {
 						for k in 0..unit.symbols.size {
 							const s = unit.symbols.at(k);
-							if s.kind == .IMPORT and s.name == base.name { declaration_of(q, s, base.base.token); }
+							if s.kind == .IMPORT and s.name == base.base.token.value { declaration_of(q, s, base.base.token); }
 						}
 					}
 					if x.resolved_symbol != null {} else if const imported_unit = imp.unit {
@@ -232,6 +232,7 @@ fn visit_expression(q : *DefinitionQuery, optional : ?*Expression) : void {
 				set_self(q, f.name);
 				visit_attributes(q, f.attributes);
 				visit_optional(q, f.type_expr);
+				visit_optional(q, f.default_expr);
 			}
 		}
 		case .ENUM: {

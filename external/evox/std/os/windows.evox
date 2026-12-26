@@ -1,0 +1,294 @@
+// Win32 implementation of std:os.
+
+import "std:os" as os
+
+extern struct WNDCLASSEXA {
+	cbSize : u32;
+	style : u32;
+	lpfnWndProc : extern fn(cptr, u32, u64, i64) : i64;
+	cbClsExtra : i32;
+	cbWndExtra : i32;
+	hInstance : cptr;
+	hIcon : cptr;
+	hCursor : cptr;
+	hbrBackground : cptr;
+	lpszMenuName : cptr;
+	lpszClassName : cstr;
+	hIconSm : cptr;
+}
+
+extern struct MSG {
+	hwnd : cptr;
+	message : u32;
+	wParam : u64;
+	lParam : i64;
+	time : u32;
+	x : i32;
+	y : i32;
+}
+
+extern struct RECT {
+	left : i32;
+	top : i32;
+	right : i32;
+	bottom : i32;
+}
+
+extern struct WinSystemInfo {
+	oem_id : u32;
+	page_size : u32;
+	min_app_addr : cptr;
+	max_app_addr : cptr;
+	active_proc_mask : u64;
+	num_processors : u32;
+	processor_type : u32;
+	alloc_granularity : u32;
+	processor_level : u16;
+	processor_revision : u16;
+}
+
+extern "kernel32.dll" fn GetModuleHandleA(module_name : cptr) : cptr;
+extern "kernel32.dll" fn GetSystemInfo(info : *WinSystemInfo) : void;
+extern "kernel32.dll" fn VirtualAlloc(address : cptr, size : u64, alloc_type : u32, protect : u32) : cptr;
+extern "kernel32.dll" fn VirtualProtect(address : cptr, size : u64, new_protect : u32, old_protect : *u32) : i32;
+extern "kernel32.dll" fn VirtualFree(address : cptr, size : u64, free_type : u32) : i32;
+extern "kernel32.dll" fn FlushInstructionCache(process : cptr, base_address : cptr, size : u64) : i32;
+extern "kernel32.dll" fn GetCurrentProcess() : cptr;
+extern "kernel32.dll" fn GetCurrentThreadStackLimits(low : *u64, high : *u64) : void;
+extern "kernel32.dll" fn QueryPerformanceFrequency(freq : *i64) : i32;
+extern "kernel32.dll" fn QueryPerformanceCounter(counter : *i64) : i32;
+extern "kernel32.dll" fn AcquireSRWLockExclusive(lock : *cptr) : void;
+extern "kernel32.dll" fn ReleaseSRWLockExclusive(lock : *cptr) : void;
+extern "user32.dll" fn RegisterClassExA(window_class : *const WNDCLASSEXA) : u16;
+extern "user32.dll" fn CreateWindowExA(ex_style : u32, class_name : cstr, window_name : cstr, style : u32,
+	x : i32, y : i32, width : i32, height : i32,
+	parent : cptr, menu : cptr, instance : cptr, param : cptr) : cptr;
+extern "user32.dll" fn AdjustWindowRect(rect : *RECT, style : u32, menu : i32) : i32;
+extern "user32.dll" fn DefWindowProcA(window : cptr, message : u32, wparam : u64, lparam : i64) : i64;
+extern "user32.dll" fn DestroyWindow(window : cptr) : i32;
+extern "user32.dll" fn ShowWindow(window : cptr, command : i32) : i32;
+extern "user32.dll" fn PeekMessageA(message : *MSG, window : cptr, filter_min : u32, filter_max : u32, remove : u32) : i32;
+extern "user32.dll" fn WaitMessage() : i32;
+extern "user32.dll" fn TranslateMessage(message : *const MSG) : i32;
+extern "user32.dll" fn DispatchMessageA(message : *const MSG) : i64;
+extern "user32.dll" fn LoadCursorA(instance : cptr, cursor_name : cptr) : cptr;
+
+def CS_VREDRAW = 0x0001;
+def CS_HREDRAW = 0x0002;
+def WS_OVERLAPPEDWINDOW = 0x00CF0000;
+def WS_FIXED_WINDOW = 0x00CA0000; // WS_OVERLAPPEDWINDOW without resizing
+def CW_USEDEFAULT = -2147483648;
+def SW_SHOWDEFAULT = 10;
+def PM_REMOVE = 0x0001;
+def IDC_ARROW = 32512;
+def COLOR_WINDOW = 5;
+
+def WM_DESTROY = 0x0002;
+def WM_SIZE = 0x0005;
+def WM_PAINT = 0x000F;
+def WM_CLOSE = 0x0010;
+def WM_KEYDOWN = 0x0100;
+def WM_KEYUP = 0x0101;
+def WM_MOUSEMOVE = 0x0200;
+def WM_LBUTTONDOWN = 0x0201;
+def WM_LBUTTONUP = 0x0202;
+def WM_RBUTTONDOWN = 0x0204;
+def WM_RBUTTONUP = 0x0205;
+def WM_MBUTTONDOWN = 0x0207;
+def WM_MBUTTONUP = 0x0208;
+
+def MEM_COMMIT = 0x1000;
+def MEM_RESERVE = 0x2000;
+def MEM_RELEASE = 0x8000;
+def PAGE_NOACCESS = 0x01;
+def PAGE_READWRITE = 0x04;
+def PAGE_EXECUTE_READ = 0x20;
+
+def QUEUE_SIZE = 256;
+
+// Windows delivers to a callback, this turns it into something that can be asked for events.
+var g_events : [QUEUE_SIZE]os.Event = zero;
+var g_first : i32 = 0;
+var g_count : i32 = 0;
+var g_windows : i32 = 0;
+var g_registered : bool = false;
+
+fn push(event : os.Event) : void {
+	if g_count == QUEUE_SIZE { return; }
+	g_events[(g_first + g_count) % QUEUE_SIZE] = event;
+	g_count += 1;
+}
+
+fn pop(event : *os.Event) : bool {
+	if g_count == 0 { return false; }
+	event.* = g_events[g_first];
+	g_first = (g_first + 1) % QUEUE_SIZE;
+	g_count -= 1;
+	return true;
+}
+
+// x and y are the two signed halves of lparam
+fn push_at(kind : os.EventKind, window : cptr, button : os.MouseButton, lparam : i64) : void {
+	const bits = lparam as u32;
+	const x = (bits & 0xffff) as u16 as i16 as i32;
+	const y = (bits >> 16) as u16 as i16 as i32;
+	push(os.Event { kind, window, .NONE, button, x, y });
+}
+
+fn push_key(kind : os.EventKind, window : cptr, wparam : u64) : void {
+	var key : os.Key = .NONE;
+	unroll for e in os.Key::values {
+		if wparam == e.value as u64 { key = e.value; }
+	}
+	push(os.Event { kind, window, key, .LEFT, 0, 0 });
+}
+
+// Called by Windows. `export` gives the function a C symbol whose address can be taken.
+export fn evox_os_window_proc(window : cptr, message : u32, wparam : u64, lparam : i64) : i64 {
+	if message == WM_CLOSE {
+		push(os.Event { .CLOSE, window, .NONE, .LEFT, 0, 0 });
+		return 0;
+	}
+	match message {
+		case WM_DESTROY: if g_windows > 0 { g_windows -= 1; }
+		// DefWindowProcA below clears the window, what is drawn after the event stays
+		case WM_PAINT: push(os.Event { .PAINT, window, .NONE, .LEFT, 0, 0 });
+		case WM_SIZE:
+			const bits = lparam as u32;
+			push(os.Event { .RESIZE, window, .NONE, .LEFT, (bits & 0xffff) as i32, (bits >> 16) as i32 });
+		case WM_KEYDOWN: push_key(.KEY_DOWN, window, wparam);
+		case WM_KEYUP: push_key(.KEY_UP, window, wparam);
+		case WM_MOUSEMOVE: push_at(.MOUSE_MOVE, window, .LEFT, lparam);
+		case WM_LBUTTONDOWN: push_at(.MOUSE_DOWN, window, .LEFT, lparam);
+		case WM_LBUTTONUP: push_at(.MOUSE_UP, window, .LEFT, lparam);
+		case WM_RBUTTONDOWN: push_at(.MOUSE_DOWN, window, .RIGHT, lparam);
+		case WM_RBUTTONUP: push_at(.MOUSE_UP, window, .RIGHT, lparam);
+		case WM_MBUTTONDOWN: push_at(.MOUSE_DOWN, window, .MIDDLE, lparam);
+		case WM_MBUTTONUP: push_at(.MOUSE_UP, window, .MIDDLE, lparam);
+		case: {}
+	}
+	return DefWindowProcA(window, message, wparam, lparam);
+}
+
+fn open_window(title : cstr, width : i32, height : i32, window_style : os.WindowStyle) : cptr {
+	const instance = GetModuleHandleA(null);
+	if not g_registered {
+		var window_class : WNDCLASSEXA = zero;
+		window_class.cbSize = sizeof(WNDCLASSEXA) as u32;
+		window_class.style = CS_HREDRAW | CS_VREDRAW;
+		window_class.lpfnWndProc = (evox_os_window_proc as cptr) as extern fn(cptr, u32, u64, i64) : i64;
+		window_class.hInstance = instance;
+		window_class.hCursor = LoadCursorA(null, IDC_ARROW as u64 as cptr);
+		window_class.hbrBackground = (COLOR_WINDOW + 1) as u64 as cptr;
+		window_class.lpszClassName = "evox.window";
+		if RegisterClassExA(&window_class) == 0 { return null; }
+		g_registered = true;
+	}
+
+	// the size asked for is that of the client area, without the frame
+	var rect = RECT { 0, 0, width, height };
+	const style : u32 = window_style == .FIXED ? WS_FIXED_WINDOW : WS_OVERLAPPEDWINDOW;
+	_ = AdjustWindowRect(&rect, style, 0);
+	const window = CreateWindowExA(0, "evox.window", title, style,
+		CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left, rect.bottom - rect.top, null, null, instance, null);
+	if window == null { return null; }
+	g_windows += 1;
+	_ = ShowWindow(window, SW_SHOWDEFAULT);
+	return window;
+}
+
+fn close_window(window : cptr) : void { _ = DestroyWindow(window); }
+
+fn poll_event(event : *os.Event) : bool {
+	var message : MSG = zero;
+	while g_count == 0 and PeekMessageA(&message, null, 0, 0, PM_REMOVE) != 0 {
+		_ = TranslateMessage(&message);
+		_ = DispatchMessageA(&message);
+	}
+	return pop(event);
+}
+
+fn wait_event(event : *os.Event) : bool {
+	while true {
+		if poll_event(event) { return true; }
+		if g_windows <= 0 { return false; }
+		_ = WaitMessage();
+	}
+	return false;
+}
+
+var g_qpc_frequency : i64 = 0;
+var g_qpc_initialized : bool = false;
+
+fn ticks() : u64 {
+	var counter : i64 = 0;
+	_ = QueryPerformanceCounter(&counter);
+	return counter as u64;
+}
+
+fn ticks_per_second() : u64 {
+	if not g_qpc_initialized {
+		_ = QueryPerformanceFrequency(&g_qpc_frequency);
+		g_qpc_initialized = true;
+	}
+	return g_qpc_frequency as u64;
+}
+
+fn page_size() : u64 {
+	var info : WinSystemInfo = zero;
+	GetSystemInfo(&info);
+	if info.page_size != 0 { return info.page_size as u64; }
+	return 4096;
+}
+
+fn cpu_count() : u32 {
+	var info : WinSystemInfo = zero;
+	GetSystemInfo(&info);
+	if info.num_processors != 0 { return info.num_processors; }
+	return 1;
+}
+
+fn stack_limits(left : *u64, size : *u64) : void {
+	var low : u64 = 0;
+	var high : u64 = 0;
+	GetCurrentThreadStackLimits(&low, &high);
+	var here : u8 = 0;
+	left.* = ((&here) as cptr) as u64 - low;
+	size.* = high - low;
+}
+
+fn reserve(size : u64) : cptr {
+	return VirtualAlloc(null, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+fn commit(address : cptr, size : u64) : bool {
+	return VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE) != null;
+}
+
+fn release(address : cptr, size : u64) : void {
+	if address != null {
+		_ = VirtualFree(address, 0, MEM_RELEASE);
+	}
+}
+
+fn alloc_exec(size : u64) : cptr {
+	return VirtualAlloc(null, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+fn protect_exec(address : cptr, size : u64) : bool {
+	var old_protect : u32 = 0;
+	if VirtualProtect(address, size, PAGE_EXECUTE_READ, &old_protect) == 0 {
+		return false;
+	}
+	_ = FlushInstructionCache(GetCurrentProcess(), address, size);
+	return true;
+}
+
+fn free_exec(address : cptr, size : u64) : void {
+	if address != null {
+		_ = VirtualFree(address, 0, MEM_RELEASE);
+	}
+}
+
+fn lock(handle : *cptr) : void { AcquireSRWLockExclusive(handle); }
+fn unlock(handle : *cptr) : void { ReleaseSRWLockExclusive(handle); }

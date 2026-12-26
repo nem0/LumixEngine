@@ -217,12 +217,36 @@ fn is_negative_literal(expr : *Expression) : bool {
 	return unary.op == .MINUS and unary.expression.kind == .INT_LITERAL;
 }
 
+// A left operand which fails the quiet check is checked again, so a chain of operators with an error
+// in it would be walked twice for each of its terms. Within one outermost quiet check nothing changes,
+// so what failed once is not tried again.
 fn check_binary_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, hint : ?*ResolvedType) : ?*Expression {
 	const bin = cast(expr, BinaryExpression);
+	const quiet = c.probe_depth > 0 and c.suppress_errors > 0;
+	if quiet {
+		if hint == null and bin.failed_unhinted == c.probe { return null; }
+		if hint != null and bin.failed_hinted == c.probe and cptr_of(bin.failed_hint) == cptr_of(hint) { return null; }
+	}
+	const result = check_binary_operands(c, unit, ctx, expr, hint);
+	if quiet and result == null {
+		if hint == null { bin.failed_unhinted = c.probe; }
+		else {
+			bin.failed_hinted = c.probe;
+			bin.failed_hint = hint;
+		}
+	}
+	return result;
+}
+
+fn check_binary_operands(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, hint : ?*ResolvedType) : ?*Expression {
+	const bin = cast(expr, BinaryExpression);
 	// lhs is probed first because context-dependent syntax may need rhs as its hint, e.g. .Idle == e
+	if c.probe_depth == 0 { c.probe += 1; }
+	c.probe_depth += 1;
 	c.suppress_errors += 1;
 	var lhs = check_expr(c, unit, ctx, bin.lhs, no_type());
 	c.suppress_errors -= 1;
+	c.probe_depth -= 1;
 	// typeless struct literals are not allowed in operators
 	var lhs_is_struct = false;
 	if const lhs_value = lhs { lhs_is_struct = lhs_value.resolved_type.kind == .STRUCT; }

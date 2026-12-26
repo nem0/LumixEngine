@@ -47,6 +47,14 @@ struct TreeItem {
 	float max_scale;
 };
 
+float3 toView(Instance instance, float3 local_pos) {
+	return instance.pos + rotateByQuat(instance.rot, local_pos * instance.scale);
+}
+
+float maxScale(float3 scale) {
+	return max(scale.x, max(scale.y, scale.z));
+}
+
 // false if no cluster of a level or of a group can be selected by the error, then the level or the group is skipped with all its clusters. `lod_bounds` is the sphere that the distance
 // is measured from: the spheres of lod and parent bounds of the clusters, which are inside it. `unrefined`: a cluster has children that are not loaded.
 bool isErrorNeeded(float4 lod_bounds, float min_error, float max_parent_error, bool unrefined, Instance instance, float max_scale) {
@@ -54,7 +62,7 @@ bool isErrorNeeded(float4 lod_bounds, float min_error, float max_parent_error, b
 
 	// The distance of a cluster is measured from the sphere of its lod bounds (or the one of its parent), which is inside the lod sphere:
 	// it is not nearer than the nearest point of the sphere and not farther than the farthest one.
-	float3 lod_center = instance.pos + rotateByQuat(instance.rot, lod_bounds.xyz * instance.scale);
+	float3 lod_center = toView(instance, lod_bounds.xyz);
 	float lod_radius = lod_bounds.w * max_scale;
 	float to_center = length(lod_center);
 	float near_dist = u.is_ortho ? 1 : max(to_center - lod_radius, 1e-4);

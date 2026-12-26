@@ -7,7 +7,7 @@ import "bytecode"
 import "list"
 import "base"
 import "check/core"
-import "ssa/ir"
+import "ssa/ir" as ssa
 import "ssa/emit_bc_layout"
 import "ssa/emit_bc_inst"
 import "ssa/emit_bc_fuse"
@@ -25,7 +25,7 @@ struct IndexedFusion {
 }
 
 struct ActiveRegion {
-	kind : SsaOp;
+	kind : ssa.Opcode;
 	region_val : u32;
 	loop_header_offset : u32;
 	body_block : u32;
@@ -37,10 +37,10 @@ struct ActiveRegion {
 struct BcEmitter {
 	host : *ex_host;
 	scratch : *ex_arena;
-	mod : *SsaModule;
+	mod : *ssa.Module;
 	code : List(u32);
 	source_map : List(ex_bytecode_source_map_entry);
-	fn_current : *SsaFunction;
+	fn_current : *ssa.Function;
 	fn_code_start : u32;
 	cur_loc : u32;
 	val_slot : List(u32);
@@ -75,7 +75,7 @@ fn push_word64(e : *BcEmitter, value : u64) : void {
 }
 
 fn record_source_map(e : *BcEmitter, loc : u32) : void {
-	if loc == SSA_INVALID_LOC { return; }
+	if loc == ssa.INVALID_LOC { return; }
 	const at = code_size(e);
 	if e.source_map.size > 0 {
 		const last = e.source_map.at(e.source_map.size - 1);
@@ -143,7 +143,7 @@ fn scratch_slot(e : *BcEmitter, offset : u32) : u32 {
 }
 
 fn value_size(e : *BcEmitter, value : u32) : u32 {
-	return type_size(e, ssa_inst_at(e.fn_current, value).value_type);
+	return type_size(e, ssa.inst_at(e.fn_current, value).value_type);
 }
 
 fn load_reg(e : *BcEmitter, value : u32, scratch_index : u32) : u8 {
@@ -272,7 +272,7 @@ fn emit_parallel_copy(e : *BcEmitter, copies : *List(PendingCopy)) : void {
 	}
 }
 
-fn ssa_type_to_ex_kind(k : SsaTypeKind) : ex_type_kind {
+fn ssa_type_to_ex_kind(k : ssa.TypeKind) : ex_type_kind {
 	match k {
 		case .VOID: return .EX_TYPE_VOID;
 		case .BOOL: return .EX_TYPE_BOOL;
@@ -296,10 +296,10 @@ fn kind_byte(k : ex_type_kind) : u8 { return (k as i32) as u8; }
 fn kind_word(k : ex_type_kind) : u32 { return (k as i32) as u32; }
 
 fn emit_block(e : *BcEmitter, block_id : u32) : void {
-	const block = ssa_block_at(e.fn_current, block_id);
+	const block = ssa.block_at(e.fn_current, block_id);
 	for i in 0..block.insts.size {
 		const id = block.insts.at(i).*;
-		const inst = ssa_inst_at(e.fn_current, id);
+		const inst = ssa.inst_at(e.fn_current, id);
 		if inst.op == .NOP or is_skipped(e, id) { continue; }
 		e.cur_loc = e.fn_current.locs.at(id as i32).*;
 		emit_instruction(e, id, inst);
@@ -314,23 +314,26 @@ fn host_array(e : *BcEmitter, size : u64, alignment : u64) : cptr {
 fn emit_param_load(e : *BcEmitter, dst : u32, src : u32, size : u32, scalar : bool) : void {
 	if scalar and fits_in_reg(dst) and src <= 65535 {
 		var op = Op.LOAD_F64;
-		if size == 1 { op = .LOAD_F8; }
-		else if size == 2 { op = .LOAD_F16; }
-		else if size == 4 { op = .LOAD_F32; }
+		match size {
+			case 1: op = .LOAD_F8;
+			case 2: op = .LOAD_F16;
+			case 4: op = .LOAD_F32;
+			case: {}
+		}
 		ad(e, op, reg_of_off(dst), src as u16);
 	}
 	else { emit_copy(e, dst, src, size); }
 }
 
-fn emit_prologue(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc) : void {
-	if f.entry_block == SSA_INVALID_BLOCK { return; }
-	const entry = ssa_block_at(f, f.entry_block);
+fn emit_prologue(e : *BcEmitter, f : *ssa.Function, out_fn : *ex_function_bc) : void {
+	if f.entry_block == ssa.INVALID_BLOCK { return; }
+	const entry = ssa.block_at(f, f.entry_block);
 	if e.params_relocated {
-		e.cur_loc = SSA_INVALID_LOC;
+		e.cur_loc = ssa.INVALID_LOC;
 		emit_copy(e, e.param_save_base, 0, e.params_raw_size);
 		for i in 0..entry.params.size {
 			const param = entry.params.at(i).*;
-			const param_type = ssa_inst_at(f, param).value_type;
+			const param_type = ssa.inst_at(f, param).value_type;
 			if not is_scalar_type(e, param_type) { continue; }
 			emit_param_load(e, slot_of(e, param), e.param_save_base + get_u32(&e.param_raw_offsets, i as u32), type_size(e, param_type), true);
 		}
@@ -338,11 +341,11 @@ fn emit_prologue(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc) : v
 	else if e.params_need_unpack {
 		// Unpack in reverse order into 8-byte-aligned slots (ex_call / CALL_INDIRECT).
 		// Direct calls pass aligned args and enter at fast_entry_offset.
-		e.cur_loc = SSA_INVALID_LOC;
+		e.cur_loc = ssa.INVALID_LOC;
 		var i = entry.params.size - 1;
 		while i >= 0 {
 			const param = entry.params.at(i).*;
-			const param_type = ssa_inst_at(f, param).value_type;
+			const param_type = ssa.inst_at(f, param).value_type;
 			const raw = get_u32(&e.param_raw_offsets, i as u32);
 			const dst = slot_of(e, param);
 			if dst != raw { emit_param_load(e, dst, raw, type_size(e, param_type), is_scalar_type(e, param_type)); }
@@ -352,7 +355,7 @@ fn emit_prologue(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc) : v
 	}
 }
 
-fn emit_debug_info(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc, source_map_start : i32) : void {
+fn emit_debug_info(e : *BcEmitter, f : *ssa.Function, out_fn : *ex_function_bc, source_map_start : i32) : void {
 	const count = e.source_map.size - source_map_start;
 	if count > 0 {
 		const memory = host_array(e, array_bytes(ex_bytecode_source_map_entry, count), 4);
@@ -370,7 +373,7 @@ fn emit_debug_info(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc, s
 	var named : u32 = 0;
 	for i in 0..f.allocas.size {
 		const meta = f.allocas.at(i);
-		if meta.name.length > 0 and ssa_inst_at(f, meta.alloca_inst).op == .ALLOCA { named += 1; }
+		if meta.name.length > 0 and ssa.inst_at(f, meta.alloca_inst).op == .ALLOCA { named += 1; }
 	}
 	if named == 0 { return; }
 	const stride = sizeof(ex_bytecode_local_debug_entry) as u64;
@@ -378,7 +381,7 @@ fn emit_debug_info(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc, s
 	var written : u64 = 0;
 	for i in 0..f.allocas.size {
 		const meta = f.allocas.at(i);
-		const alloca_inst = ssa_inst_at(f, meta.alloca_inst);
+		const alloca_inst = ssa.inst_at(f, meta.alloca_inst);
 		if meta.name.length <= 0 or alloca_inst.op != .ALLOCA { continue; }
 		const entry = cast(byte_at(memory, written * stride), ex_bytecode_local_debug_entry);
 		written += 1;
@@ -393,7 +396,7 @@ fn emit_debug_info(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc, s
 	out_fn.local_count = named;
 }
 
-fn emit_function(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc) : void {
+fn emit_function(e : *BcEmitter, f : *ssa.Function, out_fn : *ex_function_bc) : void {
 	e.fn_current = f;
 	mem.memset(mem.bytes_from_ptr(out_fn as cptr, sizeof(ex_function_bc) as i64), 0);
 	out_fn.name = view_of(f.name);
@@ -402,7 +405,7 @@ fn emit_function(e : *BcEmitter, f : *SsaFunction, out_fn : *ex_function_bc) : v
 	out_fn.is_builtin_native = f.is_builtin_native;
 	out_fn.return_size = type_size(e, f.return_type);
 	out_fn.return_kind = f.return_ex_kind;
-	if f.return_ex_kind == .EX_TYPE_INVALID { out_fn.return_kind = ssa_type_to_ex_kind(ssa_get_type(e.mod, f.return_type).kind); }
+	if f.return_ex_kind == .EX_TYPE_INVALID { out_fn.return_kind = ssa_type_to_ex_kind(ssa.get_type(e.mod, f.return_type).kind); }
 	out_fn.return_type_index = f.return_ex_type_index;
 	for i in 0..f.param_types.size { out_fn.param_size += type_size(e, f.param_types.at(i).*); }
 
@@ -436,12 +439,12 @@ fn to_host(host : *ex_host, list : *List($T)) : cptr {
 	return memory;
 }
 
-fn new_emitter(host : *ex_host, scratch : *ex_arena, mod : *SsaModule) : *BcEmitter {
+fn new_emitter(host : *ex_host, scratch : *ex_arena, mod : *ssa.Module) : *BcEmitter {
 	const e = alloc_zeroed(scratch, BcEmitter);
 	e.host = host;
 	e.scratch = scratch;
 	e.mod = mod;
-	e.cur_loc = SSA_INVALID_LOC;
+	e.cur_loc = ssa.INVALID_LOC;
 	e.code.init(scratch);
 	e.source_map.init(scratch);
 	e.val_slot.init(scratch);
@@ -458,7 +461,7 @@ fn new_emitter(host : *ex_host, scratch : *ex_arena, mod : *SsaModule) : *BcEmit
 	return e;
 }
 
-fn copy_module_tables(host : *ex_host, mod : *SsaModule, bc : *ex_bytecode) : void {
+fn copy_module_tables(host : *ex_host, mod : *ssa.Module, bc : *ex_bytecode) : void {
 	bc.units = to_host(host, &mod.units) as ?*ex_bytecode_unit;
 	bc.unit_count = mod.units.size as u32;
 	bc.unit_imports = to_host(host, &mod.unit_imports) as ?*u32;
@@ -489,7 +492,7 @@ fn copy_module_tables(host : *ex_host, mod : *SsaModule, bc : *ex_bytecode) : vo
 	bc.type_enum_value_capacity = bc.type_enum_value_count;
 }
 
-fn ssa_emit_bytecode(mod : *SsaModule, host : *ex_host, scratch : *ex_arena, do_optimize : bool) : *ex_bytecode {
+fn ssa_emit_bytecode(mod : *ssa.Module, host : *ex_host, scratch : *ex_arena, do_optimize : bool) : *ex_bytecode {
 	const bc = alloc_zeroed(&host.arena, ex_bytecode);
 	bc.host = host as cptr;
 	bc.arena = (&host.arena) as cptr;

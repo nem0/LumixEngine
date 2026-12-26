@@ -4,21 +4,21 @@ import "capi_types"
 import "bytecode"
 import "list"
 import "base"
-import "ssa/ir"
+import "ssa/ir" as ssa
 import "ssa/emit_bc"
 import "ssa/emit_bc_layout"
 import "ssa/emit_bc_fuse"
 
-fn kind_of_type(e : *BcEmitter, tid : u32) : SsaTypeKind {
-	const t = ssa_get_type(e.mod, tid);
+fn kind_of_type(e : *BcEmitter, tid : u32) : ssa.TypeKind {
+	const t = ssa.get_type(e.mod, tid);
 	return t.kind;
 }
 
-fn operand_kind(e : *BcEmitter, value : u32) : SsaTypeKind {
-	return kind_of_type(e, ssa_inst_at(e.fn_current, value).value_type);
+fn operand_kind(e : *BcEmitter, value : u32) : ssa.TypeKind {
+	return kind_of_type(e, ssa.inst_at(e.fn_current, value).value_type);
 }
 
-fn division_op(op : SsaOp, k : SsaTypeKind) : Op {
+fn division_op(op : ssa.Opcode, k : ssa.TypeKind) : Op {
 	if op == .DIV {
 		match k {
 			case .I8: return .DIV_I8;
@@ -47,21 +47,21 @@ fn division_op(op : SsaOp, k : SsaTypeKind) : Op {
 	}
 }
 
-fn arithmetic_op_code(op : SsaOp, k : SsaTypeKind, size : u32) : Op {
+fn arithmetic_op_code(op : ssa.Opcode, k : ssa.TypeKind, size : u32) : Op {
 	if k == .F32 { return op == .ADD ? .ADD_F32 : (op == .SUB ? .SUB_F32 : .MUL_F32); }
 	if k == .F64 { return op == .ADD ? .ADD_F64 : (op == .SUB ? .SUB_F64 : .MUL_F64); }
 	if size == 8 { return op == .ADD ? .ADD_I64 : (op == .SUB ? .SUB_I64 : .MUL_I64); }
 	return op == .ADD ? .ADD_I32 : (op == .SUB ? .SUB_I32 : .MUL_I32);
 }
 
-fn bitwise_op_code(op : SsaOp, size : u32) : Op {
+fn bitwise_op_code(op : ssa.Opcode, size : u32) : Op {
 	const wide = size == 8;
 	if op == .BIT_AND { return wide ? .BAND_64 : .BAND_32; }
 	if op == .BIT_OR { return wide ? .BOR_64 : .BOR_32; }
 	return wide ? .BXOR_64 : .BXOR_32;
 }
 
-fn shift_right_op(k : SsaTypeKind) : Op {
+fn shift_right_op(k : ssa.TypeKind) : Op {
 	match k {
 		case .I8: return .SHR_I8;
 		case .U8: return .SHR_U8;
@@ -75,7 +75,7 @@ fn shift_right_op(k : SsaTypeKind) : Op {
 	}
 }
 
-fn compare_op_code(op : SsaOp) : Op {
+fn compare_op_code(op : ssa.Opcode) : Op {
 	match op {
 		case .EQ: return .EQ;
 		case .NE: return .NE;
@@ -87,7 +87,7 @@ fn compare_op_code(op : SsaOp) : Op {
 }
 
 // `op dst, lhs, rhs` with spilled operands going through scratch.
-fn emit_three_reg(e : *BcEmitter, op : Op, inst : *SsaInst, dst : u32, size : u32) : void {
+fn emit_three_reg(e : *BcEmitter, op : Op, inst : *ssa.Inst, dst : u32, size : u32) : void {
 	const lr = load_reg(e, inst.op0, 0);
 	const rr = load_reg(e, inst.op1, 1);
 	const dr = dst_reg(e, dst, 0);
@@ -95,23 +95,26 @@ fn emit_three_reg(e : *BcEmitter, op : Op, inst : *SsaInst, dst : u32, size : u3
 	flush_dst(e, dst, size, 0);
 }
 
-fn emit_two_reg(e : *BcEmitter, op : Op, inst : *SsaInst, dst : u32, size : u32) : void {
+fn emit_two_reg(e : *BcEmitter, op : Op, inst : *ssa.Inst, dst : u32, size : u32) : void {
 	const lr = load_reg(e, inst.op0, 0);
 	const dr = dst_reg(e, dst, 0);
 	abc(e, op, dr, lr, 0);
 	flush_dst(e, dst, size, 0);
 }
 
-fn emit_load(e : *BcEmitter, inst : *SsaInst, dst : u32, size : u32) : void {
-	const base = ssa_inst_at(e.fn_current, inst.op0);
-	const scalar = ssa_type_is_scalar(kind_of_type(e, inst.value_type));
+fn emit_load(e : *BcEmitter, inst : *ssa.Inst, dst : u32, size : u32) : void {
+	const base = ssa.inst_at(e.fn_current, inst.op0);
+	const scalar = ssa.type_is_scalar(kind_of_type(e, inst.value_type));
 	if base.op == .ALLOCA {
 		const src_off = get_u32(&e.alloca_slot, inst.op0) + inst.aux_u32;
 		if fits_in_reg(dst) and scalar and src_off <= 65535 and not fits_in_reg(src_off) {
 			var op = Op.LOAD_F64;
-			if size == 1 { op = .LOAD_F8; }
-			else if size == 2 { op = .LOAD_F16; }
-			else if size == 4 { op = .LOAD_F32; }
+			match size {
+				case 1: op = .LOAD_F8;
+				case 2: op = .LOAD_F16;
+				case 4: op = .LOAD_F32;
+				case: {}
+			}
 			ad(e, op, reg_of_off(dst), src_off as u16);
 		}
 		else { emit_copy(e, dst, src_off, size); }
@@ -128,23 +131,26 @@ fn emit_load(e : *BcEmitter, inst : *SsaInst, dst : u32, size : u32) : void {
 	push_word(e, size);
 }
 
-fn emit_store_inst(e : *BcEmitter, inst : *SsaInst) : void {
-	const value_type = ssa_inst_at(e.fn_current, inst.op1).value_type;
+fn emit_store_inst(e : *BcEmitter, inst : *ssa.Inst) : void {
+	const value_type = ssa.inst_at(e.fn_current, inst.op1).value_type;
 	const size = type_size(e, value_type);
-	const scalar = ssa_type_is_scalar(kind_of_type(e, value_type));
-	const base = ssa_inst_at(e.fn_current, inst.op0);
+	const scalar = ssa.type_is_scalar(kind_of_type(e, value_type));
+	const base = ssa.inst_at(e.fn_current, inst.op0);
 	const value_slot = slot_of(e, inst.op1);
 	if base.op == .ALLOCA {
 		const dst_off = get_u32(&e.alloca_slot, inst.op0) + inst.aux_u32;
 		if fits_in_reg(value_slot) and scalar and dst_off <= 65535 and not fits_in_reg(dst_off) {
 			var op = Op.STORE_F64;
-			if size == 1 { op = .STORE_F8; }
-			else if size == 2 { op = .STORE_F16; }
-			else if size == 4 { op = .STORE_F32; }
+			match size {
+				case 1: op = .STORE_F8;
+				case 2: op = .STORE_F16;
+				case 4: op = .STORE_F32;
+				case: {}
+			}
 			ad(e, op, reg_of(e, inst.op1), dst_off as u16);
 		}
 		else { emit_copy(e, dst_off, value_slot, size); }
-		if (base.flags & SSA_ALLOCA_HAS_INIT) != 0 and get_u32(&e.alloca_scope_begin, inst.op0) == 0xffffffff {
+		if (base.flags & ssa.ALLOCA_HAS_INIT) != 0 and get_u32(&e.alloca_scope_begin, inst.op0) == 0xffffffff {
 			set_u32(&e.alloca_scope_begin, inst.op0, code_size(e) - e.fn_code_start);
 		}
 		return;
@@ -172,22 +178,22 @@ fn grow_frame(e : *BcEmitter, needed : u32) : void {
 	if needed > e.max_frame_size { e.max_frame_size = needed; }
 }
 
-fn emit_slice_sub(e : *BcEmitter, inst : *SsaInst, dst : u32) : void {
+fn emit_slice_sub(e : *BcEmitter, inst : *ssa.Inst, dst : u32) : void {
 	var src_slice = scratch_slot(e, 0);
-	if (inst.flags & (SSA_SLICE_SOURCE_IS_ARRAY | SSA_SLICE_SOURCE_IS_SCALAR)) != 0 {
-		if ssa_inst_at(e.fn_current, inst.op0).op == .ALLOCA {
+	if (inst.flags & (ssa.SLICE_SOURCE_IS_ARRAY | ssa.SLICE_SOURCE_IS_SCALAR)) != 0 {
+		if ssa.inst_at(e.fn_current, inst.op0).op == .ALLOCA {
 			abc(e, .FRAME_PTR, reg_of_off(src_slice), 0, 0);
 			push_word(e, get_u32(&e.alloca_slot, inst.op0));
 		}
 		else { emit_copy(e, src_slice, slot_of(e, inst.op0), 8); }
-		emit_load_const(e, src_slice + 8, SSA_TYPE_I64, inst.imm_u64);
+		emit_load_const(e, src_slice + 8, ssa.TYPE_I64, inst.imm_u64);
 	}
 	else { src_slice = slot_of(e, inst.op0); }
 	var begin_slot = scratch_slot(e, 16);
 	var end_slot = scratch_slot(e, 24);
-	if inst.op1 != SSA_INVALID_VAL { begin_slot = slot_of(e, inst.op1); }
-	else { emit_load_const(e, begin_slot, SSA_TYPE_I64, 0); }
-	if inst.op2 != SSA_INVALID_VAL { end_slot = slot_of(e, inst.op2); }
+	if inst.op1 != ssa.INVALID_VAL { begin_slot = slot_of(e, inst.op1); }
+	else { emit_load_const(e, begin_slot, ssa.TYPE_I64, 0); }
+	if inst.op2 != ssa.INVALID_VAL { end_slot = slot_of(e, inst.op2); }
 	else { emit_copy(e, end_slot, src_slice + 8, 8); }
 	abc(e, .SLICE, 0, 0, 0);
 	push_word(e, dst);
@@ -197,21 +203,21 @@ fn emit_slice_sub(e : *BcEmitter, inst : *SsaInst, dst : u32) : void {
 	push_word(e, inst.aux_u32);
 }
 
-fn uses_aligned_abi(e : *BcEmitter, f : *SsaFunction) : bool {
+fn uses_aligned_abi(e : *BcEmitter, f : *ssa.Function) : bool {
 	if f.is_extern or not f.has_body { return false; }
 	var aligned : u32 = 0;
 	for i in 0..f.param_types.size { aligned += slot_alloc_size(e, f.param_types.at(i).*); }
 	return aligned <= 512;
 }
 
-fn emit_call_direct(e : *BcEmitter, id : u32, inst : *SsaInst, dst : u32, size : u32) : void {
+fn emit_call_direct(e : *BcEmitter, id : u32, inst : *ssa.Inst, dst : u32, size : u32) : void {
 	const callee = e.mod.functions.at(inst.aux_u32 as i32).* else panic("call to a function that was never lowered");
 	const aligned_abi = uses_aligned_abi(e, callee);
 	const base = get_u32(&e.call_arg_base, id);
 	var arg_off = base;
 	for i in 0..(inst.extra_count as u32) {
 		const value = extra_of(e.fn_current, inst, i);
-		const arg_type = ssa_inst_at(e.fn_current, value).value_type;
+		const arg_type = ssa.inst_at(e.fn_current, value).value_type;
 		const arg_size = type_size(e, arg_type);
 		emit_copy(e, arg_off, slot_of(e, value), arg_size);
 		arg_off += aligned_abi ? slot_alloc_size(e, arg_type) : arg_size;
@@ -228,7 +234,7 @@ fn emit_call_direct(e : *BcEmitter, id : u32, inst : *SsaInst, dst : u32, size :
 	if size > 0 { emit_copy(e, dst, base, size); }
 }
 
-fn emit_call_indirect(e : *BcEmitter, inst : *SsaInst, dst : u32, size : u32) : void {
+fn emit_call_indirect(e : *BcEmitter, inst : *ssa.Inst, dst : u32, size : u32) : void {
 	const base = e.call_window_base;
 	emit_copy(e, base, slot_of(e, inst.op0), 4);
 	var arg_off = base + 4;
@@ -264,7 +270,7 @@ fn find_target(e : *BcEmitter, depth_in : u32, loops_only : bool) : ?*ActiveRegi
 	return null;
 }
 
-fn open_active(e : *BcEmitter, kind : SsaOp, id : u32, body : u32) : *ActiveRegion {
+fn open_active(e : *BcEmitter, kind : ssa.Opcode, id : u32, body : u32) : *ActiveRegion {
 	const region = alloc_zeroed(e.scratch, ActiveRegion);
 	region.kind = kind;
 	region.region_val = id;
@@ -280,7 +286,7 @@ fn close_active(e : *BcEmitter, region : *ActiveRegion) : void {
 	e.active_regions.size -= 1;
 }
 
-fn copy_region_results(e : *BcEmitter, inst : *SsaInst, region_val : u32) : void {
+fn copy_region_results(e : *BcEmitter, inst : *ssa.Inst, region_val : u32) : void {
 	if inst.extra_count == 0 { return; }
 	const base = get_u32(&e.region_res_base, region_val);
 	for i in 0..(inst.extra_count as u32) {
@@ -290,9 +296,9 @@ fn copy_region_results(e : *BcEmitter, inst : *SsaInst, region_val : u32) : void
 }
 
 // Copies loop initial or next values into the loop params.
-fn emit_loop_params(e : *BcEmitter, inst : *SsaInst, body_block : u32) : void {
+fn emit_loop_params(e : *BcEmitter, inst : *ssa.Inst, body_block : u32) : void {
 	if inst.extra_count == 0 { return; }
-	const body = ssa_block_at(e.fn_current, body_block);
+	const body = ssa.block_at(e.fn_current, body_block);
 	var copies : List(PendingCopy) = undefined;
 	copies.init(e.scratch);
 	for i in 0..(inst.extra_count as u32) {
@@ -303,13 +309,13 @@ fn emit_loop_params(e : *BcEmitter, inst : *SsaInst, body_block : u32) : void {
 	emit_parallel_copy(e, &copies);
 }
 
-fn emit_if_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
-	const region = open_active(e, .IF, id, SSA_INVALID_BLOCK);
+fn emit_if_inst(e : *BcEmitter, id : u32, inst : *ssa.Inst) : void {
+	const region = open_active(e, .IF, id, ssa.INVALID_BLOCK);
 	var jump_else : JumpPatch = undefined;
-	if fusable_condition(e, inst, false) { jump_else = emit_cmp_jump_for_inst(e, ssa_inst_at(e.fn_current, inst.op0), false); }
+	if fusable_condition(e, inst, false) { jump_else = emit_cmp_jump_for_inst(e, ssa.inst_at(e.fn_current, inst.op0), false); }
 	else { jump_else = emit_cond_jump_placeholder(e, .JZ, load_reg(e, inst.op0, 0)); }
 	emit_block(e, inst.block0);
-	if inst.block1 != SSA_INVALID_BLOCK {
+	if inst.block1 != ssa.INVALID_BLOCK {
 		const jump_end = emit_jump_placeholder(e);
 		patch_jump(e, jump_else, code_size(e));
 		emit_block(e, inst.block1);
@@ -319,61 +325,61 @@ fn emit_if_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 	close_active(e, region);
 }
 
-fn emit_exit_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
+fn emit_exit_inst(e : *BcEmitter, id : u32, inst : *ssa.Inst) : void {
 	var target = find_target(e, inst.aux_u32, false) else { panic("BREAK without a target"); };
 	copy_region_results(e, inst, target.region_val);
 	// A BREAK ending the immediately enclosing BLOCK falls through.
 	var fallthrough = false;
 	const top = e.active_regions.at(e.active_regions.size - 1).*;
 	if target == top and target.kind == .BLOCK {
-		const block = ssa_block_at(e.fn_current, inst.block);
+		const block = ssa.block_at(e.fn_current, inst.block);
 		if block.insts.size > 0 and block.insts.at(block.insts.size - 1).* == id {
-			fallthrough = ssa_inst_at(e.fn_current, target.region_val).block0 == inst.block;
+			fallthrough = ssa.inst_at(e.fn_current, target.region_val).block0 == inst.block;
 		}
 	}
 	if not fallthrough { _ = target.break_patches.push(emit_jump_placeholder(e)); }
 }
 
-fn fusable_condition(e : *BcEmitter, inst : *SsaInst, jump_if_true : bool) : bool {
-	if not e.do_optimize or inst.op0 == SSA_INVALID_VAL { return false; }
-	const ci = ssa_inst_at(e.fn_current, inst.op0);
+fn fusable_condition(e : *BcEmitter, inst : *ssa.Inst, jump_if_true : bool) : bool {
+	if not e.do_optimize or inst.op0 == ssa.INVALID_VAL { return false; }
+	const ci = ssa.inst_at(e.fn_current, inst.op0);
 	if not is_comparison(ci.op) or ci.block != inst.block { return false; }
 	var jump = Op.JZ;
 	return cmp_jump_op(ci.op, operand_kind(e, ci.op0), jump_if_true, &jump);
 }
 
 // `if (cond) { break }` as a single conditional jump.
-fn emit_conditional_exit(e : *BcEmitter, inst : *SsaInst) : bool {
-	if not e.do_optimize or inst.result_count != 0 or inst.block1 != SSA_INVALID_BLOCK { return false; }
+fn emit_conditional_exit(e : *BcEmitter, inst : *ssa.Inst) : bool {
+	if not e.do_optimize or inst.result_count != 0 or inst.block1 != ssa.INVALID_BLOCK { return false; }
 	const only = only_live_inst(e, e.fn_current, inst.block0);
-	if only == SSA_INVALID_VAL { return false; }
-	const exit_inst = ssa_inst_at(e.fn_current, only);
+	if only == ssa.INVALID_VAL { return false; }
+	const exit_inst = ssa.inst_at(e.fn_current, only);
 	if exit_inst.op != .BREAK or exit_inst.extra_count != 0 { return false; }
 	var target = find_target(e, exit_inst.aux_u32, false) else { return false; };
 	if fusable_condition(e, inst, true) {
-		_ = target.break_patches.push(emit_cmp_jump_for_inst(e, ssa_inst_at(e.fn_current, inst.op0), true));
+		_ = target.break_patches.push(emit_cmp_jump_for_inst(e, ssa.inst_at(e.fn_current, inst.op0), true));
 	} else {
 		_ = target.break_patches.push(emit_cond_jump_placeholder(e, .JNZ, load_reg(e, inst.op0, 0)));
 	}
 	return true;
 }
 
-fn emit_at(e : *BcEmitter, block : *SsaBlock, index : i32) : void {
+fn emit_at(e : *BcEmitter, block : *ssa.Block, index : i32) : void {
 	const id = block.insts.at(index).*;
-	const inst = ssa_inst_at(e.fn_current, id);
+	const inst = ssa.inst_at(e.fn_current, id);
 	if inst.op == .NOP or is_skipped(e, id) { return; }
 	e.cur_loc = e.fn_current.locs.at(id as i32).*;
 	emit_instruction(e, id, inst);
 }
 
 // Position of the leading guard of an invertible loop, or -1. `last` receives the trailing CONTINUE.
-fn find_loop_guard(e : *BcEmitter, body : *SsaBlock, last : *i32) : i32 {
+fn find_loop_guard(e : *BcEmitter, body : *ssa.Block, last : *i32) : i32 {
 	const f = e.fn_current;
 	if not e.do_optimize or body.params.size != 0 or body.insts.size < 2 { return -1; }
 	var k = body.insts.size - 1;
 	while k >= 0 {
 		const kid = body.insts.at(k).*;
-		const ki = ssa_inst_at(f, kid);
+		const ki = ssa.inst_at(f, kid);
 		if ki.op != .NOP and not is_skipped(e, kid) {
 			if ki.op == .CONTINUE and ki.aux_u32 == 0 { last.* = k; }
 			break;
@@ -383,24 +389,24 @@ fn find_loop_guard(e : *BcEmitter, body : *SsaBlock, last : *i32) : i32 {
 	if last.* <= 0 { return -1; }
 	for i in 0..last.* {
 		const kid = body.insts.at(i).*;
-		const ki = ssa_inst_at(f, kid);
+		const ki = ssa.inst_at(f, kid);
 		if ki.op == .NOP or is_skipped(e, kid) { continue; }
 		if ki.op == .IF {
-			if ki.result_count != 0 or ki.block1 != SSA_INVALID_BLOCK or ki.op0 == SSA_INVALID_VAL { return -1; }
+			if ki.result_count != 0 or ki.block1 != ssa.INVALID_BLOCK or ki.op0 == ssa.INVALID_VAL { return -1; }
 			const only = only_live_inst(e, f, ki.block0);
-			if only == SSA_INVALID_VAL { return -1; }
-			const exit_inst = ssa_inst_at(f, only);
+			if only == ssa.INVALID_VAL { return -1; }
+			const exit_inst = ssa.inst_at(f, only);
 			if exit_inst.op != .BREAK or exit_inst.aux_u32 != 0 or exit_inst.extra_count != 0 { return -1; }
 			return i;
 		}
-		const alloca_load = ki.op == .LOAD and ki.op0 != SSA_INVALID_VAL and ssa_inst_at(f, ki.op0).op == .ALLOCA;
-		if not ssa_op_is_pure(ki.op) and not alloca_load { return -1; }
+		const alloca_load = ki.op == .LOAD and ki.op0 != ssa.INVALID_VAL and ssa.inst_at(f, ki.op0).op == .ALLOCA;
+		if not ssa.op_is_pure(ki.op) and not alloca_load { return -1; }
 	}
 	return -1;
 }
 
-fn emit_loop_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
-	const body = ssa_block_at(e.fn_current, inst.block0);
+fn emit_loop_inst(e : *BcEmitter, id : u32, inst : *ssa.Inst) : void {
+	const body = ssa.block_at(e.fn_current, inst.block0);
 	emit_loop_params(e, inst, inst.block0);
 	const region = alloc_zeroed(e.scratch, ActiveRegion);
 	region.kind = .LOOP;
@@ -421,9 +427,9 @@ fn emit_loop_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 	}
 
 	const guard_id = body.insts.at(guard).*;
-	const guard_inst = ssa_inst_at(e.fn_current, guard_id);
+	const guard_inst = ssa.inst_at(e.fn_current, guard_id);
 	const condition = guard_inst.op0;
-	const ci = ssa_inst_at(e.fn_current, condition);
+	const ci = ssa.inst_at(e.fn_current, condition);
 	var fused_cmp = false;
 	var back_jump = Op.JZ;
 	if is_comparison(ci.op) and ci.block == inst.block0 {
@@ -477,7 +483,7 @@ fn emit_loop_inst(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 }
 
 // ADD / SUB / MUL with FMA, increment and small immediate forms.
-fn emit_arithmetic(e : *BcEmitter, inst : *SsaInst, dst : u32, size : u32, tk : SsaTypeKind) : void {
+fn emit_arithmetic(e : *BcEmitter, inst : *ssa.Inst, dst : u32, size : u32, tk : ssa.TypeKind) : void {
 	var fma : FmaMatch = undefined;
 	if match_fma(e, e.fn_current, inst, &fma) and slot_of(e, fma.a) != 0xffffffff and slot_of(e, fma.b) != 0xffffffff and slot_of(e, fma.c) != 0xffffffff {
 		const ar = load_reg(e, fma.a, 0);
@@ -494,7 +500,7 @@ fn emit_arithmetic(e : *BcEmitter, inst : *SsaInst, dst : u32, size : u32, tk : 
 	const is32 = tk == .I32 or tk == .U32;
 	const is64 = tk == .I64 or tk == .U64;
 	if e.do_optimize and (inst.op == .ADD or inst.op == .SUB) and (is32 or is64) {
-		const ri = ssa_inst_at(e.fn_current, inst.op1);
+		const ri = ssa.inst_at(e.fn_current, inst.op1);
 		if ri.op == .CONST_INT {
 			var imm : i64 = ri.imm_u64 as i64;
 			if is32 { imm = ((ri.imm_u64 as u32) as i32) as i64; }
@@ -538,7 +544,7 @@ fn emit_indexed_fallback_pointer(e : *BcEmitter, fused : *IndexedFusion) : u32 {
 		push_word(e, kind_word(index_kind) | (kind_word(.EX_TYPE_U64) << 8));
 		index_reg = reg_of_off(wide);
 	}
-	emit_load_const(e, stride, SSA_TYPE_U64, fused.elem_size as u64);
+	emit_load_const(e, stride, ssa.TYPE_U64, fused.elem_size as u64);
 	abc(e, .MUL_I64, reg_of_off(stride), index_reg, reg_of_off(stride));
 	abc(e, .ADD_I64, reg_of_off(pointer), reg_of_off(pointer), reg_of_off(stride));
 	return pointer;
@@ -567,7 +573,7 @@ fn emit_indexed_load(e : *BcEmitter, fused : *IndexedFusion, dst : u32, size : u
 	push_word(e, size);
 }
 
-fn emit_indexed_store(e : *BcEmitter, fused : *IndexedFusion, inst : *SsaInst) : void {
+fn emit_indexed_store(e : *BcEmitter, fused : *IndexedFusion, inst : *ssa.Inst) : void {
 	const size = value_size(e, inst.op1);
 	const base_off = get_u32(&e.alloca_slot, fused.base_alloca);
 	if base_off <= 65535 {
@@ -586,7 +592,7 @@ fn emit_indexed_store(e : *BcEmitter, fused : *IndexedFusion, inst : *SsaInst) :
 	push_word(e, size);
 }
 
-fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
+fn emit_instruction(e : *BcEmitter, id : u32, inst : *ssa.Inst) : void {
 	const dst = slot_of(e, id);
 	const size = type_size(e, inst.value_type);
 	const kind = kind_of_type(e, inst.value_type);
@@ -599,7 +605,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			ad(e, .LOAD_I16, bool_reg, inst.imm_u64 != 0 ? 1 : 0);
 			flush_dst(e, dst, size, 0);
 		case .CONST_ZERO: emit_zero_fill(e, dst, size);
-		case .CONST_FUNC: emit_load_const(e, dst, SSA_TYPE_U32, inst.aux_u32 as u64);
+		case .CONST_FUNC: emit_load_const(e, dst, ssa.TYPE_U32, inst.aux_u32 as u64);
 		case .CONST_STRING:
 			if size < 16 {
 				// cstr literal: STRING_SLICE writes 16 bytes, so build it in scratch
@@ -643,7 +649,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			else if inst.aux_u32 <= 127 { abc(e, .ADD_I64_S8, offset_reg, source_reg, inst.aux_u32 as u8); }
 			else {
 				const amount = scratch_slot(e, 16);
-				emit_load_const(e, amount, SSA_TYPE_U64, inst.aux_u32 as u64);
+				emit_load_const(e, amount, ssa.TYPE_U64, inst.aux_u32 as u64);
 				abc(e, .ADD_I64, offset_reg, source_reg, reg_of_off(amount));
 			}
 			flush_dst(e, dst, 8, 1);
@@ -655,19 +661,19 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			else {
 				const stride = scratch_slot(e, 16);
 				const stride_reg = reg_of_off(stride);
-				emit_load_const(e, stride, SSA_TYPE_U64, inst.aux_u32 as u64);
+				emit_load_const(e, stride, ssa.TYPE_U64, inst.aux_u32 as u64);
 				abc(e, .MUL_I64, stride_reg, index_reg, stride_reg);
 				abc(e, .ADD_I64, element_reg, base_reg, stride_reg);
 			}
 			flush_dst(e, dst, 8, 3);
 		case .LOAD: {
 			const fused = e.indexed_fusion.at(id as i32);
-			if fused.base_alloca != SSA_INVALID_VAL { emit_indexed_load(e, fused, dst, size); }
+			if fused.base_alloca != ssa.INVALID_VAL { emit_indexed_load(e, fused, dst, size); }
 			else { emit_load(e, inst, dst, size); }
 		}
 		case .STORE: {
 			const fused = e.indexed_fusion.at(id as i32);
-			if fused.base_alloca != SSA_INVALID_VAL { emit_indexed_store(e, fused, inst); }
+			if fused.base_alloca != ssa.INVALID_VAL { emit_indexed_store(e, fused, inst); }
 			else { emit_store_inst(e, inst); }
 		}
 		case .MEMCPY:
@@ -680,7 +686,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			push_word(e, inst.aux_u32);
 			store_through(e, slot_of(e, inst.op0), window, inst.aux_u32);
 		case .MEMZERO:
-			if ssa_inst_at(e.fn_current, inst.op0).op == .ALLOCA {
+			if ssa.inst_at(e.fn_current, inst.op0).op == .ALLOCA {
 				emit_zero_fill(e, get_u32(&e.alloca_slot, inst.op0), inst.aux_u32);
 			}
 			else {
@@ -703,9 +709,12 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 		case .BIT_AND, .BIT_OR, .BIT_XOR: emit_three_reg(e, bitwise_op_code(inst.op, size), inst, dst, size);
 		case .SHL:
 			var shift = Op.SHL_64;
-			if size == 1 { shift = .SHL_8; }
-			else if size == 2 { shift = .SHL_16; }
-			else if size == 4 { shift = .SHL_32; }
+			match size {
+				case 1: shift = .SHL_8;
+				case 2: shift = .SHL_16;
+				case 4: shift = .SHL_32;
+				case: {}
+			}
 			emit_three_reg(e, shift, inst, dst, size);
 		case .SHR: emit_three_reg(e, shift_right_op(kind), inst, dst, size);
 		case .NEG:
@@ -786,7 +795,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 		case .IF: if not emit_conditional_exit(e, inst) { emit_if_inst(e, id, inst); }
 		case .LOOP: emit_loop_inst(e, id, inst);
 		case .BLOCK:
-			const block_region = open_active(e, .BLOCK, id, SSA_INVALID_BLOCK);
+			const block_region = open_active(e, .BLOCK, id, ssa.INVALID_BLOCK);
 			emit_block(e, inst.block0);
 			close_active(e, block_region);
 		case .YIELD_BLOCK:
@@ -802,7 +811,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *SsaInst) : void {
 			if target.invert_loop { _ = target.continue_patches.push(back); }
 			else { patch_jump(e, back, target.loop_header_offset); }
 		case .RETURN:
-			if inst.op0 == SSA_INVALID_VAL or slot_of(e, inst.op0) == 0 { abc(e, .RETURN_BASE, 0, 0, 0); }
+			if inst.op0 == ssa.INVALID_VAL or slot_of(e, inst.op0) == 0 { abc(e, .RETURN_BASE, 0, 0, 0); }
 			else {
 				abc(e, .RETURN, 0, 0, 0);
 				push_word(e, slot_of(e, inst.op0));

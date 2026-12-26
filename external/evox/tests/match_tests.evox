@@ -1,0 +1,339 @@
+import "../tests/harness"
+
+fn t_MatchStringRuntimeUsesContentEquality() : void {
+	load("
+fn classify(value : []const u8) : i32 {
+	match value {
+		case \"start\", \"run\":
+			return 1;
+		case \"stop\":
+			return 2;
+		case:
+			return 0;
+	}
+}
+	", false);
+	push_string("run");
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(1);
+	// the input is not the pooled literal used by the match arm
+	var input : [4]u8 = ['s', 't', 'o', 'p'] ;
+	push_string(input[0:4]);
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(2);
+	push_string("unknown");
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+}
+
+fn match_tests() : void {
+	compiles("MatchTypechecks", "
+enum State {
+	Idle,
+	Running,
+	Paused
+}
+fn enum_match(state : State) : i32 {
+	match state {
+		case .Idle:
+			return 1;
+		case .Running, .Paused:
+			return 2;
+	}
+	return 0;
+}
+
+fn range_match(score : i32) : i32 {
+	match score {
+		case 0:
+			return 0;
+		case 1..=9, 99:
+			return 1;
+		case:
+			return 2;
+	}
+}
+	");
+
+	compiles("MatchStringTypechecks", "
+fn classify(value : []const u8) : i32 {
+	match value {
+		case \"start\", \"run\":
+			return 1;
+		case \"stop\":
+			return 2;
+		case:
+			return 0;
+	}
+}
+	");
+
+	compiles("MatchArmAllowsMultipleStatements", "
+fn main(v : i32) : i32 {
+	var result : i32 = 0;
+	match v {
+		case 0:
+			result = 1;
+			result += 2;
+		case:
+			result = 10;
+			result += 20;
+	}
+	return result;
+}
+	");
+
+	compiles("MatchFallbackAfterIf", "
+fn main(v : i32) : void {
+	match v {
+		case 0:
+			if false {}
+		case:
+			return;
+	}
+}
+	");
+
+	rejects("MatchTwoFallbacksFail", "
+fn main(v : i32) : void {
+	match v {
+		case 0:
+			if false {}
+		case:
+		case:
+			return;
+	}
+}
+	");
+
+	rejects("MatchRejectsElseFallback", "
+fn main(v : i32) : void {
+	match v {
+		case 0:
+			return;
+		else:
+			return;
+	}
+}
+	");
+
+	rejects("MatchRejectsPatternTypeMismatch", "
+fn main(v : i32) : void {
+	match v {
+		case \"bad\":
+			return;
+		case:
+			return;
+	}
+}
+	");
+
+	rejects("MatchRangeRequiresNumericTypeFails", "
+fn main(v : []const u8) : void {
+	match v {
+		case \"a\"..\"z\":
+			return;
+		case:
+			return;
+	}
+}
+	");
+
+	rejects("MatchRangeTypeMismatchFails", "
+fn main(v : i32) : void {
+	match v {
+		case 1..\"bad\":
+			return;
+		case:
+			return;
+	}
+}
+	");
+
+	rejects("MatchRequiresScalarEnumOrStringFails", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+
+fn main() : void {
+	var v : Vec2 = Vec2 { 1, 2 };
+	match v {
+		case:
+			return;
+	}
+}
+	");
+
+	rejects("MatchDuplicateFallbackFails", "
+fn main(v : i32) : void {
+	match v {
+		case:
+			return;
+		case 1:
+			return;
+		case:
+			return;
+	}
+}
+	");
+
+	rejects("MatchRequiresExhaustiveEnumOrFallback", "
+enum State {
+	Idle,
+	Running
+}
+fn main(state : State) : void {
+	match state {
+		case .Idle:
+			return;
+	}
+}
+	");
+
+	rejects("MatchRejectsDuplicateEnumCase", "
+enum State {
+	Idle,
+	Running
+}
+fn main(state : State) : void {
+	match state {
+		case .Idle:
+			return;
+		case .Idle:
+			return;
+		case .Running:
+			return;
+	}
+}
+	");
+
+	compiles("MatchExhaustiveEnumWithMoreThan32Members", "
+enum Value {
+	V00, V01, V02, V03, V04, V05, V06, V07,
+	V08, V09, V10, V11, V12, V13, V14, V15,
+	V16, V17, V18, V19, V20, V21, V22, V23,
+	V24, V25, V26, V27, V28, V29, V30, V31,
+	V32
+}
+
+fn main(value : Value) : void {
+	match value {
+		case .V00, .V01, .V02, .V03, .V04, .V05, .V06, .V07:
+			return;
+		case .V08, .V09, .V10, .V11, .V12, .V13, .V14, .V15:
+			return;
+		case .V16, .V17, .V18, .V19, .V20, .V21, .V22, .V23:
+			return;
+		case .V24, .V25, .V26, .V27, .V28, .V29, .V30, .V31:
+			return;
+		case .V32:
+			return;
+	}
+}
+	");
+
+	returns("BytecodeEnumMatch", "
+enum State {
+	Idle,
+	Running
+}
+fn main() : i32 {
+	const s : State = .Running;
+	match s {
+		case .Idle:
+			return 1;
+		case .Running:
+			return 2;
+	}
+	return 0;
+}
+	", "main", 2);
+
+	begin("MatchRuntime");
+	load("
+enum State {
+	Idle,
+	Running,
+	Paused
+}
+fn enum_match(state : State) : i32 {
+	match state {
+		case .Idle:
+			return 1;
+		case .Running, .Paused:
+			return 2;
+	}
+	return 0;
+}
+
+fn range_match(score : i32) : i32 {
+	match score {
+		case 0:
+			return 0;
+		case 1..=9, 99:
+			return 1;
+		case:
+			return 2;
+	}
+}
+	", false);
+	push_i32(0);
+	call("enum_match", .EX_CALL_RESULT_OK);
+	expect_i32(1);
+	push_i32(2);
+	call("enum_match", .EX_CALL_RESULT_OK);
+	expect_i32(2);
+	push_i32(5);
+	call("range_match", .EX_CALL_RESULT_OK);
+	expect_i32(1);
+	push_i32(42);
+	call("range_match", .EX_CALL_RESULT_OK);
+	expect_i32(2);
+	end();
+
+	begin("MatchArmMultipleStatementsRuntime");
+	load("
+fn main(v : i32) : i32 {
+	var result : i32 = 0;
+	match v {
+		case 0:
+			result = 1;
+			result += 2;
+		case:
+			result = 10;
+			result += 20;
+	}
+	return result;
+}
+	", false);
+	push_i32(0);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(3);
+	push_i32(7);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(30);
+	end();
+
+	begin("MatchFallbackFirstRuntime");
+	load("
+fn main(v : i32) : i32 {
+	match v {
+		case:
+			return 10;
+		case 7:
+			return 20;
+	}
+}
+	", false);
+	push_i32(7);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(20);
+	push_i32(3);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(10);
+	end();
+	begin("MatchStringRuntimeUsesContentEquality");
+	t_MatchStringRuntimeUsesContentEquality();
+	end();
+}

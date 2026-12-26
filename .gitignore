@@ -27,3 +27,7 @@ external/evox/build/
 *.dmp
 vc140.pdb
 external/nsight_perf/
+external/evox/samples/*/build/
+!external/evox/bin/
+external/evox/bin/evoxc
+external/evox/bin/*.pdb

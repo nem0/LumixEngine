@@ -1,0 +1,302 @@
+// Windows x64 COFF object writer for the native backend.
+
+import "std:mem" as mem
+import "capi_types"
+import "bytecode"
+import "jit_x64"
+import "vec"
+import "base"
+
+def OBJ_REL_ADDR64 = 1;
+def OBJ_REL_ADDR32NB = 3;
+def OBJ_REL_REL32 = 4;
+def OBJ_REL_SECTION = 10;
+def OBJ_REL_SECREL = 11;
+
+// In the order they are written. The debug sections are last, and only present with debug info.
+enum SectionId : u32 {
+	TEXT,
+	RDATA,
+	DATA,
+	BSS,
+	PDATA,
+	XDATA,
+	CRT,
+	DEBUG_SYMBOLS,
+	DEBUG_TYPES
+}
+
+def OBJ_SECTION_COUNT = 9;
+
+struct ObjReloc {
+	offset : u32;
+	symbol : u32;
+	kind : u32;
+}
+
+struct ObjSymbol {
+	name : []const u8;
+	value : u32;
+	section : u32; // 0 for undefined symbols, else section index + 1
+	is_function : bool;
+	is_external : bool;
+	is_aux : bool;
+	aux_selection : u8; // non-zero on section symbol => has 1 aux symbol; on aux => COMDAT selection
+	aux_assoc_section : u16; // 1-based associated section number (for selection=5)
+}
+
+struct ObjSection {
+	name : []const u8;
+	flags : u32;
+	data : JitCodeBuf;
+	relocs : Vec(ObjReloc);
+	external_data : cptr;
+	external_size : u32;
+}
+
+struct ObjFile {
+	arena : *ex_arena;
+	sections : Vec(ObjSection);
+	symbols : Vec(ObjSymbol); // the first fixed sections are the section symbols
+	bss_size : u32;
+}
+
+fn obj_section_name(id : SectionId) : []const u8 {
+	match id {
+		case .TEXT: return ".text";
+		case .RDATA: return ".rdata";
+		case .DATA: return ".data";
+		case .BSS: return ".bss";
+		case .PDATA: return ".pdata";
+		case .XDATA: return ".xdata";
+		case .CRT: return ".CRT$XCU";
+		case .DEBUG_SYMBOLS: return ".debug$S";
+		case .DEBUG_TYPES: return ".debug$T";
+	}
+}
+
+fn obj_section_flags(id : SectionId) : u32 {
+	match id {
+		case .TEXT: return 0x60500020;
+		case .RDATA: return 0x40500040;
+		case .DATA: return 0xC0500040;
+		case .BSS: return 0xC0500080;
+		case .PDATA, .XDATA: return 0x40300040;
+		case .CRT: return 0x40400040;
+		case .DEBUG_SYMBOLS, .DEBUG_TYPES: return 0x42100040;
+	}
+}
+
+fn obj_data(obj : *ObjFile, id : SectionId) : *JitCodeBuf {
+	const s = obj.sections.at(id as i32);
+	return &s.data;
+}
+// The symbol that relocations against the section itself use.
+fn obj_section_symbol(id : SectionId) : u32 { return id as u32; }
+// What a symbol defined in the section refers to it by.
+fn obj_section_number(id : SectionId) : u32 { return (id as u32) + 1; }
+
+fn obj_init(obj : *ObjFile, arena : *ex_arena, debug : bool) : void {
+	const base_count = debug ? OBJ_SECTION_COUNT : SectionId.DEBUG_SYMBOLS as i32;
+	obj.arena = arena;
+	obj.bss_size = 0;
+	obj.sections.init_cap(arena, base_count + 16);
+	obj.symbols.init_cap(arena, 64);
+	for i in 0..base_count {
+		const id = i as SectionId;
+		var relocs : Vec(ObjReloc) = undefined;
+		relocs.init_cap(arena, 16);
+		const sec = ObjSection { obj_section_name(id), obj_section_flags(id), JitCodeBuf { null, 0, 0, false, null }, relocs, null, 0 };
+		_ = obj.sections.push(sec);
+		_ = obj.symbols.push(ObjSymbol { obj_section_name(id), 0, obj_section_number(id), false, false, false, 0, 0 });
+	}
+}
+
+fn obj_reserve_sections(obj : *ObjFile, extra : i32) : void {
+	obj.sections.reserve(obj.sections.size + extra);
+}
+
+fn obj_destroy(obj : *ObjFile) : void {
+	for i in 0..obj.sections.size {
+		const s = obj.sections.at(i);
+		if s.data.data != null { host_free(null, s.data.data); }
+	}
+}
+
+fn obj_add_symbol(obj : *ObjFile, name : []const u8, section : u32, value : u32, is_function : bool, is_external : bool) : u32 {
+	const index = obj.symbols.size as u32;
+	_ = obj.symbols.push(ObjSymbol { name, value, section, is_function, is_external, false, 0, 0 });
+	return index;
+}
+
+fn obj_add_comdat_section(obj : *ObjFile, name : []const u8, flags : u32, selection : u8, assoc_section : u16, out_sec_sym : *u32) : u32 {
+	const sec_idx = obj.sections.size as u32;
+	const sec_num = sec_idx + 1;
+	var relocs : Vec(ObjReloc) = undefined;
+	relocs.init_cap(obj.arena, 4);
+	const sec = ObjSection { name, flags, JitCodeBuf { null, 0, 0, false, null }, relocs, null, 0 };
+	_ = obj.sections.push(sec);
+	const sym_idx = obj.symbols.size as u32;
+	_ = obj.symbols.push(ObjSymbol { name, 0, sec_num, false, false, false, selection, 0 });
+	_ = obj.symbols.push(ObjSymbol { "", 0, sec_num, false, false, true, selection, assoc_section });
+	out_sec_sym.* = sym_idx;
+	return sec_idx;
+}
+
+fn obj_add_reloc(obj : *ObjFile, section : SectionId, offset : u32, symbol : u32, kind : u32) : void {
+	const s = obj.sections.at(section as i32);
+	_ = s.relocs.push(ObjReloc { offset, symbol, kind });
+}
+
+fn obj_add_section_reloc(obj : *ObjFile, sec_idx : u32, offset : u32, symbol : u32, kind : u32) : void {
+	const s = obj.sections.at(sec_idx as i32);
+	_ = s.relocs.push(ObjReloc { offset, symbol, kind });
+}
+
+fn obj_bytes(b : *JitCodeBuf, text : []const u8) : void {
+	const s = text;
+	for i in 0..text.length { jb_u8(b, s[i]); }
+}
+
+fn obj_u16(b : *JitCodeBuf, v : u16) : void {
+	jb_u8(b, (v & 0xff) as u8);
+	jb_u8(b, (v >> 8) as u8);
+}
+
+fn obj_align(b : *JitCodeBuf, alignment : u32, fill : u8) : void {
+	while (b.size % alignment) != 0 and not b.oom { jb_u8(b, fill); }
+}
+
+// An 8-byte name field: the name itself, zero padded.
+fn obj_short_name(b : *JitCodeBuf, name : []const u8) : void {
+	obj_bytes(b, name);
+	for i in name.length..8 { jb_u8(b, 0); }
+}
+
+fn obj_sec_size(s : *ObjSection) : u32 {
+	return s.external_data != null ? s.external_size : s.data.size;
+}
+
+fn obj_write(obj : *ObjFile, write_fn : cptr, userdata : cptr) : bool {
+	const section_count = obj.sections.size;
+	const data_offsets_mem = obj.arena.allocate(obj.arena.user_data, (section_count as u64) * 4, 4);
+	const reloc_offsets_mem = obj.arena.allocate(obj.arena.user_data, (section_count as u64) * 4, 4);
+	const data_offsets = mem.bytes_from_ptr(data_offsets_mem, (section_count as i64) * 4) as []u32;
+	const reloc_offsets = mem.bytes_from_ptr(reloc_offsets_mem, (section_count as i64) * 4) as []u32;
+	var offset : u32 = 20 + (section_count as u32) * 40;
+	for i in 0..section_count {
+		const s = obj.sections.at(i);
+		if s.data.oom { return false; }
+		const sz = obj_sec_size(s);
+		data_offsets[i] = 0;
+		reloc_offsets[i] = 0;
+		if sz > 0 {
+			data_offsets[i] = offset;
+			offset += sz;
+		}
+		var count = s.relocs.size as u32;
+		if count > 0 {
+			reloc_offsets[i] = offset;
+			if count >= 0xffff { count += 1; }
+			offset += count * 10;
+		}
+	}
+
+	var out = JitCodeBuf { null, 0, 0, false, null };
+	obj_u16(&out, 0x8664);
+	obj_u16(&out, section_count as u16);
+	jb_u32(&out, 0);
+	jb_u32(&out, offset);
+	jb_u32(&out, obj.symbols.size as u32);
+	jb_u32(&out, 0);
+
+	for i in 0..section_count {
+		const s = obj.sections.at(i);
+		const count = s.relocs.size as u32;
+		var flags = s.flags;
+		if count >= 0xffff { flags |= 0x01000000; }
+		obj_short_name(&out, s.name);
+		jb_u32(&out, 0);
+		jb_u32(&out, 0);
+		jb_u32(&out, i == SectionId.BSS as i32 ? obj.bss_size : obj_sec_size(s));
+		jb_u32(&out, data_offsets[i]);
+		jb_u32(&out, reloc_offsets[i]);
+		jb_u32(&out, 0);
+		obj_u16(&out, count >= 0xffff ? 0xffff as u16 : count as u16);
+		obj_u16(&out, 0);
+		jb_u32(&out, flags);
+	}
+
+	for i in 0..section_count {
+		const s = obj.sections.at(i);
+		const sz = obj_sec_size(s);
+		if sz > 0 {
+			const src = s.external_data != null ? s.external_data : s.data.data;
+			jb_reserve(&out, sz);
+			if not out.oom {
+				mem.memcpy(mem.bytes_from_ptr(offset_ptr(out.data, out.size), sz as i64), mem.bytes_from_ptr(src, sz as i64));
+				out.size += sz;
+			}
+		}
+		if s.relocs.size >= 0xffff {
+			jb_u32(&out, (s.relocs.size + 1) as u32);
+			jb_u32(&out, 0);
+			obj_u16(&out, 0);
+		}
+		for k in 0..s.relocs.size {
+			const r = s.relocs.at(k);
+			jb_u32(&out, r.offset);
+			jb_u32(&out, r.symbol);
+			obj_u16(&out, r.kind as u16);
+		}
+	}
+
+	var strings = JitCodeBuf { null, 0, 0, false, null };
+	for i in 0..obj.symbols.size {
+		const sym = obj.symbols.at(i);
+		if sym.is_aux {
+			const s = obj.sections.at((sym.section - 1) as i32);
+			const rcount = s.relocs.size as u32;
+			jb_u32(&out, obj_sec_size(s));
+			obj_u16(&out, rcount >= 0xffff ? 0xffff as u16 : rcount as u16);
+			obj_u16(&out, 0);
+			jb_u32(&out, 0);
+			obj_u16(&out, sym.aux_assoc_section);
+			jb_u8(&out, sym.aux_selection);
+			jb_u8(&out, 0);
+			jb_u8(&out, 0);
+			jb_u8(&out, 0);
+			continue;
+		}
+		if sym.name.length <= 8 {
+			obj_short_name(&out, sym.name);
+		} else {
+			jb_u32(&out, 0);
+			jb_u32(&out, strings.size + 4);
+			obj_bytes(&strings, sym.name);
+			jb_u8(&strings, 0);
+		}
+		jb_u32(&out, sym.value);
+		obj_u16(&out, sym.section as u16);
+		obj_u16(&out, sym.is_function ? 0x20 as u16 : 0 as u16);
+		jb_u8(&out, sym.is_external ? 2 as u8 : 3 as u8);
+		jb_u8(&out, sym.aux_selection != 0 ? 1 as u8 : 0 as u8);
+	}
+	jb_u32(&out, strings.size + 4);
+	if strings.size > 0 {
+		jb_reserve(&out, strings.size);
+		if not out.oom {
+			mem.memcpy(mem.bytes_from_ptr(offset_ptr(out.data, out.size), strings.size as i64), mem.bytes_from_ptr(strings.data, strings.size as i64));
+			out.size += strings.size;
+		}
+	}
+
+	const ok = not out.oom and not strings.oom;
+	if ok {
+		const write_out = write_fn as extern fn(cptr, cptr, u64) : void;
+		write_out(userdata, out.data, out.size as u64);
+	}
+	if strings.data != null { host_free(null, strings.data); }
+	if out.data != null { host_free(null, out.data); }
+	return ok;
+}

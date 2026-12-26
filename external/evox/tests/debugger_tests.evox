@@ -1,0 +1,1302 @@
+import "../tests/harness"
+import "std:mem" as mem
+import "capi"
+import "debugger"
+import "runtime"
+import "bytecode"
+import "arena"
+import "capi_types"
+import "base"
+
+// types are handles, as the C API returns them
+fn kind_of(handle : cptr) : ex_type_kind { return ex_type_get_kind(as_type(handle)); }
+fn size_of_type(handle : cptr) : u32 { return ex_type_get_size(as_type(handle)); }
+fn field_count(handle : cptr) : u32 { return ex_type_struct_field_count(as_type(handle)); }
+fn field_type(handle : cptr, field : u32) : cptr { return ex_type_struct_field_type(as_type(handle), field); }
+fn field_offset(handle : cptr, field : u32) : u32 { return ex_type_struct_field_offset(as_type(handle), field); }
+fn field_name(handle : cptr, field : u32) : []const u8 { return string_from_view(ex_type_struct_field_name(as_type(handle), field)); }
+fn element_type(handle : cptr) : cptr { return ex_type_array_element_type(as_type(handle)); }
+
+fn expect_field(handle : cptr, field : u32, name : []const u8, offset : u32, kind : ex_type_kind) : void {
+	check(field_name(handle, field) == name, "wrong field name");
+	check(field_offset(handle, field) == offset, "wrong field offset");
+	check(kind_of(field_type(handle, field)) == kind, "wrong field kind");
+}
+
+// the locals of the innermost frame
+fn local_type(index : u32) : cptr {
+	const task = step.task else return null;
+	return ex_debug_local_type(task, 0, index);
+}
+
+fn local_index(name : []const u8) : i32 {
+	const task = step.task else return -1;
+	for i in 0..ex_debug_frame_local_count(task, 0) {
+		if string_from_view(ex_debug_local_name(task, 0, i)) == name { return i as i32; }
+	}
+	return -1;
+}
+
+fn local_bytes(index : u32, expected_size : u32) : cptr {
+	const task = step.task else return null;
+	var size : u32 = 0;
+	const value = ex_debug_local_value(task, 0, index, &size);
+	check(value != null and size == expected_size, "wrong local value size");
+	return value;
+}
+
+// runs `function` of the loaded source up to a breakpoint
+fn stop_at(line : u32, function : []const u8) : void {
+	breakpoint(step_name, line);
+	call(function, .EX_CALL_RESULT_SUSPENDED);
+}
+
+fn run_to_end() : void { resume(.EX_DEBUG_CONTINUE, .EX_CALL_RESULT_OK); }
+
+fn enum_name(handle : cptr, index : u32) : []const u8 { return string_from_view(ex_type_enum_value_name(as_type(handle), index)); }
+fn enum_bits(handle : cptr, index : u32) : u64 { return ex_type_enum_value_bits(as_type(handle), index); }
+
+fn union_tag(handle : cptr, value : cptr) : i32 {
+	const present = as_type(handle) else return -2;
+	return ex_type_union_tag(present, value);
+}
+
+// code offset of the first instruction of `line`
+fn line_offset(bytecode : *ex_bytecode, function : *ex_function_bc, line : u32) : u32 {
+	const source_map = function.source_map else return 0xffffffff;
+	const locations = bytecode.locations else return 0xffffffff;
+	for i in 0..function.source_map_count {
+		const entry = raw_element_at(source_map as cptr, i, ex_bytecode_source_map_entry);
+		if raw_element_at(locations as cptr, entry.location_index, ex_bytecode_location).line == line { return entry.code_offset; }
+	}
+	return 0xffffffff;
+}
+
+fn second_bc_function(bytecode : *ex_bytecode) : ?*ex_function_bc {
+	const functions = bytecode.functions else return null;
+	return raw_element_at(functions as cptr, 1, ex_function_bc);
+}
+
+fn code_byte(function : *ex_function_bc, offset : u32) : u8 {
+	const code = mem.bytes_from_ptr(function.code, function.code_size as i64) as []u8;
+	return code[offset];
+}
+
+export fn reentrant_bridge(runtime : cptr, frame : ex_call_frame) : void {
+	const task = ex_task_create(from_cptr(runtime, ex_runtime)) else return;
+	defer ex_task_destroy(task);
+	var value : i32 = from_cptr(frame.args, i32).*;
+	if ex_call(task, view("helper"), (&value) as cptr, 4) == .EX_CALL_RESULT_OK {
+		from_cptr(frame.result, i32).* = ex_task_to_i32(task, -1);
+	}
+}
+
+// the number of globals called `g_world` in the units `main.evox` and `demo.evox`
+fn check_global_units(runtime : *ex_runtime) : void {
+	check(ex_debug_global_count(runtime) == 2, "wrong global count");
+	var found_main = false;
+	var found_demo = false;
+	for i in 0..ex_debug_global_count(runtime) {
+		check(string_from_view(ex_debug_global_name(runtime, i)) == "g_world", "wrong global name");
+		const source = string_from_view(ex_debug_unit_source_name(runtime, ex_debug_global_unit(runtime, i)));
+		if source == "main.evox" { found_main = true; }
+		else if source == "demo.evox" { found_demo = true; }
+		else { check(false, "unknown unit"); }
+	}
+	check(found_main and found_demo, "a unit is missing");
+	check(ex_debug_global_unit(runtime, 2) == EX_DEBUG_UNIT_NONE, "unit of a global out of range");
+	check(ex_debug_global_unit(null, 0) == EX_DEBUG_UNIT_NONE, "unit without a runtime");
+}
+
+fn t_DebugVariadicAnySliceElementMetadata() : void {
+	load("
+fn logError(args : ...any) : void { panic(\"stop\"); }
+fn main() : void {
+	var name = \"LumixEngine\";
+	logError(`Hello {name}`);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_PANIC);
+	const task = step.task else { missing(); return; };
+	const runtime = step.runtime else { missing(); return; };
+	check(ex_debug_frame_local_count(task, 0) >= 1, "no locals");
+	const args_type = local_type(0);
+	check(kind_of(args_type) == .EX_TYPE_SLICE, "not a slice");
+	check(kind_of(element_type(args_type)) == .EX_TYPE_ANY, "not a slice of any");
+	const args = local_bytes(0, sizeof(ex_slice));
+	if not step_ok { return; }
+	const slice = from_cptr(args, ex_slice);
+	check(slice.length == 2, "wrong argument count");
+	check(kind_of(ex_type_from_any(runtime, slice.data)) == .EX_TYPE_SLICE, "wrong first type");
+	check(kind_of(ex_type_from_any(runtime, (slice.data as u64 + 16) as cptr)) == .EX_TYPE_SLICE, "wrong second type");
+}
+
+fn t_DebugForLoopValueIsVisible() : void {
+	file("log", "
+fn logError(args : ...any) : void {
+	for arg in args {
+		match arg {
+			case i32: panic(\"stop\");
+			case: return;
+		}
+	}
+}
+	");
+	load("
+import \"log\"
+fn main() : void { logError(42); }
+	", false);
+	breakpoint("log", 3);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	check(local_index("arg") >= 0, "`arg` is not visible");
+}
+
+fn t_DebugBreakpointAfterYield() : void {
+	load("
+fn main() : i32 {
+	yield;
+	return 42;
+}
+	", false);
+	stop_at(4, "main");
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_YIELD);
+	// resuming a yield still runs into the breakpoint right after it
+	resume_task(.EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_BREAKPOINT);
+	expect_line(4);
+	run_to_end();
+	expect_i32(42);
+}
+
+fn t_DebugGlobalsTable() : void {
+	load("
+var counter : i32 = 7;
+var ratio : f64 = 2.5;
+
+fn main() : i32 {
+	return counter;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	const runtime = step.runtime else { missing(); return; };
+	check(ex_debug_global_count(runtime) == 2, "wrong global count");
+	var found_counter = false;
+	var found_ratio = false;
+	for i in 0..ex_debug_global_count(runtime) {
+		const name = string_from_view(ex_debug_global_name(runtime, i));
+		var size : u32 = 0;
+		const value = ex_debug_global_value(runtime, i, &size);
+		if name == "counter" {
+			found_counter = true;
+			check(kind_of(ex_debug_global_type(runtime, i)) == .EX_TYPE_I32, "`counter` is not i32");
+			check(value != null and size == 4, "wrong size of `counter`");
+			if step_ok { check(from_cptr(value, i32).* == 7, "wrong `counter`"); }
+		}
+		else if name == "ratio" {
+			found_ratio = true;
+			check(kind_of(ex_debug_global_type(runtime, i)) == .EX_TYPE_F64, "`ratio` is not f64");
+			check(value != null and size == 8, "wrong size of `ratio`");
+			if step_ok { check(from_cptr(value, f64).* == 2.5, "wrong `ratio`"); }
+		}
+	}
+	check(found_counter and found_ratio, "a global is missing");
+}
+
+fn t_DebugGlobalSourceNames() : void {
+	var host : ex_host = undefined;
+	new_host(&host);
+	defer ex_default_arena_destroy(&host.arena);
+	const module = ex_module_create(&host) else { check(false, "no module"); return; };
+	defer ex_module_destroy(module);
+	check(ex_module_parse(module, view("var g_world : i32 = 1;"), view("main.evox")) == ex_result.EX_RESULT_OK, "main does not parse");
+	check(ex_module_parse(module, view("var g_world : i32 = 2;"), view("demo.evox")) == ex_result.EX_RESULT_OK, "demo does not parse");
+	check(ex_module_typecheck(module) == ex_result.EX_RESULT_OK, "does not type check");
+	var options = ex_bytecode_compile_options { false };
+	const bytecode = ex_bytecode_compile(module, &host, &options) else { check(false, "no bytecode"); return; };
+	defer ex_bytecode_destroy(bytecode);
+	const runtime = ex_runtime_create(bytecode, &host, null) else { check(false, "no runtime"); return; };
+	defer ex_runtime_destroy(runtime);
+	check_global_units(runtime);
+}
+
+fn t_DebugUnitsAndSourceLocationsOutliveModule() : void {
+	var bytecode_host : ex_host = undefined;
+	new_host(&bytecode_host);
+	defer ex_default_arena_destroy(&bytecode_host.arena);
+	var compiler_host : ex_host = undefined;
+	new_host(&compiler_host);
+	const module = ex_module_create(&compiler_host) else { check(false, "no module"); return; };
+	file("helper", "import \"leaf\" as leaf\nvar g : i32 = 2;\nfn get() : i32 { return g + leaf.g; }");
+	file("leaf", "var g : i32 = 3;");
+	check(ex_module_compile(module, view("import \"helper\" as helper\nvar g : i32 = 1;\nfn main() : i32 { return g + helper.get(); }"), view("main.evox"), test_resolve as cptr, null) == ex_result.EX_RESULT_OK, "did not compile");
+	file_count = 0;
+	var options = ex_bytecode_compile_options { false };
+	const compiled_bytecode = ex_bytecode_compile(module, &bytecode_host, &options);
+	// release all compiler owned storage before inspecting the metadata or running
+	ex_module_destroy(module);
+	ex_default_arena_destroy(&compiler_host.arena);
+	const bytecode = compiled_bytecode else { check(false, "no bytecode"); return; };
+	defer ex_bytecode_destroy(bytecode);
+	const runtime = ex_runtime_create(bytecode, &bytecode_host, null) else { check(false, "no runtime"); return; };
+	defer ex_runtime_destroy(runtime);
+	const task = ex_task_create(runtime) else { check(false, "no task"); return; };
+	defer ex_task_destroy(task);
+	check(ex_debug_unit_count(runtime) == 3, "wrong unit count");
+	const main_unit = ex_debug_find_unit(runtime, view("main.evox"));
+	const helper_unit = ex_debug_find_unit(runtime, view("helper"));
+	const leaf_unit = ex_debug_find_unit(runtime, view("leaf"));
+	check(main_unit != EX_DEBUG_UNIT_NONE and helper_unit != EX_DEBUG_UNIT_NONE and leaf_unit != EX_DEBUG_UNIT_NONE, "a unit is missing");
+	check(ex_debug_unit_import_count(runtime, main_unit) == 1 and ex_debug_unit_import(runtime, main_unit, 0) == helper_unit, "wrong imports of main");
+	check(ex_debug_unit_import_count(runtime, helper_unit) == 1 and ex_debug_unit_import(runtime, helper_unit, 0) == leaf_unit, "wrong imports of helper");
+	check(ex_debug_unit_import_count(runtime, leaf_unit) == 0, "wrong imports of leaf");
+	check(ex_debug_global_count(runtime) == 3, "wrong global count");
+	const units = bytecode.units else { missing(); return; };
+	for i in 0..ex_debug_global_count(runtime) {
+		const unit = ex_debug_global_unit(runtime, i);
+		check(unit < ex_debug_unit_count(runtime), "unit of a global out of range");
+		if step_ok { check(ex_debug_unit_source_name(runtime, unit).begin == raw_element_at(units as cptr, unit, ex_bytecode_unit).source_name.begin, "a unit name is not owned by the bytecode"); }
+	}
+	const locations = bytecode.locations else { missing(); return; };
+	for i in 0..bytecode.location_count {
+		const unit = raw_element_at(locations as cptr, i, ex_bytecode_location).unit_index;
+		check(unit < bytecode.unit_count, "unit of a location out of range");
+		if step_ok { check(ex_debug_find_unit(runtime, ex_debug_unit_source_name(runtime, unit)) == unit, "wrong unit of a location"); }
+	}
+	check(ex_debug_find_unit(runtime, view("missing")) == EX_DEBUG_UNIT_NONE, "found a missing unit");
+	check(ex_debug_unit_import(runtime, main_unit, 1) == EX_DEBUG_UNIT_NONE, "import out of range");
+	check(ex_debug_unit_import(runtime, EX_DEBUG_UNIT_NONE, 0) == EX_DEBUG_UNIT_NONE, "import of no unit");
+	check(ex_debug_global_unit(runtime, 3) == EX_DEBUG_UNIT_NONE, "unit of a global out of range");
+	check(ex_debug_unit_count(null) == 0, "units without a runtime");
+	check(ex_debug_unit_import_count(null, 0) == 0, "imports without a runtime");
+	check(ex_debug_unit_source_name(runtime, EX_DEBUG_UNIT_NONE).length == 0, "name of no unit");
+	const find_unit = (ex_debug_find_unit as cptr) as extern fn(cptr, ex_string_view) : u32;
+	check(find_unit(null, view("main.evox")) == EX_DEBUG_UNIT_NONE, "found without a runtime");
+	const import_of = (ex_debug_unit_import as cptr) as extern fn(cptr, u32, u32) : u32;
+	check(import_of(null, 0, 0) == EX_DEBUG_UNIT_NONE, "import without a runtime");
+	check(ex_debug_global_unit(null, 0) == EX_DEBUG_UNIT_NONE, "global unit without a runtime");
+	check(ex_debug_set_breakpoint(bytecode, view("main.evox"), 3, null) == ex_result.EX_RESULT_OK, "cannot set a breakpoint");
+	check(ex_call(task, view("main"), null, 0) == .EX_CALL_RESULT_SUSPENDED, "not suspended");
+	var location : ex_debug_location = zero;
+	check(ex_debug_frame_location(task, 0, &location) == ex_result.EX_RESULT_OK, "no location");
+	check(location.source_name.begin == ex_debug_unit_source_name(runtime, main_unit).begin, "a source name is not owned by the bytecode");
+	check(ex_debug_remove_breakpoint(bytecode, view("main.evox"), 3) == ex_result.EX_RESULT_OK, "cannot remove the breakpoint");
+	check(ex_debug_resume(task, .EX_DEBUG_CONTINUE) == .EX_CALL_RESULT_OK and ex_task_to_i32(task, -1) == 6, "wrong result");
+}
+
+fn t_DebugSetBreakpointPatchesCode() : void {
+	load("
+fn main() : i32 {
+	var value : i32 = 1;
+	value = value + 1;
+	return value;
+}
+	", false);
+	const bytecode = step.compiled.bytecode else { missing(); return; };
+	const function = second_bc_function(bytecode) else { missing(); return; };
+	var resolved_line : u32 = 0;
+	check(ex_debug_set_breakpoint(bytecode, view(step_name), 4, &resolved_line) == ex_result.EX_RESULT_OK and resolved_line == 4, "cannot set a breakpoint");
+	const offset = line_offset(bytecode, function, 4);
+	check(offset != 0xffffffff, "no code for the line");
+	check(bytecode.breakpoint_count == 1, "wrong breakpoint count");
+	const breakpoints = bytecode.breakpoints else { missing(); return; };
+	check(raw_element_at(breakpoints as cptr, 0, ex_bytecode_breakpoint).code == (function.code as u64 + offset as u64) as cptr, "wrong breakpoint address");
+}
+
+fn t_DebugSetBreakpointOnUnknownLineFails() : void {
+	load("
+fn main() : i32 {
+	return 1;
+}
+	", false);
+	const bytecode = step.compiled.bytecode else { missing(); return; };
+	var resolved_line : u32 = 0;
+	check(ex_debug_set_breakpoint(bytecode, view(step_name), 999, &resolved_line) == ex_result.EX_RESULT_FAILURE, "set a breakpoint on a missing line");
+	check(ex_debug_set_breakpoint(bytecode, view("no_such_source"), 2, &resolved_line) == ex_result.EX_RESULT_FAILURE, "set a breakpoint in a missing source");
+}
+
+fn t_DebugRemoveBreakpointRestoresOriginalByte() : void {
+	load("
+fn main() : i32 {
+	var value : i32 = 1;
+	value = value + 1;
+	return value;
+}
+	", false);
+	const bytecode = step.compiled.bytecode else { missing(); return; };
+	const function = second_bc_function(bytecode) else { missing(); return; };
+	const offset = line_offset(bytecode, function, 4);
+	check(offset != 0xffffffff, "no code for the line");
+	if not step_ok { return; }
+	const original = code_byte(function, offset);
+	breakpoint(step_name, 4);
+	check(bytecode.breakpoint_count == 1 and code_byte(function, offset) == original, "wrong code with a breakpoint");
+	remove_breakpoint(step_name, 4);
+	check(bytecode.breakpoint_count == 0 and code_byte(function, offset) == original, "wrong code without the breakpoint");
+}
+
+fn t_DebugRemoveAllBreakpointsRestoresEverything() : void {
+	load("
+fn main() : i32 {
+	var value : i32 = 1;
+	value = value + 1;
+	return value;
+}
+	", false);
+	const bytecode = step.compiled.bytecode else { missing(); return; };
+	const function = second_bc_function(bytecode) else { missing(); return; };
+	const offset3 = line_offset(bytecode, function, 3);
+	const offset4 = line_offset(bytecode, function, 4);
+	check(offset3 != 0xffffffff and offset4 != 0xffffffff, "no code for a line");
+	if not step_ok { return; }
+	const original3 = code_byte(function, offset3);
+	const original4 = code_byte(function, offset4);
+	breakpoint(step_name, 3);
+	breakpoint(step_name, 4);
+	check(bytecode.breakpoint_count == 2, "wrong breakpoint count");
+	check(code_byte(function, offset3) == original3 and code_byte(function, offset4) == original4, "wrong code with breakpoints");
+	clear_breakpoints();
+	check(bytecode.breakpoint_count == 0, "breakpoints left");
+	check(code_byte(function, offset3) == original3 and code_byte(function, offset4) == original4, "wrong code without breakpoints");
+}
+
+fn t_DebugBreakpointSuspendsWhenEnabled() : void {
+	load("
+fn main() : i32 {
+	var value : i32 = 1;
+	value = value + 1;
+	return value;
+}
+	", false);
+	const bytecode = step.compiled.bytecode else { missing(); return; };
+	var resolved_line : u32 = 0;
+	check(ex_debug_set_breakpoint(bytecode, view(step_name), 4, &resolved_line) == ex_result.EX_RESULT_OK and resolved_line == 4, "cannot set a breakpoint");
+	expect_suspended(false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	expect_suspended(true);
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_BREAKPOINT);
+	expect_line(4);
+	expect_depth(1);
+	expect_frame(0, "main");
+	run_to_end();
+	expect_suspended(false);
+	expect_i32(2);
+}
+
+fn t_DebugErrorSuspendsWhenEnabled() : void {
+	load("
+fn divide(a : i32, b : i32) : i32 {
+	return a / b;
+}
+
+fn main() : i32 {
+	return divide(10, 0);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	expect_suspended(true);
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_ERROR);
+	expect_frame(0, "divide");
+	expect_frame(1, "main");
+	abort_task();
+	expect_suspended(false);
+}
+
+fn t_DebugFrameLocalsVisibleWhenSuspended() : void {
+	load("
+fn compute(a : i32) : i32 {
+	var doubled : i32 = a * 2;
+	return doubled;
+}
+	", false);
+	push_i32(5);
+	stop_at(4, "compute");
+	expect_local_count(0, 2);
+	const a = local_index("a");
+	const doubled = local_index("doubled");
+	check(a >= 0 and doubled >= 0, "a local is missing");
+	if not step_ok { return; }
+	check(kind_of(local_type(a as u32)) == .EX_TYPE_I32 and kind_of(local_type(doubled as u32)) == .EX_TYPE_I32, "wrong kind");
+	expect_local_i32(0, a as u32, 5);
+	expect_local_i32(0, doubled as u32, 10);
+}
+
+fn t_DebugFrameLocalsExcludeNotYetDeclaredLocal() : void {
+	// at line 4 `first` already has a value, `second` is not declared yet
+	load("
+fn compute(a : i32) : i32 {
+	var first : i32 = a;
+	var second : i32 = first + 1;
+	return second;
+}
+	", false);
+	push_i32(7);
+	stop_at(4, "compute");
+	check(local_index("second") < 0, "`second` is visible");
+}
+
+fn t_DebugAbortRestoresOuterCallAfterNativeReentry() : void {
+	native("bridge", reentrant_bridge as cptr);
+	load("
+extern fn bridge(value : i32) : i32;
+
+fn helper(value : i32) : i32 {
+	return value + 1;
+}
+
+fn main(value : i32) : i32 {
+	var result = bridge(value);
+	return result;
+}
+	", false);
+	push_i32(41);
+	stop_at(9, "main");
+	abort_task();
+	var size : u32 = 123;
+	check(result_bytes(&size) == null and size == 0, "an aborted call has a result");
+}
+
+fn t_DebugLiteralReturnFunctionExposesParameters() : void {
+	load("
+fn always_true(value : i32) : bool {
+	return true;
+}
+	", false);
+	push_i32(42);
+	stop_at(3, "always_true");
+	expect_local_count(0, 1);
+	expect_local_name(0, 0, "value");
+	expect_local_i32(0, 0, 42);
+}
+
+fn t_DebugStructFieldMetadata() : void {
+	// at the return, `v` is in scope and initialized
+	load("
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn main() : i32 {
+	var v : Vec2 = Vec2 { 10, 20 };
+	return v.x + v.y;
+}
+	", false);
+	stop_at(8, "main");
+	expect_local_count(0, 1);
+	expect_local_name(0, 0, "v");
+	const vec = local_type(0);
+	check(kind_of(vec) == .EX_TYPE_STRUCT and size_of_type(vec) == 8, "wrong struct");
+	check(field_count(vec) == 2, "wrong field count");
+	expect_field(vec, 0, "x", 0, .EX_TYPE_I32);
+	expect_field(vec, 1, "y", 4, .EX_TYPE_I32);
+	check(size_of_type(field_type(vec, 0)) == 4 and size_of_type(field_type(vec, 1)) == 4, "wrong field size");
+	// out of bounds and null safety
+	check(field_name(vec, 99).length == 0, "name of a field out of range");
+	check(field_type(vec, 99) == null, "type of a field out of range");
+	check(field_offset(vec, 99) == 0, "offset of a field out of range");
+	check(ex_type_get_kind(null) as i32 == 0, "kind of a null type");
+	check(ex_type_get_size(null) == 0, "size of a null type");
+	check(ex_type_struct_field_count(null) == 0, "fields of a null type");
+	run_to_end();
+	expect_i32(30);
+}
+
+fn t_DebugStructReadFieldValue() : void {
+	load("
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn main() : i32 {
+	var v : Vec2 = Vec2 { 10, 20 };
+	return v.x + v.y;
+}
+	", false);
+	stop_at(8, "main");
+	const vec = local_type(0);
+	check(size_of_type(vec) == 8 and field_count(vec) == 2, "wrong struct");
+	const value = local_bytes(0, 8);
+	if not step_ok { return; }
+	check(i32_at(value, field_offset(vec, 0)) == 10 and i32_at(value, field_offset(vec, 1)) == 20, "wrong field value");
+	check(size_of_type(field_type(vec, 0)) == 4 and size_of_type(field_type(vec, 1)) == 4, "wrong field size");
+	run_to_end();
+	expect_i32(30);
+}
+
+fn t_DebugNestedStructFieldType() : void {
+	load("
+struct Inner {
+	a : i32;
+	b : i32;
+}
+struct Outer {
+	inner : Inner;
+	sum : i32;
+}
+fn main() : i32 {
+	var o : Outer = undefined;
+	return 0;
+}
+	", false);
+	stop_at(12, "main");
+	const outer = local_type(0);
+	check(kind_of(outer) == .EX_TYPE_STRUCT and size_of_type(outer) == 12 and field_count(outer) == 2, "wrong struct");
+	check(field_name(outer, 0) == "inner" and field_offset(outer, 0) == 0, "wrong first field");
+	const inner = field_type(outer, 0);
+	check(kind_of(inner) == .EX_TYPE_STRUCT and size_of_type(inner) == 8 and field_count(inner) == 2, "wrong inner struct");
+	expect_field(inner, 0, "a", 0, .EX_TYPE_I32);
+	expect_field(inner, 1, "b", 4, .EX_TYPE_I32);
+	expect_field(outer, 1, "sum", 8, .EX_TYPE_I32);
+	check(size_of_type(field_type(outer, 1)) == 4, "wrong field size");
+	run_to_end();
+}
+
+fn t_DebugStructWithArrayField() : void {
+	load("
+struct WithArray {
+	data : [3]i32;
+	label : i32;
+}
+fn main() : i32 {
+	var w : WithArray = undefined;
+	return 0;
+}
+	", false);
+	stop_at(8, "main");
+	const owner = local_type(0);
+	check(kind_of(owner) == .EX_TYPE_STRUCT and size_of_type(owner) == 16 and field_count(owner) == 2, "wrong struct");
+	expect_field(owner, 0, "data", 0, .EX_TYPE_ARRAY);
+	const array = field_type(owner, 0);
+	check(size_of_type(array) == 12 and ex_type_array_length(as_type(array)) == 3, "wrong array");
+	check(kind_of(element_type(array)) == .EX_TYPE_I32 and size_of_type(element_type(array)) == 4, "wrong element");
+	expect_field(owner, 1, "label", 12, .EX_TYPE_I32);
+	run_to_end();
+}
+
+fn t_DebugStructSliceField() : void {
+	load("
+struct WithSlice {
+	items : []i32;
+	count : i32;
+}
+fn main() : i32 {
+	var w : WithSlice = undefined;
+	return 0;
+}
+	", false);
+	stop_at(8, "main");
+	const owner = local_type(0);
+	check(kind_of(owner) == .EX_TYPE_STRUCT and size_of_type(owner) == 24 and field_count(owner) == 2, "wrong struct");
+	expect_field(owner, 0, "items", 0, .EX_TYPE_SLICE);
+	const slice = field_type(owner, 0);
+	check(size_of_type(slice) == 16 and ex_type_array_length(as_type(slice)) == 0, "wrong slice");
+	check(kind_of(element_type(slice)) == .EX_TYPE_I32 and size_of_type(element_type(slice)) == 4, "wrong element");
+	check(field_name(owner, 1) == "count", "wrong second field");
+	run_to_end();
+}
+
+fn t_DebugStructGlobalInspection() : void {
+	load("
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+var g : Vec2 = Vec2 { 100, 200 };
+fn main() : i32 {
+	return g.x + g.y;
+}
+	", false);
+	stop_at(8, "main");
+	const runtime = step.runtime else { missing(); return; };
+	var found = false;
+	for i in 0..ex_debug_global_count(runtime) {
+		if string_from_view(ex_debug_global_name(runtime, i)) != "g" { continue; }
+		found = true;
+		const vec = ex_debug_global_type(runtime, i);
+		check(kind_of(vec) == .EX_TYPE_STRUCT and size_of_type(vec) == 8 and field_count(vec) == 2, "wrong struct");
+		expect_field(vec, 0, "x", 0, .EX_TYPE_I32);
+		expect_field(vec, 1, "y", 4, .EX_TYPE_I32);
+		var size : u32 = 0;
+		const value = ex_debug_global_value(runtime, i, &size);
+		check(value != null and size == 8, "wrong value size");
+		if step_ok { check(i32_at(value, 0) == 100 and i32_at(value, 4) == 200, "wrong value"); }
+	}
+	check(found, "no `g`");
+	run_to_end();
+	expect_i32(300);
+}
+
+fn t_DebugNullableTypeIntrospection() : void {
+	load("
+fn main() : i32 {
+	var null_val : ?i32 = null;
+	var some_val : ?i32 = 42;
+	return 0;
+}
+	", false);
+	stop_at(5, "main");
+	const null_index = local_index("null_val");
+	const some_index = local_index("some_val");
+	check(null_index >= 0 and some_index >= 0, "a local is missing");
+	if not step_ok { return; }
+	{
+		const handle = local_type(null_index as u32);
+		check(kind_of(handle) == .EX_TYPE_NULLABLE and size_of_type(handle) == 5, "wrong nullable");
+		const inner = ex_type_nullable_inner_type(as_type(handle));
+		check(kind_of(inner) == .EX_TYPE_I32 and size_of_type(inner) == 4, "wrong inner type");
+		const value = local_bytes(null_index as u32, 5);
+		const present = as_type(handle) else { missing(); return; };
+		check(ex_type_nullable_is_null(present, value), "`null_val` is not null");
+	}
+	{
+		const handle = local_type(some_index as u32);
+		check(kind_of(handle) == .EX_TYPE_NULLABLE and size_of_type(handle) == 5, "wrong nullable");
+		const value = local_bytes(some_index as u32, 5);
+		const present = as_type(handle) else { missing(); return; };
+		check(not ex_type_nullable_is_null(present, value), "`some_val` is null");
+		check(kind_of(ex_type_nullable_inner_type(present)) == .EX_TYPE_I32, "wrong inner type");
+		const inner_value = ex_type_nullable_value_ptr(present, value);
+		check(inner_value != null, "no inner value");
+		if step_ok { check(i32_at(inner_value, 0) == 42, "wrong inner value"); }
+	}
+	run_to_end();
+}
+
+fn t_DebugTaggedUnionMemberCountAndTypes() : void {
+	load("
+struct A {
+	x : i32;
+}
+struct B {
+	y : f32;
+}
+comptime Union = union { A, B, i32 };
+
+fn main() : i32 {
+	var u : Union = A { 7 };
+	return 0;
+}
+	", false);
+	stop_at(12, "main");
+	const owner = local_type(0);
+	check(kind_of(owner) == .EX_TYPE_TAGGED_UNION, "not a union");
+	// a 4 byte tag and 4 bytes of the largest member
+	check(size_of_type(owner) == 8 and ex_type_union_member_count(as_type(owner)) == 3, "wrong union");
+	var struct_count = 0;
+	var i32_count = 0;
+	for i in 0..3 {
+		const member = ex_type_union_member_type(as_type(owner), i as u32);
+		check(size_of_type(member) == 4, "wrong member size");
+		if kind_of(member) == .EX_TYPE_STRUCT { struct_count += 1; }
+		if kind_of(member) == .EX_TYPE_I32 { i32_count += 1; }
+	}
+	check(struct_count == 2 and i32_count == 1, "wrong member kinds");
+	// out of bounds and null safety
+	check(ex_type_union_member_type(as_type(owner), 99) == null, "member out of range");
+	check(ex_type_union_member_count(null) == 0, "members of a null type");
+	check(ex_type_union_member_type(null, 0) == null, "member of a null type");
+	const tag_of = (ex_type_union_tag as cptr) as extern fn(cptr, cptr) : i32;
+	check(tag_of(null, null) == -1, "tag of nothing");
+	const value = local_bytes(0, 8);
+	const tag = union_tag(owner, value);
+	check(tag >= 0 and tag < 3, "wrong tag");
+	check(kind_of(ex_type_union_member_type(as_type(owner), tag as u32)) == .EX_TYPE_STRUCT, "the tag does not select a struct");
+	check(union_tag(owner, null) == -1, "tag of no value");
+	run_to_end();
+}
+
+fn t_DebugTaggedUnionTagChangesWithMember() : void {
+	load("
+struct A {
+	x : i32;
+}
+struct B {
+	y : f32;
+}
+comptime Union = union { A, B, i32 };
+
+fn main() : i32 {
+	var u : Union = A { 7 };
+	u = B { 3.14 };
+	u = 42;
+	return 0;
+}
+	", false);
+	stop_at(14, "main");
+	const owner = local_type(0);
+	check(kind_of(owner) == .EX_TYPE_TAGGED_UNION and ex_type_union_member_count(as_type(owner)) == 3, "wrong union");
+	const value = local_bytes(0, 8);
+	if not step_ok { return; }
+	const tag = union_tag(owner, value);
+	check(tag >= 0 and tag < 3, "wrong tag");
+	check(kind_of(ex_type_union_member_type(as_type(owner), tag as u32)) == .EX_TYPE_I32, "the tag does not select i32");
+	check(i32_at(value, 4) == 42, "wrong payload");
+	run_to_end();
+}
+
+fn t_TypeGetNameStruct() : void {
+	load("
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+
+fn main() : i32 {
+	var v : Vec2 = { 10, 20 };
+	return v.x + v.y;
+}
+	", false);
+	stop_at(9, "main");
+	const vec = local_type(0);
+	check(kind_of(vec) == .EX_TYPE_STRUCT and type_name_of(vec) == "TypeGetNameStruct.Vec2", "wrong name");
+	check(ex_type_get_name(null).length == 0, "name of a null type");
+	run_to_end();
+	expect_i32(30);
+}
+
+fn t_TypeGetNameEnum() : void {
+	load("
+enum State {
+	Idle,
+	Running
+}
+
+fn main() : i32 {
+	var s : State = .Running;
+	return 0;
+}
+	", false);
+	stop_at(9, "main");
+	const state = local_type(0);
+	check(kind_of(state) == .EX_TYPE_ENUM and type_name_of(state) == "TypeGetNameEnum.State", "wrong name");
+	run_to_end();
+}
+
+fn t_TypeEnumValueIntrospectionImplicit() : void {
+	load("
+enum Color {
+	Red,
+	Green,
+	Blue
+}
+
+fn main() : i32 {
+	var c : Color = .Red;
+	return 0;
+}
+	", false);
+	stop_at(10, "main");
+	const owner = local_type(0);
+	check(kind_of(owner) == .EX_TYPE_ENUM and ex_type_enum_value_count(as_type(owner)) == 3, "wrong enum");
+	check(enum_name(owner, 0) == "Red", "wrong value name");
+	check(enum_bits(owner, 0) == 0, "wrong value");
+	check(enum_name(owner, 1) == "Green", "wrong value name");
+	check(enum_bits(owner, 1) == 1, "wrong value");
+	check(enum_name(owner, 2) == "Blue", "wrong value name");
+	check(enum_bits(owner, 2) == 2, "wrong value");
+	// out of bounds safety
+	check(enum_name(owner, 99).length == 0, "name of a value out of range");
+	check(enum_bits(owner, 99) == 0, "bits of a value out of range");
+	run_to_end();
+}
+
+fn t_TypeEnumValueIntrospectionExplicit() : void {
+	load("
+enum Status {
+	Idle = 10,
+	Running = 20,
+	Error = 30
+}
+
+fn main() : i32 {
+	var s : Status = .Idle;
+	return 0;
+}
+	", false);
+	stop_at(10, "main");
+	const owner = local_type(0);
+	check(kind_of(owner) == .EX_TYPE_ENUM and ex_type_enum_value_count(as_type(owner)) == 3, "wrong enum");
+	check(enum_name(owner, 0) == "Idle", "wrong value name");
+	check(enum_bits(owner, 0) == 10, "wrong value");
+	check(enum_name(owner, 1) == "Running", "wrong value name");
+	check(enum_bits(owner, 1) == 20, "wrong value");
+	check(enum_name(owner, 2) == "Error", "wrong value name");
+	check(enum_bits(owner, 2) == 30, "wrong value");
+	run_to_end();
+}
+
+fn t_TypeEnumValueIntrospectionMixed() : void {
+	load("
+enum E {
+	A,
+	B = 5,
+	C,
+	D = 10,
+	E
+}
+
+fn main() : i32 {
+	var e : E = .A;
+	return 0;
+}
+	", false);
+	stop_at(12, "main");
+	const owner = local_type(0);
+	check(kind_of(owner) == .EX_TYPE_ENUM and ex_type_enum_value_count(as_type(owner)) == 5, "wrong enum");
+	check(enum_bits(owner, 0) == 0, "wrong value");
+	check(enum_bits(owner, 1) == 5, "wrong value");
+	check(enum_bits(owner, 2) == 6, "wrong value");
+	check(enum_bits(owner, 3) == 10, "wrong value");
+	check(enum_bits(owner, 4) == 11, "wrong value");
+	run_to_end();
+}
+
+fn t_TypeBackedEnumValueIntrospection() : void {
+	load("
+enum Wide : u64 {
+	Small = 42,
+	Largest = 18446744073709551615
+}
+
+fn main() : i32 {
+	var value : Wide = .Largest;
+	return 0;
+}
+	", false);
+	stop_at(9, "main");
+	const owner = local_type(0);
+	check(kind_of(owner) == .EX_TYPE_ENUM, "not an enum");
+	check(ex_type_enum_backing_kind(as_type(owner)) == .EX_TYPE_U64, "wrong backing kind");
+	check(ex_type_enum_value_count(as_type(owner)) == 2, "wrong value count");
+	check(enum_bits(owner, 0) == 42 and enum_bits(owner, 1) == 18446744073709551615, "wrong value");
+	run_to_end();
+}
+
+fn t_TypeEnumValueIntrospectionNullSafety() : void {
+	check(ex_type_enum_value_count(null) == 0, "values of a null type");
+	check(ex_type_enum_value_name(null, 0).length == 0, "name of a value of a null type");
+	check(ex_type_enum_value_bits(null, 0) == 0, "bits of a null type");
+	check(ex_type_enum_backing_kind(null) == .EX_TYPE_INVALID, "backing kind of a null type");
+}
+
+fn t_TypeGetNameNestedStruct() : void {
+	load("
+struct Inner {
+	a : i32;
+	b : i32;
+}
+
+struct Outer {
+	inner : Inner;
+	sum : i32;
+}
+
+fn main() : i32 {
+	var v : Outer = { { 1, 2 }, 3 };
+	return v.sum;
+}
+	", false);
+	stop_at(14, "main");
+	const outer = local_type(0);
+	check(kind_of(outer) == .EX_TYPE_STRUCT and type_name_of(outer) == "TypeGetNameNestedStruct.Outer", "wrong outer");
+	const inner = field_type(outer, 0);
+	check(kind_of(inner) == .EX_TYPE_STRUCT and type_name_of(inner) == "TypeGetNameNestedStruct.Inner", "wrong inner");
+	run_to_end();
+	expect_i32(3);
+}
+
+fn t_TypeGetNamePrimitiveReturnsEmpty() : void {
+	load("
+fn main() : i32 {
+	var x : i32 = 42;
+	return x;
+}
+	", false);
+	stop_at(4, "main");
+	const value_type = local_type(0);
+	check(kind_of(value_type) == .EX_TYPE_I32, "not i32");
+	check(type_name_of(value_type).length == 0, "a primitive type has a name");
+	run_to_end();
+	expect_i32(42);
+}
+
+fn debugger_tests() : void {
+	begin("DebugStackDepthZeroWhenNotFailed");
+	load("
+fn main() : i32 {
+	return 42;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_depth(0);
+	end();
+
+	begin("DebugStackTraceOnDivideByZero");
+	load("
+fn divide(a : i32, b : i32) : i32 {
+	return a / b;
+}
+
+fn main() : i32 {
+	return divide(10, 0);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	expect_depth(2);
+	expect_frame(0, "divide");
+	expect_frame(1, "main");
+	expect_frame_line(0, 3);
+	end();
+
+	begin("DebugBreakpointSuspendsByDefault");
+	load("
+fn main() : i32 {
+	var value : i32 = 1;
+	value = value + 1;
+	return value;
+}
+	", false);
+	breakpoint("DebugBreakpointSuspendsByDefault", 4);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	expect_suspended(true);
+	resume(.EX_DEBUG_CONTINUE, .EX_CALL_RESULT_OK);
+	expect_i32(2);
+	end();
+
+	begin("DebugBreakpointHitAgainAfterResume");
+	load("
+fn main() : i32 {
+	var total : i32 = 0;
+	var i : i32 = 0;
+	while i < 3 {
+		total = total + 1;
+		i = i + 1;
+	}
+	return total;
+}
+	", false);
+	breakpoint("DebugBreakpointHitAgainAfterResume", 6);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume(.EX_DEBUG_CONTINUE, .EX_CALL_RESULT_SUSPENDED);
+	resume(.EX_DEBUG_CONTINUE, .EX_CALL_RESULT_SUSPENDED);
+	resume(.EX_DEBUG_CONTINUE, .EX_CALL_RESULT_OK);
+	expect_i32(3);
+	end();
+
+	begin("DebugAbortingSuspendedRuntimeUnblocksCalls");
+	load("
+fn main() : i32 {
+	var value : i32 = 1;
+	value = value + 1;
+	return value;
+}
+	", false);
+	breakpoint("DebugAbortingSuspendedRuntimeUnblocksCalls", 4);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	abort_task();
+	expect_suspended(false);
+	clear_breakpoints();
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(2);
+	end();
+
+	begin("DebugStepIntoStopsAtNextLine");
+	load("
+fn main() : i32 {
+	var a : i32 = 1;
+	var b : i32 = 2;
+	var c : i32 = 3;
+	return a + b + c;
+}
+	", false);
+	breakpoint("DebugStepIntoStopsAtNextLine", 3);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_line(3);
+	resume(.EX_DEBUG_STEP_INTO, .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_STEP);
+	expect_line(4);
+	resume(.EX_DEBUG_STEP_INTO, .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_line(5);
+	resume(.EX_DEBUG_CONTINUE, .EX_CALL_RESULT_OK);
+	expect_i32(6);
+	end();
+
+	begin("DebugStepIntoEntersCalledFunction");
+	load("
+fn helper() : i32 {
+	var x : i32 = 10;
+	return x;
+}
+
+fn main() : i32 {
+	var y : i32 = helper();
+	return y;
+}
+	", false);
+	breakpoint("DebugStepIntoEntersCalledFunction", 8);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_line(8);
+	expect_depth(1);
+	resume(.EX_DEBUG_STEP_INTO, .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_line(3);
+	expect_depth(2);
+	expect_frame(0, "helper");
+	expect_frame(1, "main");
+	end();
+
+	begin("DebugStepOverSkipsCalledFunction");
+	load("
+fn helper() : i32 {
+	var x : i32 = 10;
+	return x;
+}
+
+fn main() : i32 {
+	var y : i32 = helper();
+	return y;
+}
+	", false);
+	breakpoint("DebugStepOverSkipsCalledFunction", 8);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume(.EX_DEBUG_STEP_OVER, .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_line(9);
+	expect_depth(1);
+	expect_frame(0, "main");
+	end();
+
+	// Stops at the call site (line 9, "var y = helper();"), immediately after
+	// helper() returns into it - standard step-out convention (matches gdb's
+	// `finish`, VS Code step-out), not the following statement.
+	begin("DebugStepOutReturnsToCaller");
+	load("
+fn helper() : i32 {
+	var x : i32 = 10;
+	var doubled : i32 = x * 2;
+	return doubled;
+}
+
+fn main() : i32 {
+	var y : i32 = helper();
+	return y;
+}
+	", false);
+	breakpoint("DebugStepOutReturnsToCaller", 4);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_line(4);
+	expect_depth(2);
+	resume(.EX_DEBUG_STEP_OUT, .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_line(9);
+	expect_depth(1);
+	expect_frame(0, "main");
+	end();
+
+	// add_one is only ever reached through EX_OP_CALL_INDIRECT here (apply
+	// calls its parameter f, a function value): a breakpoint inside it must
+	// still suspend, not just run through, once CALL_INDIRECT no longer
+	// recurses through C.
+	begin("DebugBreakpointSuspendsThroughIndirectCall");
+	load("
+fn add_one(v : i32) : i32 {
+	var result : i32 = v + 1;
+	return result;
+}
+
+fn apply(f : fn(i32) : i32, value : i32) : i32 {
+	return f(value);
+}
+
+fn main() : i32 {
+	const f : fn(i32) : i32 = add_one;
+	return apply(f, 41);
+}
+	", false);
+	breakpoint("DebugBreakpointSuspendsThroughIndirectCall", 4);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_BREAKPOINT);
+	expect_line(4);
+	expect_depth(3);
+	expect_frame(0, "add_one");
+	expect_frame(1, "apply");
+	expect_frame(2, "main");
+	resume(.EX_DEBUG_CONTINUE, .EX_CALL_RESULT_OK);
+	expect_i32(42);
+	end();
+
+	// Step over "return a;" - runs to completion, never re-suspends.
+	// Remove the breakpoint; a fresh call must now run to completion,
+	// not spuriously suspend with a stale armed step.
+	begin("ScratchStepActionLeaksAfterCompletion");
+	load("
+fn main() : i32 {
+	var a : i32 = 1;
+	return a;
+}
+	", false);
+	breakpoint("ScratchStepActionLeaksAfterCompletion", 4);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume(.EX_DEBUG_STEP_OVER, .EX_CALL_RESULT_OK);
+	clear_breakpoints();
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(1);
+	end();
+
+	begin("ScratchAbortLeaksStackTop");
+	load("
+fn main() : i32 {
+	var a : i32 = 5;
+	return a;
+}
+	", false);
+	breakpoint("ScratchAbortLeaksStackTop", 4);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	abort_task();
+	end();
+
+	// Continuing an error pause must retry the failed instruction. It must not
+	// skip past it and return a value from an uninitialized destination slot.
+	begin("DebugContinuingRuntimeErrorReexecutesFailingInstruction");
+	load("
+fn divide(a : i32, b : i32) : i32 {
+	return a / b;
+}
+
+fn main() : i32 {
+	return divide(10, 0);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_ERROR);
+	resume(.EX_DEBUG_CONTINUE, .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_ERROR);
+	end();
+
+	// A different invocation is a different source location even when both
+	// statements share a physical line; step-into must stop in that callee.
+	begin("DebugStepIntoStopsInRecursiveCallOnSameSourceLine");
+	load("
+fn recurse(n : i32) : i32 { if n == 0 { return 0; } return recurse(n - 1); }
+	", false);
+	breakpoint("DebugStepIntoStopsInRecursiveCallOnSameSourceLine", 2);
+	push_i32(1);
+	call("recurse", .EX_CALL_RESULT_SUSPENDED);
+	clear_breakpoints();
+	resume(.EX_DEBUG_STEP_INTO, .EX_CALL_RESULT_SUSPENDED);
+	expect_depth(2);
+	end();
+	begin("DebugVariadicAnySliceElementMetadata");
+	t_DebugVariadicAnySliceElementMetadata();
+	end();
+	begin("DebugForLoopValueIsVisible");
+	t_DebugForLoopValueIsVisible();
+	end();
+	begin("DebugBreakpointAfterYield");
+	t_DebugBreakpointAfterYield();
+	end();
+	begin("DebugGlobalsTable");
+	t_DebugGlobalsTable();
+	end();
+	begin("DebugGlobalSourceNames");
+	t_DebugGlobalSourceNames();
+	end();
+	begin("DebugUnitsAndSourceLocationsOutliveModule");
+	t_DebugUnitsAndSourceLocationsOutliveModule();
+	end();
+	begin("DebugSetBreakpointPatchesCode");
+	t_DebugSetBreakpointPatchesCode();
+	end();
+	begin("DebugSetBreakpointOnUnknownLineFails");
+	t_DebugSetBreakpointOnUnknownLineFails();
+	end();
+	begin("DebugRemoveBreakpointRestoresOriginalByte");
+	t_DebugRemoveBreakpointRestoresOriginalByte();
+	end();
+	begin("DebugRemoveAllBreakpointsRestoresEverything");
+	t_DebugRemoveAllBreakpointsRestoresEverything();
+	end();
+	begin("DebugBreakpointSuspendsWhenEnabled");
+	t_DebugBreakpointSuspendsWhenEnabled();
+	end();
+	begin("DebugErrorSuspendsWhenEnabled");
+	t_DebugErrorSuspendsWhenEnabled();
+	end();
+	begin("DebugFrameLocalsVisibleWhenSuspended");
+	t_DebugFrameLocalsVisibleWhenSuspended();
+	end();
+	begin("DebugFrameLocalsExcludeNotYetDeclaredLocal");
+	t_DebugFrameLocalsExcludeNotYetDeclaredLocal();
+	end();
+	begin("DebugAbortRestoresOuterCallAfterNativeReentry");
+	t_DebugAbortRestoresOuterCallAfterNativeReentry();
+	end();
+	begin("DebugLiteralReturnFunctionExposesParameters");
+	t_DebugLiteralReturnFunctionExposesParameters();
+	end();
+	begin("DebugStructFieldMetadata");
+	t_DebugStructFieldMetadata();
+	end();
+	begin("DebugStructReadFieldValue");
+	t_DebugStructReadFieldValue();
+	end();
+	begin("DebugNestedStructFieldType");
+	t_DebugNestedStructFieldType();
+	end();
+	begin("DebugStructWithArrayField");
+	t_DebugStructWithArrayField();
+	end();
+	begin("DebugStructSliceField");
+	t_DebugStructSliceField();
+	end();
+	begin("DebugStructGlobalInspection");
+	t_DebugStructGlobalInspection();
+	end();
+	begin("DebugNullableTypeIntrospection");
+	t_DebugNullableTypeIntrospection();
+	end();
+	begin("DebugTaggedUnionMemberCountAndTypes");
+	t_DebugTaggedUnionMemberCountAndTypes();
+	end();
+	begin("DebugTaggedUnionTagChangesWithMember");
+	t_DebugTaggedUnionTagChangesWithMember();
+	end();
+	begin("TypeGetNameStruct");
+	t_TypeGetNameStruct();
+	end();
+	begin("TypeGetNameEnum");
+	t_TypeGetNameEnum();
+	end();
+	begin("TypeEnumValueIntrospectionImplicit");
+	t_TypeEnumValueIntrospectionImplicit();
+	end();
+	begin("TypeEnumValueIntrospectionExplicit");
+	t_TypeEnumValueIntrospectionExplicit();
+	end();
+	begin("TypeEnumValueIntrospectionMixed");
+	t_TypeEnumValueIntrospectionMixed();
+	end();
+	begin("TypeBackedEnumValueIntrospection");
+	t_TypeBackedEnumValueIntrospection();
+	end();
+	begin("TypeEnumValueIntrospectionNullSafety");
+	t_TypeEnumValueIntrospectionNullSafety();
+	end();
+	begin("TypeGetNameNestedStruct");
+	t_TypeGetNameNestedStruct();
+	end();
+	begin("TypeGetNamePrimitiveReturnsEmpty");
+	t_TypeGetNamePrimitiveReturnsEmpty();
+	end();
+}

@@ -1,0 +1,387 @@
+// D3D12 written entirely in Evox: opens a window, creates a swapchain and clears it every frame.
+// `evoxc build` turns this file into an exe, which is the whole program.
+//
+// Windows headers are not imported, so every type, constant and function is declared here
+// and must match the x64 ABI. A COM object is a pointer to its vtable. Only the methods used
+// here are typed, `_pad` fields skip over the others.
+
+import "std:os" as os
+
+extern struct GUID {
+	data1 : u32;
+	data2 : u16;
+	data3 : u16;
+	data4 : [8]u8;
+}
+
+extern struct D3D12_COMMAND_QUEUE_DESC {
+	Type : i32;
+	Priority : i32;
+	Flags : u32;
+	NodeMask : u32;
+}
+
+extern struct DXGI_SWAP_CHAIN_DESC1 {
+	Width : u32;
+	Height : u32;
+	Format : u32;
+	Stereo : i32;
+	SampleCount : u32;
+	SampleQuality : u32;
+	BufferUsage : u32;
+	BufferCount : u32;
+	Scaling : u32;
+	SwapEffect : u32;
+	AlphaMode : u32;
+	Flags : u32;
+}
+
+extern struct D3D12_DESCRIPTOR_HEAP_DESC {
+	Type : u32;
+	NumDescriptors : u32;
+	Flags : u32;
+	NodeMask : u32;
+}
+
+// D3D12_RESOURCE_BARRIER with the transition member of its union
+extern struct D3D12_RESOURCE_BARRIER {
+	Type : u32;
+	Flags : u32;
+	pResource : ?*ID3D12Resource;
+	Subresource : u32;
+	StateBefore : u32;
+	StateAfter : u32;
+}
+
+extern struct Color {
+	r : f32;
+	g : f32;
+	b : f32;
+	a : f32;
+}
+
+// COM interfaces
+extern struct IUnknown { vtbl : *IUnknownVtbl; }
+extern struct IUnknownMethods {
+	QueryInterface : extern fn(cptr, *const GUID, *cptr) : i32;
+	AddRef : extern fn(cptr) : u32;
+	Release : extern fn(cptr) : u32;
+}
+// every vtable starts with the IUnknown methods
+extern struct IUnknownVtbl { unknown : IUnknownMethods; }
+
+extern struct IDXGIFactory4 { vtbl : *IDXGIFactory4Vtbl; }
+extern struct IDXGIFactory4Vtbl {
+	unknown : IUnknownMethods;
+	_pad0 : [12]cptr;
+	CreateSwapChainForHwnd : extern fn(*IDXGIFactory4, *ID3D12CommandQueue, cptr,
+		*const DXGI_SWAP_CHAIN_DESC1, cptr, cptr, *?*IUnknown) : i32;
+}
+
+extern struct IDXGISwapChain3 { vtbl : *IDXGISwapChain3Vtbl; }
+extern struct IDXGISwapChain3Vtbl {
+	unknown : IUnknownMethods;
+	_pad0 : [5]cptr;
+	Present : extern fn(*IDXGISwapChain3, u32, u32) : i32;
+	GetBuffer : extern fn(*IDXGISwapChain3, u32, *const GUID, *?*ID3D12Resource) : i32;
+	_pad1 : [26]cptr;
+	GetCurrentBackBufferIndex : extern fn(*IDXGISwapChain3) : u32;
+}
+
+extern struct ID3D12Device { vtbl : *ID3D12DeviceVtbl; }
+extern struct ID3D12DeviceVtbl {
+	unknown : IUnknownMethods;
+	_pad0 : [5]cptr;
+	CreateCommandQueue : extern fn(*ID3D12Device, *const D3D12_COMMAND_QUEUE_DESC, *const GUID, *?*ID3D12CommandQueue) : i32;
+	CreateCommandAllocator : extern fn(*ID3D12Device, u32, *const GUID, *?*ID3D12CommandAllocator) : i32;
+	_pad1 : [2]cptr;
+	CreateCommandList : extern fn(*ID3D12Device, u32, u32, *ID3D12CommandAllocator, cptr, *const GUID,
+		*?*ID3D12GraphicsCommandList) : i32;
+	_pad2 : [1]cptr;
+	CreateDescriptorHeap : extern fn(*ID3D12Device, *const D3D12_DESCRIPTOR_HEAP_DESC, *const GUID, *?*ID3D12DescriptorHeap) : i32;
+	GetDescriptorHandleIncrementSize : extern fn(*ID3D12Device, u32) : u32;
+	_pad3 : [4]cptr;
+	CreateRenderTargetView : extern fn(*ID3D12Device, *ID3D12Resource, cptr, u64) : void;
+	_pad4 : [15]cptr;
+	CreateFence : extern fn(*ID3D12Device, u64, u32, *const GUID, *?*ID3D12Fence) : i32;
+}
+
+extern struct ID3D12CommandQueue { vtbl : *ID3D12CommandQueueVtbl; }
+extern struct ID3D12CommandQueueVtbl {
+	unknown : IUnknownMethods;
+	_pad0 : [7]cptr;
+	ExecuteCommandLists : extern fn(*ID3D12CommandQueue, u32, *const *ID3D12GraphicsCommandList) : void;
+	_pad1 : [3]cptr;
+	Signal : extern fn(*ID3D12CommandQueue, *ID3D12Fence, u64) : i32;
+}
+
+extern struct ID3D12CommandAllocator { vtbl : *ID3D12CommandAllocatorVtbl; }
+extern struct ID3D12CommandAllocatorVtbl {
+	unknown : IUnknownMethods;
+	_pad0 : [5]cptr;
+	Reset : extern fn(*ID3D12CommandAllocator) : i32;
+}
+
+extern struct ID3D12GraphicsCommandList { vtbl : *ID3D12GraphicsCommandListVtbl; }
+extern struct ID3D12GraphicsCommandListVtbl {
+	unknown : IUnknownMethods;
+	_pad0 : [6]cptr;
+	Close : extern fn(*ID3D12GraphicsCommandList) : i32;
+	Reset : extern fn(*ID3D12GraphicsCommandList, *ID3D12CommandAllocator, cptr) : i32;
+	_pad1 : [15]cptr;
+	ResourceBarrier : extern fn(*ID3D12GraphicsCommandList, u32, *const D3D12_RESOURCE_BARRIER) : void;
+	_pad2 : [21]cptr;
+	ClearRenderTargetView : extern fn(*ID3D12GraphicsCommandList, u64, *const Color, u32, cptr) : void;
+}
+
+extern struct ID3D12Resource { vtbl : *IUnknownVtbl; }
+
+extern struct ID3D12DescriptorHeap { vtbl : *ID3D12DescriptorHeapVtbl; }
+extern struct ID3D12DescriptorHeapVtbl {
+	unknown : IUnknownMethods;
+	_pad0 : [6]cptr;
+	// COM methods returning a struct take a pointer to the result
+	GetCPUDescriptorHandleForHeapStart : extern fn(*ID3D12DescriptorHeap, *u64) : cptr;
+}
+
+extern struct ID3D12Fence { vtbl : *ID3D12FenceVtbl; }
+extern struct ID3D12FenceVtbl {
+	unknown : IUnknownMethods;
+	_pad0 : [5]cptr;
+	GetCompletedValue : extern fn(*ID3D12Fence) : u64;
+	SetEventOnCompletion : extern fn(*ID3D12Fence, u64, cptr) : i32;
+}
+
+// kernel32
+extern "kernel32.dll" fn CreateEventA(attributes : cptr, manual_reset : i32, initial_state : i32, name : cptr) : cptr;
+extern "kernel32.dll" fn WaitForSingleObject(handle : cptr, milliseconds : u32) : u32;
+extern "kernel32.dll" fn CloseHandle(handle : cptr) : i32;
+
+// user32
+extern "user32.dll" fn MessageBoxA(window : cptr, text : cstr, caption : cstr, flags : u32) : i32;
+
+// dxgi, d3d12
+extern "dxgi.dll" fn CreateDXGIFactory1(iid : *const GUID, factory : *?*IDXGIFactory4) : i32;
+extern "d3d12.dll" fn D3D12CreateDevice(adapter : cptr, minimum_feature_level : u32, iid : *const GUID, device : *?*ID3D12Device) : i32;
+
+def MB_ICONERROR = 0x0010;
+def INFINITE = 0xFFFFFFFF;
+
+def D3D_FEATURE_LEVEL_11_0 = 0xB000;
+def DXGI_FORMAT_R8G8B8A8_UNORM = 28;
+def DXGI_USAGE_RENDER_TARGET_OUTPUT = 0x20;
+def DXGI_SWAP_EFFECT_FLIP_DISCARD = 4;
+def D3D12_DESCRIPTOR_HEAP_TYPE_RTV = 2;
+def D3D12_RESOURCE_STATE_PRESENT = 0;
+def D3D12_RESOURCE_STATE_RENDER_TARGET = 4;
+def ALL_SUBRESOURCES = 0xFFFFFFFF;
+
+def BUFFER_COUNT = 2;
+
+// Works on any COM interface
+fn release(object : *$T) : void {
+	_ = object.vtbl.unknown.Release(object as cptr);
+}
+
+fn report(text : cstr) : void {
+	_ = MessageBoxA(null, text, "Evox DX12", MB_ICONERROR);
+}
+
+fn create_factory() : ?*IDXGIFactory4 {
+	var iid = GUID { 0x1bc6ea02, 0xef36, 0x464f, [0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a] };
+	var factory : ?*IDXGIFactory4 = null;
+	if CreateDXGIFactory1(&iid, &factory) < 0 { report("CreateDXGIFactory1 failed"); }
+	return factory;
+}
+
+fn create_device() : ?*ID3D12Device {
+	var iid = GUID { 0x189819f1, 0x1db6, 0x4b57, [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7] };
+	var device : ?*ID3D12Device = null;
+	if D3D12CreateDevice(null, D3D_FEATURE_LEVEL_11_0, &iid, &device) < 0 { report("D3D12CreateDevice failed"); }
+	return device;
+}
+
+fn create_queue(device : *ID3D12Device) : ?*ID3D12CommandQueue {
+	var desc : D3D12_COMMAND_QUEUE_DESC = zero; // direct queue
+	var iid = GUID { 0x0ec870a6, 0x5d7e, 0x4c22, [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed] };
+	var queue : ?*ID3D12CommandQueue = null;
+	if device.vtbl.CreateCommandQueue(device, &desc, &iid, &queue) < 0 { report("CreateCommandQueue failed"); }
+	return queue;
+}
+
+fn create_swapchain(factory : *IDXGIFactory4, queue : *ID3D12CommandQueue, window : cptr) : ?*IDXGISwapChain3 {
+	var desc : DXGI_SWAP_CHAIN_DESC1 = zero; // zero size means the window's client area
+	desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.SampleCount = 1;
+	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	desc.BufferCount = BUFFER_COUNT;
+	desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+	var created : ?*IUnknown = null;
+	if factory.vtbl.CreateSwapChainForHwnd(factory, queue, window, &desc, null, null, &created) < 0 {
+		report("CreateSwapChainForHwnd failed");
+	}
+	const swapchain1 = created else return null;
+	defer release(swapchain1);
+
+	// IDXGISwapChain3 is needed for GetCurrentBackBufferIndex
+	var iid = GUID { 0x94d99bdb, 0xf1f8, 0x4ab0, [0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1] };
+	var swapchain3 : cptr = null;
+	if swapchain1.vtbl.unknown.QueryInterface(swapchain1 as cptr, &iid, &swapchain3) < 0 {
+		report("IDXGISwapChain3 is not available");
+	}
+	return swapchain3 as ?*IDXGISwapChain3;
+}
+
+fn create_rtv_heap(device : *ID3D12Device) : ?*ID3D12DescriptorHeap {
+	var desc : D3D12_DESCRIPTOR_HEAP_DESC = zero;
+	desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	desc.NumDescriptors = BUFFER_COUNT;
+	var iid = GUID { 0x8efb471d, 0x616c, 0x4f49, [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51] };
+	var heap : ?*ID3D12DescriptorHeap = null;
+	if device.vtbl.CreateDescriptorHeap(device, &desc, &iid, &heap) < 0 { report("CreateDescriptorHeap failed"); }
+	return heap;
+}
+
+fn get_buffer(swapchain : *IDXGISwapChain3, index : u32) : ?*ID3D12Resource {
+	var iid = GUID { 0x696442be, 0xa72e, 0x4059, [0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad] };
+	var buffer : ?*ID3D12Resource = null;
+	if swapchain.vtbl.GetBuffer(swapchain, index, &iid, &buffer) < 0 { report("GetBuffer failed"); }
+	return buffer;
+}
+
+fn create_allocator(device : *ID3D12Device) : ?*ID3D12CommandAllocator {
+	var iid = GUID { 0x6102dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24] };
+	var allocator : ?*ID3D12CommandAllocator = null;
+	if device.vtbl.CreateCommandAllocator(device, 0, &iid, &allocator) < 0 { report("CreateCommandAllocator failed"); }
+	return allocator;
+}
+
+fn create_list(device : *ID3D12Device, allocator : *ID3D12CommandAllocator) : ?*ID3D12GraphicsCommandList {
+	var iid = GUID { 0x5b160d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55] };
+	var created : ?*ID3D12GraphicsCommandList = null;
+	if device.vtbl.CreateCommandList(device, 0, 0, allocator, null, &iid, &created) < 0 {
+		report("CreateCommandList failed");
+	}
+	const list = created else return null;
+	// lists are created open, the frame loop expects a closed one
+	_ = list.vtbl.Close(list);
+	return list;
+}
+
+fn create_fence(device : *ID3D12Device) : ?*ID3D12Fence {
+	var iid = GUID { 0x0a753dcf, 0xc4d8, 0x4b91, [0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76] };
+	var fence : ?*ID3D12Fence = null;
+	if device.vtbl.CreateFence(device, 0, 0, &iid, &fence) < 0 { report("CreateFence failed"); }
+	return fence;
+}
+
+// Signals the fence and blocks until the GPU reaches it.
+fn wait_gpu(queue : *ID3D12CommandQueue, fence : *ID3D12Fence, event : cptr, value : *u64) : bool {
+	value.* += 1;
+	if queue.vtbl.Signal(queue, fence, value.*) < 0 { return false; }
+	if fence.vtbl.GetCompletedValue(fence) < value.* {
+		if fence.vtbl.SetEventOnCompletion(fence, value.*, event) < 0 { return false; }
+		if WaitForSingleObject(event, INFINITE) != 0 { return false; }
+	}
+	return true;
+}
+
+fn transition(list : *ID3D12GraphicsCommandList, resource : *ID3D12Resource, before : u32, after : u32) : void {
+	var barrier : D3D12_RESOURCE_BARRIER = zero; // type 0 is a transition
+	barrier.pResource = resource;
+	barrier.Subresource = ALL_SUBRESOURCES;
+	barrier.StateBefore = before;
+	barrier.StateAfter = after;
+	list.vtbl.ResourceBarrier(list, 1, &barrier);
+}
+
+// `defer` releases everything in reverse order of creation, also on early returns.
+fn is_quit(event : os.Event) : bool {
+	return event.kind == .CLOSE or (event.kind == .KEY_DOWN and event.key == .ESCAPE);
+}
+
+export fn main() : i32 {
+	var window = os.open_window("Evox DX12", 800, 600, .FIXED) else {
+		report("Window creation failed");
+		return 1;
+	};
+	// deferred first, so the window outlives the swapchain that uses it
+	defer os.close_window(window);
+
+	const factory = create_factory() else return 1;
+	defer release(factory);
+	const device = create_device() else return 1;
+	defer release(device);
+	const queue = create_queue(device) else return 1;
+	defer release(queue);
+	const swapchain = create_swapchain(factory, queue, window.handle) else return 1;
+	defer release(swapchain);
+
+	const rtv_heap = create_rtv_heap(device) else return 1;
+	defer release(rtv_heap);
+	const buffer0 = get_buffer(swapchain, 0) else return 1;
+	defer release(buffer0);
+	const buffer1 = get_buffer(swapchain, 1) else return 1;
+	defer release(buffer1);
+
+	var rtv : u64 = 0;
+	_ = rtv_heap.vtbl.GetCPUDescriptorHandleForHeapStart(rtv_heap, &rtv);
+	const rtv_size = device.vtbl.GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as u64;
+	device.vtbl.CreateRenderTargetView(device, buffer0, null, rtv);
+	device.vtbl.CreateRenderTargetView(device, buffer1, null, rtv + rtv_size);
+
+	const allocator = create_allocator(device) else return 1;
+	defer release(allocator);
+	const list = create_list(device, allocator) else return 1;
+	defer release(list);
+	const fence = create_fence(device) else return 1;
+	defer release(fence);
+
+	const event = CreateEventA(null, 0, 0, null);
+	if event == null {
+		report("CreateEventA failed");
+		return 1;
+	}
+	defer { _ = CloseHandle(event); }
+
+	var fence_value : u64 = 0;
+	// deferred last, so the GPU is idle before anything is released
+	defer { _ = wait_gpu(queue, fence, event, &fence_value); }
+
+	const buffers = [buffer0, buffer1];
+	const rtvs = [rtv, rtv + rtv_size]; // D3D12_CPU_DESCRIPTOR_HANDLE
+	var clear_color = Color { 0.1, 0.2, 0.4, 1.0 };
+
+	var quit = false;
+	while true {
+		var input : os.Event = zero;
+		while os.poll_event(&input) {
+			if is_quit(input) { quit = true; }
+		}
+		if quit { break; }
+
+		const index = swapchain.vtbl.GetCurrentBackBufferIndex(swapchain) as i32;
+		const buffer = buffers[index];
+		if allocator.vtbl.Reset(allocator) < 0 { break; }
+		if list.vtbl.Reset(list, allocator, null) < 0 { break; }
+
+		transition(list, buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+		list.vtbl.ClearRenderTargetView(list, rtvs[index], &clear_color, 0, null);
+		transition(list, buffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+
+		if list.vtbl.Close(list) < 0 { break; }
+		var submitted = list;
+		queue.vtbl.ExecuteCommandLists(queue, 1, &submitted);
+		if swapchain.vtbl.Present(swapchain, 1, 0) < 0 { break; }
+		// one frame in flight keeps the sample simple
+		if not wait_gpu(queue, fence, event, &fence_value) { break; }
+	}
+
+	// every `break` above is a rendering failure
+	if not quit {
+		report("Rendering failed");
+		return 1;
+	}
+	return 0;
+}

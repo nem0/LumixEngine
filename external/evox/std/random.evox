@@ -1,0 +1,3 @@
+// Random seeds. The extern functions here are builtins of the compiler.
+
+extern fn seedEntropy() : u32;

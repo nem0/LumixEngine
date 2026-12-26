@@ -1,0 +1,402 @@
+import "../tests/harness"
+
+fn compound_assignment_tests() : void {
+	begin("CompoundAssignmentEvaluatesIndexOnce");
+	load("
+fn bump(counter : *i32) : i32 {
+	counter.* += 1;
+	return 0;
+}
+
+fn add_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] += 5;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, arr[0] == 15
+}
+fn sub_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] -= 4;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 6
+}
+fn mul_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] *= 3;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 30
+}
+fn div_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] /= 2;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 5
+}
+fn and_assign() : i64 {
+	var arr : [2]u32 = [0xFF, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] &= 0x0F;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 15
+}
+fn or_assign() : i64 {
+	var arr : [2]u32 = [1, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] |= 0x10;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 17
+}
+fn xor_assign() : i64 {
+	var arr : [2]u32 = [0xFF, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] ^= 0x0F;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 240
+}
+fn shl_assign() : i64 {
+	var arr : [2]u32 = [1, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] <<= 4;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 16
+}
+fn shr_assign() : i64 {
+	var arr : [2]u32 = [256, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] >>= 4;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 16
+}
+fn plain_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] = 7;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 7 (already correct)
+}
+	", false);
+	expect_case("add_assign", 1015);
+	expect_case("sub_assign", 1006);
+	expect_case("mul_assign", 1030);
+	expect_case("div_assign", 1005);
+	expect_case("and_assign", 1015);
+	expect_case("or_assign", 1017);
+	expect_case("xor_assign", 1240);
+	expect_case("shl_assign", 1016);
+	expect_case("shr_assign", 1016);
+	expect_case("plain_assign", 1007);
+	load("
+fn bump(counter : *i32) : i32 {
+	counter.* += 1;
+	return 0;
+}
+
+fn add_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] += 5;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, arr[0] == 15
+}
+fn sub_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] -= 4;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 6
+}
+fn mul_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] *= 3;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 30
+}
+fn div_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] /= 2;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 5
+}
+fn and_assign() : i64 {
+	var arr : [2]u32 = [0xFF, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] &= 0x0F;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 15
+}
+fn or_assign() : i64 {
+	var arr : [2]u32 = [1, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] |= 0x10;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 17
+}
+fn xor_assign() : i64 {
+	var arr : [2]u32 = [0xFF, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] ^= 0x0F;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 240
+}
+fn shl_assign() : i64 {
+	var arr : [2]u32 = [1, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] <<= 4;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 16
+}
+fn shr_assign() : i64 {
+	var arr : [2]u32 = [256, 0];
+	var calls : i32 = 0;
+	arr[bump(&calls)] >>= 4;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 16
+}
+fn plain_assign() : i64 {
+	var arr : [2]i32 = [10, 20];
+	var calls : i32 = 0;
+	arr[bump(&calls)] = 7;
+	return calls as i64 * 1000 + arr[0] as i64;       // 1 call, 7 (already correct)
+}
+	", true);
+	expect_case("add_assign", 1015);
+	expect_case("sub_assign", 1006);
+	expect_case("mul_assign", 1030);
+	expect_case("div_assign", 1005);
+	expect_case("and_assign", 1015);
+	expect_case("or_assign", 1017);
+	expect_case("xor_assign", 1240);
+	expect_case("shl_assign", 1016);
+	expect_case("shr_assign", 1016);
+	expect_case("plain_assign", 1007);
+	end();
+
+	// the right-hand side changes `i`; the read and the write must still use the same element
+	begin("CompoundAssignmentTargetIsFixedBeforeRightHandSide");
+	load("
+fn bump(i : *i32) : i32 {
+	i.* += 1;
+	return 100;
+}
+
+fn index_changed_by_rhs() : i64 {
+	var arr : [3]i32 = [1, 2, 3];
+	var i : i32 = 0;
+	arr[i] += bump(&i);
+	return arr[0] as i64 * 1000 + arr[1] as i64;      // arr[0] == 101, arr[1] untouched
+}
+fn index_changed_by_rhs_bitwise() : i64 {
+	var arr : [3]u32 = [1, 2, 3];
+	var i : i32 = 0;
+	arr[i] |= bump(&i) as u32;
+	return arr[0] as i64 * 1000 + arr[1] as i64;      // arr[0] == 101, arr[1] untouched
+}
+fn pointer_changed_by_rhs() : i64 {
+	var values : [2]i32 = [10, 20];
+	var p = &values[0];
+	p.* += swing(&p, &values[1]);
+	return values[0] as i64 * 1000 + values[1] as i64; // values[0] += 5 through the old p
+}
+fn swing(p : **i32, next : *i32) : i32 {
+	p.* = next;
+	return 5;
+}
+	", false);
+	expect_case("index_changed_by_rhs", 101002);
+	expect_case("index_changed_by_rhs_bitwise", 101002);
+	expect_case("pointer_changed_by_rhs", 15020);
+	load("
+fn bump(i : *i32) : i32 {
+	i.* += 1;
+	return 100;
+}
+
+fn index_changed_by_rhs() : i64 {
+	var arr : [3]i32 = [1, 2, 3];
+	var i : i32 = 0;
+	arr[i] += bump(&i);
+	return arr[0] as i64 * 1000 + arr[1] as i64;      // arr[0] == 101, arr[1] untouched
+}
+fn index_changed_by_rhs_bitwise() : i64 {
+	var arr : [3]u32 = [1, 2, 3];
+	var i : i32 = 0;
+	arr[i] |= bump(&i) as u32;
+	return arr[0] as i64 * 1000 + arr[1] as i64;      // arr[0] == 101, arr[1] untouched
+}
+fn pointer_changed_by_rhs() : i64 {
+	var values : [2]i32 = [10, 20];
+	var p = &values[0];
+	p.* += swing(&p, &values[1]);
+	return values[0] as i64 * 1000 + values[1] as i64; // values[0] += 5 through the old p
+}
+fn swing(p : **i32, next : *i32) : i32 {
+	p.* = next;
+	return 5;
+}
+	", true);
+	expect_case("index_changed_by_rhs", 101002);
+	expect_case("index_changed_by_rhs_bitwise", 101002);
+	expect_case("pointer_changed_by_rhs", 15020);
+	end();
+
+	begin("CompoundAssignmentEvaluatesPointerExpressionOnce");
+	load("
+fn target(counter : *i32, p : *i32) : *i32 {
+	counter.* += 1;
+	return p;
+}
+
+fn target_u32(counter : *i32, p : *u32) : *u32 {
+	counter.* += 1;
+	return p;
+}
+
+fn through_call() : i64 {
+	var value : i32 = 10;
+	var calls : i32 = 0;
+	target(&calls, &value).* += 5;
+	return calls as i64 * 1000 + value as i64;        // 1 call, 15
+}
+fn through_call_bitwise() : i64 {
+	var value : u32 = 1;
+	var calls : i32 = 0;
+	target_u32(&calls, &value).* <<= 3;
+	return calls as i64 * 1000 + value as i64;        // 1 call, 8
+}
+	", false);
+	expect_case("through_call", 1015);
+	expect_case("through_call_bitwise", 1008);
+	load("
+fn target(counter : *i32, p : *i32) : *i32 {
+	counter.* += 1;
+	return p;
+}
+
+fn target_u32(counter : *i32, p : *u32) : *u32 {
+	counter.* += 1;
+	return p;
+}
+
+fn through_call() : i64 {
+	var value : i32 = 10;
+	var calls : i32 = 0;
+	target(&calls, &value).* += 5;
+	return calls as i64 * 1000 + value as i64;        // 1 call, 15
+}
+fn through_call_bitwise() : i64 {
+	var value : u32 = 1;
+	var calls : i32 = 0;
+	target_u32(&calls, &value).* <<= 3;
+	return calls as i64 * 1000 + value as i64;        // 1 call, 8
+}
+	", true);
+	expect_case("through_call", 1015);
+	expect_case("through_call_bitwise", 1008);
+	end();
+
+	begin("CompoundAssignmentEvaluatesNestedIndicesOnce");
+	load("
+fn tick(counter : *i32, value : i32) : i32 {
+	counter.* += 1;
+	return value;
+}
+
+fn nested() : i64 {
+	var grid : [2][2]i32 = [[1, 2], [3, 4]];
+	var calls : i32 = 0;
+	grid[tick(&calls, 1)][tick(&calls, 0)] += 10;
+	return calls as i64 * 1000 + grid[1][0] as i64;   // 2 calls, 13
+}
+fn field_of_indexed() : i64 {
+	var items : [2]Pair = [Pair { 1, 2 }, Pair { 3, 4 }];
+	var calls : i32 = 0;
+	items[tick(&calls, 1)].b *= 5;
+	return calls as i64 * 1000 + items[1].b as i64;   // 1 call, 20
+}
+struct Pair { a : i32; b : i32; }
+	", false);
+	expect_case("nested", 2013);
+	expect_case("field_of_indexed", 1020);
+	load("
+fn tick(counter : *i32, value : i32) : i32 {
+	counter.* += 1;
+	return value;
+}
+
+fn nested() : i64 {
+	var grid : [2][2]i32 = [[1, 2], [3, 4]];
+	var calls : i32 = 0;
+	grid[tick(&calls, 1)][tick(&calls, 0)] += 10;
+	return calls as i64 * 1000 + grid[1][0] as i64;   // 2 calls, 13
+}
+fn field_of_indexed() : i64 {
+	var items : [2]Pair = [Pair { 1, 2 }, Pair { 3, 4 }];
+	var calls : i32 = 0;
+	items[tick(&calls, 1)].b *= 5;
+	return calls as i64 * 1000 + items[1].b as i64;   // 1 call, 20
+}
+struct Pair { a : i32; b : i32; }
+	", true);
+	expect_case("nested", 2013);
+	expect_case("field_of_indexed", 1020);
+	end();
+
+	begin("CompoundAssignmentWithOperatorOverloadEvaluatesTargetOnce");
+	load("
+struct Vec2 { x : i32; y : i32; }
+
+operator +(a : Vec2, b : Vec2) : Vec2 { return Vec2 { a.x + b.x, a.y + b.y }; }
+
+fn bump(counter : *i32) : i32 {
+	counter.* += 1;
+	return 0;
+}
+
+fn overloaded_add() : i64 {
+	var values : [2]Vec2 = [Vec2 { 1, 2 }, Vec2 { 10, 20 }];
+	var calls : i32 = 0;
+	values[bump(&calls)] += Vec2 { 5, 5 };
+	return calls as i64 * 1000 + values[0].x as i64;  // 1 call, 6
+}
+	", false);
+	expect_case("overloaded_add", 1006);
+	load("
+struct Vec2 { x : i32; y : i32; }
+
+operator +(a : Vec2, b : Vec2) : Vec2 { return Vec2 { a.x + b.x, a.y + b.y }; }
+
+fn bump(counter : *i32) : i32 {
+	counter.* += 1;
+	return 0;
+}
+
+fn overloaded_add() : i64 {
+	var values : [2]Vec2 = [Vec2 { 1, 2 }, Vec2 { 10, 20 }];
+	var calls : i32 = 0;
+	values[bump(&calls)] += Vec2 { 5, 5 };
+	return calls as i64 * 1000 + values[0].x as i64;  // 1 call, 6
+}
+	", true);
+	expect_case("overloaded_add", 1006);
+	end();
+
+	begin("CompoundAssignmentEvaluatesSliceIndexOnce");
+	load("
+fn bump(counter : *i32) : i32 {
+	counter.* += 1;
+	return 1;
+}
+
+fn slice_element() : i64 {
+	var storage : [3]i32 = [1, 2, 3];
+	var view : []i32 = storage[:];
+	var calls : i32 = 0;
+	view[bump(&calls)] += 40;
+	return calls as i64 * 1000 + storage[1] as i64;   // 1 call, 42
+}
+	", false);
+	expect_case("slice_element", 1042);
+	load("
+fn bump(counter : *i32) : i32 {
+	counter.* += 1;
+	return 1;
+}
+
+fn slice_element() : i64 {
+	var storage : [3]i32 = [1, 2, 3];
+	var view : []i32 = storage[:];
+	var calls : i32 = 0;
+	view[bump(&calls)] += 40;
+	return calls as i64 * 1000 + storage[1] as i64;   // 1 call, 42
+}
+	", true);
+	expect_case("slice_element", 1042);
+	end();
+}

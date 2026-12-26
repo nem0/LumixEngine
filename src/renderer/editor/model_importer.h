@@ -10,7 +10,12 @@
 
 namespace Lumix {
 
+struct Model;
 struct ModelMeta;
+
+void clusterInfoGUI(const Model& model);
+// Returns the ImGuiID of the modified widget, or 0 if unchanged.
+u32 clusterMetaGUI(ModelMeta& meta);
 
 enum class AttributeSemantic : u8;
 

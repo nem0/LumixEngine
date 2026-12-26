@@ -9,7 +9,6 @@
 // a dispatch with more groups than a row has is split into rows of this many groups
 #define MAX_GROUPS_X 65535
 
-#define NO_MODEL 0xffffffff			// GPUSceneInstance::model of a slot with nothing to draw
 #define NO_CLUSTER 0xffffffff		// the cluster of an entry of the selected clusters that is a mesh without clusters
 #define NO_MATERIAL_SET 0xffffffff	// GPUSceneInstance::material_set: the materials of its model
 #define NO_STATE 0xffffffff			// GPUSceneInstance::moved_frame of a slot that has no transform yet
@@ -26,7 +25,6 @@
 #define INSTANCE_POS 16				// int3
 #define INSTANCE_SCALE 28			// float3
 #define INSTANCE_MODEL 40			// uint2(model, flags)
-#define INSTANCE_FLAGS 44
 #define INSTANCE_PREV_ROT 48
 #define INSTANCE_PREV_POS 64		// int3
 #define INSTANCE_PREV_SCALE 76		// float3
@@ -56,16 +54,12 @@
 
 // an instance of a chunk, 32 bytes: rotation xyz and lod, position (relative to the chunk) and uniform scale
 #define CHUNK_INSTANCE_STRIDE 32
-#define CHUNK_INSTANCE_ROT_LOD 0
 #define CHUNK_INSTANCE_POS_SCALE 16
 
 // the instance data of a GPU-scene indirect draw (32 bytes), written by scene_variants.hlsl and read by vertex_pulling.hlsli / surface shaders (INDIRECT_INSTANCE)
 #define DRAW_INSTANCE_STRIDE 32
 #define DRAW_INSTANCE_SLOT 0			// uint4(slot, ref, material, base_vertex / cluster)
-#define DRAW_INSTANCE_REF 4				// 0 for a model instance, otherwise instance index + 1 in the chunk's instance buffer
-#define DRAW_INSTANCE_MATERIAL 8		// material index
 #define DRAW_INSTANCE_BASE_VERTEX 12	// base vertex of a mesh without clusters (POOLED_VERTICES), or cluster index (CLUSTER_MESH, for CLUSTER_DEBUG)
-#define DRAW_INSTANCE_CLUSTER 12
 #define DRAW_INSTANCE_BONES 16			// byte offset of bones (SKINNED), or resolved cluster addresses (CLUSTER_MESH): uint4(stream_base, index_base, header_addr, index_count)
 #define DRAW_INSTANCE_CLUSTER_DATA 16
 
@@ -151,16 +145,12 @@
 
 // GPUClusterModel, 32 bytes
 #define CLUSTER_MODEL_STRIDE 32
-#define CLUSTER_MODEL_CLUSTER_COUNT 8
 #define CLUSTER_MODEL_SET 24			// its first entry in the default material set
 
 // GPULodModel, 48 bytes
 #define LOD_MODEL_STRIDE 48
 #define LOD_MODEL_FIRST_SET 0			// the first entry of the default set of the model
 #define LOD_MODEL_FIRST_MESH 4			// the first entry in lod_meshes (GPULodMesh[])
-#define LOD_MODEL_FAR_RANGE 8			// the meshes of the LOD used beyond the last distance
-#define LOD_MODEL_LODS 12				// the meshes of each of the 4 LODs
-#define LOD_MODEL_DISTANCES 28			// the squared distances up to which each LOD is used
 
 // GPULodMesh, 12 bytes: first index, base vertex, index count
 #define LOD_MESH_STRIDE 12
@@ -170,17 +160,14 @@
 
 // the clusters, levels and groups of meshes, MeshClusterGPU, MeshLodGPU, MeshGroupGPU in mesh_clusters.h
 #define CLUSTER_STRIDE 32
-#define CLUSTER_BOUNDS 0
 #define CLUSTER_FIRST_INDEX 16
 #define CLUSTER_INDEX_COUNT 20
 #define CLUSTER_INDEX_COUNT_MASK 0x1ff
 #define CLUSTER_MATERIAL_SHIFT 9
-#define CLUSTER_GROUPS 24				// the group of the cluster, the group of its children
 #define CLUSTER_GROUP 24
 
 #define LOD_STRIDE 32
-#define LOD_FIRST_OFFSET 24	// of MeshLod::first_group, count_and_flags follows it
-#define LOD_COUNT_MASK 0x1fffffff
+#define LOD_COUNT_MASK 0x3fffffff
 #define LOD_UNREFINED_BIT 0x40000000
 
 #define GROUP_STRIDE 80
@@ -272,6 +259,13 @@ uint waveAppend(RWByteAddressBuffer counts, uint counter_offset, uint count) {
 	return WaveReadLaneFirst(base) + WavePrefixSum(count);
 }
 
+uint waveAppend(RWByteAddressBuffer counts, uint counter_offset, bool active) {
+	const uint total = WaveActiveCountBits(active);
+	uint base = 0;
+	if (total > 0 && WaveIsFirstLane()) counts.InterlockedAdd(counter_offset, total, base);
+	return WaveReadLaneFirst(base) + WavePrefixCountBits(active);
+}
+
 bool insideFrustum(float4 planes[6], float3 center, float radius) {
 	for (int i = 0; i < 6; ++i) {
 		if (dot(planes[i], float4(center, 1)) < -radius) return false;
@@ -329,10 +323,11 @@ void unpackClusterFrame(uint packed, out float3 normal, out float3 tangent) {
 	tangent = float3(1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y + q.w * q.z), 2 * (q.x * q.z - q.w * q.y));
 }
 
-// Counters shared by the threads of a wave. Only the threads that call it take part (the active lanes), so it can be called after divergent returns.
-// Single-address appends (one counter for all threads) are not done this way: NVIDIA merges them by itself, wave code for them was measured slower or the same.
+float3 clusterDebugColor(uint id) {
+	uint h = id * 747796405u + 2891336453u;
+	h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+	h = (h >> 22u) ^ h;
+	return float3(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u) / 255.0 * 0.8 + 0.1;
+}
 
-// +1 on the counter at `address`, which can be different in each thread. Returns the previous value of the counter for this thread, as InterlockedAdd.
-// If all threads have the same address (the usual case, the entries of a wave are mostly of one instance) they share one atomic, otherwise each does its own.
-// Not a loop over the distinct addresses (WaveReadLaneFirst(address) == address until all are done): that hung the GPU (TDR) on NVIDIA, though its DXIL was right.
 #endif

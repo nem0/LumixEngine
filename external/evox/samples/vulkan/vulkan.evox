@@ -1,0 +1,540 @@
+// Vulkan written entirely in Evox: opens a window, creates a swapchain and clears it every frame.
+// `evoxc build` turns this file into an exe, which is the whole program.
+//
+// The Vulkan SDK is not needed. `vulkan-1.dll`, installed by GPU drivers, is loaded at run time,
+// and every type, constant and function used here is declared by hand to match the x64 ABI.
+// Dispatchable handles (instance, device, queue, ...) are `cptr`, all other handles are `u64`.
+
+import "std:os" as os
+
+extern struct VkInstanceCreateInfo {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+	pApplicationInfo : cptr;
+	enabledLayerCount : u32;
+	ppEnabledLayerNames : cptr;
+	enabledExtensionCount : u32;
+	ppEnabledExtensionNames : *const cstr;
+}
+
+extern struct VkWin32SurfaceCreateInfoKHR {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+	hinstance : cptr;
+	hwnd : cptr;
+}
+
+extern struct VkQueueFamilyProperties {
+	queueFlags : u32;
+	queueCount : u32;
+	timestampValidBits : u32;
+	minImageTransferGranularity : [3]u32;
+}
+
+extern struct VkDeviceQueueCreateInfo {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+	queueFamilyIndex : u32;
+	queueCount : u32;
+	pQueuePriorities : *const f32;
+}
+
+extern struct VkDeviceCreateInfo {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+	queueCreateInfoCount : u32;
+	pQueueCreateInfos : *const VkDeviceQueueCreateInfo;
+	enabledLayerCount : u32;
+	ppEnabledLayerNames : cptr;
+	enabledExtensionCount : u32;
+	ppEnabledExtensionNames : *const cstr;
+	pEnabledFeatures : cptr;
+}
+
+extern struct VkExtent2D {
+	width : u32;
+	height : u32;
+}
+
+extern struct VkSurfaceCapabilitiesKHR {
+	minImageCount : u32;
+	maxImageCount : u32;
+	currentExtent : VkExtent2D;
+	minImageExtent : VkExtent2D;
+	maxImageExtent : VkExtent2D;
+	maxImageArrayLayers : u32;
+	supportedTransforms : u32;
+	currentTransform : u32;
+	supportedCompositeAlpha : u32;
+	supportedUsageFlags : u32;
+}
+
+extern struct VkSurfaceFormatKHR {
+	format : u32;
+	colorSpace : u32;
+}
+
+extern struct VkSwapchainCreateInfoKHR {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+	surface : u64;
+	minImageCount : u32;
+	imageFormat : u32;
+	imageColorSpace : u32;
+	imageExtent : VkExtent2D;
+	imageArrayLayers : u32;
+	imageUsage : u32;
+	imageSharingMode : u32;
+	queueFamilyIndexCount : u32;
+	pQueueFamilyIndices : cptr;
+	preTransform : u32;
+	compositeAlpha : u32;
+	presentMode : u32;
+	clipped : u32;
+	oldSwapchain : u64;
+}
+
+extern struct VkCommandPoolCreateInfo {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+	queueFamilyIndex : u32;
+}
+
+extern struct VkCommandBufferAllocateInfo {
+	sType : u32;
+	pNext : cptr;
+	commandPool : u64;
+	level : u32;
+	commandBufferCount : u32;
+}
+
+extern struct VkSemaphoreCreateInfo {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+}
+
+extern struct VkFenceCreateInfo {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+}
+
+extern struct VkCommandBufferBeginInfo {
+	sType : u32;
+	pNext : cptr;
+	flags : u32;
+	pInheritanceInfo : cptr;
+}
+
+extern struct VkImageSubresourceRange {
+	aspectMask : u32;
+	baseMipLevel : u32;
+	levelCount : u32;
+	baseArrayLayer : u32;
+	layerCount : u32;
+}
+
+extern struct VkImageMemoryBarrier {
+	sType : u32;
+	pNext : cptr;
+	srcAccessMask : u32;
+	dstAccessMask : u32;
+	oldLayout : u32;
+	newLayout : u32;
+	srcQueueFamilyIndex : u32;
+	dstQueueFamilyIndex : u32;
+	image : u64;
+	subresourceRange : VkImageSubresourceRange;
+}
+
+extern struct VkSubmitInfo {
+	sType : u32;
+	pNext : cptr;
+	waitSemaphoreCount : u32;
+	pWaitSemaphores : *const u64;
+	pWaitDstStageMask : *const u32;
+	commandBufferCount : u32;
+	pCommandBuffers : *const cptr;
+	signalSemaphoreCount : u32;
+	pSignalSemaphores : *const u64;
+}
+
+extern struct VkPresentInfoKHR {
+	sType : u32;
+	pNext : cptr;
+	waitSemaphoreCount : u32;
+	pWaitSemaphores : *const u64;
+	swapchainCount : u32;
+	pSwapchains : *const u64;
+	pImageIndices : *const u32;
+	pResults : cptr;
+}
+
+// VkClearColorValue, the float member of the union
+extern struct Color {
+	r : f32;
+	g : f32;
+	b : f32;
+	a : f32;
+}
+
+// kernel32
+extern "kernel32.dll" fn GetModuleHandleA(module_name : cptr) : cptr;
+extern "kernel32.dll" fn LoadLibraryA(path : cstr) : cptr;
+extern "kernel32.dll" fn GetProcAddress(library : cptr, name : cstr) : cptr;
+extern "kernel32.dll" fn FreeLibrary(library : cptr) : i32;
+
+// user32
+extern "user32.dll" fn IsIconic(window : cptr) : i32;
+extern "user32.dll" fn MessageBoxA(window : cptr, text : cstr, caption : cstr, flags : u32) : i32;
+
+def MB_ICONERROR = 0x0010;
+
+def STYPE_INSTANCE_CREATE_INFO = 1;
+def STYPE_DEVICE_QUEUE_CREATE_INFO = 2;
+def STYPE_DEVICE_CREATE_INFO = 3;
+def STYPE_SUBMIT_INFO = 4;
+def STYPE_FENCE_CREATE_INFO = 8;
+def STYPE_SEMAPHORE_CREATE_INFO = 9;
+def STYPE_COMMAND_POOL_CREATE_INFO = 39;
+def STYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40;
+def STYPE_COMMAND_BUFFER_BEGIN_INFO = 42;
+def STYPE_IMAGE_MEMORY_BARRIER = 45;
+def STYPE_SWAPCHAIN_CREATE_INFO = 1000001000;
+def STYPE_PRESENT_INFO = 1000001001;
+def STYPE_WIN32_SURFACE_CREATE_INFO = 1000009000;
+
+def FORMAT_B8G8R8A8_UNORM = 44;
+def QUEUE_GRAPHICS_BIT = 1;
+def IMAGE_USAGE_TRANSFER_DST = 2;
+def COMPOSITE_ALPHA_OPAQUE = 1;
+def PRESENT_MODE_FIFO = 2;
+def COMMAND_POOL_RESET_COMMAND_BUFFER = 2;
+def FENCE_CREATE_SIGNALED = 1;
+def COMMAND_BUFFER_ONE_TIME_SUBMIT = 1;
+def IMAGE_ASPECT_COLOR = 1;
+def QUEUE_FAMILY_IGNORED = 0xFFFFFFFF;
+def LAYOUT_UNDEFINED = 0;
+def LAYOUT_TRANSFER_DST = 7;
+def LAYOUT_PRESENT_SRC = 1000001002;
+def ACCESS_TRANSFER_WRITE = 0x1000;
+def STAGE_TRANSFER = 0x1000;
+def STAGE_BOTTOM_OF_PIPE = 0x2000;
+def NO_TIMEOUT = 0xFFFFFFFFFFFFFFFF;
+
+def ERROR_OUT_OF_DATE = -1000001004;
+
+def MAX_DEVICES = 8;
+def MAX_QUEUE_FAMILIES = 16;
+def MAX_FORMATS = 64;
+def MAX_IMAGES = 8;
+
+// Shows the message and returns the exit code of a failed run.
+fn fail(text : cstr) : i32 {
+	_ = MessageBoxA(null, text, "Evox Vulkan", MB_ICONERROR);
+	return 1;
+}
+
+fn is_quit(event : os.Event) : bool {
+	return event.kind == .CLOSE or (event.kind == .KEY_DOWN and event.key == .ESCAPE);
+}
+
+// `defer` releases everything in reverse order of creation, also on early returns.
+export fn main() : i32 {
+	var window = os.open_window("Evox Vulkan", 800, 600, .FIXED) else { return fail("Window creation failed"); };
+	// deferred first, so the window outlives the surface that uses it
+	defer os.close_window(window);
+
+	const library = LoadLibraryA("vulkan-1.dll");
+	if library == null { return fail("vulkan-1.dll not found"); }
+	defer { _ = FreeLibrary(library); }
+
+	// every other function is loaded through vkGetInstanceProcAddr
+	const load = GetProcAddress(library, "vkGetInstanceProcAddr") as extern fn(cptr, cstr) : cptr;
+
+	const vkCreateInstance = load(null, "vkCreateInstance")
+		as extern fn(*const VkInstanceCreateInfo, cptr, *cptr) : i32;
+	var instance_extensions : [2]cstr = ["VK_KHR_surface", "VK_KHR_win32_surface"];
+	var instance_info : VkInstanceCreateInfo = undefined;
+	instance_info = VkInstanceCreateInfo {
+		STYPE_INSTANCE_CREATE_INFO, null, 0, null, 0, null, 2, &instance_extensions[0]
+	};
+	var instance : cptr = null;
+	if vkCreateInstance(&instance_info, null, &instance) < 0 { return fail("vkCreateInstance failed"); }
+	const vkDestroyInstance = load(instance, "vkDestroyInstance") as extern fn(cptr, cptr) : void;
+	defer vkDestroyInstance(instance, null);
+
+	const vkCreateWin32SurfaceKHR = load(instance, "vkCreateWin32SurfaceKHR")
+		as extern fn(cptr, *const VkWin32SurfaceCreateInfoKHR, cptr, *u64) : i32;
+	const vkDestroySurfaceKHR = load(instance, "vkDestroySurfaceKHR") as extern fn(cptr, u64, cptr) : void;
+	var surface_info = VkWin32SurfaceCreateInfoKHR {
+		STYPE_WIN32_SURFACE_CREATE_INFO, null, 0, GetModuleHandleA(null), window.handle
+	};
+	var surface : u64 = 0;
+	if vkCreateWin32SurfaceKHR(instance, &surface_info, null, &surface) < 0 {
+		return fail("vkCreateWin32SurfaceKHR failed");
+	}
+	defer vkDestroySurfaceKHR(instance, surface, null);
+
+	// first device with a queue family that can both render and present
+	const vkEnumeratePhysicalDevices = load(instance, "vkEnumeratePhysicalDevices")
+		as extern fn(cptr, *u32, *cptr) : i32;
+	const vkGetPhysicalDeviceQueueFamilyProperties = load(instance, "vkGetPhysicalDeviceQueueFamilyProperties")
+		as extern fn(cptr, *u32, *VkQueueFamilyProperties) : void;
+	const vkGetPhysicalDeviceSurfaceSupportKHR = load(instance, "vkGetPhysicalDeviceSurfaceSupportKHR")
+		as extern fn(cptr, u32, u64, *u32) : i32;
+	var devices : [MAX_DEVICES]cptr = zero;
+	var device_count : u32 = MAX_DEVICES;
+	if vkEnumeratePhysicalDevices(instance, &device_count, &devices[0]) < 0 {
+		return fail("vkEnumeratePhysicalDevices failed");
+	}
+	var physical_device : cptr = null;
+	var queue_family : u32 = 0;
+	for d in 0..device_count {
+		var families : [MAX_QUEUE_FAMILIES]VkQueueFamilyProperties = zero;
+		var family_count : u32 = MAX_QUEUE_FAMILIES;
+		vkGetPhysicalDeviceQueueFamilyProperties(devices[d as i32], &family_count, &families[0]);
+		for f in 0..family_count {
+			if (families[f as i32].queueFlags & QUEUE_GRAPHICS_BIT) == 0 { continue; }
+			var supported : u32 = 0;
+			_ = vkGetPhysicalDeviceSurfaceSupportKHR(devices[d as i32], f, surface, &supported);
+			if supported != 0 {
+				physical_device = devices[d as i32];
+				queue_family = f;
+				break;
+			}
+		}
+		if physical_device != null { break; }
+	}
+	if physical_device == null { return fail("No Vulkan device can present to the window"); }
+
+	const vkCreateDevice = load(instance, "vkCreateDevice")
+		as extern fn(cptr, *const VkDeviceCreateInfo, cptr, *cptr) : i32;
+	var priority : f32 = 1.0;
+	var queue_info = VkDeviceQueueCreateInfo {
+		STYPE_DEVICE_QUEUE_CREATE_INFO, null, 0, queue_family, 1, &priority
+	};
+	var device_extensions : [1]cstr = ["VK_KHR_swapchain"];
+	var device_info = VkDeviceCreateInfo {
+		STYPE_DEVICE_CREATE_INFO, null, 0, 1, &queue_info, 0, null, 1, &device_extensions[0], null
+	};
+	var device : cptr = null;
+	if vkCreateDevice(physical_device, &device_info, null, &device) < 0 { return fail("vkCreateDevice failed"); }
+	const vkDestroyDevice = load(instance, "vkDestroyDevice") as extern fn(cptr, cptr) : void;
+	defer vkDestroyDevice(device, null);
+
+	const vkGetDeviceQueue = load(instance, "vkGetDeviceQueue") as extern fn(cptr, u32, u32, *cptr) : void;
+	var queue : cptr = null;
+	vkGetDeviceQueue(device, queue_family, 0, &queue);
+
+	// swapchain
+	const vkGetPhysicalDeviceSurfaceCapabilitiesKHR = load(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+		as extern fn(cptr, u64, *VkSurfaceCapabilitiesKHR) : i32;
+	const vkGetPhysicalDeviceSurfaceFormatsKHR = load(instance, "vkGetPhysicalDeviceSurfaceFormatsKHR")
+		as extern fn(cptr, u64, *u32, *VkSurfaceFormatKHR) : i32;
+	var capabilities : VkSurfaceCapabilitiesKHR = zero;
+	if vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &capabilities) < 0 {
+		return fail("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed");
+	}
+	if (capabilities.supportedUsageFlags & IMAGE_USAGE_TRANSFER_DST) == 0 {
+		return fail("Swapchain images can't be cleared");
+	}
+
+	var formats : [MAX_FORMATS]VkSurfaceFormatKHR = zero;
+	var format_count : u32 = MAX_FORMATS;
+	if vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, surface, &format_count, &formats[0]) < 0 or format_count == 0 {
+		return fail("vkGetPhysicalDeviceSurfaceFormatsKHR failed");
+	}
+	var format = formats[0];
+	for i in 0..format_count {
+		if formats[i as i32].format == FORMAT_B8G8R8A8_UNORM { format = formats[i as i32]; }
+	}
+
+	const vkCreateSwapchainKHR = load(instance, "vkCreateSwapchainKHR")
+		as extern fn(cptr, *const VkSwapchainCreateInfoKHR, cptr, *u64) : i32;
+	const vkDestroySwapchainKHR = load(instance, "vkDestroySwapchainKHR") as extern fn(cptr, u64, cptr) : void;
+	const vkGetSwapchainImagesKHR = load(instance, "vkGetSwapchainImagesKHR")
+		as extern fn(cptr, u64, *u32, *u64) : i32;
+
+	// the swapchain itself is created by the frame loop, which also has to recreate it
+	var swapchain_info : VkSwapchainCreateInfoKHR = zero;
+	swapchain_info.sType = STYPE_SWAPCHAIN_CREATE_INFO;
+	swapchain_info.surface = surface;
+	swapchain_info.imageFormat = format.format;
+	swapchain_info.imageColorSpace = format.colorSpace;
+	swapchain_info.imageArrayLayers = 1;
+	swapchain_info.imageUsage = IMAGE_USAGE_TRANSFER_DST;
+	swapchain_info.compositeAlpha = COMPOSITE_ALPHA_OPAQUE;
+	swapchain_info.presentMode = PRESENT_MODE_FIFO;
+	swapchain_info.clipped = 1;
+	var swapchain : u64 = 0;
+	defer { vkDestroySwapchainKHR(device, swapchain, null); }
+	var images : [MAX_IMAGES]u64 = zero;
+	var outdated = true;
+
+	// commands
+	const vkCreateCommandPool = load(instance, "vkCreateCommandPool")
+		as extern fn(cptr, *const VkCommandPoolCreateInfo, cptr, *u64) : i32;
+	const vkDestroyCommandPool = load(instance, "vkDestroyCommandPool") as extern fn(cptr, u64, cptr) : void;
+	const vkAllocateCommandBuffers = load(instance, "vkAllocateCommandBuffers")
+		as extern fn(cptr, *const VkCommandBufferAllocateInfo, *cptr) : i32;
+	var pool_info = VkCommandPoolCreateInfo {
+		STYPE_COMMAND_POOL_CREATE_INFO, null, COMMAND_POOL_RESET_COMMAND_BUFFER, queue_family
+	};
+	var pool : u64 = 0;
+	if vkCreateCommandPool(device, &pool_info, null, &pool) < 0 { return fail("vkCreateCommandPool failed"); }
+	defer vkDestroyCommandPool(device, pool, null); // also frees the command buffer
+
+	var allocate_info = VkCommandBufferAllocateInfo { STYPE_COMMAND_BUFFER_ALLOCATE_INFO, null, pool, 0, 1 };
+	var commands : cptr = null;
+	if vkAllocateCommandBuffers(device, &allocate_info, &commands) < 0 { return fail("vkAllocateCommandBuffers failed"); }
+
+	// synchronization
+	const vkCreateSemaphore = load(instance, "vkCreateSemaphore")
+		as extern fn(cptr, *const VkSemaphoreCreateInfo, cptr, *u64) : i32;
+	const vkDestroySemaphore = load(instance, "vkDestroySemaphore") as extern fn(cptr, u64, cptr) : void;
+	const vkCreateFence = load(instance, "vkCreateFence")
+		as extern fn(cptr, *const VkFenceCreateInfo, cptr, *u64) : i32;
+	const vkDestroyFence = load(instance, "vkDestroyFence") as extern fn(cptr, u64, cptr) : void;
+	var semaphore_info = VkSemaphoreCreateInfo { STYPE_SEMAPHORE_CREATE_INFO, null, 0 };
+
+	var image_available : u64 = 0;
+	if vkCreateSemaphore(device, &semaphore_info, null, &image_available) < 0 { return fail("vkCreateSemaphore failed"); }
+	defer vkDestroySemaphore(device, image_available, null);
+
+	// presentation waits on these, so there is one per swapchain image
+	var render_finished : [MAX_IMAGES]u64 = zero;
+	defer {
+		for i in 0..MAX_IMAGES {
+			if render_finished[i as i32] != 0 { vkDestroySemaphore(device, render_finished[i as i32], null); }
+		}
+	}
+	for i in 0..MAX_IMAGES {
+		if vkCreateSemaphore(device, &semaphore_info, null, &render_finished[i as i32]) < 0 {
+			return fail("vkCreateSemaphore failed");
+		}
+	}
+
+	var fence_info = VkFenceCreateInfo { STYPE_FENCE_CREATE_INFO, null, FENCE_CREATE_SIGNALED };
+	var fence : u64 = 0;
+	if vkCreateFence(device, &fence_info, null, &fence) < 0 { return fail("vkCreateFence failed"); }
+	defer vkDestroyFence(device, fence, null);
+
+	// deferred last, so the GPU is idle before anything is destroyed
+	const vkDeviceWaitIdle = load(instance, "vkDeviceWaitIdle") as extern fn(cptr) : i32;
+	defer { _ = vkDeviceWaitIdle(device); }
+
+	// frame functions
+	const vkWaitForFences = load(instance, "vkWaitForFences")
+		as extern fn(cptr, u32, *const u64, u32, u64) : i32;
+	const vkResetFences = load(instance, "vkResetFences") as extern fn(cptr, u32, *const u64) : i32;
+	const vkAcquireNextImageKHR = load(instance, "vkAcquireNextImageKHR")
+		as extern fn(cptr, u64, u64, u64, u64, *u32) : i32;
+	const vkBeginCommandBuffer = load(instance, "vkBeginCommandBuffer")
+		as extern fn(cptr, *const VkCommandBufferBeginInfo) : i32;
+	const vkCmdPipelineBarrier = load(instance, "vkCmdPipelineBarrier")
+		as extern fn(cptr, u32, u32, u32, u32, cptr, u32, cptr, u32, *const VkImageMemoryBarrier) : void;
+	const vkCmdClearColorImage = load(instance, "vkCmdClearColorImage")
+		as extern fn(cptr, u64, u32, *const Color, u32, *const VkImageSubresourceRange) : void;
+	const vkEndCommandBuffer = load(instance, "vkEndCommandBuffer") as extern fn(cptr) : i32;
+	const vkQueueSubmit = load(instance, "vkQueueSubmit") as extern fn(cptr, u32, *const VkSubmitInfo, u64) : i32;
+	const vkQueuePresentKHR = load(instance, "vkQueuePresentKHR") as extern fn(cptr, *const VkPresentInfoKHR) : i32;
+
+	var clear_color = Color { 0.1, 0.2, 0.4, 1.0 };
+	var range = VkImageSubresourceRange { IMAGE_ASPECT_COLOR, 0, 1, 0, 1 };
+	var barrier : VkImageMemoryBarrier = zero;
+	barrier.sType = STYPE_IMAGE_MEMORY_BARRIER;
+	barrier.srcQueueFamilyIndex = QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = QUEUE_FAMILY_IGNORED;
+	barrier.subresourceRange = range;
+	var begin_info = VkCommandBufferBeginInfo {
+		STYPE_COMMAND_BUFFER_BEGIN_INFO, null, COMMAND_BUFFER_ONE_TIME_SUBMIT, null
+	};
+	var wait_stage : u32 = STAGE_TRANSFER;
+
+	var quit = false;
+	while true {
+		var event : os.Event = zero;
+		while os.poll_event(&event) {
+			if is_quit(event) { quit = true; }
+		}
+		if quit { break; }
+		// a minimized window has nothing to present to
+		if IsIconic(window.handle) != 0 {
+			if os.wait_event(&event) and is_quit(event) {
+				quit = true;
+				break;
+			}
+			continue;
+		}
+
+		// also the case after the window was minimized
+		if outdated {
+			if vkDeviceWaitIdle(device) < 0 { break; }
+			vkDestroySwapchainKHR(device, swapchain, null);
+			swapchain = 0;
+			if vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &capabilities) < 0 { break; }
+			// the window can get minimized at any time, try again later
+			if capabilities.currentExtent.width == 0 or capabilities.currentExtent.height == 0 { continue; }
+			swapchain_info.minImageCount = capabilities.minImageCount;
+			swapchain_info.imageExtent = capabilities.currentExtent;
+			swapchain_info.preTransform = capabilities.currentTransform;
+			if vkCreateSwapchainKHR(device, &swapchain_info, null, &swapchain) < 0 { break; }
+			var image_count : u32 = MAX_IMAGES;
+			// anything but VK_SUCCESS means there are more images than MAX_IMAGES
+			if vkGetSwapchainImagesKHR(device, swapchain, &image_count, &images[0]) != 0 { break; }
+			outdated = false;
+		}
+
+		// one frame in flight keeps the sample simple
+		if vkWaitForFences(device, 1, &fence, 1, NO_TIMEOUT) < 0 { break; }
+		var index : u32 = 0;
+		const acquired = vkAcquireNextImageKHR(device, swapchain, NO_TIMEOUT, image_available, 0, &index);
+		if acquired == ERROR_OUT_OF_DATE {
+			outdated = true;
+			continue;
+		}
+		if acquired < 0 { break; }
+		// reset only when work is going to be submitted, or the next wait never returns
+		if vkResetFences(device, 1, &fence) < 0 { break; }
+
+		// beginning also resets the command buffer
+		if vkBeginCommandBuffer(commands, &begin_info) < 0 { break; }
+		barrier.image = images[index as i32];
+		barrier.srcAccessMask = 0;
+		barrier.dstAccessMask = ACCESS_TRANSFER_WRITE;
+		barrier.oldLayout = LAYOUT_UNDEFINED;
+		barrier.newLayout = LAYOUT_TRANSFER_DST;
+		vkCmdPipelineBarrier(commands, STAGE_TRANSFER, STAGE_TRANSFER, 0, 0, null, 0, null, 1, &barrier);
+		vkCmdClearColorImage(commands, barrier.image, LAYOUT_TRANSFER_DST, &clear_color, 1, &range);
+		barrier.srcAccessMask = ACCESS_TRANSFER_WRITE;
+		barrier.dstAccessMask = 0;
+		barrier.oldLayout = LAYOUT_TRANSFER_DST;
+		barrier.newLayout = LAYOUT_PRESENT_SRC;
+		vkCmdPipelineBarrier(commands, STAGE_TRANSFER, STAGE_BOTTOM_OF_PIPE, 0, 0, null, 0, null, 1, &barrier);
+		if vkEndCommandBuffer(commands) < 0 { break; }
+
+		var submit_info = VkSubmitInfo {
+			STYPE_SUBMIT_INFO, null, 1, &image_available, &wait_stage, 1, &commands, 1, &render_finished[index as i32]
+		};
+		if vkQueueSubmit(queue, 1, &submit_info, fence) < 0 { break; }
+
+		var present_info = VkPresentInfoKHR {
+			STYPE_PRESENT_INFO, null, 1, &render_finished[index as i32], 1, &swapchain, &index, null
+		};
+		const presented = vkQueuePresentKHR(queue, &present_info);
+		if presented == ERROR_OUT_OF_DATE { outdated = true; }
+		else if presented < 0 { break; }
+	}
+
+	// every `break` above is a rendering failure
+	if not quit { return fail("Rendering failed"); }
+	return 0;
+}

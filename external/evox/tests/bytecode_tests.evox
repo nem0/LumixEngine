@@ -1,0 +1,1963 @@
+import "../tests/harness"
+import "std:mem" as mem
+import "capi"
+import "debugger"
+import "runtime"
+import "arena"
+import "bytecode"
+import "capi_types"
+import "base"
+
+extern struct NativeEntity { index : i32; world : cptr; }
+
+// Saves `source` as compiled, destroys the compiler's data and runs `main(0)` and `main(1)` of the loaded image
+fn serialized_strings(source : []const u8) : void {
+	step_name = "strings";
+	load(source, false);
+	const bytecode = step.compiled.bytecode else return;
+	check(save_image(bytecode), "cannot save");
+	unload();
+	var host : ex_host = undefined;
+	new_host(&host);
+	defer ex_default_arena_destroy(&host.arena);
+	const loaded = ex_bytecode_load(&host, image_ptr(), image_size as u64) else { check(false, "cannot load"); return; };
+	defer ex_bytecode_destroy(loaded);
+	const runtime = ex_runtime_create(loaded, &host, null) else { check(false, "no runtime"); return; };
+	defer ex_runtime_destroy(runtime);
+	const task = ex_task_create(runtime) else { check(false, "no task"); return; };
+	defer ex_task_destroy(task);
+	for i in 0..2 {
+		var argument : i32 = i as i32;
+		check(ex_call(task, view("main"), (&argument) as cptr, 4) == .EX_CALL_RESULT_OK, "call failed");
+		const text = ex_task_to_string(task, -1);
+		const begin = text.begin as cptr as u64;
+		const end_address = begin + text.length as u64;
+		var owned = false;
+		const strings = loaded.strings;
+		if const table = strings {
+			for j in 0..loaded.string_count {
+				const entry = raw_element_at(table as cptr, j, ex_string_view);
+				if begin == entry.begin as cptr as u64 and text.length == entry.length { owned = true; }
+			}
+		}
+		if const data = loaded.const_data {
+			const data_begin = data as cptr as u64;
+			if begin >= data_begin and end_address <= data_begin + loaded.const_data_size as u64 { owned = true; }
+		}
+		// check ownership before dereferencing a potentially dangling compiler pointer
+		check(owned, "the string is not owned by the loaded bytecode");
+		if owned { check(string_from_view(text) == (i == 0 ? "hello" : "world"), "wrong string"); }
+	}
+}
+
+fn serialized_i32_slices(source : []const u8) : void {
+	load(source, false);
+	const bytecode = step.compiled.bytecode else return;
+	check(save_image(bytecode), "cannot save");
+	unload();
+	var host : ex_host = undefined;
+	new_host(&host);
+	defer ex_default_arena_destroy(&host.arena);
+	const loaded = ex_bytecode_load(&host, image_ptr(), image_size as u64) else { check(false, "cannot load"); return; };
+	defer ex_bytecode_destroy(loaded);
+	const runtime = ex_runtime_create(loaded, &host, null) else { check(false, "no runtime"); return; };
+	defer ex_runtime_destroy(runtime);
+	const task = ex_task_create(runtime) else { check(false, "no task"); return; };
+	defer ex_task_destroy(task);
+	check(ex_call(task, view("main"), null, 0) == .EX_CALL_RESULT_OK and ex_task_to_i32(task, -1) == 42, "wrong result");
+}
+
+fn second_function() : ?*ex_function_bc {
+	const bytecode = step.compiled.bytecode else return null;
+	const functions = bytecode.functions else return null;
+	return raw_element_at(functions as cptr, 1, ex_function_bc);
+}
+
+fn division_fails(source : []const u8, function : []const u8, argument_count : i32, first : i32, second : i32, expected : ex_call_result) : void {
+	load(source, false);
+	if argument_count > 0 { push_i32(first); }
+	if argument_count > 1 { push_i32(second); }
+	call(function, expected);
+}
+
+fn t_BytecodeCompileAndRunMain() : void {
+	load("
+fn main() : i32 {
+	return 42;
+}
+	", false);
+	const function = second_function() else { missing(); return; };
+	check(function.source_map_count > 0, "no source map");
+	const source_map = function.source_map else { missing(); return; };
+	check(source_map.code_offset == 0, "wrong first source map entry");
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+}
+
+fn t_BytecodePanic() : void {
+	load("
+fn main() : void {
+	panic(\"stop here\");
+}
+	", false);
+	const function = second_function() else { missing(); return; };
+	check(count_op(function, Op.PANIC) > 0, "no PANIC instruction");
+	call("main", .EX_CALL_RESULT_PANIC);
+	check(diagnostics_length > 0, "no diagnostic");
+}
+
+fn t_BytecodeStructLiteralUndefinedNestedField() : void {
+	load("
+struct Handle { index : i32; ptr : cptr; }
+struct Item { kind : i32; handle : Handle; hp : f32; }
+
+fn main() : i32 {
+	var item = Item {19, undefined, 23};
+	item.handle = Handle {-1, null};
+	if item.handle.index != -1 or item.handle.ptr != null { return 0; }
+	return item.kind + item.hp as i32;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+	load("
+struct Handle { index : i32; ptr : cptr; }
+struct Item { kind : i32; handle : Handle; hp : f32; }
+
+fn main() : i32 {
+	var item = Item {19, undefined, 23};
+	item.handle = Handle {-1, null};
+	if item.handle.index != -1 or item.handle.ptr != null { return 0; }
+	return item.kind + item.hp as i32;
+}
+	", true);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+}
+
+fn t_NormalStructCAbiLayout() : void {
+	load("
+struct Entity {
+	index : i32;
+	world : cptr;
+}
+
+var g : Entity = undefined;
+
+fn main() : void {
+}
+	", false);
+	const runtime = step.runtime else { missing(); return; };
+	check(ex_debug_global_count(runtime) == 1, "wrong global count");
+	const type_handle = as_type(ex_debug_global_type(runtime, 0));
+	check(ex_type_get_kind(type_handle) == .EX_TYPE_STRUCT, "not a struct");
+	check(ex_type_get_size(type_handle) == sizeof(NativeEntity), "wrong size");
+	check(ex_type_struct_field_offset(type_handle, 0) == 0 and ex_type_struct_field_offset(type_handle, 1) == 8, "wrong offsets");
+}
+
+fn t_ExternStructCAbiLayout() : void {
+	load("
+extern struct Entity {
+	index : i32;
+	world : cptr;
+}
+
+var g : Entity = undefined;
+
+fn main() : void {
+}
+	", false);
+	const runtime = step.runtime else { missing(); return; };
+	check(ex_debug_global_count(runtime) == 1, "wrong global count");
+	const type_handle = as_type(ex_debug_global_type(runtime, 0));
+	check(ex_type_get_kind(type_handle) == .EX_TYPE_STRUCT, "not a struct");
+	check(ex_type_get_size(type_handle) == sizeof(NativeEntity), "wrong size");
+	check(ex_type_struct_field_count(type_handle) == 2, "wrong field count");
+	check(string_from_view(ex_type_struct_field_name(type_handle, 0)) == "index", "wrong first field");
+	check(ex_type_struct_field_offset(type_handle, 0) == 0, "wrong first offset");
+	check(string_from_view(ex_type_struct_field_name(type_handle, 1)) == "world", "wrong second field");
+	check(ex_type_struct_field_offset(type_handle, 1) == 8, "wrong second offset");
+	var value_size : u32 = 0;
+	check(ex_debug_global_value(runtime, 0, &value_size) != null and value_size == sizeof(NativeEntity), "wrong global value");
+}
+
+fn t_ExternStructNestedAndArrayLayout() : void {
+	// the C layout of { i8 tag; struct { i8 a; i32 b; } inner; i16 values[3]; }
+	load("
+extern struct Inner {
+	a : i8;
+	b : i32;
+}
+
+extern struct Outer {
+	tag : i8;
+	inner : Inner;
+	values : [3]i16;
+}
+
+var g : Outer = Outer { 1, Inner { 2, 300 }, [4, 5, 6] };
+
+fn main() : i32 {
+	return g.inner.b + g.values[1] as i32;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(305);
+	const runtime = step.runtime else { missing(); return; };
+	check(ex_debug_global_count(runtime) == 1, "wrong global count");
+	const type_handle = as_type(ex_debug_global_type(runtime, 0));
+	check(ex_type_get_size(type_handle) == 20, "wrong size");
+	check(ex_type_struct_field_offset(type_handle, 0) == 0 and ex_type_struct_field_offset(type_handle, 1) == 4 and ex_type_struct_field_offset(type_handle, 2) == 12, "wrong offsets");
+}
+
+fn t_BytecodeDeferRunsOnReturn() : void {
+	load("
+var g : i32 = 1;
+
+fn main() : i32 {
+	defer g = 2;
+	return 7;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(7);
+	check(global_value_i32(0) == 2, "wrong global");
+}
+
+fn t_BytecodeDeferLifoAcrossScopes() : void {
+	load("
+var a : i32 = 0;
+var b : i32 = 0;
+
+fn main() : i32 {
+	{
+		defer a = 1;
+		{
+			defer b = a;
+			return 0;
+		}
+	}
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	check(global_value_i32(0) == 1 and global_value_i32(1) == 0, "wrong globals");
+}
+
+fn t_BytecodeNestedDefer() : void {
+	// the outer defer block runs on return: b = 2, then the inner defer: a = 1
+	load("
+var a : i32 = 0;
+var b : i32 = 0;
+
+fn main() : i32 {
+	defer {
+		defer a = 1;
+		b = 2;
+	}
+	return 0;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	check(global_value_i32(0) == 1 and global_value_i32(1) == 2, "wrong globals");
+}
+
+fn t_ADLChoosesNamespaceByFirstParameterType() : void {
+	file("math", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn sum(v : Vec2) : i32 {
+	return v.x + v.y;
+}
+	");
+	file("geom", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn sum(v : Vec2) : i32 {
+	return v.x + v.y + 1;
+}
+	");
+	load("
+import \"math\" as math
+import \"geom\" as geom
+
+fn main() : i32 {
+	const a : math.Vec2 = math.Vec2 { 20, 22 };
+	const b : geom.Vec2 = geom.Vec2 { 10, 32 };
+	return sum(a) + sum(b);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(85);
+}
+
+fn t_BytecodeExtendedIntegerReturnWidths() : void {
+	load("
+fn ret_i8() : i8 {
+	return 10;
+}
+
+fn ret_u8() : u8 {
+	return 20;
+}
+
+fn ret_i16() : i16 {
+	return 30;
+}
+
+fn ret_u16() : u16 {
+	return 40;
+}
+
+fn ret_i64() : i64 {
+	return 50;
+}
+
+fn ret_u64() : u64 {
+	return 60;
+}
+	", false);
+	call("ret_i8", .EX_CALL_RESULT_OK);
+	expect_i8(10);
+	call("ret_u8", .EX_CALL_RESULT_OK);
+	expect_u8(20);
+	call("ret_i16", .EX_CALL_RESULT_OK);
+	expect_i16(30);
+	call("ret_u16", .EX_CALL_RESULT_OK);
+	expect_u16(40);
+	call("ret_i64", .EX_CALL_RESULT_OK);
+	expect_i64(50);
+	call("ret_u64", .EX_CALL_RESULT_OK);
+	expect_u64(60);
+}
+
+fn t_ShortCircuiting() : void {
+	load("
+fn spin() : bool {
+	while true {
+	}
+	return true;
+}
+
+fn left_false() : bool {
+	return false and spin();
+}
+
+fn left_true() : bool {
+	return true or spin();
+}
+	", false);
+	call("left_false", .EX_CALL_RESULT_OK);
+	expect_bool(0);
+	load("
+fn spin() : bool {
+	while true {
+	}
+	return true;
+}
+
+fn left_false() : bool {
+	return false and spin();
+}
+
+fn left_true() : bool {
+	return true or spin();
+}
+	", false);
+	call("left_true", .EX_CALL_RESULT_OK);
+	expect_bool(1);
+}
+
+fn t_LargeUntypedIntegerArithmeticRetainsWidthRuntime() : void {
+	load("
+fn main() : i64 {
+	return 2147483648 + 1;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i64(2147483649);
+}
+
+fn t_DivisionByZeroRuntimeError() : void {
+	// a new runtime for every failing call
+	division_fails("
+fn divide(v : i32, d : i32) : i32 {
+	return v / d;
+}
+
+fn modulo(v : i32, d : i32) : i32 {
+	return v % d;
+}
+
+fn divide_assign(d : i32) : i32 {
+	var x : i32 = 8;
+	x /= d;
+	return x;
+}
+
+fn divide_constant_zero(v : i32) : i32 {
+	return v / 0;
+}
+
+fn modulo_constant_zero(v : i32) : i32 {
+	return v % 0;
+}
+
+fn divide_assign_constant_zero() : i32 {
+	var x : i32 = 8;
+	x /= 0;
+	return x;
+}
+
+fn divide_float_constant_zero() : f32 {
+	return 1.0 / 0.0;
+}
+	", "divide", 2, 10, 0, .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	division_fails("
+fn divide(v : i32, d : i32) : i32 {
+	return v / d;
+}
+
+fn modulo(v : i32, d : i32) : i32 {
+	return v % d;
+}
+
+fn divide_assign(d : i32) : i32 {
+	var x : i32 = 8;
+	x /= d;
+	return x;
+}
+
+fn divide_constant_zero(v : i32) : i32 {
+	return v / 0;
+}
+
+fn modulo_constant_zero(v : i32) : i32 {
+	return v % 0;
+}
+
+fn divide_assign_constant_zero() : i32 {
+	var x : i32 = 8;
+	x /= 0;
+	return x;
+}
+
+fn divide_float_constant_zero() : f32 {
+	return 1.0 / 0.0;
+}
+	", "modulo", 2, 10, 0, .EX_CALL_RESULT_MODULO_BY_ZERO);
+	division_fails("
+fn divide(v : i32, d : i32) : i32 {
+	return v / d;
+}
+
+fn modulo(v : i32, d : i32) : i32 {
+	return v % d;
+}
+
+fn divide_assign(d : i32) : i32 {
+	var x : i32 = 8;
+	x /= d;
+	return x;
+}
+
+fn divide_constant_zero(v : i32) : i32 {
+	return v / 0;
+}
+
+fn modulo_constant_zero(v : i32) : i32 {
+	return v % 0;
+}
+
+fn divide_assign_constant_zero() : i32 {
+	var x : i32 = 8;
+	x /= 0;
+	return x;
+}
+
+fn divide_float_constant_zero() : f32 {
+	return 1.0 / 0.0;
+}
+	", "divide_assign", 1, 0, 0, .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	division_fails("
+fn divide(v : i32, d : i32) : i32 {
+	return v / d;
+}
+
+fn modulo(v : i32, d : i32) : i32 {
+	return v % d;
+}
+
+fn divide_assign(d : i32) : i32 {
+	var x : i32 = 8;
+	x /= d;
+	return x;
+}
+
+fn divide_constant_zero(v : i32) : i32 {
+	return v / 0;
+}
+
+fn modulo_constant_zero(v : i32) : i32 {
+	return v % 0;
+}
+
+fn divide_assign_constant_zero() : i32 {
+	var x : i32 = 8;
+	x /= 0;
+	return x;
+}
+
+fn divide_float_constant_zero() : f32 {
+	return 1.0 / 0.0;
+}
+	", "divide_constant_zero", 1, 10, 0, .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	division_fails("
+fn divide(v : i32, d : i32) : i32 {
+	return v / d;
+}
+
+fn modulo(v : i32, d : i32) : i32 {
+	return v % d;
+}
+
+fn divide_assign(d : i32) : i32 {
+	var x : i32 = 8;
+	x /= d;
+	return x;
+}
+
+fn divide_constant_zero(v : i32) : i32 {
+	return v / 0;
+}
+
+fn modulo_constant_zero(v : i32) : i32 {
+	return v % 0;
+}
+
+fn divide_assign_constant_zero() : i32 {
+	var x : i32 = 8;
+	x /= 0;
+	return x;
+}
+
+fn divide_float_constant_zero() : f32 {
+	return 1.0 / 0.0;
+}
+	", "modulo_constant_zero", 1, 10, 0, .EX_CALL_RESULT_MODULO_BY_ZERO);
+	division_fails("
+fn divide(v : i32, d : i32) : i32 {
+	return v / d;
+}
+
+fn modulo(v : i32, d : i32) : i32 {
+	return v % d;
+}
+
+fn divide_assign(d : i32) : i32 {
+	var x : i32 = 8;
+	x /= d;
+	return x;
+}
+
+fn divide_constant_zero(v : i32) : i32 {
+	return v / 0;
+}
+
+fn modulo_constant_zero(v : i32) : i32 {
+	return v % 0;
+}
+
+fn divide_assign_constant_zero() : i32 {
+	var x : i32 = 8;
+	x /= 0;
+	return x;
+}
+
+fn divide_float_constant_zero() : f32 {
+	return 1.0 / 0.0;
+}
+	", "divide_assign_constant_zero", 0, 0, 0, .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	division_fails("
+fn divide(v : i32, d : i32) : i32 {
+	return v / d;
+}
+
+fn modulo(v : i32, d : i32) : i32 {
+	return v % d;
+}
+
+fn divide_assign(d : i32) : i32 {
+	var x : i32 = 8;
+	x /= d;
+	return x;
+}
+
+fn divide_constant_zero(v : i32) : i32 {
+	return v / 0;
+}
+
+fn modulo_constant_zero(v : i32) : i32 {
+	return v % 0;
+}
+
+fn divide_assign_constant_zero() : i32 {
+	var x : i32 = 8;
+	x /= 0;
+	return x;
+}
+
+fn divide_float_constant_zero() : f32 {
+	return 1.0 / 0.0;
+}
+	", "divide_float_constant_zero", 0, 0, 0, .EX_CALL_RESULT_DIVISION_BY_ZERO);
+}
+
+fn t_HostCallWithTooFewArgumentsFails() : void {
+	load("
+fn add(a : i32, b : i32) : i32 {
+	return a + b;
+}
+	", false);
+	push_i32(20);
+	call("add", .EX_CALL_RESULT_INVALID_ARGUMENT);
+	var size : u32 = 123;
+	check(result_bytes(&size) == null and size == 0, "a failed call has a result");
+}
+
+fn t_UntypedLiteralsRuntime() : void {
+	load("
+		struct Vec3 {
+            x : f32; y : f32; z : f32;
+        }
+
+		struct Pair {
+			x : u8;
+			y : f64;
+		}
+
+		fn vec3_sum() : f32 {
+			const v : Vec3 = { 1, 2, 3 };
+			return v.x + v.y + v.z;
+		}
+
+		fn integer_widths() : i32 {
+			const a : i8 = 10;
+			const b : u8 = 20;
+			const c : i16 = 30;
+			const d : u16 = 40;
+			const e : i64 = 50;
+			const f : u64 = 60;
+			const pair = Pair { 255, 2.5 };
+			return a as i32 + b as i32 + c as i32 + d as i32 + e as i32 + f as i32 + pair.x as i32 + pair.y as i32;
+		}
+
+		fn return_f64() : f64 {
+			return 1.5;
+		}
+	", false);
+	call("vec3_sum", .EX_CALL_RESULT_OK);
+	expect_f32(6.0);
+	call("integer_widths", .EX_CALL_RESULT_OK);
+	expect_i32(467);
+	call("return_f64", .EX_CALL_RESULT_OK);
+	expect_f64(1.5);
+}
+
+fn t_FirstClassFunctionsRuntime() : void {
+	load("
+fn add(a : i32, b : i32) : i32 {
+	return a + b;
+}
+
+fn mul(a : i32, b : i32) : i32 {
+	return a * b;
+}
+
+fn apply(f : fn(i32, i32) : i32, a : i32, b : i32) : i32 {
+	return f(a, b);
+}
+
+fn choose(use_mul : bool) : fn(i32, i32) : i32 {
+	if use_mul {
+		return mul;
+	}
+	return add;
+}
+
+fn main() : i32 {
+	const add_fn = choose(false);
+	const mul_fn = choose(true);
+	return apply(add_fn, 20, 2) + mul_fn(6, 7);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(64);
+}
+
+fn t_BytecodeSaveLoadRoundTrip() : void {
+	load("
+enum Color : u8 {
+	RED = 1,
+	GREEN = 2
+}
+struct range { min : i32; max : i32; }
+#[range { 1, 9 }]
+struct Settings {
+	#[range { 2, 3 }]
+	value : i32;
+	color : Color;
+}
+var counter : i32 = 5;
+var table : [3]i32 = [10, 20, 30];
+fn add(a : i32, b : i32) : i32 { return a + b; }
+fn main() : i32 {
+	var settings : Settings = undefined;
+	settings.value = add(counter, 2);
+	var sum : i32 = 0;
+	for i in 0..3 { sum += table[i]; }
+	var text : []const u8 = \"hello\";
+	return settings.value + sum + (text.length as i32);
+}
+	", false);
+	const original = step.compiled.bytecode else { missing(); return; };
+	check(save_image(original), "cannot save");
+	check(image_size > 0, "empty image");
+	// load into an unrelated host: the loaded bytecode must not depend on the compiler
+	var host : ex_host = undefined;
+	new_host(&host);
+	defer ex_default_arena_destroy(&host.arena);
+	const loaded = ex_bytecode_load(&host, image_ptr(), image_size as u64) else { check(false, "cannot load"); return; };
+	defer ex_bytecode_destroy(loaded);
+	check(original.function_count == loaded.function_count, "function count differs");
+	check(original.type_info_count == loaded.type_info_count, "type count differs");
+	check(original.global_size == loaded.global_size, "global size differs");
+	check(original.location_count == loaded.location_count, "location count differs");
+	{
+		const runtime = ex_runtime_create(loaded, &host, null) else { check(false, "no runtime"); return; };
+		defer ex_runtime_destroy(runtime);
+		const task = ex_task_create(runtime) else { check(false, "no task"); return; };
+		defer ex_task_destroy(task);
+		check(ex_call(task, view("main"), null, 0) == .EX_CALL_RESULT_OK and ex_task_to_i32(task, -1) == 7 + 60 + 5, "wrong result");
+	}
+	// type metadata, including attribute payloads, survives the round trip
+	var settings : cptr = null;
+	for i in 0..ex_bytecode_type_count(loaded) {
+		const handle = ex_bytecode_type(loaded, i);
+		if type_name_of(handle) == "BytecodeSaveLoadRoundTrip.Settings" { settings = handle; }
+	}
+	check(settings != null, "no Settings type");
+	check(ex_type_attribute_count(as_type(settings)) == 1, "wrong attribute count");
+	const attribute = ex_type_attribute_value(as_type(settings), 0);
+	check(attribute.type_handle != null, "no attribute type");
+	if step_ok { check(i32_at(attribute.value, ex_type_struct_field_offset(as_type(attribute.type_handle), 1)) == 9, "wrong attribute value"); }
+	check(ex_type_struct_field_attribute_count(as_type(settings), 0) == 1, "wrong field attribute count");
+	// malformed images are rejected instead of loaded
+	check(ex_bytecode_load(&host, image_ptr(), image_size as u64 / 2) == null, "loaded a truncated image");
+	image[0] = image[0] ^ 0xff;
+	check(ex_bytecode_load(&host, image_ptr(), image_size as u64) == null, "loaded a bad magic");
+	check(ex_bytecode_load(&host, null, 0) == null, "loaded nothing");
+}
+
+fn t_BytecodeSaveLoadConstStringArray() : void {
+	serialized_strings("
+const lines : [2][]const u8 = [\"hello\", \"world\"];
+fn main(i : i32) : []const u8 { return lines[i]; }
+	");
+}
+
+fn t_BytecodeSaveLoadGlobalStringArray() : void {
+	serialized_strings("
+var lines : [2][]const u8 = [\"hello\", \"world\"];
+fn main(i : i32) : []const u8 { return lines[i]; }
+	");
+}
+
+fn t_BytecodeSaveLoadConstStringStruct() : void {
+	serialized_strings("
+struct Lines { a : []const u8; b : []const u8; }
+const lines : Lines = Lines { \"hello\", \"world\" };
+fn main(i : i32) : []const u8 { if i == 0 { return lines.a; } return lines.b; }
+	");
+}
+
+fn t_BytecodeSaveLoadConstStringTuple() : void {
+	serialized_strings("
+const lines : tuple { []const u8, []const u8 } = .{ \"hello\", \"world\" };
+fn main(i : i32) : []const u8 { if i == 0 { return lines[0]; } return lines[1]; }
+	");
+}
+
+fn t_BytecodeSaveLoadComptimeStringArray() : void {
+	serialized_strings("
+comptime lines = [\"hello\", \"world\"];
+fn main(i : i32) : []const u8 { return lines[i]; }
+	");
+}
+
+fn t_BytecodeSaveLoadComptimeStringCall() : void {
+	serialized_strings("
+fn make() : [2][]const u8 { return [\"hello\", \"world\"]; }
+comptime lines = make();
+fn main(i : i32) : []const u8 { return lines[i]; }
+	");
+}
+
+fn t_BytecodeSaveLoadConstI32SliceArray() : void {
+	serialized_i32_slices("
+const values : [2][]const i32 = [[10], [32]];
+fn main() : i32 { return values[0][0] + values[1][0]; }
+	");
+}
+
+fn t_BytecodeSaveLoadConstI32SliceStruct() : void {
+	serialized_i32_slices("
+struct S { v : []const i32; }
+const s : S = S { [10, 32] };
+fn main() : i32 { return s.v[0] + s.v[1]; }
+	");
+}
+
+fn t_BytecodeSaveLoadConstNestedStringSlice() : void {
+	serialized_strings("
+struct S { names : []const []const u8; }
+const s : S = S { [\"hello\", \"world\"] };
+fn main(i : i32) : []const u8 { return s.names[i]; }
+	");
+}
+
+fn bytecode_tests() : void {
+	returns("BytecodeRecursion", "
+fn fib(n : i32) : i32 {
+	if n <= 1 {
+		return n;
+	}
+	return fib(n - 1) + fib(n - 2);
+}
+
+fn main() : i32 {
+	return fib(6);
+}
+	", "main", 8);
+
+	returns("BytecodeThreeByteStructUndefinedLocalCanBeFullyAssigned", "
+struct Packed {
+	a : bool;
+	b : u16;
+}
+
+fn main() : i32 {
+	var value : Packed = undefined;
+	value.a = true;
+	value.b = 41;
+	if value.a {
+		return value.b as i32 + 1;
+	}
+	return 0;
+}
+	", "main", 42);
+
+	compiles("BytecodeStringLiteralArgumentShouldCompile", "
+extern fn findByName(name : []const u8) : void;
+
+fn main() : void {
+	findByName(\"testor\");
+}
+	");
+
+	returns("BytecodeAddTwoConstants", "
+fn main() : i32 {
+	return 1 + 2;
+}
+	", "main", 3);
+
+	returns_f32("BytecodeFloatArithmetic", "
+fn main() : f32 {
+	return 1.25 + 2.5;
+}
+	", "main", 3.75);
+
+	returns_f64("BytecodeConstPropagationThroughCastAndArithmetic", "
+fn main() : f64 {
+	const n = 256;
+	const dx = 4.0 / (n as f64);
+	return dx;
+}
+	", "main", 0.015625);
+
+	returns("BytecodeMultiplyExpression", "
+fn main() : i32 {
+	return 6 * 7;
+}
+	", "main", 42);
+
+	returns("BytecodeDivideExpression", "
+fn main() : i32 {
+	return 42 / 2;
+}
+	", "main", 21);
+
+	returns("BytecodeModuloExpression", "
+fn main() : i32 {
+	return 42 % 5;
+}
+	", "main", 2);
+
+	returns("BytecodeMultiplyAssignment", "
+fn main() : i32 {
+	var value : i32 = 6;
+	value *= 7;
+	return value;
+}
+	", "main", 42);
+
+	returns("BytecodeDivideAssignment", "
+fn main() : i32 {
+	var value : i32 = 42;
+	value /= 2;
+	return value;
+}
+	", "main", 21);
+
+	returns("BytecodeDeferRunsOnBreak", "
+var g : i32 = 0;
+
+fn main() : i32 {
+	while true {
+		defer g = g + 1;
+		break;
+	}
+	return g;
+}
+	", "main", 1);
+
+	returns("BytecodeDeferRunsOnContinue", "
+var g : i32 = 0;
+
+fn main() : i32 {
+	var i : i32 = 0;
+	while i < 2 {
+		i += 1;
+		defer g = g + 1;
+		continue;
+	}
+	return g;
+}
+	", "main", 2);
+
+	returns("BytecodeFunctionTypedLocalCanBeCalled", "
+fn foo(v : bool) : i32 {
+	return 7;
+}
+
+fn bar(v : i32) : i32 {
+	return v + 1;
+}
+
+fn main() : i32 {
+	const f : fn(i32) : i32 = bar;
+	return f(41);
+}
+	", "main", 42);
+
+	returns("BytecodeStructsBasic", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn main() : i32 {
+	const v : Vec2 = Vec2 { 20, 22 };
+	return v.x + v.y;
+}
+	", "main", 42);
+
+	returns("BytecodeNestedStructs", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+struct Outer {
+	pos : Vec2;
+	z : i32;
+}
+fn main() : i32 {
+	const v : Outer = Outer { Vec2 { 20, 22 }, 7 };
+	return v.pos.x + v.pos.y + v.z;
+}
+	", "main", 49);
+
+	returns("BytecodeStructParameterPassing", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn sum(v : Vec2) : i32 {
+	return v.x + v.y;
+}
+
+fn main() : i32 {
+	const v : Vec2 = Vec2 { 20, 22 };
+	return sum(v);
+}
+	", "main", 42);
+
+	returns("BytecodeChainedFieldAccess", "
+struct C {
+	d : i32;
+}
+struct B {
+	c : C;
+}
+struct A {
+	b : B;
+}
+fn main() : i32 {
+	const a : A = A { B { C { 42 } } };
+	return a.b.c.d;
+}
+	", "main", 42);
+
+	returns("BytecodeChainedFieldAssignment", "
+struct C {
+	d : i32;
+}
+struct B {
+	c : C;
+}
+struct A {
+	b : B;
+}
+fn main() : i32 {
+	var a : A = A { B { C { 1 } } };
+	a.b.c.d = 42;
+	return a.b.c.d;
+}
+	", "main", 42);
+
+	returns("BytecodeStructFieldAssignment", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn main() : i32 {
+	var v : Vec2 = Vec2 { 1, 2 };
+	v.x = 20;
+	return v.x + v.y;
+}
+	", "main", 22);
+
+	returns("BytecodeStructFieldCompoundAssignment", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn main() : i32 {
+	var v : Vec2 = Vec2 { 1, 2 };
+	v.x += 5;
+	return v.x + v.y;
+}
+	", "main", 8);
+
+	returns("BytecodeStructFieldAssignmentGlobal", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+var g : Vec2 = Vec2 { 1, 2 };
+
+fn main() : i32 {
+	g.x = 20;
+	return g.x + g.y;
+}
+	", "main", 22);
+
+	returns("BytecodeStructFieldAssignmentParameterLocalCopy", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn bump(v : Vec2) : i32 {
+	var tmp : Vec2 = v;
+	tmp.x = 20;
+	return tmp.x + tmp.y;
+}
+
+fn main() : i32 {
+	const v : Vec2 = Vec2 { 1, 2 };
+	return bump(v);
+}
+	", "main", 22);
+
+	returns("BytecodeEnumBasicUsage", "
+enum State {
+	Idle,
+	Running
+}
+fn main() : i32 {
+	const s : State = .Running;
+	if s == .Running {
+		return 42;
+	}
+	return 0;
+}
+	", "main", 42);
+
+	returns("BytecodeFunctionCallWorks", "
+fn add(a : i32, b : i32) : i32 {
+	return a + b;
+}
+
+fn main() : i32 {
+	return add(20, 22);
+}
+	", "main", 42);
+
+	returns("BytecodeWhile", "
+fn main() : i32 {
+	var value : i32 = 0;
+	while value < 6 {
+		value += 1;
+	}
+	return value;
+}
+	", "main", 6);
+
+	returns("BytecodeWhileBreakContinue", "
+fn main() : i32 {
+	var i : i32 = 0;
+	var sum : i32 = 0;
+
+	while i < 10 {
+		i += 1;
+		if i == 3 {
+			continue;
+		}
+		if i == 7 {
+			break;
+		}
+		sum += i;
+	}
+
+	return sum;
+}
+	", "main", 18);
+
+	returns("BytecodeNamedLabelBreakContinue", "
+fn main() : i32 {
+	var i : i32 = 0;
+	var hits : i32 = 0;
+	outer: while i < 5 {
+		i += 1;
+		var j : i32 = 0;
+		while j < 5 {
+			j += 1;
+			if i < 5 {
+				if j == 2 {
+					continue outer;
+				}
+			}
+			if i == 5 {
+				if j == 4 {
+					break outer;
+				}
+			}
+			hits += 1;
+		}
+	}
+	return i + hits;
+}
+	", "main", 12);
+
+	returns("BinaryExpressionEvaluatesLeftOperandBeforeRightOperand", "
+var x : i32 = 1;
+
+fn foo() : i32 {
+	x = 10;
+	return 2;
+}
+
+fn main() : i32 {
+	return x + foo();
+}
+	", "main", 3);
+
+	returns("FunctionCallArgumentsEvaluateLeftToRight", "
+var order : i32 = 0;
+
+fn first() : i32 {
+	order = order * 10 + 1;
+	return 1;
+}
+
+fn second() : i32 {
+	order = order * 10 + 2;
+	return 2;
+}
+
+fn third() : i32 {
+	order = order * 10 + 3;
+	return 3;
+}
+
+fn pack(a : i32, b : i32, c : i32) : i32 {
+	return order * 1000 + a * 100 + b * 10 + c;
+}
+
+fn main() : i32 {
+	return pack(first(), second(), third());
+}
+	", "main", 123123);
+
+	returns("StructLiteralFieldsEvaluateLeftToRight", "
+struct Triple {
+	a : i32;
+	b : i32;
+	c : i32;
+}
+
+var order : i32 = 0;
+
+fn first() : i32 {
+	order = order * 10 + 1;
+	return 1;
+}
+
+fn second() : i32 {
+	order = order * 10 + 2;
+	return 2;
+}
+
+fn third() : i32 {
+	order = order * 10 + 3;
+	return 3;
+}
+
+fn main() : i32 {
+	const value = Triple { first(), second(), third() };
+	return order * 1000 + value.a * 100 + value.b * 10 + value.c;
+}
+	", "main", 123123);
+
+	returns("OverloadedBinaryExpressionEvaluatesLeftOperandBeforeRightOperand", "
+struct Box {
+	value : i32;
+}
+
+var x : Box = Box { 1 };
+
+fn foo() : Box {
+	x = Box { 10 };
+	return Box { 2 };
+}
+
+operator +(a : Box, b : Box) : Box {
+	return Box { a.value + b.value };
+}
+
+fn main() : i32 {
+	const result = x + foo();
+	return result.value;
+}
+	", "main", 3);
+
+	returns("BytecodeGlobalInitializationOrder", "
+var a : i32 = 1;
+var b : i32 = a + 2;
+
+fn main() : i32 {
+	return a + b;
+}
+	", "main", 4);
+
+	returns("RuntimeBlockScope", "
+fn scoped() : i32 {
+	var a = 1;
+	{
+		var b = 5;
+		b = b + 1;
+	}
+	return a;
+}
+	", "scoped", 1);
+
+	returns("DeferRunsAtScopeExit", "
+fn main() : i32 {
+	var x : i32 = 1;
+	{
+		defer x += 3;
+		x += 1;
+	}
+	return x;
+}
+	", "main", 5);
+
+	returns("DeferRunsInLifoOrder", "
+fn main() : i32 {
+	var x : i32 = 1;
+	{
+		defer x += 1;
+		defer x *= 2;
+	}
+	return x;
+}
+	", "main", 3);
+
+	returns("NullableNullBranchRuntime", "
+fn main() : i32 {
+	var x : ?i32 = null;
+	if const value = x {
+		return value;
+	}
+	return 42;
+}
+	", "main", 42);
+
+	returns("NullableNonNullBranchRuntime", "
+fn main() : i32 {
+	var x : ?i32 = 7;
+	if const value = x {
+		return value;
+	}
+	return 0;
+}
+	", "main", 7);
+
+	returns("NullableConversionBoundariesRuntime", "
+fn pass(x : ?i32) : ?i32 {
+	return x;
+}
+
+fn main() : i32 {
+	var x : ?i32 = null;
+	x = pass(7);
+	if const value = x {
+		return value;
+	}
+	return 0;
+}
+	", "main", 7);
+
+	returns("ExtendedScalarTypesRuntime", "
+fn main() : i32 {
+	const a : i8 = 10;
+	const b : u8 = 20;
+	const c : i16 = 30;
+	const d : u16 = 40;
+	const e : i64 = 50;
+	const f : u64 = 60;
+	const g : f64 = 1;
+	return a as i32 + b as i32 + c as i32 + d as i32 + e as i32 + f as i32 + g as i32;
+}
+	", "main", 211);
+
+	returns("FirstClassFunctionsNoArgsRuntime", "
+fn make_one() : i32 {
+	return 1;
+}
+
+fn make_two() : i32 {
+	return 2;
+}
+
+fn choose(use_two : bool) : fn() : i32 {
+	if use_two {
+		return make_two;
+	}
+	return make_one;
+}
+
+fn call(f : fn() : i32) : i32 {
+	return f();
+}
+
+fn main() : i32 {
+	const one_fn = choose(false);
+	const two_fn = choose(true);
+	return call(one_fn) * 10 + two_fn();
+}
+	", "main", 12);
+
+	returns("FirstClassFunctionsImmediateCallRuntime", "
+fn inner() : i32 {
+	return 42;
+}
+
+fn make_fn() : fn() : i32 {
+	return inner;
+}
+
+fn main() : i32 {
+	return make_fn()();
+}
+	", "main", 42);
+
+	returns("FirstClassFunctionLiteralImmediateCallRuntime", "
+fn inner() : i32 {
+	return 42;
+}
+
+const make_fn = fn() : fn() : i32 {
+	return inner;
+};
+
+fn main() : i32 {
+	return make_fn()();
+}
+	", "main", 42);
+
+	returns("FirstClassFunctionNestedLiteralRuntime", "
+fn make_fn() : fn() : i32 {
+	return fn() : i32 { return 42; };
+}
+
+fn main() : i32 {
+	return make_fn()();
+}
+	", "main", 42);
+
+	returns("LocalFunctionLiteralCallRuntime", "
+fn main() : i32 {
+	const local = fn() : i32 { return 42; };
+	return local();
+}
+	", "main", 42);
+
+	returns("FirstClassFunctionsStructFieldImmediateCallRuntime", "
+struct Holder {
+	bar : fn() : i32;
+}
+
+fn inner() : i32 {
+	return 42;
+}
+
+fn make_holder() : Holder {
+	return Holder { inner };
+}
+
+fn main() : i32 {
+	return make_holder().bar();
+}
+	", "main", 42);
+
+	returns("StaticArrayRuntimeIndexing", "
+fn main() : i32 {
+	var d : [4]i32 = undefined;
+	var i : i32 = 2;
+	d[i] = 42;
+	return d[2];
+}
+	", "main", 42);
+
+	file("math", "
+struct Vec2 {
+	x : i32;
+	y : i32;
+}
+fn sum(v : Vec2) : i32 {
+	return v.x + v.y;
+}
+	");
+	returns("ADLResolvesViaFirstParameterNamespace", "
+import \"math\" as math
+
+fn main() : i32 {
+	const v : math.Vec2 = math.Vec2 { 20, 22 };
+	return sum(v);
+}
+	", "main", 42);
+
+	begin("ExternStructSizeofAndAlignofUseCAbiLayout");
+	load("
+extern struct Padded {
+	a : i8;
+	b : i64;
+}
+
+fn size_of() : i32 { return sizeof(Padded) as i32; }
+fn align_of() : i32 { return alignof(Padded) as i32; }
+	", false);
+	call("size_of", .EX_CALL_RESULT_OK);
+	expect_i32(16);
+	call("align_of", .EX_CALL_RESULT_OK);
+	expect_i32(8);
+	end();
+
+	begin("BytecodeF64Arithmetic");
+	load("
+fn main() : f64 {
+	return 1.5 + 2.25;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_f64(3.75);
+	end();
+
+	begin("BytecodeRunFunctionWithF64ParameterFromStack");
+	load("
+fn main(x : f64) : f64 {
+	return x + 0.5;
+}
+	", false);
+	push_f64(41.5);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_f64(42.0);
+	end();
+
+	begin("BytecodeF64Comparisons");
+	load("
+fn is_gt() : bool {
+	return 2.25 > 1.5;
+}
+
+fn is_lt() : bool {
+	return 1.5 < 2.25;
+}
+
+fn is_eq() : bool {
+	return 3.75 == 3.75;
+}
+	", false);
+	call("is_gt", .EX_CALL_RESULT_OK);
+	expect_bool(1);
+	call("is_lt", .EX_CALL_RESULT_OK);
+	expect_bool(1);
+	call("is_eq", .EX_CALL_RESULT_OK);
+	expect_bool(1);
+	end();
+
+	begin("BytecodeIntegerOverflowWraps");
+	load("
+fn add_i8_wrap() : i8 {
+	var x : i8 = 127;
+	x += 1;
+	return x;
+}
+
+fn add_u8_wrap() : u8 {
+	var x : u8 = 255;
+	x += 1;
+	return x;
+}
+
+fn sub_i8_wrap() : i8 {
+	var x : i8 = 0;
+	x -= 1;
+	return x;
+}
+	", false);
+	call("add_i8_wrap", .EX_CALL_RESULT_OK);
+	expect_i8(-128);
+	call("add_u8_wrap", .EX_CALL_RESULT_OK);
+	expect_u8(0);
+	call("sub_i8_wrap", .EX_CALL_RESULT_OK);
+	expect_i8(-1);
+	end();
+
+	begin("BytecodeRunFunctionWithParameterFromStack");
+	load("
+fn main(x : i32) : i32 {
+	return x + 1;
+}
+	", false);
+	push_i32(41);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+	end();
+
+	begin("BytecodeLocalVariable");
+	load("
+fn main() : i32 {
+	var x : i32 = 41;
+	return x + 1;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+	end();
+
+	begin("BytecodeGlobalVariable");
+	load("
+var counter : i32 = 41;
+
+fn main() : i32 {
+	counter += 1;
+	return counter;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(43);
+	end();
+
+	begin("BytecodeShortCircuitingWithGlobals");
+	load("
+var hits : i32 = 0;
+
+fn touch() : bool {
+	hits += 1;
+	return true;
+}
+
+fn false_and_touch() : bool {
+	return false and touch();
+}
+
+fn true_or_touch() : bool {
+	return true or touch();
+}
+
+fn get_hits() : i32 {
+	return hits;
+}
+	", false);
+	call("false_and_touch", .EX_CALL_RESULT_OK);
+	expect_bool(0);
+	call("get_hits", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	call("true_or_touch", .EX_CALL_RESULT_OK);
+	expect_bool(1);
+	call("get_hits", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	end();
+
+	begin("BytecodeNestedShortCircuitingWithGlobals");
+	load("
+var hits : i32 = 0;
+
+fn touch() : bool {
+	hits += 1;
+	return true;
+}
+
+fn false_and_nested() : bool {
+	return false and (touch() or touch());
+}
+
+fn true_or_nested() : bool {
+	return true or (touch() and touch());
+}
+
+fn get_hits() : i32 {
+	return hits;
+}
+	", false);
+	call("false_and_nested", .EX_CALL_RESULT_OK);
+	expect_bool(0);
+	call("get_hits", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	call("true_or_nested", .EX_CALL_RESULT_OK);
+	expect_bool(1);
+	call("get_hits", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	end();
+
+	begin("BytecodeAssignLocalVariable");
+	load("
+fn main() : i32 {
+	var x : i32 = 41;
+	x = x + 1;
+	return x;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+	end();
+
+	begin("BytecodeCompoundAssignLocalPlusEqual");
+	load("
+fn main() : i32 {
+	var x : i32 = 41;
+	x += 1;
+	return x;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+	end();
+
+	begin("BytecodeCompoundAssignLocalMinusEqual");
+	load("
+fn main() : i32 {
+	var x : i32 = 41;
+	x -= 1;
+	return x;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(40);
+	end();
+
+	begin("BytecodeIfElse");
+	load("
+fn choose(flag : bool) : i32 {
+	if flag {
+		return 11;
+	} else {
+		return 22;
+	}
+}
+	", false);
+	push_bool(1);
+	call("choose", .EX_CALL_RESULT_OK);
+	expect_i32(11);
+	push_bool(0);
+	call("choose", .EX_CALL_RESULT_OK);
+	expect_i32(22);
+	end();
+
+	begin("BytecodeIfElseIf");
+	load("
+fn classify(v : i32) : i32 {
+	if v > 10 {
+		return 2;
+	} else if v > 0 {
+		return 1;
+	} else {
+		return 0;
+	}
+}
+	", false);
+	push_i32(-1);
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	push_i32(4);
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(1);
+	push_i32(11);
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(2);
+	end();
+
+	begin("DivisionAndModuloSemanticsRuntime");
+	load("
+fn q_pos() : i32 {
+	return 5 / 2;
+}
+
+fn q_neg() : i32 {
+	return -5 / 2;
+}
+
+fn r_neg_left() : i32 {
+	return -5 % 2;
+}
+
+fn r_neg_right() : i32 {
+	return 5 % -2;
+}
+
+fn float_div() : f32 {
+	return 6.0 / 2.0;
+}
+	", false);
+	call("q_pos", .EX_CALL_RESULT_OK);
+	expect_i32(2);
+	call("q_neg", .EX_CALL_RESULT_OK);
+	expect_i32(-2);
+	call("r_neg_left", .EX_CALL_RESULT_OK);
+	expect_i32(-1);
+	call("r_neg_right", .EX_CALL_RESULT_OK);
+	expect_i32(1);
+	call("float_div", .EX_CALL_RESULT_OK);
+	expect_f32(3.0);
+	end();
+
+	begin("IfElse");
+	load("
+fn classify(v : i32) : i32 {
+	if v > 10 {
+		return 2;
+	} else if v > 0 {
+		return 1;
+	} else {
+		return 0;
+	}
+}
+	", false);
+	push_i32(4);
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(1);
+	push_i32(11);
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(2);
+	push_i32(-1);
+	call("classify", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	end();
+
+	begin("GlobalVariablesRuntime");
+	load("
+var counter : i32 = 1;
+const step = 2;
+
+fn increment() : i32 {
+	counter += step;
+	return counter;
+}
+
+fn read_counter() : i32 {
+	return counter;
+}
+
+fn shadow_counter() : i32 {
+	var c : i32 = 100;
+	c += 1;
+	return c;
+}
+	", false);
+	call("read_counter", .EX_CALL_RESULT_OK);
+	expect_i32(1);
+	call("increment", .EX_CALL_RESULT_OK);
+	expect_i32(3);
+	call("increment", .EX_CALL_RESULT_OK);
+	expect_i32(5);
+	call("read_counter", .EX_CALL_RESULT_OK);
+	expect_i32(5);
+	call("shadow_counter", .EX_CALL_RESULT_OK);
+	expect_i32(101);
+	call("read_counter", .EX_CALL_RESULT_OK);
+	expect_i32(5);
+	end();
+
+	begin("IntegerOverflowWraparoundRuntime");
+	load("
+fn u8_add_wrap() : i32 {
+	const a : u8 = 255 as u8;
+	const b : u8 = (a + 1 as u8) as u8;
+	return b as i32;
+}
+
+fn i8_add_wrap() : i32 {
+	const a : i8 = 127 as i8;
+	const b : i8 = (a + 1 as i8) as i8;
+	return b as i32;
+}
+
+fn u8_add_assign_wrap() : i32 {
+	var x : u8 = 255 as u8;
+	x += 1 as u8;
+	return x as i32;
+}
+
+fn cast_i8_wrap() : i32 {
+	const x : i32 = 255;
+	return (x as i8) as i32;
+}
+
+fn cast_u8_wrap() : i32 {
+	const x : i32 = 256;
+	return (x as u8) as i32;
+}
+	", false);
+	call("u8_add_wrap", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	call("i8_add_wrap", .EX_CALL_RESULT_OK);
+	expect_i32(-128);
+	call("u8_add_assign_wrap", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	call("cast_i8_wrap", .EX_CALL_RESULT_OK);
+	expect_i32(-1);
+	call("cast_u8_wrap", .EX_CALL_RESULT_OK);
+	expect_i32(0);
+	end();
+
+	begin("StaticArrayRuntimeOutOfBoundsFails");
+	load("
+fn main(i : i32) : i32 {
+	var d : [2]i32 = undefined;
+	d[0] = 7;
+	return d[i];
+}
+	", false);
+	push_i32(5);
+	call("main", .EX_CALL_RESULT_INDEX_OUT_OF_BOUNDS);
+	end();
+	begin("BytecodeCompileAndRunMain");
+	t_BytecodeCompileAndRunMain();
+	end();
+	begin("BytecodePanic");
+	t_BytecodePanic();
+	end();
+	begin("BytecodeStructLiteralUndefinedNestedField");
+	t_BytecodeStructLiteralUndefinedNestedField();
+	end();
+	begin("NormalStructCAbiLayout");
+	t_NormalStructCAbiLayout();
+	end();
+	begin("ExternStructCAbiLayout");
+	t_ExternStructCAbiLayout();
+	end();
+	begin("ExternStructNestedAndArrayLayout");
+	t_ExternStructNestedAndArrayLayout();
+	end();
+	begin("BytecodeDeferRunsOnReturn");
+	t_BytecodeDeferRunsOnReturn();
+	end();
+	begin("BytecodeDeferLifoAcrossScopes");
+	t_BytecodeDeferLifoAcrossScopes();
+	end();
+	begin("BytecodeNestedDefer");
+	t_BytecodeNestedDefer();
+	end();
+	begin("ADLChoosesNamespaceByFirstParameterType");
+	t_ADLChoosesNamespaceByFirstParameterType();
+	end();
+	begin("BytecodeExtendedIntegerReturnWidths");
+	t_BytecodeExtendedIntegerReturnWidths();
+	end();
+	begin("ShortCircuiting");
+	t_ShortCircuiting();
+	end();
+	begin("LargeUntypedIntegerArithmeticRetainsWidthRuntime");
+	t_LargeUntypedIntegerArithmeticRetainsWidthRuntime();
+	end();
+	begin("DivisionByZeroRuntimeError");
+	t_DivisionByZeroRuntimeError();
+	end();
+	begin("HostCallWithTooFewArgumentsFails");
+	t_HostCallWithTooFewArgumentsFails();
+	end();
+	begin("UntypedLiteralsRuntime");
+	t_UntypedLiteralsRuntime();
+	end();
+	begin("FirstClassFunctionsRuntime");
+	t_FirstClassFunctionsRuntime();
+	end();
+	begin("BytecodeSaveLoadRoundTrip");
+	t_BytecodeSaveLoadRoundTrip();
+	end();
+	begin("BytecodeSaveLoadConstStringArray");
+	t_BytecodeSaveLoadConstStringArray();
+	end();
+	begin("BytecodeSaveLoadGlobalStringArray");
+	t_BytecodeSaveLoadGlobalStringArray();
+	end();
+	begin("BytecodeSaveLoadConstStringStruct");
+	t_BytecodeSaveLoadConstStringStruct();
+	end();
+	begin("BytecodeSaveLoadConstStringTuple");
+	t_BytecodeSaveLoadConstStringTuple();
+	end();
+	begin("BytecodeSaveLoadComptimeStringArray");
+	t_BytecodeSaveLoadComptimeStringArray();
+	end();
+	begin("BytecodeSaveLoadComptimeStringCall");
+	t_BytecodeSaveLoadComptimeStringCall();
+	end();
+	begin("BytecodeSaveLoadConstI32SliceArray");
+	t_BytecodeSaveLoadConstI32SliceArray();
+	end();
+	begin("BytecodeSaveLoadConstI32SliceStruct");
+	t_BytecodeSaveLoadConstI32SliceStruct();
+	end();
+	begin("BytecodeSaveLoadConstNestedStringSlice");
+	t_BytecodeSaveLoadConstNestedStringSlice();
+	end();
+}

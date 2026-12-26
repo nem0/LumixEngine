@@ -6,6 +6,7 @@
 #include "core/tokenizer.h"
 #include "editor/asset_compiler.h"
 #include "editor/studio_app.h"
+#include "editor/utils.h"
 #include "engine/component_types.h"
 #include "engine/engine.h"
 #include "engine/file_system.h"
@@ -17,6 +18,7 @@
 #include "physics/physics_module.h"
 #include "physics/physics_resources.h"
 #include "physics/physics_system.h"
+#include "renderer/cluster_streaming.h"
 #include "renderer/editor/model_meta.h"
 #include "renderer/material.h"
 #include "renderer/model.h"
@@ -31,8 +33,6 @@
 namespace Lumix {
 
 namespace {
-
-u32 clusterMaterial(const MeshClusterGPU& c) { return c.index_count_material >> CLUSTER_MATERIAL_SHIFT; }
 
 // `count` (at most 32) bits from bit `bit` of `words`
 u32 readClusterBits(const u32* words, u64 bit, u32 count) {
@@ -1309,18 +1309,80 @@ bool ModelImporter::areClusterAttributesSupported(const ImportGeometry& geom) {
 	return has_position && has_normal;
 }
 
-namespace {
+void clusterInfoGUI(const Model& model) {
+	const ClusterStream* cs = model.getClusters();
+	if (!cs) return;
+	ImGui::SeparatorText("Clusters");
+	ImGuiEx::Label("DAG levels");
+	ImGui::Text("%u", cs->lodCount());
+	ImGuiEx::Label("Clusters");
+	ImGui::Text("%u (%u leaf, %u voxel)", cs->clusterCount(), cs->leaf_cluster_count, cs->voxel_cluster_count);
+	ImGuiEx::Label("Groups / Pages");
+	ImGui::Text("%u / %u", (u32)cs->groups.size(), (u32)cs->pages.size());
+	if (cs->voxel_cluster_count > 0) {
+		ImGuiEx::Label("Voxels");
+		ImGui::Text("%u (%u bricks, min size %.4f)", cs->voxel_count, cs->voxel_brick_count, cs->voxel_min_size);
+	}
+}
 
-// The payloads of the pages of a mesh (see MeshPageFile), the importer writes them after the tables of all meshes
-struct PagePayloads {
-	explicit PagePayloads(IAllocator& allocator) : data(allocator), at(allocator), size(allocator), field(allocator) {}
+u32 clusterMetaGUI(ModelMeta& meta) {
+	u32 changed_id = 0;
+	auto track = [&](bool edited) {
+		if (edited) changed_id = ImGui::GetItemID();
+	};
+	ImGuiEx::Label("Create clusters (?)");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("%s", "Bakes clusters, so that static models can use continuous GPU driven LOD instead of LOD meshes."
+			"\nNot used by skinned models.\nClusters need additional memory.");
+	}
+	track(ImGui::Checkbox("##creclusters", &meta.create_clusters));
+	if (!meta.create_clusters) return changed_id;
 
-	Array<u8> data;		// the payloads of all pages of the mesh, one after another
-	Array<u32> at;		// of each page, where its payload is in `data`
-	Array<u32> size;
-	Array<u64> field;	// of each page, where MeshPageFile::file_offset is in the output file
-};
+	ImGuiEx::Label("Dilate cluster borders (?)");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("%s", "Coarser levels of clusters grow the open borders of their triangles to keep the area that simplification removes."
+			"\nFor foliage: without it, leaves and other loose pieces thin out much sooner than their size suggests."
+			"\nNeeds more memory, every cluster has its own positions.");
+	}
+	track(ImGui::Checkbox("##cludilate", &meta.cluster_dilate_borders));
+	ImGuiEx::Label("Voxel clusters (?)");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("%s", "The coarsest levels of clusters are voxels instead of triangles."
+			"\nFor foliage and thin geometry, which does not simplify well as triangles.");
+	}
+	track(ImGui::Checkbox("##cluvoxels", &meta.cluster_voxels));
+	if (!meta.cluster_voxels) return changed_id;
 
+	ImGuiEx::Label("Voxel error (?)");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("%s", "Error threshold (fraction of the mesh diagonal) where groups switch from triangles to voxels.\n0 = automatic (half the group's average triangle edge length).");
+	}
+	track(ImGui::DragFloat("##cluvoxerr", &meta.cluster_voxel_error, 0.001f, 0.0f, 0.5f, "%.4f"));
+	ImGuiEx::Label("Voxel min coverage (?)");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("%s", "Minimum accumulated surface area / voxel face area for a voxel to survive filtering.\nLower values keep sparser foliage; higher values prune more aggressively.");
+	}
+	track(ImGui::DragFloat("##cluvoxcov", &meta.cluster_voxel_min_coverage, 0.01f, 0.0f, 1.0f, "%.2f"));
+	ImGuiEx::Label("Voxel downsample scale (?)");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("%s", "Coverage multiplier per child voxel when downsampling 2x coarser.\n0.25 preserves 2D surface area; higher values (e.g. 0.5) help thin 1D twigs survive.");
+	}
+	track(ImGui::DragFloat("##cluvoxds", &meta.cluster_voxel_downsample_scale, 0.01f, 0.125f, 1.0f, "%.3f"));
+	ImGuiEx::Label("Voxel stall threshold (?)");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("%s", "Triangle retention ratio above which simplification is considered stalled and switches the group to voxels.");
+	}
+	track(ImGui::DragFloat("##cluvoxstall", &meta.cluster_voxel_stall_threshold, 0.01f, 0.5f, 1.0f, "%.2f"));
+	ImGuiEx::Label("Voxel max resolution (?)");
+	if (ImGui::IsItemHovered()) {
+		ImGui::SetTooltip("%s", "Maximum voxels along the longest axis of the mesh (64 to 4000).");
+	}
+	int max_res = (int)meta.cluster_voxel_max_resolution;
+	if (ImGui::DragInt("##cluvoxres", &max_res, 16.f, 64, 4000)) {
+		meta.cluster_voxel_max_resolution = (u32)clamp(max_res, 64, 4000);
+		changed_id = ImGui::GetItemID();
+	}
+	return changed_id;
 }
 
 bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
@@ -1510,7 +1572,6 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 	// build before writing anything, so that a failure leaves no half written data
 	MeshClusters* clusters = LUMIX_NEW(m_allocator, MeshClusters)(m_allocator);
 	MeshPages* page_data = LUMIX_NEW(m_allocator, MeshPages)(m_allocator);
-	PagePayloads* page_payloads = nullptr;
 	bool ok = false;
 	profiler::beginBlock("build clusters of meshes");
 	{
@@ -1632,42 +1693,15 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 			u32* dst_i = cpu_indices[mat].begin();
 			const u32 first_vertex = cpu_v_cursor[mat];
 			const u32 first_idx = cpu_i_cursor[mat];
+			const u32 group_idx_base = clusters->group_index_offsets[cluster.group];
 			for (u32 v = 0; v < header.vertex_count; ++v) {
 				dst_v[first_vertex + v] = decodeClusterPosition(header, clusters->vertex_words.begin(), u64(clusters->groups[cluster.group].stream_offset) * 8, v);
 			}
 			for (u32 k = 0; k < idx_count; ++k) {
-				dst_i[first_idx + k] = first_vertex + clusters->local_indices[cluster.first_index + k];
+				dst_i[first_idx + k] = first_vertex + clusters->local_indices[group_idx_base + cluster.first_index + k];
 			}
 			cpu_v_cursor[mat] += header.vertex_count;
 			cpu_i_cursor[mat] += idx_count;
-		}
-		profiler::endBlock();
-
-		// Tightly pack cluster u8 indices per group with no degenerate triangle padding; cluster.first_index becomes the group-relative index offset.
-		static_assert(MeshClusters::MAX_CLUSTER_VERTICES <= 256);
-		profiler::beginBlock("pack cluster indices");
-		Array<u8> packed_indices(m_allocator);
-		packed_indices.reserve(clusters->local_indices.size());
-		Array<u32> group_packed_offset(m_allocator);
-		Array<u32> group_packed_count(m_allocator);
-		group_packed_offset.resize(clusters->groups.size());
-		group_packed_count.resize(clusters->groups.size());
-		for (u32 g = 0; g < (u32)clusters->groups.size(); ++g) {
-			const MeshGroupFile& grp = clusters->groups[g];
-			group_packed_offset[g] = (u32)packed_indices.size();
-			u32 rel = 0;
-			for (u32 c = grp.first_cluster; c < grp.first_cluster + grp.cluster_count; ++c) {
-				MeshClusterGPU& cluster = clusters->clusters[c];
-				const u32 idx_count = clusterIndexCount(cluster);
-				const u32 orig_first = cluster.first_index;
-				cluster.first_index = rel;
-				for (u32 k = 0; k < idx_count; ++k) {
-					ASSERT(clusters->local_indices[orig_first + k] < 256);
-					packed_indices.push((u8)clusters->local_indices[orig_first + k]);
-				}
-				rel += idx_count;
-			}
-			group_packed_count[g] = rel;
 		}
 		profiler::endBlock();
 
@@ -1675,7 +1709,7 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 		write(cluster_count);
 		write(clusters->leaf_cluster_count);
 		write((u32)clusters->lods.size());
-		write(MeshClusters::LAYOUT_MARKER);
+		write(CLUSTER_LAYOUT_MARKER);
 		write((u32)clusters->vertex_words.byte_size());	// the size of the stream of vertices, it is in the payloads of pages
 		write(clusters->attribute_stride);
 		write(decl);
@@ -1702,53 +1736,38 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 		write(page_data->parents.begin(), page_data->parents.byte_size());
 		write(page_data->children.begin(), page_data->children.byte_size());
 
-		// The payload of a page: the vertex streams of its groups, then the indices of their clusters, padded to 16 bytes. The same as ClusterStream::pageBytes and
-		// ClusterStream::loadPage expect, it is copied to the buffer of cluster data as it is.
-		profiler::beginBlock("build page payloads");
-		page_payloads = LUMIX_NEW(m_allocator, PagePayloads)(m_allocator);
-		page_payloads->data.reserve(u32(clusters->vertex_words.byte_size() + packed_indices.byte_size() + page_data->pages.size() * 15));
-		page_payloads->at.reserve(page_data->pages.size());
-		page_payloads->size.reserve(page_data->pages.size());
-		page_payloads->field.reserve(page_data->pages.size());
-		for (u32 p = 0; p < (u32)page_data->pages.size(); ++p) {
-			const MeshPageFile& page = page_data->pages[p];
-			const u32 last_g = page.first_group + page.group_count - 1;
-			const MeshGroupFile& first = clusters->groups[page.first_group];
-			const MeshGroupFile& last = clusters->groups[last_g];
-			const u32 stream_bytes = last.stream_offset + last.stream_size - first.stream_offset;
-			const u32 first_idx = group_packed_offset[page.first_group];
-			const u32 index_bytes = group_packed_offset[last_g] + group_packed_count[last_g] - first_idx;
-			const u32 size = (stream_bytes + index_bytes + 15) & ~15u;
-			ASSERT(u64(first.stream_offset) + stream_bytes <= clusters->vertex_words.byte_size());
-			ASSERT(u64(first_idx) + index_bytes <= packed_indices.byte_size());
-			const u32 at = (u32)page_payloads->data.size();
-			page_payloads->data.resize(at + size);
-			u8* payload = page_payloads->data.begin() + at;
-			memset(payload, 0, size);
-			memcpy(payload, (const u8*)clusters->vertex_words.begin() + first.stream_offset, stream_bytes);
-			memcpy(payload + stream_bytes, packed_indices.begin() + first_idx, index_bytes);
-			page_payloads->at.push(at);
-			page_payloads->size.push(size);
-			page_payloads->field.push(pages_at + u64(p) * sizeof(MeshPageFile) + offsetof(MeshPageFile, file_offset));
-		}
-		profiler::endBlock();
-
-		// The payloads of the pages follow the tables: first the permanent ones, they are read with the model, then the others, which are read when they are needed.
+		// The payloads of the pages follow the tables: first the permanent ones (read with the model), then the streamable ones.
+		// Each payload is the vertex streams of its groups, followed by their u8 indices, padded to 16 bytes (matching ClusterStream::Page::fileBytes).
 		profiler::beginBlock("write page payloads");
+		static constexpr u8 zeros[16] = {};
 		for (u32 pass = 0; pass < 2; ++pass) {
 			if (pass == 1) m_resident_end = m_out_file.size();
 			for (u32 p = 0; p < (u32)page_data->pages.size(); ++p) {
-				if ((page_data->pages[p].permanent != 0) != (pass == 0)) continue;
+				const MeshPageFile& page = page_data->pages[p];
+				if ((page.permanent != 0) != (pass == 0)) continue;
+				const u32 last_g = page.first_group + page.group_count - 1;
+				const MeshGroupFile& first = clusters->groups[page.first_group];
+				const MeshGroupFile& last = clusters->groups[last_g];
+				const u32 stream_bytes = last.stream_offset + last.stream_size - first.stream_offset;
+				const u32 first_idx = clusters->group_index_offsets[page.first_group];
+				const u32 index_bytes = clusters->group_index_offsets[last_g + 1] - first_idx;
+				const u32 raw_bytes = stream_bytes + index_bytes;
+				const u32 pad_bytes = ((raw_bytes + 15) & ~15u) - raw_bytes;
+				ASSERT(u64(first.stream_offset) + stream_bytes <= clusters->vertex_words.byte_size());
+				ASSERT(u64(first_idx) + index_bytes <= clusters->local_indices.byte_size());
+
 				const u64 file_offset = m_out_file.size();
-				write(page_payloads->data.begin() + page_payloads->at[p], page_payloads->size[p]);
-				memcpy(m_out_file.getMutableData() + page_payloads->field[p], &file_offset, sizeof(file_offset));
+				if (stream_bytes > 0) write((const u8*)clusters->vertex_words.begin() + first.stream_offset, stream_bytes);
+				if (index_bytes > 0) write(clusters->local_indices.begin() + first_idx, index_bytes);
+				if (pad_bytes > 0) write(zeros, pad_bytes);
+				memcpy(m_out_file.getMutableData() + pages_at + u64(p) * sizeof(MeshPageFile) + offsetof(MeshPageFile, file_offset), &file_offset, sizeof(file_offset));
 			}
 		}
 		profiler::endBlock();
 
 		u64 unpacked_bytes = clusters->indices.byte_size();
 		for (u32 i = 0; i < mesh_count; ++i) unpacked_bytes += m_geometries[meshes[i]->geometry_idx].vertex_buffer.size();
-		const u64 packed_bytes = packed_indices.byte_size() + vertex_data_size;
+		const u64 packed_bytes = clusters->local_indices.byte_size() + vertex_data_size;
 		logInfo("Baked ", cluster_count, " clusters (", mesh_count, " submeshes), vertices and indices of the first LOD: ", packed_bytes, " bytes (", unpacked_bytes, " before)");
 	}
 	else {
@@ -1756,7 +1775,6 @@ bool ModelImporter::writeClusters(const Path& src, const ModelMeta& meta) {
 	}
 	LUMIX_DELETE(m_allocator, clusters);
 	LUMIX_DELETE(m_allocator, page_data);
-	if (page_payloads) LUMIX_DELETE(m_allocator, page_payloads);
 	return ok;
 }
 

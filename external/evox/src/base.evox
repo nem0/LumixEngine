@@ -47,8 +47,20 @@ fn alloc_zeroed(arena : *ex_arena, T : comptime type) : *T {
 	return from_cptr(memory, T);
 }
 
-fn empty_string() : []const u8 {
-	return "";
+// Arena allocation of a slice of `count` elements of type T.
+fn alloc_slice(arena : *ex_arena, T : comptime type, count : $N) : []T {
+	const bytes = array_bytes(T, count);
+	const memory = arena.allocate(arena.user_data, bytes, alignof(T));
+	return mem.bytes_from_ptr(memory, bytes as i64) as []T;
+}
+
+// Zero-filled arena allocation of a slice of `count` elements of type T.
+fn alloc_slice_zeroed(arena : *ex_arena, T : comptime type, count : $N) : []T {
+	const bytes = array_bytes(T, count);
+	const memory = arena.allocate(arena.user_data, bytes, alignof(T));
+	const raw = mem.bytes_from_ptr(memory, bytes as i64);
+	mem.memset(raw, 0);
+	return raw as []T;
 }
 
 fn string_of(s : cstr) : []const u8 {
@@ -72,3 +84,11 @@ fn view_of(s : []const u8) : ex_string_view {
 // Content equality of C ABI strings.
 fn sv_eq(a : ex_string_view, b : ex_string_view) : bool { return string_from_view(a) == string_from_view(b); }
 fn sv_eq_lit(a : ex_string_view, b : []const u8) : bool { return string_from_view(a) == b; }
+
+fn hash_str_bytes(text : []const u8) : u32 {
+	var h : u32 = 2166136261;
+	for i in 0..text.length {
+		h = (h ^ (text[i] as u32)) * 16777619;
+	}
+	return h == 0 ? 1 : h;
+}

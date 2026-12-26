@@ -1,7 +1,6 @@
 // Public C API (evox.h).
 
 import "capi_types"
-import "platform"
 import "arena"
 import "bytecode"
 import "token"
@@ -11,7 +10,8 @@ import "parser"
 import "check/core"
 import "check/resolve"
 import "definition"
-import "ssa/ir"
+import "ssa/ir" as ssa
+import "ssa/lower"
 import "ssa/lower_stmt"
 import "ssa/opt"
 import "ssa/emit_bc"
@@ -19,6 +19,8 @@ import "ssa/emit_c"
 import "ssa/verify"
 import "formatter"
 import "std:mem" as mem
+import "native/codegen"
+import "native/codeview"
 
 struct CModule {
 	host : *ex_host;
@@ -39,7 +41,7 @@ export fn ex_self_capi_resolve_import(user_data : cptr, path : ex_string_view, a
 export fn ex_module_create(optional : ?*ex_host) : ?*CModule {
 	const host = optional else return null;
 	if host.arena.allocate == null { return null; }
-	const memory = ex_platform_allocate(sizeof(CModule), 16);
+	const memory = mem.alloc(sizeof(CModule) as isize, 16) as cptr;
 	if memory == null { return null; }
 	const m = from_cptr(memory, CModule);
 	m.host = host;
@@ -53,7 +55,7 @@ export fn ex_module_destroy(optional : ?*CModule) : void {
 	for wi in 0..m.ast.worker_arenas.size {
 		ex_default_arena_destroy(m.ast.worker_arenas.at(wi));
 	}
-	ex_platform_deallocate(m as cptr);
+	mem.free(mem.bytes_from_ptr(m as cptr, sizeof(CModule) as i64));
 }
 
 export fn ex_module_get_unit_count(optional : ?*CModule) : i32 {
@@ -131,6 +133,12 @@ export fn ex_module_typecheck(optional : ?*CModule) : ex_result {
 	return .EX_RESULT_OK;
 }
 
+// The name other units import the root by, when that is not its source name.
+export fn evoxc_set_root_import_name(optional : ?*CModule, name : ex_string_view) : void {
+	const m = optional else return;
+	m.ast.root_import_name = copy_string(m.ast.arena, string_from_view(name));
+}
+
 export fn ex_module_add_root(optional : ?*CModule, source : ex_string_view, source_name : ex_string_view, import_resolver : cptr, userdata : cptr) : ex_result {
 	const m = optional else return .EX_RESULT_FAILURE;
 	if ex_module_parse(m, source, source_name) != .EX_RESULT_OK { return .EX_RESULT_FAILURE; }
@@ -172,11 +180,17 @@ export fn ex_module_definition_at(optional : ?*CModule, source_name : ex_string_
 	return .EX_RESULT_OK;
 }
 
-extern fn ex_is_debug_build() : i32;
+// Off by default; the tests and `evoxc --verify-ir` turn it on. A runtime switch rather than
+// a C preprocessor check, so that native objects need no C header.
+var g_verify_ir : bool = false;
 
-// Verifies the lowered IR, and again after optimizing it (debug/test builds only).
-fn verify_or_dump(mod : *SsaModule, host : *ex_host) : bool {
-	if ex_is_debug_build() == 0 { return true; }
+export fn ex_set_ir_verification(enabled : bool) : void {
+	g_verify_ir = enabled;
+}
+
+// Verifies the lowered IR, and again after optimizing it.
+fn verify_or_dump(mod : *ssa.Module, host : *ex_host) : bool {
+	if not g_verify_ir { return true; }
 	if ssa_verify_module(mod, host) { return true; }
 	for i in 0..mod.functions.size {
 		const f = mod.functions.at(i).*;
@@ -185,15 +199,47 @@ fn verify_or_dump(mod : *SsaModule, host : *ex_host) : bool {
 	return false;
 }
 
-fn lower_and_optimize_opts(mod : *SsaModule, host : *ex_host, optimize : bool, run_inline : bool) : bool {
+fn lower_and_optimize_opts(mod : *ssa.Module, host : *ex_host, optimize : bool, run_inline : bool) : bool {
 	if not verify_or_dump(mod, host) { return false; }
 	if not optimize { return true; }
 	ssa_optimize_module_opts(mod, run_inline);
 	return verify_or_dump(mod, host);
 }
 
-fn lower_and_optimize(mod : *SsaModule, host : *ex_host, optimize : bool) : bool {
+fn lower_and_optimize(mod : *ssa.Module, host : *ex_host, optimize : bool) : bool {
 	return lower_and_optimize_opts(mod, host, optimize, true);
+}
+
+struct WorkerArenas {
+	count : u32;
+	out : ?*ex_arena;
+	scratch : ?*ex_arena;
+}
+
+fn worker_arenas_create(host : *ex_host, scratch : *ex_arena) : WorkerArenas {
+	var w = WorkerArenas { 0, null, null };
+	if host.parallel_for != null and host.max_workers > 1 {
+		w.count = host.max_workers > 32 ? 32 : host.max_workers;
+		const wo_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, w.count), alignof(ex_arena));
+		const ws_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, w.count), alignof(ex_arena));
+		for wi in 0..w.count {
+			ex_default_arena_create(raw_element_at(wo_mem, wi, ex_arena));
+			ex_default_arena_create(raw_element_at(ws_mem, wi, ex_arena));
+		}
+		w.out = from_cptr(wo_mem, ex_arena);
+		w.scratch = from_cptr(ws_mem, ex_arena);
+	}
+	return w;
+}
+
+fn worker_arenas_destroy(w : *WorkerArenas) : void {
+	if w.count == 0 { return; }
+	if const wo = w.out {
+		for wi in 0..w.count { ex_default_arena_destroy(raw_element_at(wo as cptr, wi, ex_arena)); }
+	}
+	if const ws = w.scratch {
+		for wi in 0..w.count { ex_default_arena_destroy(raw_element_at(ws as cptr, wi, ex_arena)); }
+	}
 }
 
 // Private entry points of the command line tool (evoxc.c).
@@ -203,41 +249,86 @@ export fn evoxc_emit_c(module : ?*CModule, target : ?*ex_host, optimize : bool, 
 	if write_fn == null { return .EX_RESULT_FAILURE; }
 	var scratch : ex_arena = undefined;
 	ex_default_arena_create(&scratch);
-	var worker_count : u32 = 0;
-	var worker_out : ?*ex_arena = null;
-	var worker_scratch : ?*ex_arena = null;
-	if host.parallel_for != null and host.max_workers > 1 {
-		worker_count = host.max_workers > 32 ? 32 : host.max_workers;
-		const wo_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, worker_count), alignof(ex_arena));
-		const ws_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, worker_count), alignof(ex_arena));
-		for wi in 0..worker_count {
-			ex_default_arena_create(raw_element_at(wo_mem, wi, ex_arena));
-			ex_default_arena_create(raw_element_at(ws_mem, wi, ex_arena));
-		}
-		worker_out = from_cptr(wo_mem, ex_arena);
-		worker_scratch = from_cptr(ws_mem, ex_arena);
-	}
-	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, worker_out, worker_scratch, worker_count, true);
+	defer ex_default_arena_destroy(&scratch);
+	var workers = worker_arenas_create(host, &scratch);
+	defer worker_arenas_destroy(&workers);
+	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, workers.out, workers.scratch, workers.count, LowerOptions { true, false, false });
 	var result = ex_result.EX_RESULT_FAILURE;
 	var verified = verify_or_dump(mod, host);
 	if verified and optimize {
-		ssa_optimize_module_parallel(mod, host, worker_out, worker_scratch, worker_count, false);
+		ssa_optimize_module_parallel(mod, host, workers.out, workers.scratch, workers.count, false);
 		verified = verify_or_dump(mod, host);
 	}
 	if verified {
-		if ssa_emit_c_stream(mod, host, &scratch, worker_out, worker_count, export_macro, write_fn, userdata) {
+		if ssa_emit_c_stream(mod, host, &scratch, workers.out, workers.count, export_macro, write_fn, userdata) {
 			result = .EX_RESULT_OK;
 		}
 	}
-	if worker_count > 0 {
-		if const wo = worker_out {
-			for wi in 0..worker_count { ex_default_arena_destroy(raw_element_at(wo as cptr, wi, ex_arena)); }
-		}
-		if const ws = worker_scratch {
-			for wi in 0..worker_count { ex_default_arena_destroy(raw_element_at(ws as cptr, wi, ex_arena)); }
-		}
+	return result;
+}
+
+// With debug info the types keep their names and the variables their own memory: the lowering
+// records both, and the module is not optimized.
+fn lower_native(module : *Module, host : *ex_host, arena : *ex_arena, workers : *WorkerArenas, debug : bool) : *ssa.Module {
+	const options = LowerOptions { not debug, debug, false };
+	const mod = ssa_lower_module_parallel(module, host, arena, workers.out, workers.scratch, workers.count, options);
+	// lowering with debug_info collects units and locations itself
+	if not debug { collect_debug_locations(module, host, arena, mod); }
+	return mod;
+}
+
+fn optimize_native(mod : *ssa.Module, host : *ex_host, workers : *WorkerArenas, optimize : bool) : bool {
+	if not verify_or_dump(mod, host) { return false; }
+	if not optimize { return true; }
+	ssa_optimize_module_parallel(mod, host, workers.out, workers.scratch, workers.count, true);
+	return verify_or_dump(mod, host);
+}
+
+// Debug info is emitted if `source_path` is not null, see NativeDebug.
+export fn evoxc_emit_obj(module : ?*CModule, target : ?*ex_host, write_fn : cptr, userdata : cptr, source_path : cptr, source_userdata : cptr) : ex_result {
+	const m = module else return .EX_RESULT_FAILURE;
+	const host = target else return .EX_RESULT_FAILURE;
+	if write_fn == null { return .EX_RESULT_FAILURE; }
+	var scratch : ex_arena = undefined;
+	ex_default_arena_create(&scratch);
+	defer ex_default_arena_destroy(&scratch);
+	var workers = worker_arenas_create(host, &scratch);
+	defer worker_arenas_destroy(&workers);
+	const mod = lower_native(&m.ast, host, &scratch, &workers, source_path != null);
+	var result = ex_result.EX_RESULT_FAILURE;
+	var debug = NativeDebug { source_path, source_userdata };
+	var debug_info : ?*NativeDebug = null;
+	if source_path != null { debug_info = &debug; }
+	if optimize_native(mod, host, &workers, source_path == null) and ssa_emit_native_parallel(mod, host, &scratch, workers.out, workers.scratch, workers.count, write_fn, userdata, null, debug_info) {
+		result = .EX_RESULT_OK;
 	}
-	ex_default_arena_destroy(&scratch);
+	return result;
+}
+
+// Writes the object and the import library that link into an executable on their own.
+export fn evoxc_emit_exe(module : ?*CModule, target : ?*ex_host, dlls : *const [16]ex_string_view, dll_count : i32, write_fn : cptr, userdata : cptr, lib_write_fn : cptr, lib_userdata : cptr, source_path : cptr, source_userdata : cptr) : ex_result {
+	const m = module else return .EX_RESULT_FAILURE;
+	const host = target else return .EX_RESULT_FAILURE;
+	if write_fn == null or lib_write_fn == null { return .EX_RESULT_FAILURE; }
+	if dll_count < 0 or dll_count > 16 { return .EX_RESULT_INVALID_ARGUMENT; }
+	var scratch : ex_arena = undefined;
+	ex_default_arena_create(&scratch);
+	defer ex_default_arena_destroy(&scratch);
+	var workers = worker_arenas_create(host, &scratch);
+	defer worker_arenas_destroy(&workers);
+	var exe : NativeExe = undefined;
+	exe.dlls.init_cap(&scratch, 16);
+	for i in 0..dll_count { _ = exe.dlls.push(string_from_view(dlls.*[i])); }
+	exe.lib_write = lib_write_fn;
+	exe.lib_userdata = lib_userdata;
+	const mod = lower_native(&m.ast, host, &scratch, &workers, source_path != null);
+	var result = ex_result.EX_RESULT_FAILURE;
+	var debug = NativeDebug { source_path, source_userdata };
+	var debug_info : ?*NativeDebug = null;
+	if source_path != null { debug_info = &debug; }
+	if optimize_native(mod, host, &workers, source_path == null) and ssa_emit_native_parallel(mod, host, &scratch, workers.out, workers.scratch, workers.count, write_fn, userdata, &exe, debug_info) {
+		result = .EX_RESULT_OK;
+	}
 	return result;
 }
 
@@ -259,38 +350,18 @@ export fn ex_bytecode_compile(module : ?*CModule, target : ?*ex_host, options : 
 	const host = target else return null;
 	var scratch : ex_arena = undefined;
 	ex_default_arena_create(&scratch);
-	var worker_count : u32 = 0;
-	var worker_out : ?*ex_arena = null;
-	var worker_scratch : ?*ex_arena = null;
-	if host.parallel_for != null and host.max_workers > 1 {
-		worker_count = host.max_workers > 32 ? 32 : host.max_workers;
-		const wo_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, worker_count), alignof(ex_arena));
-		const ws_mem = scratch.allocate(scratch.user_data, array_bytes(ex_arena, worker_count), alignof(ex_arena));
-		for wi in 0..worker_count {
-			ex_default_arena_create(raw_element_at(wo_mem, wi, ex_arena));
-			ex_default_arena_create(raw_element_at(ws_mem, wi, ex_arena));
-		}
-		worker_out = from_cptr(wo_mem, ex_arena);
-		worker_scratch = from_cptr(ws_mem, ex_arena);
-	}
-	const mod = ssa_lower_module(&m.ast, host, &scratch, false);
+	defer ex_default_arena_destroy(&scratch);
+	var workers = worker_arenas_create(host, &scratch);
+	defer worker_arenas_destroy(&workers);
+	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, workers.out, workers.scratch, workers.count, LowerOptions { false, true, true });
 	var bc : ?*ex_bytecode = null;
 	var optimize = false;
 	if const requested = options { optimize = requested.optimize; }
 	var verified = verify_or_dump(mod, host);
 	if verified and optimize {
-		ssa_optimize_module_parallel(mod, host, worker_out, worker_scratch, worker_count, true);
+		ssa_optimize_module_parallel(mod, host, workers.out, workers.scratch, workers.count, true);
 		verified = verify_or_dump(mod, host);
 	}
 	if verified { bc = ssa_emit_bytecode(mod, host, &scratch, optimize); }
-	if worker_count > 0 {
-		if const wo = worker_out {
-			for wi in 0..worker_count { ex_default_arena_destroy(raw_element_at(wo as cptr, wi, ex_arena)); }
-		}
-		if const ws = worker_scratch {
-			for wi in 0..worker_count { ex_default_arena_destroy(raw_element_at(ws as cptr, wi, ex_arena)); }
-		}
-	}
-	ex_default_arena_destroy(&scratch);
 	return bc;
 }

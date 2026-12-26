@@ -1,0 +1,142 @@
+import "../tests/harness"
+
+fn variadic_tests() : void {
+	returns("VariadicNoArguments", "
+fn count(values : ...i32) : i32 { return values.length as i32; }
+fn main() : i32 { return count(); }
+	", "main", 0);
+
+	returns("ComptimeVariadicNoArguments", "
+fn count(values : ...i32) : i32 { return values.length as i32; }
+fn warm(a : i64, b : i64) : bool { return a + b == 84; }
+fn main() : i32 {
+	// Leave nonzero bytes in the comptime stack before it is reused for the empty pack.
+	if warm(42, 42) {} else { return -1; }
+	comptime result = count();
+	return result;
+}
+	", "main", 0);
+
+	returns("VariadicArgumentsArePackedAsSlice", "
+fn sum(values : ...i32) : i32 {
+	var result : i32 = 0;
+	for value in values { result += value; }
+	return result;
+}
+fn main() : i32 { return sum(1, 2, 3, 4); }
+	", "main", 10);
+
+	returns("VariadicParameterMayFollowFixedParameters", "
+fn sum_from(start : i32, values : ...i32) : i32 {
+	var result : i32 = start;
+	for value in values { result += value; }
+	return result;
+}
+fn main() : i32 { return sum_from(10, 1, 2, 3); }
+	", "main", 16);
+
+	returns("VariadicAnyAcceptsHeterogeneousArguments", "
+fn count(values : ...any) : i32 { return values.length as i32; }
+fn main() : i32 { return count(1, true, \"text\"); }
+	", "main", 3);
+
+	returns("VariadicAnyMatchesInterpolatedString", "
+fn logErrorString(value : []const u8) : i32 { return 1; }
+fn logError(args : ...any) : i32 {
+	for arg in args {
+		match arg {
+			case []const u8: return logErrorString(arg);
+			case: return 0;
+		}
+	}
+	return 0;
+}
+fn main() : i32 {
+	var name = \"LumixEngine\";
+	return logError(`Hello {name}`);
+}
+	", "main", 1);
+
+	returns("VariadicFunctionValueUsesSliceFunctionType", "
+fn sum(values : ...i32) : i32 {
+	var result : i32 = 0;
+	for value in values { result += value; }
+	return result;
+}
+fn apply(f : fn([]i32) : i32, values : []i32) : i32 { return f(values); }
+fn main() : i32 {
+	var values : [3]i32 = [1, 2, 3];
+	return apply(sum, values[:]);
+}
+	", "main", 6);
+
+	rejects("ComptimeVariadicParameterIsRejected", "
+fn count(values : comptime ...i32) : i32 { return 0; }
+	");
+
+	returns("UnnamedVariadicFunctionType", "
+fn count(values : []i32) : i32 { return values.length as i32; }
+fn apply(f : fn(...i32) : i32) : i32 { return f(1, 2, 3); }
+fn main() : i32 { return apply(count); }
+	", "main", 3);
+
+	rejects("VariadicFunctionTypeMustBeFinal", "
+fn apply(f : fn(values : ...i32, suffix : i32) : void) : void {}
+	");
+
+	rejects("VariadicParameterMustBeFinal", "
+fn invalid(values : ...i32, suffix : i32) : void {}
+	");
+
+	rejects("VariadicParameterCannotBeRepeated", "
+fn invalid(a : ...i32, b : ...i32) : void {}
+	");
+
+	returns("VariadicFixedArgumentsWithoutVariadicArguments", "
+fn add_count(base : i32, values : ...i32) : i32 {
+	return base + values.length as i32;
+}
+fn main() : i32 { return add_count(42); }
+	", "main", 42);
+
+	returns("VariadicTemplateArgumentsArePackedOnce", "
+fn sum(T : comptime type, values : ...T) : T {
+	var result : T = 0;
+	for value in values { result += value; }
+	return result;
+}
+fn main() : i32 { return sum(i32, 1, 2, 3); }
+	", "main", 6);
+
+	returns("VariadicUFCSArgumentsArePacked", "
+struct Counter { base : i32; }
+fn add(counter : Counter, values : ...i32) : i32 {
+	var result = counter.base;
+	for value in values { result += value; }
+	return result;
+}
+fn main() : i32 {
+	const counter = Counter { 10 };
+	return counter.add(1, 2, 3);
+}
+	", "main", 16);
+
+	rejects("VariadicArgumentTypeMismatchFails", "
+fn count(values : ...i32) : i32 { return values.length as i32; }
+fn main() : i32 { return count(1, true, 3); }
+	");
+
+	rejects("VariadicParameterCannotBeUFCSReceiver", "
+struct Value { n : i32; }
+fn consume(values : ...Value) : void {}
+fn main() : void {
+	const value = Value { 1 };
+	value.consume();
+}
+	");
+
+	rejects("EmptyArrayLiteralRemainsInvalid", "
+fn count(values : []i32) : i32 { return values.length as i32; }
+fn main() : i32 { return count([]); }
+	");
+}

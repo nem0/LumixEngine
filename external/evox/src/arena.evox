@@ -1,8 +1,8 @@
 // Virtual-memory-backed bump arena. Its control block lives at the start of the reserved region,
 // so creating one needs no heap allocation.
 
+import "std:os" as os
 import "capi_types"
-import "platform"
 import "base"
 
 // Must fit in DEFAULT_ARENA_HEADER_SIZE.
@@ -22,7 +22,7 @@ def DEFAULT_ARENA_HEADER_SIZE = 64;
 def ARENA_POOL_MAX_COUNT = 48;
 def ARENA_POOL_MAX_BYTES = 128 * 1024 * 1024;
 
-var g_arena_pool_lock : cptr = null;
+var g_arena_pool_lock : os.Mutex = zero;
 var g_arena_pool : [48]cptr = zero;
 var g_arena_pool_count : i32 = 0;
 var g_arena_pool_bytes : u64 = 0;
@@ -49,7 +49,7 @@ export fn ex_default_arena_allocate(user_data : cptr, size : u64, align : u64) :
 		if committed_end > arena.reserve_size { committed_end = arena.reserve_size; }
 		var commit_base : cptr = (base_addr + arena.committed_size) as cptr;
 		var commit_size : u64 = committed_end - arena.committed_size;
-		if not ex_platform_commit(commit_base, commit_size) { return null; }
+		if not os.commit(commit_base, commit_size) { return null; }
 		arena.committed_size = committed_end;
 	}
 	arena.cursor = end;
@@ -74,7 +74,7 @@ export fn ex_default_arena_create(out : *ex_arena) : void {
 	out.restore = null;
 	out.user_data = null;
 
-	AcquireSRWLockExclusive(&g_arena_pool_lock);
+	os.lock(&g_arena_pool_lock);
 	var recycled : cptr = null;
 	if g_arena_pool_count > 0 {
 		g_arena_pool_count -= 1;
@@ -83,7 +83,7 @@ export fn ex_default_arena_create(out : *ex_arena) : void {
 		if g_arena_pool_bytes >= impl.committed_size { g_arena_pool_bytes -= impl.committed_size; }
 		else { g_arena_pool_bytes = 0; }
 	}
-	ReleaseSRWLockExclusive(&g_arena_pool_lock);
+	os.unlock(&g_arena_pool_lock);
 
 	if recycled != null {
 		var arena : *ex_default_arena = from_cptr(recycled, ex_default_arena);
@@ -92,12 +92,12 @@ export fn ex_default_arena_create(out : *ex_arena) : void {
 		return;
 	}
 
-	const base = ex_platform_reserve(DEFAULT_ARENA_RESERVE_SIZE);
+	const base = os.reserve(DEFAULT_ARENA_RESERVE_SIZE);
 	if base == null { return; }
-	const page_size = ex_platform_page_size();
+	const page_size = os.page_size();
 	const committed = align_up_u64(DEFAULT_ARENA_HEADER_SIZE, page_size);
-	if not ex_platform_commit(base, committed) {
-		ex_platform_release(base, DEFAULT_ARENA_RESERVE_SIZE);
+	if not os.commit(base, committed) {
+		os.release(base, DEFAULT_ARENA_RESERVE_SIZE);
 		return;
 	}
 	var arena : *ex_default_arena = from_cptr(base, ex_default_arena);
@@ -123,7 +123,7 @@ export fn ex_default_arena_destroy(maybe_arena : ?*ex_arena) : void {
 	const committed = impl.committed_size;
 	var pooled = false;
 	if committed <= (16 * 1024 * 1024) {
-		AcquireSRWLockExclusive(&g_arena_pool_lock);
+		os.lock(&g_arena_pool_lock);
 		if g_arena_pool_count < ARENA_POOL_MAX_COUNT and g_arena_pool_bytes + committed <= ARENA_POOL_MAX_BYTES {
 			impl.cursor = DEFAULT_ARENA_HEADER_SIZE;
 			g_arena_pool[g_arena_pool_count] = raw;
@@ -131,10 +131,10 @@ export fn ex_default_arena_destroy(maybe_arena : ?*ex_arena) : void {
 			g_arena_pool_bytes += committed;
 			pooled = true;
 		}
-		ReleaseSRWLockExclusive(&g_arena_pool_lock);
+		os.unlock(&g_arena_pool_lock);
 	}
 	if not pooled {
 		const reserve_size = impl.reserve_size;
-		ex_platform_release(raw, reserve_size);
+		os.release(raw, reserve_size);
 	}
 }

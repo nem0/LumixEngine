@@ -602,65 +602,7 @@ struct Plugin final : ProceduralMeshEditor, EditorAssetPlugin {
 				ImGui::EndTable();
 			}
 
-			if (m_resource->hasClusters()) {
-				ImGui::SeparatorText("Clusters");
-				u32 total_clusters = 0, total_leaf_clusters = 0, total_groups = 0, total_pages = 0;
-				u32 total_voxel_clusters = 0, total_bricks = 0, total_voxels = 0;
-				u32 max_levels = 0;
-				float min_voxel_size = 0.f;
-				const i32 cluster_end = m_resource->getClusterMeshesEnd();
-				for (i32 i = 0; i <= cluster_end; ++i) {
-					const Mesh::MeshClusterData& mc = m_resource->getMesh(i).clusters;
-					total_clusters += mc.cluster_count;
-					total_leaf_clusters += mc.leaf_cluster_count;
-					if (mc.stream) total_groups += (u32)mc.stream->groups.size();
-					if (mc.stream) total_pages += (u32)mc.stream->pages.size();
-					total_voxel_clusters += mc.voxel_cluster_count;
-					total_bricks += mc.voxel_brick_count;
-					total_voxels += mc.voxel_count;
-					max_levels = maximum(max_levels, mc.lod_count);
-										if (mc.voxel_min_size > 0.f && (min_voxel_size == 0.f || mc.voxel_min_size < min_voxel_size)) {
-						min_voxel_size = mc.voxel_min_size;
-					}
-				}
-				ImGuiEx::Label("DAG levels");
-				ImGui::Text("%u", max_levels);
-				ImGuiEx::Label("Clusters");
-				ImGui::Text("%u (%u leaf, %u voxel)", total_clusters, total_leaf_clusters, total_voxel_clusters);
-				ImGuiEx::Label("Groups / Pages");
-				ImGui::Text("%u / %u", total_groups, total_pages);
-				if (total_voxel_clusters > 0) {
-					ImGuiEx::Label("Voxels");
-					ImGui::Text("%u (%u bricks, min size %.4f)", total_voxels, total_bricks, min_voxel_size);
-				}
-				if (cluster_end > 0 && ImGui::BeginTable("clutbl", 6, ImGuiTableFlags_Resizable)) {
-					ImGui::TableSetupColumn("Mesh");
-					ImGui::TableSetupColumn("Levels");
-					ImGui::TableSetupColumn("Clusters");
-					ImGui::TableSetupColumn("Voxel cl.");
-					ImGui::TableSetupColumn("Bricks");
-					ImGui::TableSetupColumn("Voxels");
-					ImGui::TableHeadersRow();
-					for (i32 i = 0; i <= cluster_end; ++i) {
-						const Mesh& mesh = m_resource->getMesh(i);
-						const Mesh::MeshClusterData& mc = mesh.clusters;
-						ImGui::TableNextRow();
-						ImGui::TableNextColumn();
-						ImGuiEx::TextUnformatted(mesh.name);
-						ImGui::TableNextColumn();
-						ImGui::Text("%u", mc.lod_count);
-						ImGui::TableNextColumn();
-						ImGui::Text("%u", mc.cluster_count);
-						ImGui::TableNextColumn();
-						ImGui::Text("%u", mc.voxel_cluster_count);
-						ImGui::TableNextColumn();
-						ImGui::Text("%u", mc.voxel_brick_count);
-						ImGui::TableNextColumn();
-						ImGui::Text("%u", mc.voxel_count);
-					}
-					ImGui::EndTable();
-				}
-			}
+			clusterInfoGUI(*m_resource);
 		}
 
 		// Import settings stored in the .meta file next to the recipe. Only what applies to a generated static mesh is shown.
@@ -701,58 +643,7 @@ struct Plugin final : ProceduralMeshEditor, EditorAssetPlugin {
 				ImGui::EndCombo();
 			}
 
-			ImGuiEx::Label("Create clusters (?)");
-			if (ImGui::IsItemHovered()) {
-				ImGui::SetTooltip("%s", "Bakes clusters, so that instanced models can use continuous GPU driven LOD instead of LOD meshes."
-					"\nClusters need additional memory.");
-			}
-			changed |= ImGui::Checkbox("##creclusters", &m_meta.create_clusters);
-			if (m_meta.create_clusters) {
-				ImGuiEx::Label("Dilate cluster borders (?)");
-				if (ImGui::IsItemHovered()) {
-					ImGui::SetTooltip("%s", "Coarser levels of clusters grow the open borders of their triangles to keep the area that simplification removes."
-						"\nFor foliage: without it, leaves and other loose pieces thin out much sooner than their size suggests."
-						"\nNeeds more memory, every cluster has its own positions.");
-				}
-				changed |= ImGui::Checkbox("##cludilate", &m_meta.cluster_dilate_borders);
-				ImGuiEx::Label("Voxel clusters (?)");
-				if (ImGui::IsItemHovered()) {
-					ImGui::SetTooltip("%s", "The coarsest levels of clusters are voxels instead of triangles."
-						"\nFor foliage and thin geometry, which does not simplify well as triangles.");
-				}
-				changed |= ImGui::Checkbox("##cluvoxels", &m_meta.cluster_voxels);
-				if (m_meta.cluster_voxels) {
-					ImGuiEx::Label("Voxel error (?)");
-					if (ImGui::IsItemHovered()) {
-						ImGui::SetTooltip("%s", "Error threshold (fraction of the mesh diagonal) where groups switch from triangles to voxels.\n0 = automatic (half the group's average triangle edge length).");
-					}
-					changed |= ImGui::DragFloat("##cluvoxerr", &m_meta.cluster_voxel_error, 0.001f, 0.0f, 0.5f, "%.4f");
-					ImGuiEx::Label("Voxel min coverage (?)");
-					if (ImGui::IsItemHovered()) {
-						ImGui::SetTooltip("%s", "Minimum accumulated surface area / voxel face area for a voxel to survive filtering.\nLower values keep sparser foliage; higher values prune more aggressively.");
-					}
-					changed |= ImGui::DragFloat("##cluvoxcov", &m_meta.cluster_voxel_min_coverage, 0.01f, 0.0f, 1.0f, "%.2f");
-					ImGuiEx::Label("Voxel downsample scale (?)");
-					if (ImGui::IsItemHovered()) {
-						ImGui::SetTooltip("%s", "Coverage multiplier per child voxel when downsampling 2x coarser.\n0.25 preserves 2D surface area; higher values (e.g. 0.5) help thin 1D twigs survive.");
-					}
-					changed |= ImGui::DragFloat("##cluvoxds", &m_meta.cluster_voxel_downsample_scale, 0.01f, 0.125f, 1.0f, "%.3f");
-					ImGuiEx::Label("Voxel stall threshold (?)");
-					if (ImGui::IsItemHovered()) {
-						ImGui::SetTooltip("%s", "Triangle retention ratio above which simplification is considered stalled and switches the group to voxels.");
-					}
-					changed |= ImGui::DragFloat("##cluvoxstall", &m_meta.cluster_voxel_stall_threshold, 0.01f, 0.5f, 1.0f, "%.2f");
-					ImGuiEx::Label("Voxel max resolution (?)");
-					if (ImGui::IsItemHovered()) {
-						ImGui::SetTooltip("%s", "Maximum voxels along the longest axis of the mesh (64 to 4000).");
-					}
-					int max_res = (int)m_meta.cluster_voxel_max_resolution;
-					if (ImGui::DragInt("##cluvoxres", &max_res, 16.f, 64, 4000)) {
-						m_meta.cluster_voxel_max_resolution = (u32)clamp(max_res, 64, 4000);
-						changed = true;
-					}
-				}
-			}
+			changed |= clusterMetaGUI(m_meta) != 0;
 
 			ImGui::SeparatorText("LODs");
 			ImGuiEx::Label("LOD count");

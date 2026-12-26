@@ -7,13 +7,13 @@ import "bytecode"
 import "vec"
 import "base"
 import "ast"
-import "ssa/ir"
+import "ssa/ir" as ssa
 import "ssa/typeinfo"
 import "ssa/cwriter"
 import "ssa/emit_c_body"
 
 struct ActiveRegion {
-	kind : SsaOp;
+	kind : ssa.Opcode;
 	region_val : u32;
 	body_block : u32;
 	end_used : bool;
@@ -34,6 +34,8 @@ struct UsageFlags {
 	slice_ptr : bool;
 	slice_eq : bool;
 	mem_alloc : bool;
+	write_bytes : bool;
+	format_f64 : bool;
 	mem_free : bool;
 	bytes_from_ptr : bool;
 	mem_copy : bool;
@@ -48,7 +50,7 @@ struct UsageFlags {
 
 struct CEmitter {
 	export_macro : []const u8;
-	mod : *SsaModule;
+	mod : *ssa.Module;
 	host : *ex_host;
 	arena : *ex_arena;
 	w : CWriter;
@@ -62,7 +64,7 @@ struct CEmitter {
 	prim_on_line : [13]i32;
 }
 
-fn primitive_c_type(k : SsaTypeKind) : []const u8 {
+fn primitive_c_type(k : ssa.TypeKind) : []const u8 {
 	match k {
 		case .VOID: return "void";
 		case .BOOL: return "bool";
@@ -82,7 +84,7 @@ fn primitive_c_type(k : SsaTypeKind) : []const u8 {
 	}
 }
 
-fn unsigned_c_type(k : SsaTypeKind) : []const u8 {
+fn unsigned_c_type(k : ssa.TypeKind) : []const u8 {
 	match k {
 		case .I8, .U8: return "u8";
 		case .I16, .U16: return "u16";
@@ -91,7 +93,7 @@ fn unsigned_c_type(k : SsaTypeKind) : []const u8 {
 	}
 }
 
-fn int_bit_width(k : SsaTypeKind) : u32 {
+fn int_bit_width(k : ssa.TypeKind) : u32 {
 	match k {
 		case .I8, .U8: return 8;
 		case .I16, .U16: return 16;
@@ -116,7 +118,7 @@ fn builtin_math_c_name(name : []const u8) : []const u8 {
 	}
 	if name == "abs" { return "fabsf"; }
 	if name == "abs_f64" { return "fabs"; }
-	return empty_string();
+	return "";
 }
 
 fn matches_f64(name : []const u8, word : []const u8) : bool {
@@ -141,7 +143,7 @@ fn suffixed(word : []const u8, is64 : bool) : []const u8 {
 	if word == "floor" { return "floorf"; }
 	if word == "ceil" { return "ceilf"; }
 	if word == "round" { return "roundf"; }
-	return empty_string();
+	return "";
 }
 
 fn builtin_mem_c_name(name : []const u8) : []const u8 {
@@ -152,28 +154,34 @@ fn builtin_mem_c_name(name : []const u8) : []const u8 {
 	if name == "memmove" { return "ex_c_mem_move"; }
 	if name == "memset" { return "ex_c_mem_set"; }
 	if name == "cstr_bytes" { return "ex_c_cstr_bytes"; }
-	return empty_string();
+	if name == "write_bytes" { return "ex_c_write_bytes"; }
+	if name == "format_f64" { return "ex_c_format_f64"; }
+	return "";
 }
 
-fn emit_type_of(e : *CEmitter, id : u32) : *SsaType { return ssa_get_type(e.mod, id); }
-fn function_at(e : *CEmitter, index : i32) : ?*SsaFunction { return e.mod.functions.at(index).*; }
+fn emit_type_of(e : *CEmitter, id : u32) : *ssa.Type { return ssa.get_type(e.mod, id); }
+fn function_at(e : *CEmitter, index : i32) : ?*ssa.Function { return e.mod.functions.at(index).*; }
 
-fn scan_builtin_call(e : *CEmitter, callee : *SsaFunction) : void {
+fn scan_builtin_call(e : *CEmitter, callee : *ssa.Function) : void {
 	const name = callee.name;
 	if name == "leading_zeros" { e.use_flags.leading_zeros = true; return; }
 	if builtin_math_c_name(name).length > 0 { e.use_flags.math_hdr = true; return; }
 	if builtin_mem_c_name(name).length == 0 { return; }
 	e.use_flags.slice_type = true;
-	if name == "alloc" { e.use_flags.mem_alloc = true; }
-	else if name == "free" { e.use_flags.mem_free = true; }
-	else if name == "bytes_from_ptr" { e.use_flags.bytes_from_ptr = true; e.use_flags.trap = true; }
-	else if name == "memcpy" { e.use_flags.mem_copy = true; e.use_flags.trap = true; }
-	else if name == "memmove" { e.use_flags.mem_move = true; e.use_flags.trap = true; }
-	else if name == "memset" { e.use_flags.mem_set = true; }
-	else { e.use_flags.cstr_bytes = true; }
+	match name {
+		case "alloc": e.use_flags.mem_alloc = true;
+		case "free": e.use_flags.mem_free = true;
+		case "bytes_from_ptr": e.use_flags.bytes_from_ptr = true; e.use_flags.trap = true;
+		case "memcpy": e.use_flags.mem_copy = true; e.use_flags.trap = true;
+		case "memmove": e.use_flags.mem_move = true; e.use_flags.trap = true;
+		case "memset": e.use_flags.mem_set = true;
+		case "write_bytes": e.use_flags.write_bytes = true;
+		case "format_f64": e.use_flags.format_f64 = true;
+		case: e.use_flags.cstr_bytes = true;
+	}
 }
 
-fn scan_instruction(e : *CEmitter, f : *SsaFunction, inst : *SsaInst) : void {
+fn scan_instruction(e : *CEmitter, f : *ssa.Function, inst : *ssa.Inst) : void {
 	match inst.op {
 		case .CONST_STRING:
 			if e.mod.strings.size > 0 {
@@ -184,7 +192,7 @@ fn scan_instruction(e : *CEmitter, f : *SsaFunction, inst : *SsaInst) : void {
 			if emit_type_of(e, inst.value_type).kind != .PTR { e.use_flags.fn_table = true; }
 		case .CALL_INDIRECT:
 			e.use_flags.trap = true;
-			const callee_type = ssa_inst_at(f, inst.op0).value_type;
+			const callee_type = ssa.inst_at(f, inst.op0).value_type;
 			if emit_type_of(e, callee_type).kind != .PTR { e.use_flags.fn_table = true; }
 		case .SLICE_SUB: e.use_flags.slice_sub = true; e.use_flags.slice_type = true; e.use_flags.trap = true;
 		case .SLICE_PTR: e.use_flags.slice_ptr = true; e.use_flags.slice_type = true; e.use_flags.trap = true;
@@ -193,7 +201,7 @@ fn scan_instruction(e : *CEmitter, f : *SsaFunction, inst : *SsaInst) : void {
 		case .PANIC: e.use_flags.panic_fn = true; e.use_flags.slice_type = true;
 		case .UNREACHABLE: e.use_flags.trap = true;
 		case .DIV, .MOD:
-			if ssa_type_is_int(emit_type_of(e, inst.value_type).kind) { e.use_flags.trap = true; }
+			if ssa.type_is_int(emit_type_of(e, inst.value_type).kind) { e.use_flags.trap = true; }
 		case .CALL_DIRECT:
 			if const callee = function_at(e, inst.aux_u32 as i32) { if callee.is_builtin_native { scan_builtin_call(e, callee); } }
 		case: {}
@@ -233,7 +241,7 @@ fn put_sanitized(w : *CWriter, text : []const u8) : void {
 	}
 }
 
-fn write_func_c_name(e : *CEmitter, f : *SsaFunction) : void {
+fn write_func_c_name(e : *CEmitter, f : *ssa.Function) : void {
 	if (f.is_export or f.is_extern) and f.name.length > 0 {
 		put_view(&e.w, f.name);
 		return;
@@ -242,7 +250,7 @@ fn write_func_c_name(e : *CEmitter, f : *SsaFunction) : void {
 	put_u32(&e.w, f.func_index);
 }
 
-fn emit_opaque_union(e : *CEmitter, t : *SsaType) : void {
+fn emit_opaque_union(e : *CEmitter, t : *ssa.Type) : void {
 	const w = &e.w;
 	ln(w, "	union {");
 	// An alignment member must not round sizeof up past the exact size (?i32 is 5 bytes):
@@ -265,9 +273,9 @@ fn put_padding(e : *CEmitter, index : u32, size : u32) : void {
 	ln(w, "];");
 }
 
-fn field_at(e : *CEmitter, index : u32) : *SsaFieldLayout { return e.mod.fields.at(index as i32); }
+fn field_at(e : *CEmitter, index : u32) : *ssa.FieldLayout { return e.mod.fields.at(index as i32); }
 
-fn emit_fields(e : *CEmitter, t : *SsaType) : void {
+fn emit_fields(e : *CEmitter, t : *ssa.Type) : void {
 	var cur_off : u32 = 0;
 	var layout_ok = true;
 	for i in 0..t.field_count {
@@ -302,7 +310,7 @@ fn emit_fields(e : *CEmitter, t : *SsaType) : void {
 }
 
 fn emit_aggregate_type(e : *CEmitter, tid : u32) : void {
-	if tid < SSA_TYPE_FIRST_COMPOUND { return; }
+	if tid < ssa.TYPE_FIRST_COMPOUND { return; }
 	const emitted = e.type_emitted.at(tid as i32);
 	if emitted.* { return; }
 	const t = emit_type_of(e, tid);
@@ -314,7 +322,7 @@ fn emit_aggregate_type(e : *CEmitter, tid : u32) : void {
 	if t.field_count > 0 {
 		for i in 0..t.field_count { emit_aggregate_type(e, field_at(e, t.field_start + i).value_type); }
 	}
-	else if t.element_count > 0 and t.element_type != SSA_INVALID_TYPE { emit_aggregate_type(e, t.element_type); }
+	else if t.element_count > 0 and t.element_type != ssa.INVALID_TYPE { emit_aggregate_type(e, t.element_type); }
 	emitted.* = true;
 
 	const w = &e.w;
@@ -356,21 +364,21 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 	const u = &e.use_flags;
 	if u.trap {
 		ln(w, "EX_C_NORETURN static void ex_c_trap(const char* msg) {");
-		lnq(w, "	fprintf(stderr, 'evox trap: %s\n', msg);");
+		ln(w, "	fprintf(stderr, \"evox trap: %s\\n\", msg);");
 		ln(w, "	abort();");
 		ln(w, "}");
 		nl(w);
 	}
 	if u.panic_fn {
 		ln(w, "EX_C_NORETURN static void ex_c_panic(ex_c_slice msg) {");
-		lnq(w, "	fprintf(stderr, 'evox panic: %.*s\n', (int)msg.length, msg.data ? (const char*)msg.data : '');");
+		ln(w, "	fprintf(stderr, \"evox panic: %.*s\\n\", (int)msg.length, msg.data ? (const char*)msg.data : \"\");");
 		ln(w, "	abort();");
 		ln(w, "}");
 		nl(w);
 	}
 	if u.slice_sub {
 		ln(w, "static ex_c_slice ex_c_slice_sub(uint8_t* base, int64_t src_len, int64_t begin, int64_t end, uint32_t elem_size) {");
-		lnq(w, "	if (begin < 0 || end < begin || end > src_len) ex_c_trap('slice out of bounds');");
+		ln(w, "	if (begin < 0 || end < begin || end > src_len) ex_c_trap(\"slice out of bounds\");");
 		ln(w, "	ex_c_slice r;");
 		ln(w, "	r.data = base ? (base + (size_t)begin * (size_t)elem_size) : NULL;");
 		ln(w, "	r.length = end - begin;");
@@ -380,7 +388,7 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 	}
 	if u.slice_ptr {
 		ln(w, "static void* ex_c_slice_ptr(ex_c_slice s, int64_t idx, uint32_t elem_size) {");
-		lnq(w, "	if (!s.data || idx < 0 || idx >= s.length) ex_c_trap('index out of bounds');");
+		ln(w, "	if (!s.data || idx < 0 || idx >= s.length) ex_c_trap(\"index out of bounds\");");
 		ln(w, "	return s.data + (size_t)idx * (size_t)elem_size;");
 		ln(w, "}");
 		nl(w);
@@ -397,6 +405,17 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 		ln(w, "}");
 		nl(w);
 	}
+	if u.write_bytes {
+		// flushed so that output survives a trap, which aborts
+		ln(w, "static void ex_c_write_bytes(ex_c_slice data) {");
+		ln(w, "    if (data.length > 0 && data.data != NULL) { fwrite(data.data, 1, (size_t)data.length, stdout); fflush(stdout); }");
+		ln(w, "}");
+	}
+	if u.format_f64 {
+		ln(w, "static void ex_c_format_f64(double value, ex_c_slice buffer, int32_t digits) {");
+		ln(w, "    if (buffer.data != NULL && buffer.length > 0) snprintf((char*)buffer.data, (size_t)buffer.length, \"%.*g\", digits, value);");
+		ln(w, "}");
+	}
 	if u.mem_alloc {
 		ln(w, "static ex_c_slice ex_c_mem_alloc(int64_t size, int64_t align) {");
 		ln(w, "	ex_c_slice r = { NULL, 0 };");
@@ -408,7 +427,7 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 		ln(w, "	void* p = NULL;");
 		ln(w, "	if (posix_memalign(&p, a, (size_t)size) != 0) p = NULL;");
 		ln(w, "#endif");
-		ln(w, "	if (p) { r.data = (uint8_t*)p; r.length = size; }");
+		ln(w, "	if (p) { memset(p, 0, (size_t)size); r.data = (uint8_t*)p; r.length = size; }");
 		ln(w, "	return r;");
 		ln(w, "}");
 		nl(w);
@@ -426,7 +445,7 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 	}
 	if u.bytes_from_ptr {
 		ln(w, "static ex_c_slice ex_c_bytes_from_ptr(void* ptr, int64_t len) {");
-		lnq(w, "	if (len < 0 || (!ptr && len > 0)) ex_c_trap('bytes_from_ptr: invalid pointer or length');");
+		ln(w, "	if (len < 0 || (!ptr && len > 0)) ex_c_trap(\"bytes_from_ptr: invalid pointer or length\");");
 		ln(w, "	ex_c_slice r = { (uint8_t*)ptr, len };");
 		ln(w, "	return r;");
 		ln(w, "}");
@@ -434,14 +453,14 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 	}
 	if u.mem_copy {
 		ln(w, "static void ex_c_mem_copy(ex_c_slice dst, ex_c_slice src) {");
-		lnq(w, "	if (src.length < 0 || dst.length < 0 || src.length > dst.length) ex_c_trap('memcpy: source slice exceeds destination');");
+		ln(w, "	if (src.length < 0 || dst.length < 0 || src.length > dst.length) ex_c_trap(\"memcpy: source slice exceeds destination\");");
 		ln(w, "	if (src.length > 0) memcpy(dst.data, src.data, (size_t)src.length);");
 		ln(w, "}");
 		nl(w);
 	}
 	if u.mem_move {
 		ln(w, "static void ex_c_mem_move(ex_c_slice dst, ex_c_slice src) {");
-		lnq(w, "	if (src.length < 0 || dst.length < 0 || src.length > dst.length) ex_c_trap('memmove: source slice exceeds destination');");
+		ln(w, "	if (src.length < 0 || dst.length < 0 || src.length > dst.length) ex_c_trap(\"memmove: source slice exceeds destination\");");
 		ln(w, "	if (src.length > 0) memmove(dst.data, src.data, (size_t)src.length);");
 		ln(w, "}");
 		nl(w);
@@ -481,7 +500,7 @@ fn emit_preamble(e : *CEmitter) : void {
 	ln(w, "#include <stddef.h>");
 	ln(w, "#include <stdbool.h>");
 	ln(w, "#include <string.h>");
-	if u.trap or u.panic_fn { ln(w, "#include <stdio.h>"); }
+	if u.trap or u.panic_fn or u.write_bytes or u.format_f64 { ln(w, "#include <stdio.h>"); }
 	if u.trap or u.panic_fn or u.mem_alloc or u.mem_free { ln(w, "#include <stdlib.h>"); }
 	if u.math_hdr { ln(w, "#include <math.h>"); }
 	if u.leading_zeros {
@@ -495,7 +514,7 @@ fn emit_preamble(e : *CEmitter) : void {
 		ln(w, "#endif");
 	}
 	if e.export_macro.length > 0 {
-		lnq(w, "#include 'api.h'");
+		ln(w, "#include \"api.h\"");
 		put(w, "#define EX_C_EXPORT ");
 		ln(w, e.export_macro);
 	}
@@ -527,21 +546,143 @@ fn emit_escaped_string(e : *CEmitter, text : []const u8) : void {
 	put_byte(w, 34);
 	for i in 0..text.length {
 		const c = s[i];
-		if c == 92 { put_byte(w, 92); put_byte(w, 92); }
-		else if c == 34 { put_byte(w, 92); put_byte(w, 34); }
-		else if c == 10 { put_byte(w, 92); put_byte(w, 110); }
-		else if c == 13 { put_byte(w, 92); put_byte(w, 114); }
-		else if c == 9 { put_byte(w, 92); put_byte(w, 116); }
-		else if c >= 32 and c < 127 { put_byte(w, c); }
-		else {
-			put_byte(w, 92);
-			put_byte(w, 120);
-			put_hex(w, c as u64, 2);
-			put_byte(w, 34);
-			put_byte(w, 34);
+		match c {
+			case 92: put_byte(w, 92); put_byte(w, 92);
+			case 34: put_byte(w, 92); put_byte(w, 34);
+			case 10: put_byte(w, 92); put_byte(w, 110);
+			case 13: put_byte(w, 92); put_byte(w, 114);
+			case 9: put_byte(w, 92); put_byte(w, 116);
+			case:
+				if c >= 32 and c < 127 {
+					put_byte(w, c);
+				} else {
+					put_byte(w, 92);
+					put_byte(w, 120);
+					put_hex(w, c as u64, 2);
+					put_byte(w, 34);
+					put_byte(w, 34);
+				}
 		}
 	}
 	put_byte(w, 34);
+}
+
+// Constant data holding pointers (e.g. slices inside a constant). C can only initialize a
+// pointer with an address constant in a pointer-typed object, so the data is written as words;
+// each relocated word, an offset into the data in the IR, becomes the address of that byte.
+fn emit_relocated_const_data(e : *CEmitter) : void {
+	const w = &e.w;
+	const mod = e.mod;
+	const size = mod.const_data.size as i64;
+	var all_aligned = true;
+	for i in 0..mod.const_relocs.size {
+		if (mod.const_relocs.at(i).* & 7) != 0 { all_aligned = false; break; }
+	}
+	if all_aligned {
+		const words = (size + 7) / 8;
+		const memory = mem.alloc((words * 4) as isize, 4);
+		defer mem.free(memory);
+		mem.memset(memory, 0);
+		var relocated : []i32 = memory as []i32;
+		for i in 0..mod.const_relocs.size { relocated[(mod.const_relocs.at(i).* / 8) as isize] = 1; }
+
+		put(w, "static union ex_c_const_u { void* words[");
+		put_i64(w, words);
+		put(w, "]; uint8_t bytes[");
+		put_i64(w, words * 8);
+		ln(w, "]; } ex_c_const = {{");
+		for word in 0..words {
+			var value : u64 = 0;
+			for k in 0..8 {
+				const index = word * 8 + (k as i64);
+				if index < size { value |= (mod.const_data.at(index as i32).* as u64) << ((k * 8) as u64); }
+			}
+			if relocated[word as isize] != 0 {
+				put(w, "	(void*)(ex_c_const.bytes+");
+				put_i64(w, value as i64);
+				ln(w, "),");
+			} else {
+				put(w, "	(void*)0x");
+				put_hex(w, value, 16);
+				ln(w, "ULL,");
+			}
+		}
+		ln(w, "}};");
+		ln(w, "#define ex_c_const_data ex_c_const.bytes");
+		nl(w);
+		return;
+	}
+
+	// Unaligned relocations (e.g. a constant slice inside a nullable or tagged union):
+	// emit a packed struct so each relocated pointer sits at its exact byte offset.
+	const flags_mem = mem.alloc(size as isize, 1);
+	defer mem.free(flags_mem);
+	mem.memset(flags_mem, 0);
+	var reloc_at : []u8 = flags_mem as []u8;
+	for i in 0..mod.const_relocs.size {
+		const off = mod.const_relocs.at(i).* as i64;
+		if off >= 0 and off + 8 <= size { reloc_at[off as isize] = 1; }
+	}
+	ln(w, "#ifdef _MSC_VER");
+	ln(w, "#pragma pack(push, 1)");
+	ln(w, "#endif");
+	ln(w, "static union ex_c_const_u {");
+	ln(w, "	struct {");
+	var pos : i64 = 0;
+	var field : i64 = 0;
+	while pos < size {
+		if reloc_at[pos as isize] != 0 {
+			put(w, "		void* p");
+			put_i64(w, field);
+			ln(w, ";");
+			pos += 8;
+		} else {
+			var run : i64 = 0;
+			while pos + run < size and reloc_at[(pos + run) as isize] == 0 { run += 1; }
+			put(w, "		uint8_t b");
+			put_i64(w, field);
+			put(w, "[");
+			put_i64(w, run);
+			ln(w, "];");
+			pos += run;
+		}
+		field += 1;
+	}
+	ln(w, "#ifndef _MSC_VER");
+	ln(w, "	} __attribute__((packed)) s;");
+	ln(w, "#else");
+	ln(w, "	} s;");
+	ln(w, "#endif");
+	put(w, "	uint8_t bytes[");
+	put_i64(w, size);
+	ln(w, "];");
+	ln(w, "} ex_c_const = {{");
+	pos = 0;
+	while pos < size {
+		if reloc_at[pos as isize] != 0 {
+			var value : u64 = 0;
+			for k in 0..8 { value |= (mod.const_data.at((pos + k as i64) as i32).* as u64) << ((k * 8) as u64); }
+			put(w, "	(void*)(ex_c_const.bytes+");
+			put_i64(w, value as i64);
+			ln(w, "),");
+			pos += 8;
+		} else {
+			put(w, "	{");
+			while pos < size and reloc_at[pos as isize] == 0 {
+				put(w, "0x");
+				put_hex(w, mod.const_data.at(pos as i32).* as u64, 2);
+				put(w, ",");
+				pos += 1;
+			}
+			ln(w, "},");
+		}
+	}
+	ln(w, "}};");
+	ln(w, "#ifdef _MSC_VER");
+	ln(w, "#pragma pack(pop)");
+	ln(w, "#endif");
+	ln(w, "#define ex_c_const_data ex_c_const.bytes");
+	nl(w);
 }
 
 fn emit_data_sections(e : *CEmitter) : void {
@@ -554,21 +695,22 @@ fn emit_data_sections(e : *CEmitter) : void {
 		nl(w);
 	}
 	if mod.const_data.size > 0 {
-		put(w, "static ");
-		if mod.const_relocs.size == 0 { put(w, "const "); }
-		put(w, "uint8_t ex_c_const_data[");
-		put_i64(w, mod.const_data.size as i64);
-		put(w, "] = {");
-		for i in 0..mod.const_data.size {
-			if i % 16 == 0 { put(w, "
-	"); }
-			put(w, "0x");
-			put_hex(w, mod.const_data.at(i).* as u64, 2);
-			put(w, ",");
+		if mod.const_relocs.size > 0 {
+			emit_relocated_const_data(e);
+		} else {
+			put(w, "static const uint8_t ex_c_const_data[");
+			put_i64(w, mod.const_data.size as i64);
+			put(w, "] = {");
+			for i in 0..mod.const_data.size {
+				if i % 16 == 0 { put(w, "\n\t"); }
+				put(w, "0x");
+				put_hex(w, mod.const_data.at(i).* as u64, 2);
+				put(w, ",");
+			}
+			nl(w);
+			ln(w, "};");
+			nl(w);
 		}
-		nl(w);
-		ln(w, "};");
-		nl(w);
 	}
 	if e.use_flags.strings and mod.strings.size > 0 {
 		for i in 0..mod.strings.size {
@@ -620,17 +762,17 @@ fn is_valid_c_start(c : u8) : bool {
 	return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95;
 }
 
-fn write_param_c_name(e : *CEmitter, f : *SsaFunction, index : u32) : void {
+fn write_param_c_name(e : *CEmitter, f : *ssa.Function, index : u32) : void {
 	put(&e.w, "p");
 	put_u32(&e.w, index);
 }
 
-fn write_alloca_c_name(e : *CEmitter, f : *SsaFunction, inst_id : u32) : void {
+fn write_alloca_c_name(e : *CEmitter, f : *ssa.Function, inst_id : u32) : void {
 	put(&e.w, "a");
 	put_u32(&e.w, inst_id);
 }
 
-fn is_small_leaf_func(mod : *SsaModule, f : *SsaFunction) : bool {
+fn is_small_leaf_func(mod : *ssa.Module, f : *ssa.Function) : bool {
 	if f.is_extern or f.is_builtin_native { return true; }
 	if f.is_export or not f.has_body { return false; }
 	var count : i32 = 0;
@@ -650,7 +792,7 @@ fn is_small_leaf_func(mod : *SsaModule, f : *SsaFunction) : bool {
 	return count > 0;
 }
 
-fn is_non_inline_slow_path(f : *SsaFunction) : bool {
+fn is_non_inline_slow_path(f : *ssa.Function) : bool {
 	if f.is_export or not f.has_body { return true; }
 	var count : i32 = 0;
 	for i in 0..f.insts.size {
@@ -663,7 +805,7 @@ fn is_non_inline_slow_path(f : *SsaFunction) : bool {
 	return count == 0;
 }
 
-fn is_small_inline_static(mod : *SsaModule, f : *SsaFunction) : bool {
+fn is_small_inline_static(mod : *ssa.Module, f : *ssa.Function) : bool {
 	if f.is_extern or f.is_export or not f.has_body { return false; }
 	var count : i32 = 0;
 	for i in 0..f.insts.size {
@@ -683,7 +825,7 @@ fn is_small_inline_static(mod : *SsaModule, f : *SsaFunction) : bool {
 	return count > 0;
 }
 
-fn emit_func_signature(e : *CEmitter, f : *SsaFunction, is_proto : bool) : void {
+fn emit_func_signature(e : *CEmitter, f : *ssa.Function, is_proto : bool) : void {
 	const w = &e.w;
 	if f.is_extern { put(w, "extern "); }
 	else if f.is_export { put(w, "EX_C_EXPORT "); }
@@ -709,7 +851,7 @@ fn emit_func_signature(e : *CEmitter, f : *SsaFunction, is_proto : bool) : void 
 }
 
 fn is_standard_header_func(name : []const u8) : bool {
-	const words : []const u8 = " puts putchar fopen fclose fread fwrite fseek ftell fflush fputs remove malloc calloc realloc free abort exit memcpy memmove memset memcmp strlen strcmp memchr ";
+	const words : []const u8 = " puts putchar fopen fclose fread fwrite fseek ftell fflush fputs remove malloc calloc realloc free abort exit memcpy memmove memset memcmp strlen strcmp memchr strtod _fcvt_s ";
 	return word_in_list(words, name);
 }
 
@@ -738,7 +880,7 @@ fn emit_prototypes(e : *CEmitter) : void {
 		ln(w, "])(void) = {");
 		ln(w, "	NULL,");
 		for i in 1..e.mod.functions.size {
-			var target : ?*SsaFunction = null;
+			var target : ?*ssa.Function = null;
 			if const found = function_at(e, i) { if not found.is_builtin_native { target = found; } }
 			if target == null { ln(w, "	NULL,"); }
 			else if const f = target {
@@ -759,7 +901,7 @@ struct EmitCChunk {
 }
 
 struct EmitCParallelCtx {
-	mod : *SsaModule;
+	mod : *ssa.Module;
 	workers : *CEmitter;
 	worker_count : u32;
 	chunks : *EmitCChunk;
@@ -779,7 +921,7 @@ export fn ex_self_ssa_emit_c_task(ud : cptr, index : u32, worker_idx : u32) : vo
 }
 
 fn ssa_emit_c_stream(
-	mod : *SsaModule,
+	mod : *ssa.Module,
 	host : *ex_host,
 	arena : *ex_arena,
 	worker_out : ?*ex_arena,
@@ -807,12 +949,12 @@ fn ssa_emit_c_stream(
 		cw_init_cap(&e.prim_writers[pt], arena, 256);
 		e.prim_on_line[pt] = 0;
 	}
-	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
+	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
 	for i in 0..mod.types.size { _ = e.type_emitted.push(false); }
 
 	scan_usage(&e);
 	emit_preamble(&e);
-	for i in SSA_TYPE_FIRST_COMPOUND as i32..mod.types.size { emit_aggregate_type(&e, i as u32); }
+	for i in ssa.TYPE_FIRST_COMPOUND as i32..mod.types.size { emit_aggregate_type(&e, i as u32); }
 	nl(&e.w);
 	emit_data_sections(&e);
 	emit_prototypes(&e);
@@ -824,7 +966,7 @@ fn ssa_emit_c_stream(
 			i += 1;
 		}
 		if not e.ok { return false; }
-		if e.w.size > 0 { write_out(userdata, e.w.data, e.w.size as u64); }
+		if e.w.size > 0 { write_out(userdata, (e.w.buf as []byte) as cptr, e.w.size as u64); }
 		return true;
 	}
 
@@ -864,19 +1006,19 @@ fn ssa_emit_c_stream(
 		if not raw_element_at(workers_mem, wi, CEmitter).ok { return false; }
 	}
 
-	if e.w.size > 0 { write_out(userdata, e.w.data, e.w.size as u64); }
+	if e.w.size > 0 { write_out(userdata, (e.w.buf as []byte) as cptr, e.w.size as u64); }
 	for fi in 1..mod.functions.size {
 		const chunk = raw_element_at(chunks_mem, fi, EmitCChunk);
 		if chunk.length > 0 {
 			const we = raw_element_at(workers_mem, chunk.worker, CEmitter);
-			write_out(userdata, offset_ptr(we.w.data, chunk.offset), chunk.length as u64);
+			write_out(userdata, (&we.w.buf[chunk.offset]) as cptr, chunk.length as u64);
 		}
 	}
 	return true;
 }
 
 // Returns false if the module uses something freestanding C cannot express.
-fn ssa_emit_c(mod : *SsaModule, host : *ex_host, arena : *ex_arena, export_macro : cstr, out_text : *ex_string_view) : bool {
+fn ssa_emit_c(mod : *ssa.Module, host : *ex_host, arena : *ex_arena, export_macro : cstr, out_text : *ex_string_view) : bool {
 	var e : CEmitter = undefined;
 	e.mod = mod;
 	e.host = host;
@@ -892,12 +1034,12 @@ fn ssa_emit_c(mod : *SsaModule, host : *ex_host, arena : *ex_arena, export_macro
 		cw_init_cap(&e.prim_writers[pt], arena, 256);
 		e.prim_on_line[pt] = 0;
 	}
-	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
+	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
 	for i in 0..mod.types.size { _ = e.type_emitted.push(false); }
 
 	scan_usage(&e);
 	emit_preamble(&e);
-	for i in SSA_TYPE_FIRST_COMPOUND as i32..mod.types.size { emit_aggregate_type(&e, i as u32); }
+	for i in ssa.TYPE_FIRST_COMPOUND as i32..mod.types.size { emit_aggregate_type(&e, i as u32); }
 	nl(&e.w);
 	emit_data_sections(&e);
 	emit_prototypes(&e);
@@ -908,6 +1050,6 @@ fn ssa_emit_c(mod : *SsaModule, host : *ex_host, arena : *ex_arena, export_macro
 	}
 	if not e.ok { return false; }
 
-	out_text.* = ex_string_view { e.w.data as cstr, e.w.size };
+	out_text.* = view_of(cw_text(&e.w));
 	return true;
 }

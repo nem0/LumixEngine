@@ -39,7 +39,7 @@ fn source_location(module : *Module, token : *Token) : ?*SourceLocEntry {
 }
 
 fn report_location(out : *Output, token : *Token) : void {
-	var name = empty_string();
+	var name = "";
 	var line : i64 = 0;
 	var column : i64 = 0;
 	if const location = source_location(out.module, token) {
@@ -69,8 +69,7 @@ fn error_at(out : *Output, token : Token, message : []const u8) : void {
 	var t = token;
 	report_location(out, &t);
 	print_text(out, message);
-	print_text(out, "
-");
+	print_text(out, "\n");
 }
 
 fn error_at_name(out : *Output, token : Token, message : []const u8, name : []const u8) : void {
@@ -80,8 +79,7 @@ fn error_at_name(out : *Output, token : Token, message : []const u8, name : []co
 	report_location(out, &t);
 	print_text(out, message);
 	print_text(out, name);
-	print_text(out, "
-");
+	print_text(out, "\n");
 }
 
 fn output_error(out : *Output, message : []const u8, name : []const u8) : void {
@@ -89,6 +87,5 @@ fn output_error(out : *Output, message : []const u8, name : []const u8) : void {
 	out.has_error = true;
 	print_text(out, message);
 	print_text(out, name);
-	print_text(out, "
-");
+	print_text(out, "\n");
 }

@@ -127,7 +127,7 @@ extern struct SourceLocEntry {
 }
 
 extern struct Token {
-	value : []const u8;
-	type : TokenType;
-	src_loc : u32;
+	value : []const u8 = "";
+	type : TokenType = .END_OF_FILE;
+	src_loc : u32 = EX_INVALID_SOURCE_LOC;
 }

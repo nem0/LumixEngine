@@ -5,6 +5,8 @@ import "token"
 import "list"
 import "vec"
 import "base"
+import "check/core"
+import "std:os" as os
 
 def NO_INDEX = 0xffffffff;
 
@@ -144,9 +146,16 @@ enum ComptimeKind : i32 {
 }
 
 struct ComptimeValue {
-	kind : ComptimeKind;
-	value_type : *ResolvedType; // value type, or the represented type when kind == TYPE
-	value : ?*u8; // scalar value bytes if kind == VALUE
+	kind : ComptimeKind = .FAILURE;
+	value_type : *ResolvedType = unresolved_type(); // value type, or the represented type when kind == TYPE
+	value : ?*u8 = null; // scalar value bytes if kind == VALUE
+}
+
+// Work on a template instance that other threads may have to wait for. The thread doing it holds
+// the lock until it is done. Zero-initialized: nothing pending.
+struct PendingWork {
+	lock : os.Mutex;
+	owner : ?*Checker;
 }
 
 struct TemplateFunctionInstance {
@@ -156,6 +165,19 @@ struct TemplateFunctionInstance {
 	// Type produced by a `: type` function, recorded when the call is folded.
 	produced_type : *ResolvedType;
 	check_failed : bool;
+	promoted : bool;
+	signature : PendingWork;
+}
+
+// Finds a template instance by its arguments: open addressing with a power of two capacity.
+struct InstanceMap {
+	slots : []InstanceSlot;
+	count : i32;  // instances in the map, the list is rescanned when it has more
+}
+
+struct InstanceSlot {
+	hash : u32;
+	index : i32; // into the instance list plus one, zero is empty
 }
 
 enum EvalStage : u8 {
@@ -243,23 +265,24 @@ enum StorageKind : u8 {
 }
 
 struct StorageSlot {
-	offset : u32;
-	value_type : *ResolvedType;
-	storage : StorageKind;
+	offset : u32 = 0;
+	value_type : *ResolvedType = unresolved_type();
+	storage : StorageKind = .LOCAL;
 }
 
 struct StructFieldDecl {
-	name : Token;
-	attributes : ?*List(Attribute);
-	type_expr : ?*Expression;
+	name : Token = {};
+	attributes : ?*List(Attribute) = null;
+	type_expr : ?*Expression = null;
+	default_expr : ?*Expression = null;
 }
 
 struct FunctionParam {
 	name : Token;
-	is_comptime : bool;
+	is_comptime : bool = false;
 	type_expr : *Expression;
-	resolved_type : *ResolvedType;
-	slot : StorageSlot;
+	resolved_type : *ResolvedType = unresolved_type();
+	slot : StorageSlot = {};
 }
 
 struct UnpackTupleExpression {
@@ -272,7 +295,6 @@ struct YieldExpression {
 
 struct IdentifierExpression {
 	base : Expression;
-	name : []const u8;
 	symbol : ?*Symbol;
 	declaration_token : ?*Token;
 	resolved_fn : ?*FunctionExpression;
@@ -383,6 +405,7 @@ struct CallExpression {
 	args : Vec(*Expression);
 	variadic_args_packed : bool;
 	resolved_fn : ?*FunctionExpression;
+	checked_in : u32; // the outermost call during whose check this one passed
 }
 
 struct UnaryExpression {
@@ -399,6 +422,10 @@ struct BinaryExpression {
 	op : TokenType;
 	union_member_index : i32;
 	operator_fn : ?*FunctionExpression;
+	// quiet checks which already failed, see check_binary_expr
+	failed_unhinted : u32; // the probe it failed in without a hint, 0: none
+	failed_hinted : u32;   // the same for `failed_hint`
+	failed_hint : ?*ResolvedType;
 }
 
 struct CastExpression {
@@ -414,8 +441,8 @@ struct MemberExpression {
 	resolved_fn : ?*FunctionExpression;
 	resolved_symbol : ?*Symbol;
 	enum_member_index : i32;
-	enum_member_value : u64;
 	struct_field_index : i32;
+	enum_member_value : u64;
 }
 
 enum TypeMemberKind : i32 {
@@ -458,9 +485,9 @@ struct SliceExpression {
 }
 
 struct StructLiteralEntry {
-	name : Token; // empty for positional entries
+	name : Token = {}; // empty for positional entries
 	value : *Expression;
-	resolved_field_index : i32;
+	resolved_field_index : i32 = -1;
 }
 
 struct StructLiteralExpression {
@@ -474,9 +501,9 @@ struct Attribute {
 	type_expr : *Expression;
 	value : *StructLiteralExpression;
 	token : Token;
-	resolved_type : *ResolvedType;
-	comptime_bytes : ?*u8;
-	comptime_byte_size : u32;
+	resolved_type : *ResolvedType = unresolved_type();
+	comptime_bytes : ?*u8 = null;
+	comptime_byte_size : u32 = 0;
 }
 
 struct TypeofExpression {
@@ -505,7 +532,10 @@ struct FunctionExpression {
 	is_template : bool;
 	is_variadic : bool;
 	template_function_instances : List(TemplateFunctionInstance);
+	instances_by_args : InstanceMap;
+	body_check : PendingWork; // of a template instance
 	bytecode_index : u32;
+	library : []const u8; // `extern "user32.dll" fn`, else empty
 }
 
 struct StructOperator {
@@ -699,16 +729,16 @@ enum SymbolKind : i32 {
 
 struct Symbol {
 	kind : SymbolKind;
-	check_state : CheckState;
+	check_state : CheckState = .UNCHECKED;
 	name : []const u8;
 	token : Token;
-	type_expr : ?*Expression;
-	resolved_type : *ResolvedType;
-	expression : ?*Expression;
-	slot : StorageSlot;
-	comptime_bytes : ?*u8;
-	comptime_byte_size : u32;
-	comptime_value : ComptimeValue;
+	type_expr : ?*Expression = null;
+	resolved_type : *ResolvedType = unresolved_type();
+	expression : ?*Expression = null;
+	slot : StorageSlot = {};
+	comptime_bytes : ?*u8 = null;
+	comptime_byte_size : u32 = 0;
+	comptime_value : ComptimeValue = {};
 }
 
 struct Import {
@@ -723,16 +753,30 @@ enum ImportState : i32 {
 	DONE
 }
 
+struct SymbolSlot {
+	hash : u32;
+	sym : ?*Symbol;
+}
+
+struct LookupSlot {
+	hash : u32;
+	ambiguous : bool;
+	owner : ?*Unit;
+	sym : ?*Symbol;
+}
+
 struct Unit {
+	import_name : []const u8; // of the root, when imports name it differently than its path
 	import_state : ImportState;
 	module : *Module;
 	path : []const u8;
 	arena : *ex_arena;
 	symbols : List(Symbol);
-	symbol_table : cptr;
-	symbol_table_capacity : u32;
+	symbol_table : []SymbolSlot;
 	symbols_indexed : i32;
+	lookup_table : []LookupSlot;
 	imports : List(Import);
+	embeds : Vec(*StringLiteralExpression); // `embed` literals still holding their path
 	native_symbols : Vec(*Symbol);
 	anonymous_functions : Vec(*FunctionExpression);
 	src_locs : Vec(SourceLocEntry);
@@ -745,6 +789,7 @@ struct Module {
 	union_types : Vec(*UnionResolvedType);
 	worker_arenas : Vec(ex_arena);
 	function_count : u32;
+	root_import_name : []const u8; // empty: imports name the root by its path
 }
 
 fn module_src_loc(module : *Module, loc : u32) : ?*SourceLocEntry {
@@ -780,7 +825,7 @@ fn operator_symbol_name(op : TokenType) : []const u8 {
 		case .TILDE: return "~";
 		case .SHIFT_LEFT: return "<<";
 		case .SHIFT_RIGHT: return ">>";
-		case: return empty_string();
+		case: return "";
 	}
 }
 

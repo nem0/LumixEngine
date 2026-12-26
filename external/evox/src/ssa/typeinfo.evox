@@ -10,12 +10,12 @@ import "ast"
 import "types"
 import "check/core"
 import "check/comptime"
-import "ssa/ir"
+import "ssa/ir" as ssa
 
 struct TypeInfoBuilder {
 	str_arena : *ex_arena;
 	scratch : *ex_arena;
-	mod : *SsaModule;
+	mod : *ssa.Module;
 	sources : List(*ResolvedType);
 	types : List(ex_type);
 	fields : List(ex_type_field_info);
@@ -23,15 +23,17 @@ struct TypeInfoBuilder {
 	member_indices : List(u32);
 	enum_values : List(ex_type_enum_value_info);
 	// Open-addressing table from a ResolvedType pointer to its index in `sources`; key 0 is empty.
-	ptr_keys : cptr;
-	ptr_vals : cptr;
-	ptr_cap : u32;
+	ptr_keys : []u64;
+	ptr_vals : []u32;
 	ptr_count : u32;
+	// Open-addressing table from the structure of a type to its index in `sources` plus one; 0 is empty.
+	type_slots : []u32;
+	intern_calls : u32;
 }
 
 def EX_TYPE_INDEX_NONE_VALUE = 0xffffffff;
 
-fn new_type_info_builder(str_arena : *ex_arena, scratch : *ex_arena, mod : *SsaModule) : *TypeInfoBuilder {
+fn new_type_info_builder(str_arena : *ex_arena, scratch : *ex_arena, mod : *ssa.Module) : *TypeInfoBuilder {
 	const b = alloc_zeroed(scratch, TypeInfoBuilder);
 	b.str_arena = str_arena;
 	b.scratch = scratch;
@@ -50,14 +52,14 @@ fn host_alloc(host : *ex_host, size : u64, alignment : u64) : cptr {
 }
 
 fn copy_to_arena(arena : *ex_arena, src : []const u8) : []const u8 {
-	if src.length <= 0 { return empty_string(); }
+	if src.length <= 0 { return ""; }
 	const memory = arena.allocate(arena.user_data, src.length as u64, 1);
 	mem.memcpy(mem.bytes_from_ptr(memory, src.length as i64), src as []const byte);
 	return make_string(memory, src.length);
 }
 
 fn copy_qualified_name(arena : *ex_arena, unit_path : []const u8, name : []const u8) : []const u8 {
-	if name.length <= 0 { return empty_string(); }
+	if name.length <= 0 { return ""; }
 	if unit_path.length <= 0 { return copy_to_arena(arena, name); }
 	const total = unit_path.length + 1 + name.length;
 	const memory = arena.allocate(arena.user_data, total as u64, 1);
@@ -143,7 +145,7 @@ fn add_attributes(b : *TypeInfoBuilder, optional : ?*List(Attribute), types : *L
 
 fn intern_struct(b : *TypeInfoBuilder, st : *StructResolvedType, self_index : i32) : void {
 	const decl = st.decl;
-	var owner_path = empty_string();
+	var owner_path = "";
 	if const owner = decl.cached_owner {
 		owner_path = owner.path;
 	}
@@ -209,12 +211,45 @@ fn intern_hash(p : cptr) : u32 {
 	return ((x ^ (x >> 16)) * 2654435761) as u32;
 }
 
+fn intern_type_find(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
+	if b.type_slots.length == 0 { return 0xffffffff; }
+	const slots = b.type_slots;
+	const mask = (slots.length as u32) - 1;
+	var slot = type_hash(t) as u32 & mask;
+	while slots[slot] != 0 {
+		const index = slots[slot] - 1;
+		if types_equal(b.sources.at(index as i32).*, t) { return index; }
+		slot = (slot + 1) & mask;
+	}
+	return 0xffffffff;
+}
+
+fn intern_type_place(b : *TypeInfoBuilder, index : u32) : void {
+	const slots = b.type_slots;
+	const mask = (slots.length as u32) - 1;
+	var slot = type_hash(b.sources.at(index as i32).*) as u32 & mask;
+	while slots[slot] != 0 { slot = (slot + 1) & mask; }
+	slots[slot] = index + 1;
+}
+
+// `index` is the last element of `sources`.
+fn intern_type_insert(b : *TypeInfoBuilder, index : u32) : void {
+	const cur_cap = b.type_slots.length as u32;
+	if (index + 1) * 2 < cur_cap {
+		intern_type_place(b, index);
+		return;
+	}
+	const new_cap : u32 = cur_cap > 0 ? cur_cap * 2 : 1024;
+	b.type_slots = alloc_slice_zeroed(b.scratch, u32, new_cap);
+	for i in 0..index + 1 { intern_type_place(b, i); }
+}
+
 fn intern_ptr_find(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
-	if b.ptr_cap == 0 { return 0xffffffff; }
+	if b.ptr_keys.length == 0 { return 0xffffffff; }
 	const key = t as cptr as u64;
-	const mask = b.ptr_cap - 1;
-	const keys = mem.bytes_from_ptr(b.ptr_keys, (b.ptr_cap as i64) * 8) as []u64;
-	const vals = mem.bytes_from_ptr(b.ptr_vals, (b.ptr_cap as i64) * 4) as []u32;
+	const keys = b.ptr_keys;
+	const vals = b.ptr_vals;
+	const mask = (keys.length as u32) - 1;
 	var slot = intern_hash(t as cptr) & mask;
 	while keys[slot] != 0 {
 		if keys[slot] == key { return vals[slot]; }
@@ -224,37 +259,31 @@ fn intern_ptr_find(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
 }
 
 fn intern_ptr_insert(b : *TypeInfoBuilder, t : *ResolvedType, index : u32) : void {
-	if b.ptr_cap == 0 or b.ptr_count * 2 >= b.ptr_cap {
-		const old_cap = b.ptr_cap;
+	const old_cap = b.ptr_keys.length as u32;
+	if old_cap == 0 or b.ptr_count * 2 >= old_cap {
 		const old_keys = b.ptr_keys;
 		const old_vals = b.ptr_vals;
 		const ncap : u32 = old_cap > 0 ? old_cap * 2 : 1024;
-		const nkeys_ptr = b.scratch.allocate(b.scratch.user_data, (ncap as u64) * 8, 8);
-		const nvals_ptr = b.scratch.allocate(b.scratch.user_data, (ncap as u64) * 4, 4);
-		mem.memset(mem.bytes_from_ptr(nkeys_ptr, (ncap as i64) * 8), 0);
-		b.ptr_keys = nkeys_ptr;
-		b.ptr_vals = nvals_ptr;
-		b.ptr_cap = ncap;
+		const nk = alloc_slice_zeroed(b.scratch, u64, ncap);
+		const nv = alloc_slice(b.scratch, u32, ncap);
+		b.ptr_keys = nk;
+		b.ptr_vals = nv;
 		if old_cap > 0 {
-			const ok = mem.bytes_from_ptr(old_keys, (old_cap as i64) * 8) as []u64;
-			const ov = mem.bytes_from_ptr(old_vals, (old_cap as i64) * 4) as []u32;
-			const nk = mem.bytes_from_ptr(nkeys_ptr, (ncap as i64) * 8) as []u64;
-			const nv = mem.bytes_from_ptr(nvals_ptr, (ncap as i64) * 4) as []u32;
 			const nmask = ncap - 1;
 			for i in 0..old_cap {
-				const k = ok[i];
+				const k = old_keys[i];
 				if k == 0 { continue; }
 				var s = intern_hash(k as cptr) & nmask;
 				while nk[s] != 0 { s = (s + 1) & nmask; }
 				nk[s] = k;
-				nv[s] = ov[i];
+				nv[s] = old_vals[i];
 			}
 		}
 	}
 	const key = t as cptr as u64;
-	const mask = b.ptr_cap - 1;
-	const keys = mem.bytes_from_ptr(b.ptr_keys, (b.ptr_cap as i64) * 8) as []u64;
-	const vals = mem.bytes_from_ptr(b.ptr_vals, (b.ptr_cap as i64) * 4) as []u32;
+	const keys = b.ptr_keys;
+	const vals = b.ptr_vals;
+	const mask = (keys.length as u32) - 1;
 	var slot = intern_hash(t as cptr) & mask;
 	while keys[slot] != 0 {
 		if keys[slot] == key {
@@ -268,18 +297,19 @@ fn intern_ptr_insert(b : *TypeInfoBuilder, t : *ResolvedType, index : u32) : voi
 	b.ptr_count += 1;
 }
 
-// Structurally equal types share one index; the pointer table only skips the scan for pointers already seen.
+// Structurally equal types share one index; the pointer table only skips hashing pointers already seen.
 fn intern_type(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
+	b.intern_calls += 1;
 	const known = intern_ptr_find(b, t);
 	if known != 0xffffffff { return known; }
-	for i in 0..b.sources.size {
-		if types_equal(b.sources.at(i).*, t) {
-			intern_ptr_insert(b, t, i as u32);
-			return i as u32;
-		}
+	const equal = intern_type_find(b, t);
+	if equal != 0xffffffff {
+		intern_ptr_insert(b, t, equal);
+		return equal;
 	}
 	const self_index = b.types.size;
 	_ = b.sources.push(t);
+	intern_type_insert(b, self_index as u32);
 	intern_ptr_insert(b, t, self_index as u32);
 	const entry = b.types.push(ex_type {
 		null,
@@ -316,7 +346,7 @@ fn intern_type(b : *TypeInfoBuilder, t : *ResolvedType) : u32 {
 		case .ENUM:
 			const en = cast(t, EnumResolvedType);
 			entry.enum_backing_kind = is_resolved(en.backing_type) ? to_ex_type_kind(en.backing_type.kind) : .EX_TYPE_I32;
-			var owner_path = empty_string();
+			var owner_path = "";
 			if const owner = en.decl.cached_owner {
 				owner_path = owner.path;
 			}

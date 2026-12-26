@@ -45,14 +45,6 @@ ConstantBuffer<UniformData> u : register(b4);
 
 #define GROUP_SIZE 64
 #define QUAD_INDEX_COUNT 6
-
-uint waveAppendBool(RWByteAddressBuffer counters, uint counter_offset, bool active) {
-	const uint total = WaveActiveCountBits(active);
-	uint base = 0;
-	if (total > 0 && WaveIsFirstLane()) counters.InterlockedAdd(counter_offset, total, base);
-	return WaveReadLaneFirst(base) + WavePrefixCountBits(active);
-}
-
 #define EXPAND_GROUP_SIZE 64
 #define CLUSTERS_LOG2 4
 #define CLUSTERS_PER_GROUP (1 << CLUSTERS_LOG2)	// the first threads of the group set up one cluster each, the bricks of all of them are expanded by one thread each (see EXPAND)
@@ -202,17 +194,14 @@ void main(uint3 thread_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, ui
 			const float3 ex_ws = rotateByQuat(rot, float3(ext.x, 0, 0));
 			const float3 ey_ws = rotateByQuat(rot, float3(0, ext.y, 0));
 			const float3 ez_ws = rotateByQuat(rot, float3(0, 0, ext.z));
-			const float4 p0 = float4(p0_ws, 1.0);
-			const float4 c0 = float4(dot(u.draw_vp[0], p0), dot(u.draw_vp[1], p0), dot(u.draw_vp[2], p0), dot(u.draw_vp[3], p0));
-			const float4 cx = float4(dot(u.draw_vp[0].xyz, ex_ws), dot(u.draw_vp[1].xyz, ex_ws), dot(u.draw_vp[2].xyz, ex_ws), dot(u.draw_vp[3].xyz, ex_ws));
-			const float4 cy = float4(dot(u.draw_vp[0].xyz, ey_ws), dot(u.draw_vp[1].xyz, ey_ws), dot(u.draw_vp[2].xyz, ey_ws), dot(u.draw_vp[3].xyz, ey_ws));
-			const float4 cz = float4(dot(u.draw_vp[0].xyz, ez_ws), dot(u.draw_vp[1].xyz, ez_ws), dot(u.draw_vp[2].xyz, ez_ws), dot(u.draw_vp[3].xyz, ez_ws));
+			float4 c0, cx, cy, cz;
+			projectRowBox(u.draw_vp, p0_ws, ex_ws, ey_ws, ez_ws, c0, cx, cy, cz);
 			bool behind_camera;
 			quad = computeBrickQuad(c0, cx, cy, cz, u.draw_delta.w != 0.0, sub_packed, behind_camera);
 			if (behind_camera) visible = false;
 		}
 
-		const uint at = waveAppendBool(counters, 0, visible);
+		const uint at = waveAppend(counters, 0, visible);
 		RWByteAddressBuffer bricks = bindless_rw_buffers[u.bricks];
 		RWByteAddressBuffer quads = bindless_rw_buffers[u.quads];
 		if (visible && at < u.brick_capacity) {
@@ -275,24 +264,18 @@ void main(uint3 thread_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, ui
 				cs.vy_ws = vy_ws;
 				cs.vz_ws = vz_ws;
 
-				const float4 dp0 = float4(base_pos + u.draw_delta.xyz, 1.0);
-				cs.draw_base = float4(dot(u.draw_vp[0], dp0), dot(u.draw_vp[1], dp0), dot(u.draw_vp[2], dp0), dot(u.draw_vp[3], dp0));
-				cs.draw_x = float4(dot(u.draw_vp[0].xyz, vx_ws), dot(u.draw_vp[1].xyz, vx_ws), dot(u.draw_vp[2].xyz, vx_ws), dot(u.draw_vp[3].xyz, vx_ws));
-				cs.draw_y = float4(dot(u.draw_vp[0].xyz, vy_ws), dot(u.draw_vp[1].xyz, vy_ws), dot(u.draw_vp[2].xyz, vy_ws), dot(u.draw_vp[3].xyz, vy_ws));
-				cs.draw_z = float4(dot(u.draw_vp[0].xyz, vz_ws), dot(u.draw_vp[1].xyz, vz_ws), dot(u.draw_vp[2].xyz, vz_ws), dot(u.draw_vp[3].xyz, vz_ws));
+				projectRowBox(u.draw_vp, base_pos + u.draw_delta.xyz, vx_ws, vy_ws, vz_ws, cs.draw_base, cs.draw_x, cs.draw_y, cs.draw_z);
 
 				cs.clip_base = 0; cs.clip_x = 0; cs.clip_y = 0; cs.clip_z = 0; cs.row_scale = 0;
 				if (u.hzb.mode != 0 && brick_count > 1) {
-					const float4 vp0 = hzb_prev ? u.hzb.prev_vp[0] : u.hzb.cur_vp[0];
-					const float4 vp1 = hzb_prev ? u.hzb.prev_vp[1] : u.hzb.cur_vp[1];
-					const float4 vp2 = hzb_prev ? u.hzb.prev_vp[2] : u.hzb.cur_vp[2];
-					const float4 vp3 = hzb_prev ? u.hzb.prev_vp[3] : u.hzb.cur_vp[3];
-					const float4 p0 = float4(hzb_prev ? base_pos + u.hzb.prev_delta.xyz : base_pos, 1.0);
-					cs.clip_base = float4(dot(vp0, p0), dot(vp1, p0), dot(vp2, p0), dot(vp3, p0));
-					cs.clip_x = float4(dot(vp0.xyz, vx_ws), dot(vp1.xyz, vx_ws), dot(vp2.xyz, vx_ws), dot(vp3.xyz, vx_ws));
-					cs.clip_y = float4(dot(vp0.xyz, vy_ws), dot(vp1.xyz, vy_ws), dot(vp2.xyz, vy_ws), dot(vp3.xyz, vy_ws));
-					cs.clip_z = float4(dot(vp0.xyz, vz_ws), dot(vp1.xyz, vz_ws), dot(vp2.xyz, vz_ws), dot(vp3.xyz, vz_ws));
-					cs.row_scale = float2(length(vp0.xyz), length(vp1.xyz));
+					if (hzb_prev) {
+						projectRowBox(u.hzb.prev_vp, base_pos + u.hzb.prev_delta.xyz, vx_ws, vy_ws, vz_ws, cs.clip_base, cs.clip_x, cs.clip_y, cs.clip_z);
+						cs.row_scale = float2(length(u.hzb.prev_vp[0].xyz), length(u.hzb.prev_vp[1].xyz));
+					}
+					else {
+						projectRowBox(u.hzb.cur_vp, base_pos, vx_ws, vy_ws, vz_ws, cs.clip_base, cs.clip_x, cs.clip_y, cs.clip_z);
+						cs.row_scale = float2(length(u.hzb.cur_vp[0].xyz), length(u.hzb.cur_vp[1].xyz));
+					}
 				}
 				g_clusters[sub] = cs;
 			}
@@ -395,13 +378,13 @@ void main(uint3 thread_id : SV_DispatchThreadID, uint3 group_id : SV_GroupID, ui
 				}
 			#endif
 			const uint4 brick_record = uint4(cs.slot | (b << VOXEL_BRICK_INDEX_SHIFT), cs.instance, cs.header, cs.payload + b * 16);
-			const uint vis_at = waveAppendBool(counters, 0, vis);
+			const uint vis_at = waveAppend(counters, 0, vis);
 			if (vis && vis_at < u.brick_capacity) {
 				bricks.Store4(vis_at * VOXEL_BRICK_STRIDE, brick_record);
 				quads.Store4(vis_at * VOXEL_BRICK_STRIDE, quad);
 			}
 
-			const uint occ_at = waveAppendBool(counters, VOXEL_OCCLUDED_COUNT, occ);
+			const uint occ_at = waveAppend(counters, VOXEL_OCCLUDED_COUNT, occ);
 			if (occ && occ_at < u.occluded_capacity) {
 				occluded.Store4(occ_at * VOXEL_BRICK_STRIDE, brick_record);
 			}

@@ -64,9 +64,19 @@ fn init_cap(v : *Vec($T), arena : *ex_arena, cap : i32) : void {
 	if cap > 0 { v.reserve(cap); }
 }
 
+// Replaces the contents with `count` elements, every byte of which is `value`.
+fn fill(v : *Vec($T), count : i32, value : u8) : void {
+	v.size = 0;
+	if count <= 0 { return; }
+	v.reserve(count);
+	v.size = count;
+	const bytes = (count as i64) * (sizeof(T) as i64);
+	mem.memset(mem.bytes_from_ptr(v.data, bytes), value);
+}
+
 fn at(v : *const Vec($T), index : i32) : *T {
 	if (index as u32) >= (v.size as u32) { panic("vec index out of bounds"); }
-	const address = (v.data as u64) + array_bytes(T, index);
+	const address = (v.data as u64) + (index as u64) * sizeof(T);
 	return from_cptr(address as cptr, T);
 }
 
@@ -74,7 +84,7 @@ fn push(v : *Vec($T), value : T) : *T {
 	const index = v.size;
 	if index == v.cap { v.reserve(index + 1); }
 	v.size = index + 1;
-	const address = (v.data as u64) + array_bytes(T, index);
+	const address = (v.data as u64) + (index as u64) * sizeof(T);
 	const slot = from_cptr(address as cptr, T);
 	slot.* = value;
 	return slot;
@@ -85,4 +95,8 @@ fn truncate(v : *Vec($T), new_size : i32) : void {
 }
 
 fn back(v : *const Vec($T)) : *T { return v.at(v.size - 1); }
-fn get(v : *const Vec($T), index : i32) : T { return v.at(index).*; }
+fn get(v : *const Vec($T), index : i32) : T {
+	if (index as u32) >= (v.size as u32) { panic("vec index out of bounds"); }
+	const address = (v.data as u64) + (index as u64) * sizeof(T);
+	return from_cptr(address as cptr, T).*;
+}

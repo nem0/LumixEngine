@@ -1,0 +1,258 @@
+// Input which must not crash or confuse the compiler: a byte order mark, an import cycle back to
+// the root, and nesting or recursion without end.
+
+import "../tests/harness"
+import "std:os" as os
+import "base"
+import "capi"
+import "capi_types"
+import "arena"
+import "lsp/json"
+
+// `source` has to be rejected with a diagnostic containing `message`
+fn rejects_with(name : []const u8, source : []const u8, message : []const u8) : void {
+	print_diagnostics = false;
+	var c : Compiled = undefined;
+	compile(&c, name, source);
+	print_diagnostics = true;
+	report(name, not c.checked and diagnosed(message), "expected a different diagnostic");
+	destroy(&c);
+}
+
+// `head`, `count` times `opening`, `middle`, `count` times `closing`, `tail`
+fn nested(out : *Buffer, head : []const u8, opening : []const u8, middle : []const u8, closing : []const u8, tail : []const u8, count : i32) : []const u8 {
+	out.size = 0;
+	buf_add(out, head);
+	for i in 0..count { buf_add(out, opening); }
+	buf_add(out, middle);
+	for i in 0..count { buf_add(out, closing); }
+	buf_add(out, tail);
+	return buf_text(out);
+}
+
+fn byte_order_mark_tests() : void {
+	compiles("ByteOrderMark", "\xEF\xBB\xBFfn main() : void {}");
+	file("lib", "\xEF\xBB\xBFfn one() : i32 { return 1; }");
+	returns("ByteOrderMarkInImport", "import \"lib\"\nfn main() : i32 { return one(); }", "main", 1);
+}
+
+// The root is given to the compiler by its path, while "b" imports it as "a".
+fn root_cycle_test() : void {
+	const name = "RootImportedByAnotherName";
+	current_test = name;
+	diagnostics_length = 0;
+	file("b", "import \"a\"\nfn use(s : S) : i32 { return s.x; }");
+	var host : ex_host = zero;
+	ex_default_arena_create(&host.arena);
+	host.print = (test_print as cptr) as extern fn(cptr, ex_string_view) : void;
+	var checked = false;
+	if const module = ex_module_create(&host) {
+		evoxc_set_root_import_name(module, view("a"));
+		const source = "import \"b\"\nstruct S { x : i32; }\nfn main() : i32 { return use(S { 1 }); }";
+		checked = ex_module_compile(module, view(source), view("project/a.evox"), test_resolve as cptr, null) == ex_result.EX_RESULT_OK;
+		report(name, checked and ex_module_get_unit_count(module) == 2, "the root was loaded twice");
+		ex_module_destroy(module);
+	}
+	ex_default_arena_destroy(&host.arena);
+	file_count = 0;
+}
+
+fn nesting_tests() : void {
+	var source : Buffer = zero;
+	defer buf_free(&source);
+	const too_deep = "nested too deeply";
+	def COUNT = 100000;
+
+	rejects_with("DeepParentheses", nested(&source, "fn main() : i32 { return ", "(", "1", ")", "; }", COUNT), too_deep);
+	rejects_with("DeepBlocks", nested(&source, "fn main() : void ", "{", "", "}", "", COUNT), too_deep);
+	rejects_with("DeepNot", nested(&source, "fn main() : bool { return ", "not ", "true", "", "; }", COUNT), too_deep);
+	rejects_with("DeepPointerType", nested(&source, "var a : ?", "*", "i32 = null;", "", "", COUNT), too_deep);
+	rejects_with("LongSum", nested(&source, "fn main() : i32 { var a = 1; return a", "+a", "", "", "; }", COUNT), too_deep);
+	rejects_with("LongMemberChain", nested(&source, "fn main() : i32 { var a = 1; return a", ".b", "", "", "; }", COUNT), too_deep);
+	rejects_with("LongElseIf", nested(&source, "fn main() : void { var a = 1; if a == 0 {}", " else if a == 1 {}", "", "", " }", COUNT), too_deep);
+
+	// what real code needs still compiles
+	returns("NestedParentheses", nested(&source, "fn main() : i32 { return ", "(", "7", ")", "; }", 100), "main", 7);
+	returns("LongSumWithinLimit", nested(&source, "fn main() : i32 { var a = 1; return a", "+a", "", "", "; }", 100), "main", 101);
+	compiles("ElseIfWithinLimit", nested(&source, "fn main() : void { var a = 1; if a == 0 {}", " else if a == 1 {}", "", "", " }", 100));
+	// many siblings are not nesting
+	compiles("ManyStatements", nested(&source, "fn main() : void { var a = 1; ", "a += 1; ", "", "", "}", 2000));
+}
+
+fn recursion_tests() : void {
+	rejects_with("EndlessTypeFactory", "
+fn f() : type { return f(); }
+var a : f() = undefined;
+	", "recursion is too deep");
+	rejects_with("EndlessComptimeCall", "
+fn f(i : i32) : i32 { return f(i + 1); }
+comptime a = f(0);
+fn main() : i32 { return a; }
+	", "recursion is too deep");
+	rejects_with("EndlessTemplate", "
+fn f(N : comptime i32) : i32 { return f(N + 1); }
+fn main() : i32 { return f(0); }
+	", "recursion is too deep");
+	// the limit is reported alone, not once for every level under it
+	report("EndlessTemplateReportsOnce", not diagnosed("Failed to check function body"), "more than the limit was reported");
+	rejects_with("EndlessTemplateOfTypes", "
+fn Wrap(T : comptime type) : type { return struct { value : T; }; }
+fn f(T : comptime type) : void { f(Wrap(T)); }
+fn main() : void { f(i32); }
+	", "recursion is too deep");
+
+	// how deep a level of recursion goes depends on what is in it, so counting levels is not enough
+	rejects_with("EndlessComptimeCallWithLargeBody", "
+fn f(n : i32) : i32 { var r = 0; for i in 0..1 { if n > 0 { if true { r = 1 + (2 * (3 * (4 * (f(n + 1) * 0 + 1)))) - 24; } } } return r; }
+comptime a = f(1);
+fn main() : i32 { return a; }
+	", "recursion is too deep");
+	rejects_with("EndlessTemplateWithLargeBody", "
+fn f(N : comptime i32) : i32 { var r = 0; for i in 0..1 { if r == 0 { if true { r = 1 + (2 * (3 * (4 * (f(N + 1) * 0 + 1)))) - 24; } } } return r; }
+fn main() : i32 { return f(0); }
+	", "recursion is too deep");
+
+	returns("ComptimeRecursionWithinLimit", "
+fn f(i : i32) : i32 { if i == 0 { return 0; } return f(i - 1) + 1; }
+comptime a = f(100);
+fn main() : i32 { return a; }
+	", "main", 100);
+	returns("TemplateRecursionWithinLimit", "
+fn f(N : comptime i32) : i32 { if N == 0 { return 0; } else { return f(N - 1) + 1; } }
+fn main() : i32 { return f(50); }
+	", "main", 50);
+}
+
+fn elapsed_ms(start : u64) : f64 {
+	return ((os.ticks() - start) as f64) * 1000.0 / (os.ticks_per_second() as f64);
+}
+
+// An error deep in a long chain of operators has to be reported in time linear in its length. The
+// chain is short enough that a checker which takes twice as long per term still finishes.
+fn quick_error(name : []const u8, source : []const u8) : void {
+	const start = os.ticks();
+	rejects_with(name, source, "MISSING not found");
+	report(name, elapsed_ms(start) < 500.0, "the error took too long");
+}
+
+fn slow_error_tests() : void {
+	var source : Buffer = zero;
+	defer buf_free(&source);
+	const head : []const u8 = "enum E { A, B }\nfn main() : void { var a = E.MISSING as i32";
+	quick_error("ErrorInLongOr", nested(&source, head, " | (1 << (E.B as i32))", "", "", "; }", 24));
+	quick_error("ErrorInLongSum", nested(&source, head, " + 1", "", "", "; }", 24));
+	quick_error("ErrorInLongComparison", nested(&source, "enum E { A, B }\nfn main() : void { var a = E.MISSING == E.A", " and true", "", "", "; }", 24));
+	quick_error("ErrorInLongComptimeOr", nested(&source, "enum E { A, B }\ncomptime a = (E.MISSING as i32)", " | (1 << (E.B as i32))", "", "", ";", 24));
+
+	// the left side gets its type from the right one, also when it is a chain
+	returns("ContextFromTheRight", "
+enum E { A, B, C }
+fn main() : i32 {
+	const e = E.B;
+	var n : i32 = 0;
+	if .B == e { n += 1; }
+	if (.A == e or .B == e) and .C != e { n += 10; }
+	if (true ? .B : .C) == e and .B == e and .B == e { n += 100; }
+	return n;
+}
+	", "main", 111);
+}
+
+// Without a local or unaliased match, a function is looked up in the module of its first argument
+fn argument_lookup_tests() : void {
+	var source : Buffer = zero;
+	defer buf_free(&source);
+	const library = "struct V { x : i32; }\nfn inc(v : V) : V { return V { v.x + 1 }; }\nfn add(a : V, b : V) : V { return V { a.x + b.x }; }\nfn pick(n : i32, v : V) : V { return V { v.x + n }; }";
+	const head : []const u8 = "import \"lib\" as lib\nfn main() : i32 { var v = lib.V { 1 }; const r = ";
+
+	// every level used to check its first argument twice, doubling the time of each level below
+	file("lib", library);
+	var start = os.ticks();
+	returns("NestedArgumentLookup", nested(&source, head, "inc(", "v", ")", "; return r.x; }", 24), "main", 25);
+	report("NestedArgumentLookup", elapsed_ms(start) < 500.0, "the check took too long");
+
+	file("lib", library);
+	start = os.ticks();
+	returns("NestedArgumentLookupThroughLiteral", nested(&source, head, "inc(lib.V { ", "v.x", " }).x", "; return r; }", 24), "main", 25);
+	report("NestedArgumentLookupThroughLiteral", elapsed_ms(start) < 500.0, "the check took too long");
+
+	// the real problem is in the argument, not in the name of the function
+	file("lib", library);
+	rejects_with("ErrorInFirstArgument", "import \"lib\" as lib\nfn main() : void { const r = inc(nope); }", "Unknown identifier nope");
+	file("lib", library);
+	rejects_with("ErrorInNestedFirstArgument", nested(&source, head, "inc(", "nope", ")", "; return 0; }", 24), "Unknown identifier nope");
+	rejects_with("UnknownFunction", "fn main() : void { missing(1); }", "Unknown identifier missing");
+	rejects_with("UnknownFunctionOfNull", "fn main() : void { missing(null); }", "Unknown identifier missing");
+}
+
+fn comptime_loop_tests() : void {
+	const limit = "Compile-time loop limit";
+	rejects_with("EndlessComptimeWhile", "
+fn f() : i32 { var i = 0; while true { i += 1; } return i; }
+comptime a = f();
+fn main() : i32 { return a; }
+	", limit);
+	rejects_with("EndlessComptimeWhileWithoutBody", "
+fn f() : i32 { while true {} return 0; }
+comptime a = f();
+fn main() : i32 { return a; }
+	", limit);
+	rejects_with("HugeComptimeFor", "
+fn f() : i32 { var n = 0; for i in 0..2000000000 { n += 1; } return n; }
+comptime a = f();
+fn main() : i32 { return a; }
+	", limit);
+	// all loops of one evaluation count, not each on its own
+	rejects_with("HugeNestedComptimeFor", "
+fn inner() : i32 { var n = 0; for i in 0..2000 { n += 1; } return n; }
+fn f() : i32 { var n = 0; for i in 0..2000 { n += inner(); } return n; }
+comptime a = f();
+fn main() : i32 { return a; }
+	", limit);
+
+	// long loops work, temporaries of an iteration do not pile up
+	returns("LongComptimeFor", "
+fn f() : i32 { var n = 0; for i in 0..500000 { var one = 1; if i >= 0 { n += one; } } return n; }
+comptime a = f();
+fn main() : i32 { return a; }
+	", "main", 500000);
+	returns("LongComptimeWhile", "
+fn f() : i32 { var i = 0; while i < 500000 { i += 1; } return i; }
+comptime a = f();
+fn main() : i32 { return a; }
+	", "main", 500000);
+	// each evaluation has the whole limit
+	returns("SeveralLongComptimeLoops", "
+fn f(k : i32) : i32 { var n = 0; for i in 0..600000 { n += 1; } return n + k; }
+comptime a = f(1);
+comptime b = f(2);
+fn main() : i32 { return a + b; }
+	", "main", 1200003);
+	// what an iteration leaves in an outer variable outlives it
+	returns("ComptimeSliceAssignedInLoop", "
+struct H { items : []const i32; }
+fn f() : i32 {
+	var start = [0, 0];
+	var h = H { start };
+	for i in 0..3 {
+		var pair = [i, i + 1];
+		if i == 1 { h = H { pair }; }
+		// would overwrite the pair above, had it been freed
+		if i == 2 { var filler = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]; var more = filler; var again = more; }
+	}
+	return h.items[0] * 10 + h.items[1];
+}
+comptime a = f();
+fn main() : i32 { return a; }
+	", "main", 12);
+}
+
+fn robustness_tests() : void {
+	byte_order_mark_tests();
+	root_cycle_test();
+	nesting_tests();
+	recursion_tests();
+	slow_error_tests();
+	argument_lookup_tests();
+	comptime_loop_tests();
+}

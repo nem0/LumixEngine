@@ -1,0 +1,330 @@
+import "../tests/harness"
+import "debugger"
+import "runtime"
+import "bytecode"
+import "capi_types"
+import "base"
+
+fn global_i32(runtime : *ex_runtime, index : u32) : i32 {
+	var size : u32 = 0;
+	const value = ex_debug_global_value(runtime, index, &size);
+	if value == null or size != 4 { return -1; }
+	return from_cptr(value, i32).*;
+}
+
+// starts `worker(seed)` in a task of its own
+fn start_worker(task : *ex_task, seed : i32) : ex_call_result {
+	var argument = seed;
+	return ex_call(task, view("worker"), (&argument) as cptr, sizeof(i32) as u32);
+}
+
+fn step_task(task : *ex_task) : ex_call_result {
+	return ex_task_resume(task, null, null, 0);
+}
+
+fn t_YieldExpressionReceivesExactTypedValue() : void {
+	load("
+fn main() : i32 {
+	const value : i32 = yield;
+	return value;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	var value : i32 = 42;
+	send(.EX_TYPE_I32, (&value) as cptr, 4, .EX_CALL_RESULT_OK);
+	expect_i32(42);
+}
+
+fn t_YieldExpressionCanExpectDifferentTypesAtEachSuspension() : void {
+	load("
+fn main() : i32 {
+	const first : i32 = yield;
+	const second : f32 = yield;
+	return first;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	var first : i32 = 42;
+	send(.EX_TYPE_I32, (&first) as cptr, 4, .EX_CALL_RESULT_SUSPENDED);
+	var second : f32 = 2.5;
+	send(.EX_TYPE_F32, (&second) as cptr, 4, .EX_CALL_RESULT_OK);
+	expect_i32(42);
+}
+
+fn t_YieldExpressionRejectsWrongType() : void {
+	load("
+fn other(value : i64) : i64 { return value; }
+fn main() : i32 {
+	const value : i32 = yield;
+	return value;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	var value : i64 = 42;
+	send(.EX_TYPE_I64, (&value) as cptr, 8, .EX_CALL_RESULT_INVALID_YIELD_VALUE);
+}
+
+fn t_YieldExpressionRequiresAValue() : void {
+	load("
+fn main() : i32 {
+	const value : i32 = yield;
+	return value;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_INVALID_YIELD_VALUE);
+}
+
+fn t_YieldSuspendsAndResumes() : void {
+	load("
+var state : i32 = 0;
+fn main() : i32 {
+	state = 1;
+	yield;
+	state = 2;
+	return state;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	expect_suspended(true);
+	const task = step.task else { missing(); return; };
+	check(ex_debug_pause_event(task, null) == ex_result.EX_RESULT_FAILURE, "a null output was accepted");
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_YIELD);
+	resume_task(.EX_CALL_RESULT_OK);
+	expect_i32(2);
+	expect_suspended(false);
+}
+
+fn t_MultipleTasksCanBeCooperativelyInterleaved() : void {
+	load("
+fn worker(seed : i32) : i32 {
+	var value : i32 = seed;
+	yield;
+	value += 1;
+	yield;
+	return value;
+}
+	", false);
+	const runtime = step.runtime else { missing(); return; };
+	const a = ex_task_create(runtime) else { missing(); return; };
+	defer ex_task_destroy(a);
+	const b = ex_task_create(runtime) else { missing(); return; };
+	defer ex_task_destroy(b);
+	check(start_worker(a, 10) == .EX_CALL_RESULT_SUSPENDED, "a did not suspend");
+	check(start_worker(b, 20) == .EX_CALL_RESULT_SUSPENDED, "b did not suspend");
+	// advancing one task must not affect the suspension of the other
+	check(step_task(a) == .EX_CALL_RESULT_SUSPENDED, "a did not suspend again");
+	check(step_task(b) == .EX_CALL_RESULT_SUSPENDED, "b did not suspend again");
+	check(step_task(a) == .EX_CALL_RESULT_OK and ex_task_to_i32(a, -1) == 11, "a has a wrong result");
+	check(step_task(b) == .EX_CALL_RESULT_OK and ex_task_to_i32(b, -1) == 21, "b has a wrong result");
+}
+
+fn t_MultipleTasksShareGlobalsWhileInterleaving() : void {
+	load("
+var counter : i32 = 0;
+
+fn worker(step : i32) : i32 {
+	counter += step;
+	yield;
+	counter += step;
+	yield;
+	return counter;
+}
+	", false);
+	const runtime = step.runtime else { missing(); return; };
+	const a = ex_task_create(runtime) else { missing(); return; };
+	defer ex_task_destroy(a);
+	const b = ex_task_create(runtime) else { missing(); return; };
+	defer ex_task_destroy(b);
+	check(start_worker(a, 1) == .EX_CALL_RESULT_SUSPENDED and global_i32(runtime, 0) == 1, "first step of a");
+	check(start_worker(b, 10) == .EX_CALL_RESULT_SUSPENDED and global_i32(runtime, 0) == 11, "first step of b");
+	check(step_task(a) == .EX_CALL_RESULT_SUSPENDED and global_i32(runtime, 0) == 12, "second step of a");
+	check(step_task(b) == .EX_CALL_RESULT_SUSPENDED and global_i32(runtime, 0) == 22, "second step of b");
+	check(step_task(a) == .EX_CALL_RESULT_OK and ex_task_to_i32(a, -1) == 22, "a has a wrong result");
+	check(step_task(b) == .EX_CALL_RESULT_OK and ex_task_to_i32(b, -1) == 22, "b has a wrong result");
+	check(global_i32(runtime, 0) == 22, "wrong global");
+}
+
+fn t_YieldCanBeReachedMultipleTimes() : void {
+	load("
+fn main() : i32 {
+	var value : i32 = 0;
+	value += 1;
+	yield;
+	value += 10;
+	yield;
+	return value + 100;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_OK);
+	expect_i32(111);
+}
+
+fn t_YieldPreservesLocalsAndCallFrames() : void {
+	load("
+fn child(value : i32) : i32 {
+	var local : i32 = value + 1;
+	yield;
+	return local + 1;
+}
+
+fn main() : i32 {
+	var before : i32 = 40;
+	var result : i32 = child(before);
+	return result + 1;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_OK);
+	expect_i32(43);
+}
+
+fn t_YieldDoesNotRunDeferUntilFunctionReturns() : void {
+	load("
+var cleanup_count : i32 = 0;
+fn cleanup() : void { cleanup_count += 1; }
+fn main() : i32 {
+	defer cleanup();
+	yield;
+	return cleanup_count;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_OK);
+	expect_i32(0);
+	// the deferred call runs after the return value has been produced
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_OK);
+	expect_i32(1);
+}
+
+fn t_YieldInLoopCanDriveFrameByFrameWork() : void {
+	load("
+var ticks : i32 = 0;
+fn main() : i32 {
+	while ticks < 3 {
+		ticks += 1;
+		yield;
+	}
+	return ticks;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_OK);
+	expect_i32(3);
+}
+
+fn t_YieldInConditionalBranch() : void {
+	load("
+fn main(value : bool) : i32 {
+	if value { yield; }
+	return 7;
+}
+	", false);
+	push_bool(1);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	resume_task(.EX_CALL_RESULT_OK);
+	expect_i32(7);
+}
+
+fn t_ResumeWithoutYieldFails() : void {
+	load("
+fn main() : i32 { return 42; }
+	", false);
+	resume_task(.EX_CALL_RESULT_NOT_SUSPENDED);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+	resume_task(.EX_CALL_RESULT_NOT_SUSPENDED);
+}
+
+fn t_CannotCallWhileYielded() : void {
+	load("
+fn main() : void { yield; }
+fn other() : i32 { return 9; }
+	", false);
+	call("main", .EX_CALL_RESULT_SUSPENDED);
+	call("other", .EX_CALL_RESULT_INVALID_STATE);
+	resume_task(.EX_CALL_RESULT_OK);
+}
+
+fn yield_tests() : void {
+	rejects("YieldExpressionNeedsExplicitType", "
+fn main() : i32 {
+	const value = yield;
+	return value;
+}
+	");
+
+	rejects("YieldExpressionCannotUseUntypedNumericContext", "
+fn main() : i32 {
+	const value = yield + 1;
+	return value;
+}
+	");
+
+	rejects("YieldExpressionCannotBeUsedInNumericExpression", "
+fn main() : i32 {
+	const value : i32 = yield + 1;
+	return value;
+}
+	");
+
+	rejects("YieldInDeferFails", "
+fn main() : void {
+	defer yield;
+}
+	");
+
+	rejects("YieldRequiresSemicolon", "
+fn main() : void {
+	yield
+}
+	");
+	begin("YieldExpressionReceivesExactTypedValue");
+	t_YieldExpressionReceivesExactTypedValue();
+	end();
+	begin("YieldExpressionCanExpectDifferentTypesAtEachSuspension");
+	t_YieldExpressionCanExpectDifferentTypesAtEachSuspension();
+	end();
+	begin("YieldExpressionRejectsWrongType");
+	t_YieldExpressionRejectsWrongType();
+	end();
+	begin("YieldExpressionRequiresAValue");
+	t_YieldExpressionRequiresAValue();
+	end();
+	begin("YieldSuspendsAndResumes");
+	t_YieldSuspendsAndResumes();
+	end();
+	begin("MultipleTasksCanBeCooperativelyInterleaved");
+	t_MultipleTasksCanBeCooperativelyInterleaved();
+	end();
+	begin("MultipleTasksShareGlobalsWhileInterleaving");
+	t_MultipleTasksShareGlobalsWhileInterleaving();
+	end();
+	begin("YieldCanBeReachedMultipleTimes");
+	t_YieldCanBeReachedMultipleTimes();
+	end();
+	begin("YieldPreservesLocalsAndCallFrames");
+	t_YieldPreservesLocalsAndCallFrames();
+	end();
+	begin("YieldDoesNotRunDeferUntilFunctionReturns");
+	t_YieldDoesNotRunDeferUntilFunctionReturns();
+	end();
+	begin("YieldInLoopCanDriveFrameByFrameWork");
+	t_YieldInLoopCanDriveFrameByFrameWork();
+	end();
+	begin("YieldInConditionalBranch");
+	t_YieldInConditionalBranch();
+	end();
+	begin("ResumeWithoutYieldFails");
+	t_ResumeWithoutYieldFails();
+	end();
+	begin("CannotCallWhileYielded");
+	t_CannotCallWhileYielded();
+	end();
+}

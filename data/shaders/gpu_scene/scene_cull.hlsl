@@ -107,7 +107,7 @@ void emit(RWByteAddressBuffer counter, uint model, uint slot, float3 center, flo
 		#ifdef INSTANCE_OCCLUSION
 			const bool occluded = isOccludedHZB(u.hzb, center, radius, true);
 			RWByteAddressBuffer occluded_list = bindless_rw_buffers[u.occluded];
-			const uint at = waveAppend(occluded_list, SELECTED_COUNT, occluded ? 1 : 0);
+			const uint at = waveAppend(occluded_list, SELECTED_COUNT, occluded);
 			if (occluded) {
 				if (at < u.selected_capacity) occluded_list.Store4(SELECTED_HEADER + at * SELECTED_STRIDE, uint4(slot, model, OCCLUDED_INSTANCE_FLAG, instance));
 				return;
@@ -135,7 +135,7 @@ void emit(RWByteAddressBuffer counter, uint model, uint slot, float3 center, flo
 			loadChunkInstanceTransform(u.chunks, u.cam_p, u.cam_frac, slot, instance, r.instance.rot, r.instance.pos, r.instance.scale);
 		}
 		r.desc = loadSceneDesc(model);
-		r.max_scale = max(r.instance.scale.x, max(r.instance.scale.y, r.instance.scale.z));
+		r.max_scale = maxScale(r.instance.scale);
 
 		emitClusterCullWorkForLevels(counter, r, item);
 	}

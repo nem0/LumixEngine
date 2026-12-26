@@ -484,10 +484,9 @@ static GPUModelHandle acquireGPUModel(GPUSceneRegistry& res, const Model& model)
 	}
 
 	// clustered models
-	if (model.hasClusters()) {
+	if (const ClusterStream* cs = model.getClusters()) {
 		ASSERT(model.getClusterMeshesEnd() >= 0);
-		const Mesh::MeshClusterData& mc = model.getMesh(0).clusters;
-		ASSERT(mc.table_size > 0 && mc.cluster_count > 0 && mc.group_size > 0);
+		ASSERT(cs->table_size > 0 && cs->clusterCount() > 0 && cs->group_table_offset != ClusterStream::NONE);
 
 		const u32 index = res.clusters.alloc(model);
 		const GPUModelHandle id = GPUModelHandle(index);
@@ -497,14 +496,11 @@ static GPUModelHandle acquireGPUModel(GPUSceneRegistry& res, const Model& model)
 		entry.default_set = createMaterialSet(res, id, model);
 		resolveMaterialSet(res, entry.default_set);
 		GPUClusterModel& m = res.clusters.model_table.write(index);
-		m.clusters = mc.table_offset;
-		m.group_table = mc.group_offset;
-		m.cluster_count = mc.cluster_count;
-		m.lod_count = mc.lod_count;
+		m.clusters = cs->table_offset;
+		m.group_table = cs->group_table_offset;
+		m.cluster_count = cs->clusterCount();
+		m.lod_count = cs->lodCount();
 		m.material_entry = res.sets[(u32)entry.default_set].first;
-		// the shaders derive these
-		ASSERT(m.clusters + m.cluster_count * sizeof(MeshClusterGPU) == mc.lod_table_offset);
-		ASSERT(m.clusters + ((m.cluster_count * sizeof(MeshClusterGPU) + m.lod_count * sizeof(MeshLodGPU) + 15) & ~15u) == mc.header_offset);
 		++res.built_cluster_models;
 		return id;
 	}

@@ -1,0 +1,87 @@
+// Writing to standard output.
+// The extern functions here are builtins of the compiler, not imports from a DLL.
+
+extern fn write_bytes(data : []const u8) : void;
+extern fn format_f64(value : f64, buffer : []u8, digits : i32) : void;
+extern fn cstr_bytes(s : cstr) : []const u8;
+
+fn write_char(c : u8) : void {
+	var buffer : [1]u8 = [c];
+	write_bytes(buffer);
+}
+
+fn write_u64(value : u64) : void {
+	var buffer : [20]u8 = zero;
+	var rest = value;
+	var start : i32 = 20;
+	while true {
+		start -= 1;
+		buffer[start] = (48 + rest % 10) as u8;
+		rest = rest / 10;
+		if rest == 0 { break; }
+	}
+	write_bytes(buffer[start:20]);
+}
+
+fn write_i64(value : i64) : void {
+	if value >= 0 {
+		write_u64(value as u64);
+		return;
+	}
+	write_char('-');
+	write_u64((0 as u64) - (value as u64));
+}
+
+fn write_float(value : f64, digits : i32) : void {
+	var buffer : [32]u8 = zero;
+	format_f64(value, buffer, digits);
+	var length : i32 = 0;
+	while length < 32 and buffer[length] != 0 { length += 1; }
+	var exponent : i32 = 0;
+	while exponent < length and buffer[exponent] != 'e' { exponent += 1; }
+	// some C runtimes leave a point with no digits after it, and pad exponents to 3 digits
+	var end : i32 = exponent;
+	if end > 0 and buffer[end - 1] == '.' { end -= 1; }
+	write_bytes(buffer[0:end]);
+	if exponent == length { return; }
+	if exponent + 2 > length {
+		write_bytes(buffer[exponent:length]);
+		return;
+	}
+	write_bytes(buffer[exponent:exponent + 2]); // 'e' and the sign
+	var first : i32 = exponent + 2;
+	while length - first > 2 and buffer[first] == '0' { first += 1; }
+	write_bytes(buffer[first:length]);
+}
+
+fn write_value(value : any) : void {
+	match value {
+		case []const u8: write_bytes(value);
+		case []u8: write_bytes(value);
+		case cstr: write_bytes(cstr_bytes(value));
+		case bool: write_bytes(value ? "true" : "false");
+		case i8: write_i64(value as i64);
+		case i16: write_i64(value as i64);
+		case i32: write_i64(value as i64);
+		case i64: write_i64(value);
+		case isize: write_i64(value as i64);
+		case u8: write_u64(value as u64);
+		case u16: write_u64(value as u64);
+		case u32: write_u64(value as u64);
+		case u64: write_u64(value);
+		case f32: write_float(value as f64, 7);
+		case f64: write_float(value, 15);
+		case: write_char('?');
+	}
+}
+
+// Writes the values one after another, with nothing between them.
+fn write(values : ...any) : void {
+	for i in 0..values.length { write_value(values[i]); }
+}
+
+// `write` followed by a newline.
+fn print(values : ...any) : void {
+	for i in 0..values.length { write_value(values[i]); }
+	write_char(10);
+}

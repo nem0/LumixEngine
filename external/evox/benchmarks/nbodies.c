@@ -4,7 +4,7 @@
 
 #include <math.h>
 #include <stdio.h>
-#include "../evox.h"
+#include "bench_timer.h"
 
 static const double pi = 3.14159265358979323846;
 static const double days_per_year = 365.24;
@@ -154,9 +154,9 @@ static double sim_system(int iters) {
 }
 
 int main(void) {
-	const double start = ex_platform_now_ms();
+	const double start = bench_now_ms();
 	const double result = sim_system(500000);
-	const double elapsed = ex_platform_now_ms() - start;
+	const double elapsed = bench_now_ms() - start;
 	fprintf(stderr, "Time: %.2f ms\n", elapsed);
 	printf("%.6f\n", result);
 	return 0;

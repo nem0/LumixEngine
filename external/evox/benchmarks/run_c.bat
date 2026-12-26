@@ -32,12 +32,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "RT_LIB=%~dp0..\build\evox_rt.lib"
-if not exist "%RT_LIB%" (
-    call "%~dp0..\build.bat" release
-    if errorlevel 1 exit /b 1
-)
-
 if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
 
 set "passed=0"
@@ -48,7 +42,8 @@ for /f "delims=" %%A in ('dir /b /o:n "!BENCH_DIR!\*.c"') do (
     set "bench=%%~nA"
 
     echo Building: %%A
-    cl /nologo /O2 /MD /W3 /DSTATIC_PLUGINS "!BENCH_DIR!\%%A" "!RT_LIB!" /Fe:"!OUT_DIR!\!bench!.exe" /Fo:"!OUT_DIR!\!bench!.obj" >nul
+    cl /nologo /c /O2 /MD /W3 "!BENCH_DIR!\%%A" /Fo:"!OUT_DIR!\!bench!.obj" >nul
+    if !errorlevel! equ 0 "%~dp0..\bin\radlink.exe" /nologo /OUT:"!OUT_DIR!\!bench!.exe" "!OUT_DIR!\!bench!.obj" >nul
     if !errorlevel! neq 0 (
         echo   [FAIL] %%A failed to compile
         echo.

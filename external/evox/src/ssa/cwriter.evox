@@ -1,5 +1,4 @@
-// Text output of the C emitter. Evox string literals have no escapes, so text containing
-// double quotes is written with ' and passed to the `q` variants.
+// Text output of the C emitter.
 
 import "std:mem" as mem
 import "capi_types"
@@ -7,41 +6,41 @@ import "base"
 
 struct CWriter {
 	arena : *ex_arena;
-	data : cptr;
+	buf : []u8;
 	size : i64;
-	cap : i64;
+}
+
+fn cw_text(w : *const CWriter) : []const u8 {
+	return w.buf[0:w.size];
 }
 
 fn cw_init_cap(w : *CWriter, arena : *ex_arena, initial_cap : i64) : void {
 	const cap = initial_cap > 64 ? initial_cap : 64;
 	w.arena = arena;
 	w.size = 0;
-	w.cap = cap;
-	w.data = arena.allocate(arena.user_data, cap as u64, 8);
+	w.buf = alloc_slice(arena, u8, cap);
 }
 
 fn cw_init(w : *CWriter, arena : *ex_arena) : void { cw_init_cap(w, arena, 65536); }
 
 fn cw_grow(w : *CWriter, needed : i64) : void {
-	var ncap = w.cap > 0 ? w.cap * 2 : 256;
+	var ncap : i64 = w.buf.length > 0 ? (w.buf.length as i64) * 2 : 256;
 	while ncap < needed { ncap *= 2; }
-	const ndata = w.arena.allocate(w.arena.user_data, ncap as u64, 8);
+	const nbuf = alloc_slice(w.arena, u8, ncap);
 	if w.size > 0 {
-		mem.memcpy(mem.bytes_from_ptr(ndata, w.size), mem.bytes_from_ptr(w.data, w.size));
+		mem.memcpy(nbuf[0:w.size] as []byte, w.buf[0:w.size] as []byte);
 	}
-	w.data = ndata;
-	w.cap = ncap;
+	w.buf = nbuf;
 }
 
 fn cw_reserve(w : *CWriter, extra : i64) : void {
 	const needed = w.size + extra;
-	if needed > w.cap { cw_grow(w, needed); }
+	if needed > (w.buf.length as i64) { cw_grow(w, needed); }
 }
 
 fn put_byte(w : *CWriter, c : u8) : void {
 	cw_reserve(w, 1);
-	const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), 1) as []u8;
-	dst[0] = c;
+	w.buf[w.size] = c;
 	w.size += 1;
 }
 
@@ -49,34 +48,16 @@ fn put_view(w : *CWriter, text : []const u8) : void {
 	if text.length <= 0 { return; }
 	const length = text.length as i64;
 	cw_reserve(w, length);
-	mem.memcpy(mem.bytes_from_ptr(offset_ptr(w.data, w.size), length), text as []const byte);
+	mem.memcpy(w.buf[w.size : w.size + length] as []byte, text as []const byte);
 	w.size += length;
 }
 
 fn put(w : *CWriter, text : []const u8) : void { put_view(w, text); }
 
-fn putq(w : *CWriter, text : []const u8) : void {
-	const src = text;
-	const n = src.length as i64;
-	if n <= 0 { return; }
-	cw_reserve(w, n);
-	const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), n) as []u8;
-	for i in 0..n {
-		const c = src[i];
-		dst[i] = c == 39 ? 34 : c;
-	}
-	w.size += n;
-}
-
-fn nl(w : *CWriter) : void { put_byte(w, 10); }
+fn nl(w : *CWriter) : void { put_byte(w, '\n'); }
 
 fn ln(w : *CWriter, text : []const u8) : void {
 	put(w, text);
-	nl(w);
-}
-
-fn lnq(w : *CWriter, text : []const u8) : void {
-	putq(w, text);
 	nl(w);
 }
 
@@ -87,7 +68,7 @@ fn put_u64(w : *CWriter, value : u64) : void {
 	}
 	if value < 100 {
 		cw_reserve(w, 2);
-		const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), 2) as []u8;
+		const dst = w.buf[w.size : w.size + 2];
 		dst[0] = (48 + value / 10) as u8;
 		dst[1] = (48 + value % 10) as u8;
 		w.size += 2;
@@ -115,7 +96,7 @@ fn put_u64(w : *CWriter, value : u64) : void {
 	}
 	const count = (24 - i) as i64;
 	cw_reserve(w, count);
-	const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), count) as []u8;
+	const dst = w.buf[w.size : w.size + count];
 	for k in 0..count { dst[k] = digits[(i as i64 + k) as i32]; }
 	w.size += count;
 }
@@ -125,7 +106,7 @@ fn put_i64(w : *CWriter, value : i64) : void {
 		put_u64(w, value as u64);
 		return;
 	}
-	put_byte(w, 45);
+	put_byte(w, '-');
 	put_u64(w, ((-(value + 1)) as u64) + 1);
 }
 
@@ -135,7 +116,7 @@ fn put_hex(w : *CWriter, value : u64, width : i32) : void {
 	if width <= 0 { return; }
 	const n = width as i64;
 	cw_reserve(w, n);
-	const dst = mem.bytes_from_ptr(offset_ptr(w.data, w.size), n) as []u8;
+	const dst = w.buf[w.size : w.size + n];
 	for k in 0..width {
 		const shift = ((width - 1 - k) * 4) as u64;
 		const nibble = ((value >> shift) & 15) as u8;

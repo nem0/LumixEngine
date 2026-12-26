@@ -58,7 +58,7 @@ fn resolve_ufcs_call_target(c : *Checker, unit : *Unit, call : *CallExpression) 
 			if not check_symbol(c, namespace_unit, candidate) { return zero; }
 		}
 	}
-	if ref.symbol == null { ref = resolve_symbol(c, unit, empty_string(), member.name.value, .CHECKED, no_type()); }
+	if ref.symbol == null { ref = resolve_symbol(c, unit, "", member.name.value, .CHECKED, no_type()); }
 	if ref.check_failed { return zero; }
 	if not symbol_found(ref) {
 		error_name(c, call.base.token, "Could not resolve member function: ", member.name.value);
@@ -78,27 +78,41 @@ fn resolve_ufcs_call_target(c : *Checker, unit : *Unit, call : *CallExpression) 
 	return CallTarget { fn_type, function, owner_of(ref), 1 };
 }
 
+// Such an expression can be valid once the parameter it is passed to is known.
+fn needs_type_hint(expr : *Expression) : bool {
+	match expr.kind {
+		case .NULL_LITERAL, .ZERO, .UNDEFINED: return true;
+		case .STRUCT_LITERAL: return cast(expr, StructLiteralExpression).type_expr == null;
+		case .MEMBER: return cast(expr, MemberExpression).expression == null;
+		case: return false;
+	}
+}
+
 fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, call : *CallExpression) : CallTarget {
 	var callee : ?*Expression = null;
 	if call.callee.kind == .IDENTIFIER {
 		const id = cast(call.callee, IdentifierExpression);
 		var is_value = false;
 		if const slot = id.slot { is_value = is_resolved(slot.value_type); }
-		if not is_value and ctx != null { is_value = find_local(ctx, id.name) != null; }
+		if not is_value and ctx != null { is_value = find_local(ctx, id.base.token.value) != null; }
 		if is_value {
 			callee = check_identifier_expr(c, unit, ctx, call.callee, no_type(), no_type(), null);
 		}
 		else {
-			var ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, no_type());
+			var ref = resolve_symbol(c, unit, "", id.base.token.value, .CHECKED, no_type());
 			if not symbol_found(ref) and not ref.ambiguous and not ref.check_failed and call.args.size > 0 {
 				// ADL applies only when no local or unaliased-import match exists.
-				c.suppress_errors += 1;
-				const first_arg = check_expr(c, unit, ctx, call.args.get(0), no_type());
-				c.suppress_errors -= 1;
+				// An argument which is wrong by itself is the error to report, not the unknown name.
+				const argument = call.args.get(0);
+				const quiet = needs_type_hint(argument);
+				if quiet { c.suppress_errors += 1; }
+				const first_arg = check_expr(c, unit, ctx, argument, no_type());
+				if quiet { c.suppress_errors -= 1; }
+				else if first_arg == null { return zero; }
 				if const first_arg_value = first_arg {
 					const first_arg_type = resolved_or_null(first_arg_value.resolved_type);
 					if first_arg_type != null {
-						ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, first_arg_type);
+						ref = resolve_symbol(c, unit, "", id.base.token.value, .CHECKED, first_arg_type);
 					}
 				}
 			}
@@ -237,7 +251,7 @@ fn expand_unpacked_arguments(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 		for k in 0..tuple_type.elements.size {
 			const element = new_expr_in(unit.arena, BracketExpression, .BRACKET);
 			element.args.init(unit.arena);
-			element.struct_field_name = empty_string();
+			element.struct_field_name = "";
 			element.base.token = arg.token;
 			element.subject = unpack.subject;
 			element.tuple_index = k as i64;
@@ -255,7 +269,21 @@ fn expand_unpacked_arguments(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 	return true;
 }
 
+// An argument can be checked before its call is, to find where the called function is declared. A call
+// which already passed is not checked again while the outermost call is, or each level of nesting
+// would double the time.
 fn check_call_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression) : ?*Expression {
+	const call = cast(expr, CallExpression);
+	if c.call_depth == 0 { c.call_epoch += 1; }
+	else if call.checked_in == c.call_epoch { return expr; }
+	c.call_depth += 1;
+	const result = check_call_once(c, unit, ctx, expr);
+	c.call_depth -= 1;
+	if result != null { call.checked_in = c.call_epoch; }
+	return result;
+}
+
+fn check_call_once(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression) : ?*Expression {
 	const call = cast(expr, CallExpression);
 	if not expand_unpacked_arguments(c, unit, ctx, call) { return null; }
 	// `t::attribute(T)` is a compiler intrinsic rather than a function call.

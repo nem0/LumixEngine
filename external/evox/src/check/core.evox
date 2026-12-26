@@ -2,6 +2,7 @@
 // The Checker is split across the modules of check; they import each other freely.
 
 import "std:mem" as mem
+import "std:os" as os
 import "capi_types"
 import "token"
 import "list"
@@ -41,13 +42,91 @@ struct Checker {
 	slice_of_params : *ResolvedType;
 	comptime_stack : cptr;
 	comptime_stack_used : u64;
-	comptime_stack_exhausted : bool;
+	// an evaluation limit was hit, nothing is evaluated after that
+	comptime_aborted : bool;
+	probe : u32;       // identifies the current quiet check of a left operand and all inside it
+	probe_depth : i32; // how many of them are nested
+	call_epoch : u32;  // identifies the outermost call being checked
+	call_depth : i32;
+	interpreter_depth : i32; // nested function bodies being interpreted
+	loop_steps : u32;        // loop iterations of the current evaluation
+	keeps_temporaries : bool; // a loop iteration stored a reference, which may be into the scratch stack
 	// lets `const` globals be read while folding runtime constants
 	allow_runtime_const : bool;
 	// Canonical pointer/slice/array/nullable types: open-addressing table of types, null is empty.
-	canon_slots : cptr;
-	canon_cap : u32;
+	canon_slots : []?*ResolvedType;
 	canon_count : u32;
+	// Parallel function-body checking state.
+	work_arena : *ex_arena;
+	shared_lock : ?*os.Mutex;
+	lock_depth : i32;
+	defer_function_bodies : bool;
+	waiting_on : ?*PendingWork;
+}
+
+// Whether `owner` waits, maybe through others, for `c`: waiting for it would never end.
+// Called with the shared lock held.
+fn waits_for(owner : *Checker, c : *Checker) : bool {
+	var other = owner;
+	for _ in 0..64 {
+		if other == c { return true; }
+		const work = other.waiting_on else return false;
+		const next = work.owner else return false;
+		other = next;
+	}
+	return true;
+}
+
+// Template instances are created without the shared lock, only the list of them is guarded. So
+// another thread can find one that is still being worked on.
+fn start_work(c : *Checker, work : *PendingWork) : void {
+	work.owner = c;
+	if c.shared_lock != null { os.lock(&work.lock); } // nobody else knows about it yet
+}
+
+fn finish_work(c : *Checker, work : *PendingWork) : void {
+	lock_shared(c);
+	work.owner = null;
+	unlock_shared(c);
+	if c.shared_lock != null { os.unlock(&work.lock); }
+}
+
+// Sleeps until the work is finished. Not for its own work (recursion), nor for mutual recursion
+// between threads: then it goes on, as a single thread would.
+fn wait_for_work(c : *Checker, work : *PendingWork) : void {
+	if work.owner == null or c.shared_lock == null { return; }
+	const held = c.lock_depth;
+	lock_shared(c);
+	var blocked = false;
+	if const owner = work.owner {
+		c.waiting_on = work;
+		blocked = not waits_for(owner, c);
+	}
+	if blocked {
+		// the owner may need the shared lock
+		c.lock_depth = 1;
+		unlock_shared(c);
+		os.lock(&work.lock);
+		os.unlock(&work.lock);
+		lock_shared(c);
+		c.lock_depth = held + 1;
+	}
+	c.waiting_on = null;
+	unlock_shared(c);
+}
+
+fn lock_shared(c : *Checker) : void {
+	if const m = c.shared_lock {
+		if c.lock_depth == 0 { os.lock(m); }
+		c.lock_depth += 1;
+	}
+}
+
+fn unlock_shared(c : *Checker) : void {
+	if const m = c.shared_lock {
+		c.lock_depth -= 1;
+		if c.lock_depth == 0 { os.unlock(m); }
+	}
 }
 
 struct TemplateBinding {
@@ -135,12 +214,16 @@ fn err_int(c : *Checker, value : i64) : void {
 
 fn err_at(c : *Checker, token : Token) : void {
 	if c.suppress_errors != 0 { return; }
+	lock_shared(c);
 	var t = token;
 	report_location(&c.out, &t);
 }
 
-fn err_end(c : *Checker) : void { err(c, "
-"); }
+fn err_end(c : *Checker) : void {
+	if c.suppress_errors != 0 { return; }
+	print_text(&c.out, "\n");
+	unlock_shared(c);
+}
 
 fn error_line(c : *Checker, token : Token, message : []const u8) : void {
 	error_format(c, token, message);
@@ -248,7 +331,7 @@ fn make_struct_type(arena : *ex_arena, first_name : []const u8, first : *Resolve
 	decl.base.kind = .STRUCT;
 	decl.fields.init(arena);
 	decl.operators.init(arena);
-	decl.cached_name = empty_string();
+	decl.cached_name = "";
 	const result = new_struct_type(arena);
 	result.decl = decl;
 	add_struct_field(decl, result, first_name, first);
@@ -258,11 +341,7 @@ fn make_struct_type(arena : *ex_arena, first_name : []const u8, first : *Resolve
 }
 
 fn add_struct_field(decl : *StructExpression, result : *StructResolvedType, name : []const u8, value_type : *ResolvedType) : void {
-	var field : StructFieldDecl = undefined;
-	field.name = Token { name, .IDENTIFIER, EX_INVALID_SOURCE_LOC };
-	field.attributes = null;
-	field.type_expr = null;
-	_ = decl.fields.push(field);
+	_ = decl.fields.push({ .name = Token { name, .IDENTIFIER, EX_INVALID_SOURCE_LOC } });
 	_ = result.fields.push(ResolvedStructField { value_type, 0 });
 }
 
@@ -271,13 +350,24 @@ fn init_checker(c : *Checker, module : *Module, host : *ex_host) : void {
 	c.module = module;
 	c.out = Output { host, module, false };
 	c.suppress_errors = 0;
-	c.canon_slots = null;
-	c.canon_cap = 0;
+	c.canon_slots = zero;
 	c.canon_count = 0;
+	c.work_arena = arena;
+	c.shared_lock = null;
+	c.lock_depth = 0;
+	c.defer_function_bodies = false;
+	c.waiting_on = null;
 	c.comptime_stack = null;
 	c.comptime_stack_used = 0;
-	c.comptime_stack_exhausted = false;
+	c.comptime_aborted = false;
+	c.probe = 0;
+	c.probe_depth = 0;
+	c.call_epoch = 0;
+	c.call_depth = 0;
 	c.allow_runtime_const = false;
+	c.interpreter_depth = 0;
+	c.loop_steps = 0;
+	c.keeps_temporaries = false;
 	for i in 0..(TypeKind.META as i32) {
 		const t = alloc_zeroed(arena, ResolvedType);
 		t.kind = i as TypeKind;
@@ -386,6 +476,8 @@ fn slice_types_comparable(a : *ResolvedType, b : *ResolvedType) : bool {
 
 // A compile-time function value is the function's bytecode index.
 fn function_index(c : *Checker, function : *FunctionExpression) : u32 {
+	lock_shared(c); // instance bodies are checked without it
+	defer unlock_shared(c);
 	if function.bytecode_index == NO_INDEX {
 		function.bytecode_index = c.module.function_count;
 		c.module.function_count += 1;
@@ -522,15 +614,47 @@ fn write_type(p : *u8, t : *ResolvedType) : void {
 	_ = store_bytes(p, (&value) as cptr, 8);
 }
 
+fn hash_bytes_of(h : u64, data : *u8, size : u64) : u64 {
+	var result = h;
+	for i in 0..size { result = hash_mix(result, byte_at(data as cptr, i).* as u64); }
+	return result;
+}
+
+// Equal for values that are `comptime_values_equal`.
+fn comptime_value_hash(v : ComptimeValue) : u64 {
+	var h = hash_mix(0x9E3779B97F4A7C15, v.kind as u64);
+	if v.kind == .VALUE and is_resolved(v.value_type) and is_numeric_or_untyped(v.value_type) {
+		// numbers are equal across types
+		var number = comptime_to_f64(bytes_of(v), v.value_type.kind);
+		if number == 0.0 { number = 0.0; } // -0.0
+		return hash_bytes_of(h, from_cptr((&number) as cptr, u8), 8);
+	}
+	if v.kind == .TYPE { return hash_mix(h, type_hash(v.value_type)); }
+	// `[]T` and `[]const T` values compare by contents
+	if slice_types_comparable(v.value_type, v.value_type) {
+		const element = cast(v.value_type, SliceResolvedType).element_type;
+		h = hash_mix(h, type_hash(element));
+		if v.kind != .VALUE { return h; }
+		const value = read_slice(bytes_of(v));
+		h = hash_mix(h, value.length as u64);
+		if element.kind == .F32 or element.kind == .F64 or value.length == 0 { return h; }
+		return hash_bytes_of(h, from_cptr(value.data, u8), (value.length as u64) * (type_byte_size(element) as u64));
+	}
+	h = hash_mix(h, type_hash(v.value_type));
+	if v.kind != .VALUE or not is_resolved(v.value_type) { return h; }
+	return hash_bytes_of(h, bytes_of(v), type_byte_size(v.value_type) as u64);
+}
+
 fn comptime_values_equal(c : *Checker, a : ComptimeValue, b : ComptimeValue) : bool {
 	if a.kind != b.kind { return false; }
+	// before the relaxed rule for slice values: `[]T` and `[]const T` are different types
+	if a.kind == .TYPE { return types_equal(a.value_type, b.value_type); }
 	if a.kind == .VALUE and is_resolved(a.value_type) and is_resolved(b.value_type) and is_numeric_or_untyped(a.value_type) and is_numeric_or_untyped(b.value_type) {
 		return compare_comptime_numeric(a, b) == 0;
 	}
 	// `[]T` and `[]const T` hold the same values; every other kind requires identical types.
 	const slices_comparable = slice_types_comparable(a.value_type, b.value_type);
 	if not slices_comparable and not types_equal(a.value_type, b.value_type) { return false; }
-	if a.kind == .TYPE { return true; }
 	if a.kind != .VALUE or not is_resolved(a.value_type) { return false; }
 
 	if slices_comparable or types_equal(a.value_type, c.const_u8_slice) {
@@ -549,7 +673,7 @@ fn comptime_values_equal(c : *Checker, a : ComptimeValue, b : ComptimeValue) : b
 }
 
 // Union types are interned so `union { A, B }` is the same type as `union { B, A }`.
-// ---- canonical pointer, slice, array and nullable types: equal types share one instance.
+// Canonical pointer, slice, array and nullable types: equal types share one instance.
 // Entries are keyed by (kind, inner type pointer, extra); `inner` is only canonical itself for
 // canonical element types, which is all the fast path needs: types_equal stays the fallback.
 
@@ -576,16 +700,12 @@ fn canon_hash(kind : TypeKind, inner : *ResolvedType, extra : i64) : u32 {
 	return ((x ^ (x >> 29)) * 2654435761) as u32;
 }
 
-fn canon_slot_at(c : *Checker, index : u32) : *?*ResolvedType {
-	return from_cptr((c.canon_slots as u64 + (index as u64) * 8) as cptr, ?*ResolvedType);
-}
-
 fn canon_find(c : *Checker, kind : TypeKind, inner : *ResolvedType, extra : i64) : ?*ResolvedType {
-	if c.canon_cap == 0 { return null; }
-	const mask = c.canon_cap - 1;
+	if c.canon_slots.length == 0 { return null; }
+	const mask = (c.canon_slots.length as u32) - 1;
 	var index = canon_hash(kind, inner, extra) & mask;
 	while true {
-		const entry = canon_slot_at(c, index).*;
+		const entry = c.canon_slots[index];
 		const t = entry else return null;
 		if t.kind == kind and canon_inner(t) == inner and canon_extra(t) == extra { return t; }
 		index = (index + 1) & mask;
@@ -594,58 +714,54 @@ fn canon_find(c : *Checker, kind : TypeKind, inner : *ResolvedType, extra : i64)
 }
 
 fn canon_insert(c : *Checker, t : *ResolvedType) : void {
-	if c.canon_cap == 0 or c.canon_count * 2 >= c.canon_cap {
-		const old_cap = c.canon_cap;
+	const old_cap = c.canon_slots.length as u32;
+	if old_cap == 0 or c.canon_count * 2 >= old_cap {
 		const old_slots = c.canon_slots;
 		const new_cap : u32 = old_cap > 0 ? old_cap * 2 : 512;
-		const bytes = (new_cap as u64) * 8;
-		const memory = c.module.arena.allocate(c.module.arena.user_data, bytes, 8);
-		mem.memset(mem.bytes_from_ptr(memory, bytes as i64), 0);
-		c.canon_slots = memory;
-		c.canon_cap = new_cap;
+		c.canon_slots = alloc_slice_zeroed(c.work_arena, ?*ResolvedType, new_cap);
 		c.canon_count = 0;
 		for i in 0..old_cap {
-			const entry = from_cptr((old_slots as u64 + (i as u64) * 8) as cptr, ?*ResolvedType).*;
-			if const existing = entry { canon_insert(c, existing); }
+			if const existing = old_slots[i] { canon_insert(c, existing); }
 		}
 	}
-	const mask = c.canon_cap - 1;
+	const mask = (c.canon_slots.length as u32) - 1;
 	var index = canon_hash(t.kind, canon_inner(t), canon_extra(t)) & mask;
-	while canon_slot_at(c, index).* != null { index = (index + 1) & mask; }
-	const slot = canon_slot_at(c, index);
-	slot.* = t;
+	while c.canon_slots[index] != null { index = (index + 1) & mask; }
+	c.canon_slots[index] = t;
 	c.canon_count += 1;
 }
 
 fn get_pointer_type(c : *Checker, inner : *ResolvedType, is_const : bool) : *ResolvedType {
 	if const found = canon_find(c, .POINTER, inner, is_const ? 1 : 0) { return found; }
-	const t = make_pointer_type(c.module.arena, inner, is_const);
+	const t = make_pointer_type(c.work_arena, inner, is_const);
 	canon_insert(c, t);
 	return t;
 }
 
 fn get_slice_type(c : *Checker, element_type : *ResolvedType, is_const : bool) : *ResolvedType {
 	if const found = canon_find(c, .SLICE, element_type, is_const ? 1 : 0) { return found; }
-	const t = make_slice_type(c.module.arena, element_type, is_const);
+	const t = make_slice_type(c.work_arena, element_type, is_const);
 	canon_insert(c, t);
 	return t;
 }
 
 fn get_array_type(c : *Checker, element_type : *ResolvedType, size : i64) : *ResolvedType {
 	if const found = canon_find(c, .ARRAY, element_type, size) { return found; }
-	const t = make_array_type(c.module.arena, element_type, size);
+	const t = make_array_type(c.work_arena, element_type, size);
 	canon_insert(c, t);
 	return t;
 }
 
 fn get_nullable_type(c : *Checker, inner : *ResolvedType) : *ResolvedType {
 	if const found = canon_find(c, .NULLABLE, inner, 0) { return found; }
-	const t = make_nullable_type(c.module.arena, inner);
+	const t = make_nullable_type(c.work_arena, inner);
 	canon_insert(c, t);
 	return t;
 }
 
 fn get_union_type(c : *Checker, members : *Vec(*ResolvedType)) : *ResolvedType {
+	lock_shared(c);
+	defer unlock_shared(c);
 	const unique = new_type_list(c.module.arena);
 	for i in 0..members.size {
 		const member = members.get(i);

@@ -122,46 +122,7 @@ float pullConvert(uint type, bool normalized, uint v) {
 	return (float)v;
 }
 
-// All arguments except `base` are constants, so the branches below are resolved when compiling.
-// Missing components are 0, and w is 1, like in the input assembler.
-float4 pullFloat4(ByteAddressBuffer vb, uint base, uint offset, uint type, uint components, bool normalized) {
-	float4 r = float4(0, 0, 0, 1);
-	if (components == 0) return r;
-
-	const uint address = base + offset;
-	const uint size = pullAttributeSize(type);
-	const uint bytes = components * size;
-	const bool aligned = (VERTEX_STRIDE & 3) == 0 && (offset & 3) == 0;
-
-	if (type == ATTR_FLOAT && aligned) {
-		// one wide load
-		if (components == 1) r.x = asfloat(vb.Load(address));
-		else if (components == 2) r.xy = asfloat(vb.Load2(address));
-		else if (components == 3) r.xyz = asfloat(vb.Load3(address));
-		else r = asfloat(vb.Load4(address));
-		return r;
-	}
-
-	if (aligned && bytes <= 8) {
-		// packed attribute: one load, all components are unpacked from it
-		uint2 raw = bytes > 4 ? vb.Load2(address) : uint2(vb.Load(address), 0);
-		if (components > 0) r.x = pullConvert(type, normalized, pullBits(raw, 0, size));
-		if (components > 1) r.y = pullConvert(type, normalized, pullBits(raw, 1, size));
-		if (components > 2) r.z = pullConvert(type, normalized, pullBits(raw, 2, size));
-		if (components > 3) r.w = pullConvert(type, normalized, pullBits(raw, 3, size));
-		return r;
-	}
-
-	// not aligned
-	uint mask = size == 1 ? 0xff : (size == 2 ? 0xffff : 0xffFFffFF);
-	if (components > 0) r.x = pullConvert(type, normalized, pullLoadUnaligned(vb, address) & mask);
-	if (components > 1) r.y = pullConvert(type, normalized, pullLoadUnaligned(vb, address + size) & mask);
-	if (components > 2) r.z = pullConvert(type, normalized, pullLoadUnaligned(vb, address + size * 2) & mask);
-	if (components > 3) r.w = pullConvert(type, normalized, pullLoadUnaligned(vb, address + size * 3) & mask);
-	return r;
-}
-
-// integer attributes (joint indices)
+// integer attributes (joint indices) and raw packed components for pullFloat4
 uint4 pullUint4(ByteAddressBuffer vb, uint base, uint offset, uint type, uint components) {
 	uint4 r = uint4(0, 0, 0, 0);
 	if (components == 0) return r;
@@ -185,6 +146,29 @@ uint4 pullUint4(ByteAddressBuffer vb, uint base, uint offset, uint type, uint co
 	if (components > 1) r.y = pullLoadUnaligned(vb, address + size) & mask;
 	if (components > 2) r.z = pullLoadUnaligned(vb, address + size * 2) & mask;
 	if (components > 3) r.w = pullLoadUnaligned(vb, address + size * 3) & mask;
+	return r;
+}
+
+// All arguments except `base` are constants, so the branches below are resolved when compiling.
+// Missing components are 0, and w is 1, like in the input assembler.
+float4 pullFloat4(ByteAddressBuffer vb, uint base, uint offset, uint type, uint components, bool normalized) {
+	float4 r = float4(0, 0, 0, 1);
+	if (components == 0) return r;
+
+	if (type == ATTR_FLOAT && (VERTEX_STRIDE & 3) == 0 && (offset & 3) == 0) {
+		const uint address = base + offset;
+		if (components == 1) r.x = asfloat(vb.Load(address));
+		else if (components == 2) r.xy = asfloat(vb.Load2(address));
+		else if (components == 3) r.xyz = asfloat(vb.Load3(address));
+		else r = asfloat(vb.Load4(address));
+		return r;
+	}
+
+	const uint4 raw = pullUint4(vb, base, offset, type, components);
+	if (components > 0) r.x = pullConvert(type, normalized, raw.x);
+	if (components > 1) r.y = pullConvert(type, normalized, raw.y);
+	if (components > 2) r.z = pullConvert(type, normalized, raw.z);
+	if (components > 3) r.w = pullConvert(type, normalized, raw.w);
 	return r;
 }
 

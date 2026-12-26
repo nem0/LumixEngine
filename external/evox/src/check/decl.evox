@@ -259,6 +259,16 @@ fn resolve_struct_fields(c : *Checker, unit : *Unit, sym : ?*Symbol, st : *Struc
 		}
 	}
 	cache_struct_field_offsets(st_type);
+	for i in 0..st.fields.size {
+		const field = st.fields.at(i);
+		const default_expr = field.default_expr else continue;
+		const field_type = st_type.fields.at(i).value_type;
+		var value_type = check_expr_for_target(c, unit, no_context(), default_expr, field_type) else { return false; };
+		if not can_implicitly_convert(value_type, field_type) {
+			error_format(c, default_expr.token, `Cannot convert default value for field {field.name.value} from {value_type} to {field_type}`);
+			return false;
+		}
+	}
 	return true;
 }
 
@@ -276,10 +286,10 @@ fn infer_template_arg(c : *Checker, unit : *Unit, bindings : *TemplateBindings, 
 			return bind_template_arg(c, bindings, cast(pattern, GenericIdentifierExpression).name, value);
 		case .IDENTIFIER:
 			const id = cast(pattern, IdentifierExpression);
-			if find_template_binding(bindings, id.name) != null { return bind_template_arg(c, bindings, id.name, value); }
+			if find_template_binding(bindings, id.base.token.value) != null { return bind_template_arg(c, bindings, id.base.token.value, value); }
 			if actual_type != null {
-				const ref = resolve_symbol(c, unit, empty_string(), id.name, .NAME_ONLY, no_type());
-				if not symbol_found(ref) { return bind_template_arg(c, bindings, id.name, value); }
+				const ref = resolve_symbol(c, unit, "", id.base.token.value, .NAME_ONLY, no_type());
+				if not symbol_found(ref) { return bind_template_arg(c, bindings, id.base.token.value, value); }
 			}
 		case .ARRAY_TYPE:
 			const t = actual_type else return false;
@@ -329,28 +339,88 @@ fn infer_template_arg(c : *Checker, unit : *Unit, bindings : *TemplateBindings, 
 	return types_equal(pattern_type, actual.value_type);
 }
 
-fn instantiate_function_template(c : *Checker, unit : *Unit, function : *FunctionExpression, bindings : *TemplateBindings) : ?*FunctionExpression {
-	// check cache first
+fn place_instance(map : *InstanceMap, hash : u32, index : i32) : void {
+	const mask = (map.slots.length as u32) - 1;
+	var i = hash & mask;
+	while map.slots[i].index != 0 { i = (i + 1) & mask; }
+	map.slots[i] = InstanceSlot { hash, index + 1 };
+}
+
+fn insert_instance(function : *FunctionExpression, hash : u32, index : i32) : void {
+	const map = &function.instances_by_args;
+	const old_capacity = map.slots.length as u32;
+	// keep the map at most half full
+	if (map.count + 1) as u32 * 2 > old_capacity {
+		const old_slots = map.slots;
+		const arena = function.template_function_instances.arena;
+		const new_capacity : u32 = old_capacity == 0 ? 8 : old_capacity * 2;
+		map.slots = alloc_slice_zeroed(arena, InstanceSlot, new_capacity);
+		for i in 0..old_capacity {
+			const old = old_slots[i];
+			if old.index != 0 { place_instance(map, old.hash, old.index - 1); }
+		}
+	}
+	place_instance(map, hash, index);
+	map.count += 1;
+}
+
+// The instance list was reordered.
+fn rebuild_instance_map(function : *FunctionExpression) : void {
+	function.instances_by_args = zero;
 	for i in 0..function.template_function_instances.size {
 		const instance = function.template_function_instances.at(i);
+		var hash : u64 = 0;
+		for k in 0..instance.args.size { hash = hash_mix(hash, comptime_value_hash(instance.args.get(k))); }
+		insert_instance(function, hash as u32, i);
+	}
+}
+
+fn find_instance(c : *Checker, function : *FunctionExpression, bindings : *TemplateBindings, hash : u32) : ?*TemplateFunctionInstance {
+	const map = &function.instances_by_args;
+	if map.slots.length == 0 { return null; }
+	const mask = (map.slots.length as u32) - 1;
+	var i = hash & mask;
+	while map.slots[i].index != 0 {
+		const slot = map.slots[i];
+		i = (i + 1) & mask;
+		if slot.hash != hash { continue; }
+		const instance = function.template_function_instances.at(slot.index - 1);
 		if instance.args.size != bindings.values.size { continue; }
 		var equal = true;
 		for k in 0..instance.args.size {
-			const binding = bindings.values.at(k);
-			if not comptime_values_equal(c, instance.args.get(k), binding.arg) {
+			if not comptime_values_equal(c, instance.args.get(k), bindings.values.at(k).arg) {
 				equal = false;
 				break;
 			}
 		}
-		if equal {
-			// The first instantiation may have been attempted while errors were suppressed.
-			if instance.check_failed {
-				error_format(c, function.base.token, `Instantiation of {function.base.token.value} with these arguments failed`);
-				return null;
-			}
-			return instance.instance;
-		}
+		if equal { return instance; }
 	}
+	return null;
+}
+
+fn instantiate_function_template(c : *Checker, unit : *Unit, function : *FunctionExpression, bindings : *TemplateBindings) : ?*FunctionExpression {
+	var args_hash : u64 = 0;
+	for i in 0..bindings.values.size { args_hash = hash_mix(args_hash, comptime_value_hash(bindings.values.at(i).arg)); }
+	const hash = args_hash as u32;
+
+	// The lock only guards the list of instances: finding one or adding it.
+	lock_shared(c);
+	var locked = true;
+	defer if locked { unlock_shared(c); }
+	if const instance = find_instance(c, function, bindings, hash) {
+		unlock_shared(c);
+		locked = false;
+		wait_for_work(c, &instance.signature);
+		// The first instantiation may have been attempted while errors were suppressed.
+		if instance.check_failed {
+			error_format(c, function.base.token, `Instantiation of {function.base.token.value} with these arguments failed`);
+			return null;
+		}
+		return instance.instance;
+	}
+
+	if c.comptime_aborted { return null; }
+	if out_of_stack(c, function.base.token) { return null; }
 
 	// create new instance
 	// Its failure is cached, so diagnostics are on even during a speculative check.
@@ -363,32 +433,51 @@ fn instantiate_function_template(c : *Checker, unit : *Unit, function : *Functio
 	empty.function_type = null;
 	empty.produced_type = unresolved_type();
 	empty.check_failed = false;
+	empty.promoted = false;
+	empty.signature = zero;
 	const instance = function.template_function_instances.push(empty);
+	start_work(c, &instance.signature);
 	for i in 0..bindings.values.size {
 		const binding = bindings.values.at(i);
 		var arg = binding.arg;
 		if arg.kind == .VALUE and is_resolved(arg.value_type) { arg = persist(unit.arena, arg); }
 		_ = instance.args.push(arg);
 	}
+	insert_instance(function, hash, function.template_function_instances.size - 1);
+
+	// Functions returning a type are tiny, and they are run at compile time: create them under the
+	// lock. Everything else is created without it.
+	const returns_type = function.return_type.kind == .TYPE_LITERAL and cast(function.return_type, TypeLiteralExpression).literal == .META;
+	if not returns_type {
+		unlock_shared(c);
+		locked = false;
+	}
 
 	const clone = clone_function(c, unit, function, bindings);
 	clone.base.token = function.base.token;
 	clone.is_template = false;
+	start_work(c, &clone.body_check);
 	instance.instance = clone;
 
 	var fn_type = build_function_type(c, unit, clone) else {
 		instance.check_failed = true;
 		clone.base.resolved_type = unresolved_type();
+		finish_work(c, &instance.signature);
+		finish_work(c, &clone.body_check);
 		return null;
 	};
 	instance.function_type = fn_type;
+	finish_work(c, &instance.signature);
 
-	if not check_function_body(c, unit, clone) {
-		error_line(c, clone.base.token, "Failed to check function body for template instantiation");
+	const passed = check_function_body(c, unit, clone);
+	if not passed {
+		if not c.comptime_aborted { error_line(c, clone.base.token, "Failed to check function body for template instantiation"); }
 		instance.check_failed = true;
-		clone.base.resolved_type = unresolved_type();
-		return null;
+		// other threads may be reading the type, and the compilation fails anyway
+		if c.shared_lock == null { clone.base.resolved_type = unresolved_type(); }
 	}
+	finish_work(c, &clone.body_check);
+	if not passed { return null; }
 	return clone;
 }
 
@@ -497,6 +586,7 @@ fn check_comptime_function_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : b
 			}
 		}
 	}
+	if c.defer_function_bodies { return true; }
 	return check_function_body(c, unit, function);
 }
 
@@ -716,7 +806,9 @@ fn check_runtime_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 
 	if expr.kind == .FUNCTION and not cast(expr, FunctionExpression).is_template {
 		// check_symbol already published the signature; the body must be checked here.
-		if not check_function_body(c, unit, cast(expr, FunctionExpression)) { return false; }
+		if not c.defer_function_bodies {
+			if not check_function_body(c, unit, cast(expr, FunctionExpression)) { return false; }
+		}
 	}
 
 	var expr_type = check_expr_for_target(c, unit, no_context(), expr, annotation) else { return false; };

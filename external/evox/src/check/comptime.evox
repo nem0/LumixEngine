@@ -2,6 +2,7 @@
 // comptime.evox evaluates expressions; interpret.evox runs function bodies.
 
 import "std:mem" as mem
+import "std:os" as os
 import "capi_types"
 import "token"
 import "list"
@@ -19,21 +20,42 @@ import "check/operators"
 import "check/call"
 import "check/stmt"
 
-fn fail_comptime_stack(c : *Checker) : void {
-	if c.comptime_stack_exhausted { return; }
-	c.comptime_stack_exhausted = true;
-	// Exhaustion is fatal even during a speculative, diagnostics-suppressed fold.
+// Compile-time calls and template instantiations recurse on the compiler's own stack. How much a level
+// takes depends on the code in it, so what is left of the stack is checked rather than the depth. A
+// part is kept for whatever runs between two checks: walking a type which the recursion built takes
+// more the deeper it got, so the part is relative to the size of the stack.
+def MIN_STACK_MARGIN = 131072;
+
+fn abort_comptime(c : *Checker, token : Token, message : []const u8) : void {
+	if c.comptime_aborted { return; }
+	c.comptime_aborted = true;
+	// Hitting a limit is fatal even during a speculative, diagnostics-suppressed fold.
 	const previous = c.suppress_errors;
 	c.suppress_errors = 0;
-	error_line(c, Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC }, "Compile-time evaluation exhausted its scratch stack");
+	error_line(c, token, message);
 	c.suppress_errors = previous;
+}
+
+fn out_of_stack(c : *Checker, token : Token) : bool {
+	var left : u64 = 0;
+	var size : u64 = 0;
+	os.stack_limits(&left, &size);
+	var margin = size / 4;
+	if margin < MIN_STACK_MARGIN { margin = MIN_STACK_MARGIN; }
+	if left >= margin { return false; }
+	abort_comptime(c, token, "Compile-time recursion is too deep, the compiler is running out of stack");
+	return true;
+}
+
+fn fail_comptime_stack(c : *Checker) : void {
+	abort_comptime(c, Token { "", .END_OF_FILE, EX_INVALID_SOURCE_LOC }, "Compile-time evaluation exhausted its scratch stack");
 }
 
 // Values in the scratch stack may be referenced later, so it is never reallocated.
 fn reserve_comptime_bytes(c : *Checker, size : u64) : ?*u8 {
-	if c.comptime_stack_exhausted { return null; }
+	if c.comptime_aborted { return null; }
 	if c.comptime_stack == null {
-		c.comptime_stack = c.module.arena.allocate(c.module.arena.user_data, COMPTIME_STACK_SIZE, 8);
+		c.comptime_stack = c.work_arena.allocate(c.work_arena.user_data, COMPTIME_STACK_SIZE, 8);
 		c.comptime_stack_used = 0;
 	}
 	if size > COMPTIME_STACK_SIZE - c.comptime_stack_used {
@@ -228,7 +250,7 @@ fn fold_into(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionChe
 	c.suppress_errors += 1;
 	const saved = c.comptime_stack_used;
 	const folded = eval_comptime(c, unit, expr, ctx, no_bindings(), no_frame(), no_type());
-	if folded.kind == .VALUE and is_resolved(folded.value_type) { set_expr_comptime_value(c.module.arena, expr, persist(c.module.arena, folded)); }
+	if folded.kind == .VALUE and is_resolved(folded.value_type) { set_expr_comptime_value(c.work_arena, expr, persist(c.work_arena, folded)); }
 	c.comptime_stack_used = saved;
 	c.suppress_errors -= 1;
 }
@@ -503,6 +525,8 @@ fn comptime_instance(c : *Checker, unit : *Unit, call : *CallExpression, ref : S
 
 fn eval_call(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
 	const call = cast(expr, CallExpression);
+	if c.comptime_aborted { return no_value(); }
+	if out_of_stack(c, expr.token) { return no_value(); }
 	if call.callee.kind == .TYPE_MEMBER and cast(call.callee, TypeMemberExpression).member == .ATTRIBUTE {
 		return eval_attribute_call(c, unit, call, ctx, bindings, frame);
 	}
@@ -511,10 +535,13 @@ fn eval_call(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionChe
 	if not symbol_found(ref) {
 		// A bare name that is no symbol at all cannot resolve later either.
 		if call.callee.kind == .IDENTIFIER {
-			const name = cast(call.callee, IdentifierExpression).name;
+			const name = cast(call.callee, IdentifierExpression).base.token.value;
 			var is_local = false;
 			if ctx != null { is_local = find_local(ctx, name) != null; }
-			if not is_local { error_name(c, call.callee.token, "Unknown symbol ", name); }
+			if not is_local {
+				if ref.ambiguous { error_ambiguous(c, unit, call.callee.token, name); }
+				else { error_name(c, call.callee.token, "Unknown symbol ", name); }
+			}
 		}
 		return no_value();
 	}
@@ -527,6 +554,7 @@ fn eval_call(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionChe
 	}
 	if function.is_extern { return no_value(); }
 	var function_body = function.body else return no_value();
+	wait_for_work(c, &function.body_check); // the body is run here
 
 	// Fast path: nullary function whose body is a single `return <expr>`.
 	if call.args.size == 0 {
@@ -558,8 +586,12 @@ fn eval_call(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionChe
 		add_frame_local(callee_frame, param.name.value, arg);
 	}
 
+	if c.interpreter_depth == 0 { c.loop_steps = 0; }
+	c.interpreter_depth += 1;
 	const result = eval_statement(c, unit, function_body, callee_frame);
+	c.interpreter_depth -= 1;
 	if result.kind == .TYPE and is_resolved(result.value_type) {
+		lock_shared(c);
 		// Record the produced type so inference can match a factory call pattern.
 		for i in 0..decl.template_function_instances.size {
 			const instance = decl.template_function_instances.at(i);
@@ -573,6 +605,7 @@ fn eval_call(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionChe
 			const st = cast(result.value_type, StructResolvedType);
 			if st.decl.cached_name.length == 0 { st.decl.cached_name = factory_type_name(unit.arena, decl, args); }
 		}
+		unlock_shared(c);
 	}
 	return result;
 }
@@ -631,20 +664,37 @@ fn eval_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionC
 		}
 	}
 
+	// alias.Enum.value
+	if object.kind == .MEMBER {
+		const qualified = eval_comptime(c, unit, object, ctx, bindings, frame, no_type());
+		if qualified.kind == .TYPE and is_kind(qualified.value_type, .ENUM) {
+			const value = eval_enum_access(c, qualified.value_type, member.name.value);
+			if failed(value) { error_name(c, expr.token, "Unknown enum member ", member.name.value); }
+			return value;
+		}
+		// the qualifier itself already reported why it could not be evaluated
+		if failed(qualified) { return qualified; }
+	}
+
 	if object.kind != .IDENTIFIER {
 		error_line(c, expr.token, "Expected identifier");
 		return no_value();
 	}
 
 	// enum.value
-	const qualifier = cast(object, IdentifierExpression).name;
-	const type_ref = resolve_symbol(c, unit, empty_string(), qualifier, .CHECKED, no_type());
+	const qualifier = cast(object, IdentifierExpression).base.token.value;
+	const type_ref = resolve_symbol(c, unit, "", qualifier, .CHECKED, no_type());
 	if symbol_found(type_ref) and is_kind(symbol_of(type_ref).resolved_type, .META) {
 		const inner = unwrap_meta(symbol_of(type_ref).resolved_type);
 		if inner.kind == .ENUM {
 			const value = eval_enum_access(c, inner, member.name.value);
 			if not failed(value) { return value; }
 		}
+	}
+
+	if type_ref.ambiguous {
+		error_ambiguous(c, unit, object.token, qualifier);
+		return no_value();
 	}
 
 	// namespace.*
@@ -836,7 +886,7 @@ fn eval_bitwise(c : *Checker, be : *BinaryExpression, lhs : ComptimeValue, rhs :
 }
 
 fn comptime_error(c : *Checker, message : []const u8) : ComptimeValue {
-	error_line(c, Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC }, message);
+	error_line(c, Token { "", .END_OF_FILE, EX_INVALID_SOURCE_LOC }, message);
 	return no_value();
 }
 
@@ -1074,17 +1124,44 @@ fn eval_aggregate(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Functi
 		const st = cast(t, StructResolvedType);
 		for i in 0..sl.entries.size {
 			const entry = sl.entries.at(i);
-			const field = eval_comptime(c, unit, entry.value, ctx, bindings, frame, no_type());
+			var field = eval_comptime(c, unit, entry.value, ctx, bindings, frame, no_type());
 			if failed(field) { return no_value(); }
 			const target = st.fields.at(entry.resolved_field_index);
+			if field.kind == .VALUE and not types_equal(field.value_type, target.value_type) and not (target.value_type.kind == .SLICE and is_kind(field.value_type, .ARRAY)) {
+				field = coerce_comptime_value(c, field, target.value_type);
+				if failed(field) { return no_value(); }
+			}
 			write_comptime_value(offset_of(data, target.offset as u64), target.value_type, field);
+		}
+		if sl.entries.size < st.decl.fields.size {
+			var owner_unit = unit;
+			if const owner = st.decl.cached_owner { owner_unit = owner; }
+			for field_index in 0..st.decl.fields.size {
+				var initialized = false;
+				for i in 0..sl.entries.size {
+					if sl.entries.at(i).resolved_field_index == field_index {
+						initialized = true;
+						break;
+					}
+				}
+				if initialized { continue; }
+				const default_expr = st.decl.fields.at(field_index).default_expr else return no_value();
+				var field = eval_comptime(c, owner_unit, default_expr, no_context(), no_bindings(), no_frame(), no_type());
+				if failed(field) { return no_value(); }
+				const target = st.fields.at(field_index);
+				if field.kind == .VALUE and not types_equal(field.value_type, target.value_type) and not (target.value_type.kind == .SLICE and is_kind(field.value_type, .ARRAY)) {
+					field = coerce_comptime_value(c, field, target.value_type);
+					if failed(field) { return no_value(); }
+				}
+				write_comptime_value(offset_of(data, target.offset as u64), target.value_type, field);
+			}
 		}
 	}
 	return value_of(t, data);
 }
 
 fn eval_type_syntax(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame) : ComptimeValue {
-	const arena = c.module.arena;
+	const arena = c.work_arena;
 	match expr.kind {
 		case .FUNCTION_TYPE:
 			const ft = cast(expr, FunctionTypeExpression);
@@ -1162,16 +1239,16 @@ fn eval_identifier(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Funct
 	const id = cast(expr, IdentifierExpression);
 	const token = expr.token;
 	if ctx != null {
-		if const local = find_local(ctx, id.name) {
+		if const local = find_local(ctx, id.base.token.value) {
 			if id.slot == null or same_slot(local.slot, id.slot) {
 				if local.is_comptime { return local.comptime_value; }
-				error_name(c, token, "Symbol is not a compile-time value: ", id.name);
+				error_name(c, token, "Symbol is not a compile-time value: ", id.base.token.value);
 				return no_value();
 			}
 		}
 	}
 
-	if const binding = find_template_binding(bindings, id.name) {
+	if const binding = find_template_binding(bindings, id.base.token.value) {
 		if binding.arg.kind == .TYPE { expr.resolved_type = binding.arg.value_type; }
 		if binding.arg.kind == .VALUE {
 			return copy_comptime_value(c, binding.arg.value_type, bytes_of(binding.arg) as cptr, type_byte_size(binding.arg.value_type));
@@ -1180,15 +1257,19 @@ fn eval_identifier(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Funct
 	}
 
 	if frame != null {
-		if const local = find_frame_local(frame, id.name) {
+		if const local = find_frame_local(frame, id.base.token.value) {
 			if not failed(local.value) and local.value.kind != .VALUE { return local.value; }
 			return copy_comptime_value(c, local.value_type, storage_of(local) as cptr, type_byte_size(local.value_type));
 		}
 	}
 
-	const ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, no_type());
+	const ref = resolve_symbol(c, unit, "", id.base.token.value, .CHECKED, no_type());
+	if ref.ambiguous {
+		error_ambiguous(c, unit, token, id.base.token.value);
+		return no_value();
+	}
 	if not symbol_found(ref) {
-		error_name(c, token, "Unknown symbol ", id.name);
+		error_name(c, token, "Unknown symbol ", id.base.token.value);
 		return no_value();
 	}
 	const symbol = symbol_of(ref);
@@ -1198,7 +1279,7 @@ fn eval_identifier(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Funct
 		if c.allow_runtime_const and symbol.kind == .CONST { return copy_comptime_value(c, symbol.resolved_type, symbol_bytes, symbol.comptime_byte_size); }
 	}
 	if symbol.kind != .COMPTIME {
-		error_name(c, token, "Symbol is not a compile-time value: ", id.name);
+		error_name(c, token, "Symbol is not a compile-time value: ", id.base.token.value);
 		return no_value();
 	}
 
@@ -1206,7 +1287,7 @@ fn eval_identifier(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Funct
 	if symbol.comptime_value.kind == .TYPE { return symbol.comptime_value; }
 	if not is_resolved(symbol.resolved_type) {
 		// A template has no type of its own until it is instantiated.
-		error_name(c, token, "A template has no value until it is called: ", id.name);
+		error_name(c, token, "A template has no value until it is called: ", id.base.token.value);
 		return no_value();
 	}
 	if symbol.resolved_type.kind == .META { return type_value(cast(symbol.resolved_type, MetaType).inner); }
@@ -1220,7 +1301,7 @@ fn eval_identifier(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Funct
 }
 
 fn eval_comptime(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*FunctionCheckContext, bindings : ?*TemplateBindings, frame : ?*ComptimeFrame, hint : ?*ResolvedType) : ComptimeValue {
-	if reserve_comptime_bytes(c, 0) == null { return no_value(); }
+	if reserve_comptime_bytes(c, 0) == null or out_of_stack(c, expr.token) { return no_value(); }
 	match expr.kind {
 		case .CONSTANT:
 			const ecv = expr_comptime_value(expr);
@@ -1288,7 +1369,7 @@ fn eval_comptime(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Functio
 		case .TYPE_LITERAL:
 			const kind = cast(expr, TypeLiteralExpression).literal;
 			if kind_in(kind, .VOID, .ANY) { return type_value(primitive(c, kind)); }
-			if kind == .META { return type_value(make_meta(c.module.arena, unresolved_type())); }
+			if kind == .META { return type_value(make_meta(c.work_arena, unresolved_type())); }
 			error_line(c, expr.token, "Type literal is not a compile-time constant");
 			return no_value();
 		case .UNARY: return eval_unary(c, unit, expr, ctx, bindings, frame);

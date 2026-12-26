@@ -1,0 +1,104 @@
+// Operating system primitives: windows, events, virtual memory, monotonic clock, and mutexes.
+// The platform specific code is in std:os/<platform>.
+
+import "std:os/windows" as platform
+
+enum EventKind {
+	NONE,
+	CLOSE,      // the user asked to close `window`, it stays open until close_window
+	RESIZE,     // x, y: the new size of the client area
+	PAINT,      // the window needs to be drawn again
+	KEY_DOWN,   // key
+	KEY_UP,     // key
+	MOUSE_MOVE, // x, y: position in the client area
+	MOUSE_DOWN, // button, x, y
+	MOUSE_UP    // button, x, y
+}
+
+enum WindowStyle {
+	RESIZABLE,
+	FIXED // the user can't resize or maximize it
+}
+
+struct Window {
+	handle : cptr; // the HWND on Windows, to render into
+}
+
+// The values are Windows virtual key codes.
+enum Key : u32 {
+	NONE = 0, // a key that is not listed here
+	BACKSPACE = 8, TAB,
+	ENTER = 13,
+	SHIFT = 16, CONTROL,
+	ESCAPE = 27,
+	SPACE = 32, PAGE_UP, PAGE_DOWN, END, HOME, LEFT, UP, RIGHT, DOWN,
+	INSERT = 45, DELETE,
+	NUM_0 = 48, NUM_1, NUM_2, NUM_3, NUM_4, NUM_5, NUM_6, NUM_7, NUM_8, NUM_9,
+	A = 65, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+	F1 = 112, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
+}
+
+enum MouseButton { LEFT, RIGHT, MIDDLE }
+
+struct Event {
+	kind : EventKind;
+	window : cptr; // handle of the window the event belongs to
+	key : Key;
+	button : MouseButton;
+	x : i32;
+	y : i32;
+}
+
+// Opens a visible window with a client area of the given size. Null if the system refuses.
+fn open_window(title : cstr, width : i32, height : i32, style : WindowStyle) : ?Window {
+	const handle = platform.open_window(title, width, height, style);
+	if handle == null { return null; }
+	return Window { handle };
+}
+
+fn close_window(window : Window) : void { platform.close_window(window.handle); }
+
+// Takes the next pending event. False when there is none; never waits.
+fn poll_event(event : *Event) : bool { return platform.poll_event(event); }
+
+// Waits for the next event. False when no window is open and nothing is pending.
+fn wait_event(event : *Event) : bool { return platform.wait_event(event); }
+
+// Monotonic high-resolution counter and its frequency in ticks per second.
+fn ticks() : u64 { return platform.ticks(); }
+fn ticks_per_second() : u64 { return platform.ticks_per_second(); }
+
+// Virtual memory page size in bytes.
+fn page_size() : u64 { return platform.page_size(); }
+
+// Number of logical processors (at least 1).
+fn cpu_count() : u32 { return platform.cpu_count(); }
+
+// How far the calling thread's stack can still grow, and its total size in bytes.
+fn stack_limits(left : *u64, size : *u64) : void { platform.stack_limits(left, size); }
+
+// Reserves address space without committing physical memory. Null on failure.
+fn reserve(size : u64) : cptr { return platform.reserve(size); }
+
+// Commits read/write memory within a reserved region.
+fn commit(address : cptr, size : u64) : bool { return platform.commit(address, size); }
+
+// Releases a region returned by `reserve`.
+fn release(address : cptr, size : u64) : void { platform.release(address, size); }
+
+// Allocates read/write memory intended to be turned executable via `protect_exec`.
+fn alloc_exec(size : u64) : cptr { return platform.alloc_exec(size); }
+
+// Switches an `alloc_exec` region to execute/read and flushes the instruction cache.
+fn protect_exec(address : cptr, size : u64) : bool { return platform.protect_exec(address, size); }
+
+// Releases a region returned by `alloc_exec`.
+fn free_exec(address : cptr, size : u64) : void { platform.free_exec(address, size); }
+
+// Zero-initialized mutual exclusion lock.
+struct Mutex {
+	handle : cptr;
+}
+
+fn lock(m : *Mutex) : void { platform.lock(&m.handle); }
+fn unlock(m : *Mutex) : void { platform.unlock(&m.handle); }

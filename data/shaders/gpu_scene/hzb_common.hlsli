@@ -95,9 +95,24 @@ struct HZBUniforms {
 	uint2 pad;
 };
 
+float4 projectRowPoint(float4 vp[4], float3 p) {
+	const float4 p4 = float4(p, 1.0);
+	return float4(dot(vp[0], p4), dot(vp[1], p4), dot(vp[2], p4), dot(vp[3], p4));
+}
+
+float4 projectRowVector(float4 vp[4], float3 v) {
+	return float4(dot(vp[0].xyz, v), dot(vp[1].xyz, v), dot(vp[2].xyz, v), dot(vp[3].xyz, v));
+}
+
+void projectRowBox(float4 vp[4], float3 origin, float3 vx, float3 vy, float3 vz, out float4 c0, out float4 cx, out float4 cy, out float4 cz) {
+	c0 = projectRowPoint(vp, origin);
+	cx = projectRowVector(vp, vx);
+	cy = projectRowVector(vp, vy);
+	cz = projectRowVector(vp, vz);
+}
+
 bool isOccludedSphere(float3 center, float radius, float4 vp[4], uint hzb_tex, float2 hzb_size, uint hzb_mips, bool coarse_first) {
-	const float4 p = float4(center, 1);
-	const float4 clip = float4(dot(vp[0], p), dot(vp[1], p), dot(vp[2], p), dot(vp[3], p));
+	const float4 clip = projectRowPoint(vp, center);
 	const float2 row_scale = float2(length(vp[0].xyz), length(vp[1].xyz)) * radius;
 	return isOccludedClip(clip, radius, row_scale, hzb_tex, hzb_size, hzb_mips, coarse_first);
 }

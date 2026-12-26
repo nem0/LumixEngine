@@ -1,0 +1,559 @@
+import "../tests/harness"
+import "runtime"
+
+fn t_ScientificNotationRuntimeValues() : void {
+	load("
+fn small() : f32 { return 2.328306436996595e-10; }
+fn large() : f32 { return 1.25E+3; }
+	", false);
+	call("small", .EX_CALL_RESULT_OK);
+	const task = step.task else { missing(); return; };
+	const small = ex_task_to_f32(task, -1);
+	check(small > 0.0 and small < 0.000001, "wrong small value");
+	call("large", .EX_CALL_RESULT_OK);
+	expect_f32(1250.0);
+}
+
+fn t_NullCPtrRuntime() : void {
+	load("
+fn main() : cptr {
+	return null;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	const task = step.task else { missing(); return; };
+	check(ex_task_to_ptr(task, -1) == null, "not null");
+}
+
+fn types_tests() : void {
+	compiles("ExtendedScalarTypesTypecheck", "
+fn main() : i32 {
+	const a : i8 = 10;
+	const b : u8 = 20;
+	const c : i16 = 30;
+	const d : u16 = 40;
+	const e : i64 = 50;
+	const f : u64 = 60;
+	const g : f64 = 1;
+	return a as i32 + b as i32 + c as i32 + d as i32 + e as i32 + f as i32 + g as i32;
+}
+	");
+
+	compiles("UntypedLiteralsUseExpectedTypes", "
+struct Pair {
+	x : u8;
+	y : f64;
+}
+
+fn takes_f32(v : f32) : f32 {
+	return v;
+}
+
+fn takes_i16(v : i16) : i16 {
+	return v;
+}
+
+fn returns_i64() : i64 {
+	return 42;
+}
+
+fn main() : f32 {
+	const a : i8 = 10;
+	const b : u16 = 20;
+	const c : f64 = 1.5;
+	const d = Pair { 255, 2.5 };
+	return takes_f32(12) + takes_i16(3) as f32 + d.y as f32 + returns_i64() as f32 + a as f32 + b as f32 + c as f32;
+}
+	");
+
+	returns("RuneLiteralConcretizesToU8Runtime", "
+fn main() : i32 {
+	const digit : u8 = '0';
+	return digit as i32;
+}
+	", "main", 48);
+
+	compiles("RuneLiteralConcretizesInU8Comparison", "
+fn is_digit_zero(value : u8) : bool {
+	return value == '0';
+}
+	");
+
+	returns("RuneLiteralEscapesRuntime", "
+fn main() : i32 {
+	if '\\n' != 10 or '\\r' != 13 or '\\t' != 9 or '\\0' != 0 { return 1; }
+	if '\\'' != 39 or '\\\\' != 92 or '\\\"' != 34 or '\\`' != 96 { return 2; }
+	if '\\x41' != 65 or '\\xff' != 255 { return 3; }
+	return 0;
+}
+	", "main", 0);
+
+	rejects("RuneLiteralRejectsUnknownEscape", "
+const a = '\\q';
+	");
+
+	rejects("RuneLiteralRejectsLoneBackslash", "
+const a = '\\';
+	");
+
+	rejects("RuneLiteralRejectsTwoEscapes", "
+const a = '\\n\\n';
+	");
+
+	returns("RuneLiteralUnicodeCodePointRuntime", "
+fn main() : i32 {
+	const rune : u32 = '😀';
+	return rune as i32;
+}
+	", "main", 128512);
+
+	compiles("RuneLiteralUsesUntypedIntegerContexts", "
+fn takes_i16(value : i16) : i16 { return value; }
+
+fn main() : i32 {
+	const default_value = 'A';
+	const assigned : i16 = 'B';
+	comptime comptime_value : i16 = 'C';
+	const called = takes_i16('D');
+	const cast = 'E' as i16;
+	const arithmetic = assigned + 'F';
+	if typeof(default_value) != i32 { var impossible : MissingType = undefined; }
+	return called as i32 + cast as i32 + arithmetic as i32 + comptime_value as i32;
+}
+	");
+
+	rejects("RuneLiteralRejectsValuesOutsideExpectedType", "
+fn main() : void {
+	const value : u8 = '😀';
+}
+	");
+
+	compiles("UntypedConstantExpressionsUseExpectedTypes", "
+fn takes_f32(v : f32) : f32 {
+	return v;
+}
+
+fn returns_i16() : i16 {
+	return 10 + 20;
+}
+
+fn main() : f32 {
+	const value : f32 = 12 + 13;
+	return value + takes_f32(20 + 5) + returns_i16() as f32;
+}
+	");
+
+	compiles("UntypedLiteralsConcretizeInAllContextsWithUnion", "
+fn main() : void {
+	const u : union { i8, bool } = 1;
+}
+	");
+
+	rejects("ComptimeUntypedIntegerMustFitAnnotatedType", "
+comptime value : i8 = 128;
+	");
+
+	rejects("ComptimeUntypedIntegerUnionMustBeUnambiguous", "
+comptime value : union { i8, i16 } = 1;
+	");
+
+	compiles("UntypedIntegerLiteralsInferI64ForLargeValues", "
+fn takes_i64(v : i64) : void {
+}
+
+fn main() : void {
+	const value = 2147483648;
+	const negative = -2147483649;
+	takes_i64(value);
+	takes_i64(negative);
+}
+	");
+
+	compiles("UntypedIntegerExpressionsInferI64ForLargeValues", "
+fn takes_i64(v : i64) : void {
+}
+
+fn main() : void {
+	const value = 2147483648 + 1;
+	takes_i64(value);
+}
+	");
+
+	compiles("UntypedIntegerLiteralI64MinCompiles", "
+fn takes_i64(v : i64) : void {
+}
+
+fn main() : void {
+	const value = -9223372036854775808;
+	takes_i64(value);
+}
+	");
+
+	rejects("UntypedIntegerLiteralU64MaxComparisonRejectsNegativeLiteral", "
+fn main() : bool {
+	return 18446744073709551615 == -1;
+}
+	");
+
+	compiles("UntypedIntegerLiteralU64MaxComparisonWithExplicitCast", "
+fn main() : bool {
+	return 18446744073709551615 == (-1 as u64);
+}
+	");
+
+	compiles("UntypedIntegerLiteralU64MaxCompiles", "
+fn main() : void {
+	const x = 18446744073709551615;
+}
+	");
+
+	rejects("UntypedIntegerLiteralTooLargeForU64Fails", "
+fn main() : void {
+	const x = 18446744073709551616;
+}
+	");
+
+	rejects("UntypedIntegerConstantMustFitSignedType", "
+fn main() : i8 {
+	return 128;
+}
+	");
+
+	rejects("UntypedNegativeIntegerDoesNotFitUnsignedType", "
+fn main() : u8 {
+	return -1;
+}
+	");
+
+	rejects("UntypedIntegerMustBeExactlyRepresentableAsFloat", "
+fn main() : f32 {
+	return 16777217;
+}
+	");
+
+	rejects("UntypedNegativeIntegerMustBeExactlyRepresentableAsFloat", "
+fn main() : f32 {
+	return -16777217;
+}
+	");
+
+	rejects("UntypedIntegerMustBeExactlyRepresentableAsDouble", "
+fn main() : f64 {
+	return 9007199254740993;
+}
+	");
+
+	rejects("UntypedNegativeIntegerMustBeExactlyRepresentableAsDouble", "
+fn main() : f64 {
+	return -9007199254740993;
+}
+	");
+
+	rejects("UntypedFloatConstantMustFitExpectedType", "
+fn main() : f32 {
+	return 340282400000000000000000000000000000000.0;
+}
+	");
+
+	rejects("DecimalLiteralDoesNotConcretizeToInteger", "
+fn main() : i32 {
+	const a : i32 = 1.5;
+	return a;
+}
+	");
+
+	// A struct field whose type is a function returning a nullable of that same
+	// struct is a valid reference cycle (the function holds a pointer-sized value,
+	// not an inline layout cycle). resolveSignature must not treat this as a
+	// definition cycle.
+	compiles("SelfReferentialStructFunctionFieldCompiles", "
+struct Node {
+	next : fn() : ?Node;
+}
+	");
+
+	compiles("FunctionTypeNamedParametersCompile", "
+comptime Handler = fn(*i32, comptime type, value : i32, f32, enabled : bool) : void;
+
+struct Callbacks {
+	unary : fn(value : i32) : i32;
+	mixed : fn(left : i32, f32, right : bool) : void;
+}
+
+fn identity(value : i32) : i32 {
+	return value;
+}
+
+fn main() : i32 {
+	const callback : fn(argument : i32) : i32 = identity;
+	return callback(42);
+}
+	");
+
+	rejects("FunctionTypePointerQualifierIsPartOfType", "
+fn set(value : *i32) : void { value.* = 7; }
+const callback : fn(value : i32) : void = set;
+	");
+
+	returns("FunctionTypePointerQualifierIndirectCall", "
+fn set(value : *i32) : void { value.* = 7; }
+const callback : fn(value : *i32) : void = set;
+
+fn main() : i32 {
+	var value : i32 = 1;
+	callback(&value);
+	return value;
+}
+	", "main", 7);
+
+	rejects("IndirectByValueStructRecursionFails", "
+struct A {
+	b : B;
+}
+
+struct B {
+	a : A;
+}
+	");
+
+	compiles("NullCanInitializeCPtr", "
+fn main() : cptr {
+	return null;
+}
+	");
+
+	begin("NumericLiteralDigitSeparatorsRuntime");
+	load("
+fn main() : bool {
+	return 18_446_744_073_709_551_615 as u64 == 18446744073709551615 as u64
+		and 12_345.625_0 == 12345.625;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_bool(1);
+	end();
+
+	begin("HexadecimalIntegerLiteralsRuntime");
+	load("
+fn main() : bool {
+	return 0xABC == 2748
+		and 0Xabc == 2748
+		and 0xFF_FF == 65535
+		and 0xFFFF_FFFF_FFFF_FFFF as u64 == 18446744073709551615 as u64;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_bool(1);
+	end();
+
+	begin("ScientificNotationLiterals");
+	must_compile("
+fn main() : f32 {
+	return 2.328306436996595e-10;
+}
+	");
+	must_compile("
+fn main() : f64 {
+	return 1.25E+3;
+}
+	");
+	end();
+
+	begin("MalformedScientificNotationLiterals");
+	must_reject("
+fn main() : f32 {
+	return 1e;
+}
+	");
+	must_reject("
+fn main() : f32 {
+	return 1e-;
+}
+	");
+	end();
+
+	begin("RuneLiteralRequiresExactlyOneCodePoint");
+	must_reject("
+fn main() : void {
+	const value : i32 = '';
+}
+	");
+	must_reject("
+fn main() : void {
+	const value : i32 = 'ab';
+}
+	");
+	end();
+
+	begin("UntypedLiteralsConcretizeInAllContexts");
+	must_compile("
+struct Pair { value : i16; }
+struct Box { value : i16; }
+
+operator +(lhs : Box, rhs : i16) : i16 { return lhs.value + rhs; }
+fn takes_i16(value : i16) : i16 { return value; }
+fn takes_comptime(value : comptime i16) : i16 { return value; }
+fn returns_i16() : i16 { return 1; }
+fn identity(value : $T) : T { return value; }
+
+comptime global_value : i16 = 1;
+comptime Number = union { i32, []const u8 };
+
+fn main() : i32 {
+	var assigned : i16 = 0;
+	assigned = 2;
+	const annotated : i16 = 3;
+	comptime local_value : i16 = 4;
+	const array : [2]i16 = [5, 6];
+	const pair = Pair { 7 };
+	const call = takes_i16(8);
+	const comptime_call = takes_comptime(9);
+	const returned = returns_i16();
+	const wide : i64 = 10;
+	const arithmetic = wide + 11;
+	const conditional = true ? wide : 12;
+	const overloaded = Box { 13 } + 14;
+	const cast = 15 as i16;
+	const inferred = identity(16);
+	const default_value = 17;
+	const union_value : Number = 18;
+
+	for index in 0..array.length {
+		if typeof(index) != isize { var impossible : MissingType = undefined; }
+	}
+	match wide {
+		case 10: {}
+		case: {}
+	}
+
+	if typeof(global_value) != i16 { var impossible : MissingType = undefined; }
+	if typeof(assigned) != i16 { var impossible : MissingType = undefined; }
+	if typeof(annotated) != i16 { var impossible : MissingType = undefined; }
+	if typeof(local_value) != i16 { var impossible : MissingType = undefined; }
+	if typeof(array[0]) != i16 { var impossible : MissingType = undefined; }
+	if typeof(pair.value) != i16 { var impossible : MissingType = undefined; }
+	if typeof(call) != i16 { var impossible : MissingType = undefined; }
+	if typeof(comptime_call) != i16 { var impossible : MissingType = undefined; }
+	if typeof(returned) != i16 { var impossible : MissingType = undefined; }
+	if typeof(arithmetic) != i64 { var impossible : MissingType = undefined; }
+	if typeof(conditional) != i64 { var impossible : MissingType = undefined; }
+	if typeof(overloaded) != i16 { var impossible : MissingType = undefined; }
+	if typeof(cast) != i16 { var impossible : MissingType = undefined; }
+	if typeof(inferred) != i32 { var impossible : MissingType = undefined; }
+	if typeof(default_value) != i32 { var impossible : MissingType = undefined; }
+	if typeof(union_value) != Number { var impossible : MissingType = undefined; }
+	return 0;
+}
+	");
+	must_reject("
+fn main() : void {
+	const ambiguous : union { i32, i64 } = 1;
+}
+	");
+	must_reject("
+fn main() : void {
+	const ambiguous : union { i8, i16 } = 255;
+}
+	");
+	end();
+
+	begin("UntypedComptimeBindingsRemainUntypedUntilConsumed");
+	load("
+comptime integer = 12;
+comptime decimal = 1.5;
+
+fn as_i8() : i8 { return integer; }
+fn as_i64() : i64 { return integer; }
+fn as_f32() : f32 { return decimal; }
+fn as_f64() : f64 { return decimal; }
+	", false);
+	call("as_i8", .EX_CALL_RESULT_OK);
+	expect_i8(12);
+	call("as_i64", .EX_CALL_RESULT_OK);
+	expect_i64(12);
+	call("as_f32", .EX_CALL_RESULT_OK);
+	expect_f32(1.5);
+	call("as_f64", .EX_CALL_RESULT_OK);
+	expect_f64(1.5);
+	must_reject("
+comptime integer = 12;
+comptime T = typeof(integer);
+	");
+	must_reject("
+comptime decimal = 1.5;
+comptime T = typeof(decimal);
+	");
+	end();
+
+	begin("UntypedNumericExpressionsUseDefaultTypes");
+	must_reject("
+fn takes_i64(v : i64) : void {
+}
+
+fn main() : void {
+	const value = 12 + 13;
+	takes_i64(value);
+}
+	");
+	must_compile("
+fn takes_f64(v : f64) : void {
+}
+
+fn main() : void {
+	const value = 1.5;
+	takes_f64(value);
+}
+	");
+	must_reject("
+fn takes_f32(v : f32) : void {
+}
+
+fn main() : void {
+	const value = 1.5;
+	takes_f32(value);
+}
+	");
+	end();
+
+	begin("NumericLiteralDigitSeparatorsRejectInvalidPlacement");
+	must_reject("
+fn main() : void { const x = 1__0; }
+	");
+	must_reject("
+fn main() : void { const x = 1_; }
+	");
+	must_reject("
+fn main() : void { const x = 1_.0; }
+	");
+	must_reject("
+fn main() : void { const x = 1._0; }
+	");
+	end();
+
+	begin("HexadecimalIntegerLiteralsRejectInvalidForms");
+	must_reject("
+fn main() : void { const x = 0x; }
+	");
+	must_reject("
+fn main() : void { const x = 0x_1; }
+	");
+	must_reject("
+fn main() : void { const x = 0x1_; }
+	");
+	must_reject("
+fn main() : void { const x = 0x1__2; }
+	");
+	must_reject("
+fn main() : void { const x = 0xG; }
+	");
+	must_reject("
+fn main() : void { const x = 0x1_0000_0000_0000_0000; }
+	");
+	end();
+	begin("ScientificNotationRuntimeValues");
+	t_ScientificNotationRuntimeValues();
+	end();
+	begin("NullCPtrRuntime");
+	t_NullCPtrRuntime();
+	end();
+}

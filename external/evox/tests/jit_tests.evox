@@ -1,0 +1,818 @@
+import "../tests/harness"
+import "std:mem" as mem
+import "jit_loader"
+import "capi"
+import "debugger"
+import "runtime"
+import "bytecode"
+import "arena"
+import "capi_types"
+import "base"
+
+// a runtime with one task
+struct Session {
+	runtime : ?*ex_runtime;
+	task : ?*ex_task;
+}
+
+export fn jit_native_add(runtime : cptr, frame : ex_call_frame) : void {
+	const arguments = mem.bytes_from_ptr(frame.args, 8) as []i32;
+	from_cptr(frame.result, i32).* = arguments[0] + arguments[1];
+}
+
+fn open_session(bytecode : *ex_bytecode, host : *ex_host, enable_jit : bool) : Session {
+	var session : Session = zero;
+	var options = ex_runtime_options { .enable_jit = enable_jit };
+	session.runtime = ex_runtime_create(bytecode, host, (&options) as cptr);
+	const runtime = session.runtime else { check(false, "no runtime"); return session; };
+	_ = ex_runtime_set_native_resolver(runtime, test_native_resolver as cptr, null);
+	session.task = ex_task_create(runtime);
+	const task = session.task else { check(false, "no task"); return session; };
+	return session;
+}
+
+fn close(session : Session) : void {
+	if const task = session.task { ex_task_destroy(task); }
+	if const runtime = session.runtime { ex_runtime_destroy(runtime); }
+}
+
+fn i64_of(session : Session) : i64 {
+	const task = session.task else return 0;
+	return ex_task_to_i64(task, -1);
+}
+
+fn u64_of(session : Session) : u64 {
+	const task = session.task else return 0;
+	return ex_task_to_u64(task, -1);
+}
+
+fn f64_of(session : Session) : f64 {
+	const task = session.task else return 0.0;
+	return ex_task_to_f64(task, -1);
+}
+
+fn f32_of(session : Session) : f32 {
+	const task = session.task else return 0.0;
+	return ex_task_to_f32(task, -1);
+}
+
+fn bool_of(session : Session) : i32 {
+	const task = session.task else return -1;
+	return ex_task_to_bool(task, -1);
+}
+
+fn is_compiled(runtime : ?*ex_runtime, function : u32) : bool {
+	const present = runtime else return false;
+	if present.jit == null { return false; }
+	const jit = from_cptr(present.jit, ex_jit_state);
+	const entries = mem.bytes_from_ptr(jit.entries, jit.function_count as i64 * 8) as []u64;
+	return entries[function] != 0;
+}
+
+fn function_at(bytecode : *ex_bytecode, index : u32) : ?*ex_function_bc {
+	const functions = bytecode.functions else return null;
+	return raw_element_at(functions as cptr, index, ex_function_bc);
+}
+
+// Every opcode except YIELD is JIT-compiled, so tests which need a function to stay in the VM append an
+// unreachable INVALID instruction to it
+var vm_code : [4][1024]u8 = undefined;
+var vm_code_count : i32 = 0;
+
+fn force_vm(bytecode : *ex_bytecode, name : []const u8) : void {
+	const function = function_at(bytecode, function_index(bytecode, name)) else { check(false, "no such function"); return; };
+	const size = function.code_size as isize;
+	if size + 4 > 1024 { check(false, "function too big"); return; }
+	const storage = (&vm_code[vm_code_count][0]) as cptr;
+	vm_code_count += 1;
+	const bytes = mem.bytes_from_ptr(storage, size as i64 + 4) as []u8;
+	mem.memcpy(mem.bytes_from_ptr(storage, size as i64), mem.bytes_from_ptr(function.code, size as i64));
+	bytes[size] = Op.INVALID as u8;
+	bytes[size + 1] = 0;
+	bytes[size + 2] = 0;
+	bytes[size + 3] = 0;
+	function.code = storage;
+	function.code_size += 4;
+}
+
+// hand written bytecode
+var words : [64]u32 = undefined;
+var word_count : i32 = 0;
+var more_words : [16]u32 = undefined;
+var more_word_count : i32 = 0;
+var raw_functions : [3]ex_function_bc = undefined;
+var raw_bytecode : ex_bytecode = undefined;
+var raw_host : ex_host = undefined;
+
+fn emit(word : u32) : void {
+	words[word_count] = word;
+	word_count += 1;
+}
+
+fn emit_abc(op : Op, a : u8, b : u8, c : u8) : void { emit(insn_abc(op as u8, a, b, c)); }
+fn emit_ad(op : Op, a : u8, d : u16) : void { emit(insn_ad(op as u8, a, d)); }
+
+fn script_function(name : []const u8, code : cptr, count : i32, param_size : u32, return_size : u32, frame_size : u32, return_kind : ex_type_kind) : ex_function_bc {
+	var function : ex_function_bc = zero;
+	function.name = view(name);
+	function.kind = .EX_FUNCTION_SCRIPT;
+	function.param_size = param_size;
+	function.return_size = return_size;
+	function.frame_size = frame_size;
+	function.return_kind = return_kind;
+	function.code = code;
+	function.code_size = (count * 4) as u32;
+	return function;
+}
+
+fn begin_raw() : void {
+	word_count = 0;
+	more_word_count = 0;
+	new_host(&raw_host);
+	for i in 0..3 { raw_functions[i] = zero; }
+	raw_bytecode = zero;
+	raw_bytecode.host = (&raw_host) as cptr;
+	raw_bytecode.arena = (&raw_host.arena) as cptr;
+}
+
+fn link_raw(count : u32) : void {
+	raw_bytecode.functions = &raw_functions[0];
+	raw_bytecode.function_count = count;
+	raw_bytecode.function_capacity = count;
+}
+
+fn end_raw() : void { ex_default_arena_destroy(&raw_host.arena); }
+
+// runs `name` in a JIT and in a VM runtime, both have to succeed
+fn run_both_engines(jit : Session, vm : Session, name : []const u8, args : cptr, args_size : u32) : void {
+	check(ex_call(jit.task, view(name), args, args_size) == .EX_CALL_RESULT_OK, "the JIT call failed");
+	check(ex_call(vm.task, view(name), args, args_size) == .EX_CALL_RESULT_OK, "the VM call failed");
+}
+
+fn cast_enum(kind : ex_type_kind) : void {
+	begin_raw();
+	defer end_raw();
+	// r0 = 0x80000001; CAST r0, r0 (ENUM -> kind)
+	emit_abc(.LOAD_CONST_32, 0, 0, 0);
+	emit(0x80000001);
+	emit_abc(.CAST, 0, 0, 0);
+	emit(ex_type_kind.EX_TYPE_ENUM as u32 | (kind as u32 << 8));
+	emit_abc(.RETURN_BASE, 0, 0, 0);
+	raw_functions[1] = script_function("cast_enum", (&words[0]) as cptr, word_count, 0, 8, 16, kind);
+	link_raw(2);
+	const jit = open_session(&raw_bytecode, &raw_host, true);
+	defer close(jit);
+	const vm = open_session(&raw_bytecode, &raw_host, false);
+	defer close(vm);
+	const runtime = vm.runtime else return;
+	check(runtime.jit == null, "the VM runtime has a JIT");
+	run_both_engines(jit, vm, "cast_enum", null, 0);
+	if not step_ok { return; }
+	if kind == .EX_TYPE_I64 {
+		check(i64_of(vm) == 2147483649 and i64_of(jit) == 2147483649, "wrong i64");
+	}
+	else if kind == .EX_TYPE_U64 {
+		check(u64_of(vm) == 2147483649 and u64_of(jit) == 2147483649, "wrong u64");
+	}
+	else {
+		check(f64_of(vm) == 2147483649.0 and f64_of(jit) == 2147483649.0, "wrong f64");
+	}
+}
+
+fn cast_to_bool(is_f64 : bool) : void {
+	begin_raw();
+	defer end_raw();
+	const source_kind = is_f64 ? ex_type_kind.EX_TYPE_F64 : ex_type_kind.EX_TYPE_F32;
+	emit_abc(.CAST, 0, 0, 0);
+	emit(source_kind as u32 | (ex_type_kind.EX_TYPE_BOOL as u32 << 8));
+	emit_abc(.RETURN_BASE, 0, 0, 0);
+	const param_size : u32 = is_f64 ? 8 : 4;
+	raw_functions[1] = script_function("cast_fb", (&words[0]) as cptr, word_count, param_size, 1, 16, .EX_TYPE_BOOL);
+	link_raw(2);
+	const jit = open_session(&raw_bytecode, &raw_host, true);
+	defer close(jit);
+	const vm = open_session(&raw_bytecode, &raw_host, false);
+	defer close(vm);
+	const values : [5]f64 = [0.0, -0.0, 0.5, -0.5, 1.5];
+	const expected : [5]i32 = [0, 0, 1, 1, 1];
+	for i in 0..values.length {
+		var wide : f64 = values[i];
+		var narrow : f32 = values[i] as f32;
+		const argument = is_f64 ? (&wide) as cptr : (&narrow) as cptr;
+		run_both_engines(jit, vm, "cast_fb", argument, param_size);
+		if not step_ok { return; }
+		check(bool_of(jit) == expected[i], "wrong JIT bool");
+		check(bool_of(vm) == expected[i], "wrong VM bool");
+	}
+}
+
+// LOAD_PTR/STORE_PTR of 16 bytes between overlapping ranges must behave like memmove
+fn overlap(is_store : bool) : void {
+	begin_raw();
+	defer end_raw();
+	emit_ad(.LOAD_I16_64, 0, 11);
+	emit_ad(.LOAD_I16_64, 1, 22);
+	emit_ad(.LOAD_I16_64, 2, 33);
+	// r4 (offset 32) = the address of the frame
+	emit_abc(.FRAME_PTR, 4, 0, 0);
+	emit(0);
+	if not is_store {
+		// dst = 8, ptr = 32, offset = 0, size = 16
+		emit_abc(.LOAD_PTR, 0, 0, 0);
+		emit(8);
+		emit(32);
+		emit(0);
+		emit(16);
+	}
+	else {
+		// ptr = 32, offset = 8, src = 0, size = 16
+		emit_abc(.STORE_PTR, 0, 0, 0);
+		emit(32);
+		emit(8);
+		emit(0);
+		emit(16);
+	}
+	// r0 = r1 * 100 + r2, a broken overlap gives 1111 instead of 1122
+	emit_ad(.LOAD_I16_64, 5, 100);
+	emit_abc(.MUL_I64, 1, 1, 5);
+	emit_abc(.ADD_I64, 0, 1, 2);
+	emit_abc(.RETURN_BASE, 0, 0, 0);
+	raw_functions[1] = script_function("test_overlap", (&words[0]) as cptr, word_count, 0, 8, 64, .EX_TYPE_I64);
+	link_raw(2);
+	const jit = open_session(&raw_bytecode, &raw_host, true);
+	defer close(jit);
+	const vm = open_session(&raw_bytecode, &raw_host, false);
+	defer close(vm);
+	run_both_engines(jit, vm, "test_overlap", null, 0);
+	if not step_ok { return; }
+	check(i64_of(vm) == 1122, "wrong VM result");
+	check(i64_of(jit) == 1122, "wrong JIT result");
+}
+
+var seen_task : ?*ex_task = null;
+var seen_depth : u32 = 0;
+var seen_expected_caller : []const u8 = "";
+var seen_caller_ok : bool = false;
+
+export fn inspect_stack_native(runtime : cptr, frame : ex_call_frame) : void {
+	const task = seen_task else return;
+	seen_depth = ex_debug_stack_depth(task);
+	seen_caller_ok = seen_depth > 0 and string_from_view(ex_debug_frame_function_name(task, 0)) == seen_expected_caller;
+	from_cptr(frame.result, i32).* = seen_depth as i32;
+}
+
+var fail_allocations : bool = false;
+
+export fn failing_allocate(userdata : cptr, size : u64, align : u64) : cptr {
+	if fail_allocations { return null; }
+	return mem.alloc(size as isize, align as isize) as cptr;
+}
+
+export fn failing_deallocate(userdata : cptr, ptr : cptr) : void {
+	if ptr != null { mem.free(mem.bytes_from_ptr(ptr, 0)); }
+}
+
+fn frame_is(task : ?*ex_task, frame : u32, function : []const u8) : void {
+	check(string_from_view(ex_debug_frame_function_name(task, frame)) == function, "wrong function in a frame");
+}
+
+struct VmJitCase { function : []const u8; x : i64; y : i64; }
+
+fn same_in_vm_and_jit(vm : ?*ex_runtime, jit : ?*ex_runtime, c : VmJitCase) : void {
+	const vm_runtime = vm else return;
+	const jit_runtime = jit else return;
+	const vm_task = ex_task_create(vm_runtime) else return;
+	defer ex_task_destroy(vm_task);
+	const jit_task = ex_task_create(jit_runtime) else return;
+	defer ex_task_destroy(jit_task);
+	var args : [2]i64 = [c.x, c.y];
+	const vm_result = ex_call(vm_task, view(c.function), (&args[0]) as cptr, 16);
+	const jit_result = ex_call(jit_task, view(c.function), (&args[0]) as cptr, 16);
+	check(vm_result == jit_result, c.function);
+	if vm_result != .EX_CALL_RESULT_OK or not step_ok { return; }
+	var vm_size : u32 = 0;
+	var jit_size : u32 = 0;
+	const vm_value = ex_task_result(vm_task, &vm_size);
+	const jit_value = ex_task_result(jit_task, &jit_size);
+	check(vm_size == jit_size, c.function);
+	if not step_ok { return; }
+	check(mem.bytes_from_ptr(vm_value, vm_size as i64) as []u8 == mem.bytes_from_ptr(jit_value, jit_size as i64) as []u8, c.function);
+}
+
+fn call_ints(session : Session, function : []const u8, x : i64, y : i64, expected : ex_call_result) : void {
+	var args : [2]i64 = [x, y];
+	check(ex_call(session.task, view(function), (&args[0]) as cptr, 16) == expected, function);
+}
+
+fn t_JitNestedNativeCallPreservesCallDepth() : void {
+	native("native_add", jit_native_add as cptr);
+	load("
+extern fn native_add(a : i32, b : i32) : i32;
+
+var g_after_count : i32 = 0;
+
+fn jit_inner(x : i32) : i32 {
+	if x > 100 { return jit_inner(x - 1); }
+	return native_add(x, 10);
+}
+
+fn jit_outer(x : i32) : i32 {
+	if x > 100 { return jit_outer(x - 1); }
+	return jit_inner(x) + 1;
+}
+
+fn main() : i32 {
+	// main is forced onto the VM (forceVmFunction) so it invokes jit_outer
+	// via the VM -> JIT trampoline.
+	var a : [2]i32 = [1, 2];
+	var b : [2]i32 = [1, 2];
+	const same = a[:] == b[:];
+	const r = jit_outer(same ? 5 : 0);
+	g_after_count += 1;
+	return r * 100 + g_after_count;
+}
+	", true);
+	const bytecode = step.compiled.bytecode else { missing(); return; };
+	vm_code_count = 0;
+	force_vm(bytecode, "main");
+	const session = open_session(bytecode, &step.compiled.host, true);
+	defer close(session);
+	const task = session.task else { missing(); return; };
+	check(not is_compiled(session.runtime, function_index(bytecode, "main")), "main is compiled");
+	check(is_compiled(session.runtime, function_index(bytecode, "jit_outer")), "jit_outer is not compiled");
+	check(is_compiled(session.runtime, function_index(bytecode, "jit_inner")), "jit_inner is not compiled");
+	// (5 + 10) + 1 = 16, g_after_count = 1
+	check(ex_call(task, view("main"), null, 0) == .EX_CALL_RESULT_OK and ex_task_to_i32(task, -1) == 1601, "wrong result of main");
+	check(task.call_depth == 0, "call depth is not 0");
+	// top level JIT -> JIT -> native
+	var argument : i32 = 5;
+	check(ex_call(task, view("jit_outer"), (&argument) as cptr, 4) == .EX_CALL_RESULT_OK and ex_task_to_i32(task, -1) == 16, "wrong result of jit_outer");
+	check(task.call_depth == 0, "call depth is not 0");
+}
+
+fn t_JitIndirectCallNullFunctionTrapsCleanly() : void {
+	// a `zero` function value called from compiled code
+	load("
+fn main() : i32 {
+	var h : fn() : i32 = zero;
+	return h();
+}
+	", true);
+	call("main", .EX_CALL_RESULT_PANIC);
+	expect_depth(2);
+	expect_frame(1, "main");
+	// a function without code returns INVALID_FUNCTION_CALL
+	begin_raw();
+	defer end_raw();
+	emit_ad(.LOAD_I16, 0, 0);
+	emit_abc(.CALL_INDIRECT, 0, 0, 0);
+	emit(0);
+	emit(0);
+	emit(0);
+	emit_abc(.RETURN_BASE, 0, 0, 0);
+	raw_functions[1] = script_function("call_null_fn", (&words[0]) as cptr, word_count, 0, 0, 32, .EX_TYPE_VOID);
+	link_raw(2);
+	const session = open_session(&raw_bytecode, &raw_host, true);
+	defer close(session);
+	check(is_compiled(session.runtime, 1), "not compiled");
+	print_diagnostics = false;
+	check(ex_call(session.task, view("call_null_fn"), null, 0) == .EX_CALL_RESULT_INVALID_FUNCTION_CALL, "wrong call result");
+	print_diagnostics = true;
+}
+
+fn t_JitIndirectCallVmCalleeTrapPreservesFrameAndDepth() : void {
+	load("
+fn vm_div0(d : i32) : i32 {
+	var a : [2]i32 = [1, 2];
+	var b : [2]i32 = [1, 2];
+	const extra : i32 = (a[:] == b[:]) ? 10 : 0;
+	return extra / d;
+}
+
+fn vm_panic(flag : i32) : i32 {
+	var a : [2]i32 = [1, 2];
+	var b : [2]i32 = [1, 2];
+	if a[:] == b[:] and flag != 0 {
+		panic(\"indirect vm boom\");
+	}
+	return 0;
+}
+
+fn call_div0() : i32 {
+	const cb : fn(i32) : i32 = vm_div0;
+	return cb(0);
+}
+
+fn call_panic() : i32 {
+	const cb : fn(i32) : i32 = vm_panic;
+	return cb(1);
+}
+	", true);
+	const bytecode = step.compiled.bytecode else { missing(); return; };
+	vm_code_count = 0;
+	force_vm(bytecode, "vm_div0");
+	force_vm(bytecode, "vm_panic");
+	var session = open_session(bytecode, &step.compiled.host, true);
+	defer close(session);
+	check(not is_compiled(session.runtime, function_index(bytecode, "vm_div0")), "vm_div0 is compiled");
+	check(not is_compiled(session.runtime, function_index(bytecode, "vm_panic")), "vm_panic is compiled");
+	check(is_compiled(session.runtime, function_index(bytecode, "call_div0")), "call_div0 is not compiled");
+	check(is_compiled(session.runtime, function_index(bytecode, "call_panic")), "call_panic is not compiled");
+	print_diagnostics = false;
+	// division by zero in a VM callee of a compiled indirect call
+	check(ex_call(session.task, view("call_div0"), null, 0) == .EX_CALL_RESULT_DIVISION_BY_ZERO, "no division by zero");
+	check(ex_debug_stack_depth(session.task) == 2, "wrong depth");
+	frame_is(session.task, 0, "vm_div0");
+	frame_is(session.task, 1, "call_div0");
+	if const task = session.task { ex_task_destroy(task); }
+	const session_runtime = session.runtime else { missing(); return; };
+	session.task = ex_task_create(session_runtime);
+	// panic there, it has to be reported once and keep the callee frame
+	const before = diagnostics_size;
+	check(ex_call(session.task, view("call_panic"), null, 0) == .EX_CALL_RESULT_PANIC, "no panic");
+	const reported = diagnostics_size - before;
+	print_diagnostics = true;
+	check(ex_debug_stack_depth(session.task) == 2, "wrong depth");
+	frame_is(session.task, 0, "vm_panic");
+	frame_is(session.task, 1, "call_panic");
+	var event : ex_debug_event = zero;
+	check(ex_debug_pause_event(session.task, &event) == ex_result.EX_RESULT_OK, "not paused");
+	check(string_from_view(event.message) == "indirect vm boom", "wrong message");
+	// one line "<function>:<line>: indirect vm boom", not two
+	check(reported > 0 and reported < 96, "reported more than once");
+}
+
+fn t_JitCastEnumHighBitMatchesVm() : void {
+	cast_enum(.EX_TYPE_I64);
+	cast_enum(.EX_TYPE_U64);
+	cast_enum(.EX_TYPE_F64);
+}
+
+fn t_JitCastFloatToBoolMatchesVm() : void {
+	cast_to_bool(false);
+	cast_to_bool(true);
+}
+
+fn t_JitLoadStorePtr16OverlapMatchesMemmove() : void {
+	overlap(false);
+	overlap(true);
+}
+
+fn t_JitDeepRecursionIndirectFallbackGrowsCallStackSafely() : void {
+	load("
+fn vm_leaf(x : i32) : i32 {
+	var a : [2]i32 = [1, 2];
+	var b : [2]i32 = [1, 2];
+	const add : i32 = (a[:] == b[:]) ? 7 : 0;
+	return x + add;
+}
+
+fn vm_leaf_div0(d : i32) : i32 {
+	var a : [2]i32 = [1, 2];
+	var b : [2]i32 = [1, 2];
+	const v : i32 = (a[:] == b[:]) ? 10 : 0;
+	return v / d;
+}
+
+fn recurse(n : i32, cb : fn(i32) : i32) : i32 {
+	if n <= 0 { return cb(5); }
+	return recurse(n - 1, cb);
+}
+
+fn recurse_trap(n : i32, cb : fn(i32) : i32) : i32 {
+	if n <= 0 { return cb(0); }
+	return recurse_trap(n - 1, cb);
+}
+
+fn main_ok() : i32 {
+	return recurse(150, vm_leaf);
+}
+
+fn main_trap() : i32 {
+	return recurse_trap(150, vm_leaf_div0);
+}
+	", true);
+	call("main_ok", .EX_CALL_RESULT_OK);
+	expect_i32(12);
+	const task = step.task else { missing(); return; };
+	check(task.call_depth == 0, "call depth is not 0");
+	abort_task();
+	call("main_trap", .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	// main_trap + 151 frames of recurse_trap + vm_leaf_div0
+	expect_depth(153);
+	expect_frame(0, "vm_leaf_div0");
+	expect_frame(1, "recurse_trap");
+	expect_frame(152, "main_trap");
+}
+
+fn t_VmCallDirectToJitRuntimeErrorPreservesErrorCode() : void {
+	begin_raw();
+	defer end_raw();
+	// function 1, kept in the VM by the INVALID tail, calls function 2
+	emit_abc(.CALL_DIRECT, 0, 0, 0);
+	emit(2);
+	emit(32);
+	emit_abc(.RETURN_BASE, 0, 0, 0);
+	emit_abc(.INVALID, 0, 0, 0);
+	const caller_count = word_count;
+	// function 2, compiled, dereferences null
+	emit_ad(.LOAD_I16_64, 1, 0);
+	emit_abc(.LOAD_PTR_32, 0, 1, 0);
+	emit_abc(.RETURN_BASE, 0, 0, 0);
+	raw_functions[1] = script_function("vm_caller", (&words[0]) as cptr, caller_count, 0, 0, 64, .EX_TYPE_VOID);
+	raw_functions[2] = script_function("jit_null_deref", (&words[caller_count]) as cptr, word_count - caller_count, 0, 0, 32, .EX_TYPE_VOID);
+	link_raw(3);
+	const session = open_session(&raw_bytecode, &raw_host, true);
+	defer close(session);
+	check(not is_compiled(session.runtime, 1) and is_compiled(session.runtime, 2), "wrong functions compiled");
+	print_diagnostics = false;
+	check(ex_call(session.task, view("vm_caller"), null, 0) == .EX_CALL_RESULT_RUNTIME_ERROR, "wrong call result");
+	print_diagnostics = true;
+}
+
+fn t_JitNativeCallExposesValidCallerFrameAndNeverReadsOob() : void {
+	native("inspect_stack", inspect_stack_native as cptr);
+	load("
+extern fn inspect_stack() : i32;
+
+fn call_native_leaf(n : i32) : i32 {
+	if n > 0 { return call_native_leaf(n - 1); }
+	return inspect_stack();
+}
+
+fn main_shallow() : i32 {
+	return call_native_leaf(0);
+}
+
+fn main_deep() : i32 {
+	return call_native_leaf(80);
+}
+	", true);
+	const task = step.task else { missing(); return; };
+	seen_task = task;
+	seen_expected_caller = "call_native_leaf";
+	seen_depth = 0;
+	call("main_shallow", .EX_CALL_RESULT_OK);
+	check(seen_depth >= 1 and seen_caller_ok, "wrong stack of a shallow call");
+	seen_depth = 0;
+	call("main_deep", .EX_CALL_RESULT_OK);
+	check(seen_depth >= 1 and seen_depth <= task.call_stack_capacity and seen_caller_ok, "wrong stack of a deep call");
+	seen_task = null;
+}
+
+fn t_JitPinnedLeafTrapSpillsLocalsForDebugger() : void {
+	load("
+fn leaf_div0(n : i32, d : i32) : f64 {
+	var acc : i32 = 0;
+	var fsum : f64 = 1.5;
+	for i in 0..n {
+		acc = acc + 7;
+		fsum = fsum + 2.0;
+	}
+	// Trap on division by zero after loop updated pinned locals `acc` and `fsum`
+	const q : i32 = acc / d;
+	return fsum + (q as f64);
+}
+	", false);
+	push_i32(6);
+	push_i32(0);
+	call("leaf_div0", .EX_CALL_RESULT_DIVISION_BY_ZERO);
+	const task = step.task else { missing(); return; };
+	var found_acc = false;
+	var found_fsum = false;
+	for i in 0..ex_debug_frame_local_count(task, 0) {
+		const name = string_from_view(ex_debug_local_name(task, 0, i));
+		var size : u32 = 0;
+		const value = ex_debug_local_value(task, 0, i, &size);
+		if value == null { continue; }
+		if name == "acc" and size == 4 {
+			check(from_cptr(value, i32).* == 42, "wrong `acc`");
+			found_acc = true;
+		}
+		if name == "fsum" and size == 8 {
+			check(from_cptr(value, f64).* == 13.5, "wrong `fsum`");
+			found_fsum = true;
+		}
+	}
+	check(found_acc and found_fsum, "locals not found");
+}
+
+fn t_JitNativeCallSeesCurrentCallDepth() : void {
+	native("inspect_stack", inspect_stack_native as cptr);
+	load("
+extern fn inspect_stack() : i32;
+
+fn c_direct(x : i32) : i32 {
+	if x > 100 { return c_direct(x - 1); }
+	return inspect_stack();
+}
+fn b_direct(x : i32) : i32 {
+	if x > 100 { return b_direct(x - 1); }
+	return c_direct(x) + 1;
+}
+fn a_direct(x : i32) : i32 {
+	if x > 100 { return a_direct(x - 1); }
+	return b_direct(x) + 1;
+}
+
+fn c_indirect(x : i32) : i32 {
+	if x > 100 { return c_indirect(x - 1); }
+	const cb : fn() : i32 = inspect_stack;
+	return cb();
+}
+fn b_indirect(x : i32) : i32 {
+	if x > 100 { return b_indirect(x - 1); }
+	return c_indirect(x) + 1;
+}
+fn a_indirect(x : i32) : i32 {
+	if x > 100 { return a_indirect(x - 1); }
+	return b_indirect(x) + 1;
+}
+	", true);
+	const task = step.task else { missing(); return; };
+	seen_task = task;
+	// direct native calls
+	seen_depth = 0;
+	seen_expected_caller = "c_direct";
+	push_i32(0);
+	call("a_direct", .EX_CALL_RESULT_OK);
+	check(seen_depth == 3 and seen_caller_ok, "wrong stack of a direct call");
+	expect_i32(5);
+	check(task.call_depth == 0, "call depth is not 0");
+	// indirect native calls
+	seen_depth = 0;
+	seen_expected_caller = "c_indirect";
+	push_i32(0);
+	call("a_indirect", .EX_CALL_RESULT_OK);
+	check(seen_depth == 3 and seen_caller_ok, "wrong stack of an indirect call");
+	expect_i32(5);
+	check(task.call_depth == 0, "call depth is not 0");
+	seen_task = null;
+}
+
+fn t_JitTrapCallStackAllocFailureCapsDepth() : void {
+	var host : ex_host = undefined;
+	new_host(&host);
+	defer ex_default_arena_destroy(&host.arena);
+	host.allocator.allocate = (failing_allocate as cptr) as extern fn(cptr, u64, u64) : cptr;
+	host.allocator.deallocate = (failing_deallocate as cptr) as extern fn(cptr, cptr) : void;
+	const module = ex_module_create(&host) else { check(false, "no module"); return; };
+	defer ex_module_destroy(module);
+	check(ex_module_compile(module, view("
+fn recurse(n : i32, d : i32) : i32 {
+	if n <= 0 {
+		return 10 / d;
+	}
+	return 1 + recurse(n - 1, d);
+}
+	"), view(step_name), null, null) == ex_result.EX_RESULT_OK, "did not compile");
+	var options = ex_bytecode_compile_options { true };
+	const bytecode = ex_bytecode_compile(module, &host, &options) else { check(false, "no bytecode"); return; };
+	defer ex_bytecode_destroy(bytecode);
+	const session = open_session(bytecode, &host, true);
+	defer close(session);
+	const task = session.task else { missing(); return; };
+	const runtime = session.runtime else { missing(); return; };
+	check(task.call_stack_capacity == 64, "unexpected initial capacity");
+	fail_allocations = true;
+	var args : [2]i32 = [80, 0];
+	const expected = runtime.jit != null ? ex_call_result.EX_CALL_RESULT_DIVISION_BY_ZERO : ex_call_result.EX_CALL_RESULT_OUT_OF_MEMORY;
+	print_diagnostics = false;
+	check(ex_call(task, view("recurse"), (&args[0]) as cptr, 8) == expected, "wrong call result");
+	print_diagnostics = true;
+	fail_allocations = false;
+	check(task.call_depth <= task.call_stack_capacity, "depth over capacity");
+	const depth = ex_debug_stack_depth(task);
+	check(depth >= 1 and depth <= 1 + task.call_stack_capacity, "wrong depth");
+	for i in 0..depth { frame_is(task, i, "recurse"); }
+}
+
+fn t_JitCompilesFormerVmOnlyOpsAndMatchesVm() : void {
+	load("
+fn div_i8(x : i64, y : i64) : i64 { return ((x as i8) / (y as i8)) as i64; }
+fn mod_i8(x : i64, y : i64) : i64 { return ((x as i8) % (y as i8)) as i64; }
+fn div_u8(x : i64, y : i64) : i64 { return ((x as u8) / (y as u8)) as i64; }
+fn mod_u8(x : i64, y : i64) : i64 { return ((x as u8) % (y as u8)) as i64; }
+fn div_i16(x : i64, y : i64) : i64 { return ((x as i16) / (y as i16)) as i64; }
+fn mod_i16(x : i64, y : i64) : i64 { return ((x as i16) % (y as i16)) as i64; }
+fn div_u16(x : i64, y : i64) : i64 { return ((x as u16) / (y as u16)) as i64; }
+fn mod_u16(x : i64, y : i64) : i64 { return ((x as u16) % (y as u16)) as i64; }
+fn shl_u8(x : i64, y : i64) : i64 { return ((x as u8) << (y as u8)) as i64; }
+fn shr_u8(x : i64, y : i64) : i64 { return ((x as u8) >> (y as u8)) as i64; }
+fn shr_i8(x : i64, y : i64) : i64 { return ((x as i8) >> (y as i8)) as i64; }
+fn shl_u16(x : i64, y : i64) : i64 { return ((x as u16) << (y as u16)) as i64; }
+fn shr_u16(x : i64, y : i64) : i64 { return ((x as u16) >> (y as u16)) as i64; }
+fn shr_i16(x : i64, y : i64) : i64 { return ((x as i16) >> (y as i16)) as i64; }
+fn slice_eq_i32(x : i64, y : i64) : i64 {
+	var a : [3]i32 = [1, 2, x as i32];
+	var b : [3]i32 = [1, 2, y as i32];
+	if a[:] == b[:] { return 1; }
+	return 0;
+}
+fn slice_eq_f64(x : i64, y : i64) : i64 {
+	var a : [2]f64 = [1.5, (x as f64) / 0.0];
+	var b : [2]f64 = [1.5, (y as f64) / 0.0];
+	if a[:] == b[:] { return 1; }
+	return 0;
+}
+fn u64_to_f64(x : i64, y : i64) : f64 { return ((x as u64) + (y as u64)) as f64; }
+fn u64_to_f32(x : i64, y : i64) : f32 { return ((x as u64) + (y as u64)) as f32; }
+fn f64_to_u64(x : i64, y : i64) : u64 { return ((x as f64) * (y as f64)) as u64; }
+fn f32_to_u64(x : i64, y : i64) : u64 { return ((x as f32) * (y as f32)) as u64; }
+fn index_u8(x : i64, y : i64) : i64 {
+	var a : [4]i64 = [10, 20, 30, 40];
+	const i = (x + y) as u8;
+	return a[i];
+}
+fn index_i16(x : i64, y : i64) : i64 {
+	var a : [4]i64 = [10, 20, 30, 40];
+	const i = (x + y) as i16;
+	return a[i];
+}
+	", true);
+	const bytecode = step.compiled.bytecode else { missing(); return; };
+	const vm = open_session(bytecode, &step.compiled.host, false);
+	defer close(vm);
+	const jit = open_session(bytecode, &step.compiled.host, true);
+	defer close(jit);
+	for i in 1..bytecode.function_count {
+		const function = function_at(bytecode, i as u32) else break;
+		if function.kind == .EX_FUNCTION_SCRIPT { check(is_compiled(jit.runtime, i as u32), "a function is not compiled"); }
+	}
+	const cases = [
+		VmJitCase { "div_i8", -128, -1 }, VmJitCase { "div_i8", -100, 7 }, VmJitCase { "div_i8", 5, 0 },
+		VmJitCase { "mod_i8", -128, -1 }, VmJitCase { "mod_i8", -100, 7 }, VmJitCase { "mod_i8", 5, 0 },
+		VmJitCase { "div_u8", 250, 7 }, VmJitCase { "div_u8", 5, 0 }, VmJitCase { "mod_u8", 250, 7 }, VmJitCase { "mod_u8", 5, 256 },
+		VmJitCase { "div_i16", -32768, -1 }, VmJitCase { "div_i16", -30000, 7 }, VmJitCase { "div_i16", 5, 0 },
+		VmJitCase { "mod_i16", -32768, -1 }, VmJitCase { "mod_i16", -30001, 7 }, VmJitCase { "mod_i16", 5, 65536 },
+		VmJitCase { "div_u16", 65000, 7 }, VmJitCase { "div_u16", 5, 0 }, VmJitCase { "mod_u16", 65001, 7 }, VmJitCase { "mod_u16", 5, 0 },
+		VmJitCase { "shl_u8", 0x81, 1 }, VmJitCase { "shl_u8", 0x81, 7 }, VmJitCase { "shl_u8", 0x81, 8 }, VmJitCase { "shl_u8", 0x81, 200 },
+		VmJitCase { "shr_u8", 0x81, 1 }, VmJitCase { "shr_u8", 0x81, 8 },
+		VmJitCase { "shr_i8", -128, 1 }, VmJitCase { "shr_i8", -128, 7 }, VmJitCase { "shr_i8", -128, 8 }, VmJitCase { "shr_i8", -128, 100 }, VmJitCase { "shr_i8", 100, 100 },
+		VmJitCase { "shl_u16", 0x8001, 1 }, VmJitCase { "shl_u16", 0x8001, 16 }, VmJitCase { "shr_u16", 0x8001, 15 }, VmJitCase { "shr_u16", 0x8001, 16 },
+		VmJitCase { "shr_i16", -32768, 3 }, VmJitCase { "shr_i16", -32768, 16 }, VmJitCase { "shr_i16", 1000, 16 },
+		VmJitCase { "slice_eq_i32", 7, 7 }, VmJitCase { "slice_eq_i32", 7, 8 },
+		VmJitCase { "slice_eq_f64", 1, 1 }, VmJitCase { "slice_eq_f64", 0, 0 }, VmJitCase { "slice_eq_f64", 1, -1 },
+		VmJitCase { "u64_to_f64", 0, 1 }, VmJitCase { "u64_to_f64", 9223372036854775807, 1 }, VmJitCase { "u64_to_f64", -1, 0 }, VmJitCase { "u64_to_f64", -2049, 0 },
+		VmJitCase { "u64_to_f64", 0x1fffffffffffff, 0 }, VmJitCase { "u64_to_f64", 0x20000000000001, 0 },
+		VmJitCase { "u64_to_f32", -1, 0 }, VmJitCase { "u64_to_f32", 0x1000000, 1 }, VmJitCase { "u64_to_f32", -0x7ffffffffffffc01, 0 }, VmJitCase { "u64_to_f32", 3, 4 },
+		VmJitCase { "f64_to_u64", 3, 7 }, VmJitCase { "f64_to_u64", 0x40000000, 0x40000000 }, VmJitCase { "f64_to_u64", 0x40000000, 0x7ffffff0 },
+		VmJitCase { "f64_to_u64", 0x10000000, 0xfffffff0 },
+		VmJitCase { "f32_to_u64", 3, 7 }, VmJitCase { "f32_to_u64", 0x40000000, 0x40000000 }, VmJitCase { "f32_to_u64", 0x80000000, 0xffff0000 },
+		VmJitCase { "index_u8", 1, 2 }, VmJitCase { "index_u8", 2, 2 }, VmJitCase { "index_u8", 256, 0 },
+		VmJitCase { "index_i16", 0, 3 }, VmJitCase { "index_i16", -1, 0 }, VmJitCase { "index_i16", 2, 2 }
+	];
+	print_diagnostics = false;
+	for c in cases { same_in_vm_and_jit(vm.runtime, jit.runtime, c); }
+	// a few values against constants, a bug shared by the VM and the JIT cannot hide
+	call_ints(jit, "div_i8", -128, -1, .EX_CALL_RESULT_OK);
+	check(i64_of(jit) == -128, "wrong div_i8");
+	call_ints(jit, "u64_to_f32", -1, 0, .EX_CALL_RESULT_OK);
+	check(f32_of(jit) == 18446744073709551616.0 as f32, "wrong u64_to_f32");
+	call_ints(jit, "f64_to_u64", 0x40000000, 0x7ffffff0, .EX_CALL_RESULT_OK);
+	check(u64_of(jit) == (0x40000000 as u64) * (0x7ffffff0 as u64), "wrong f64_to_u64");
+	call_ints(jit, "mod_u16", 5, 0, .EX_CALL_RESULT_MODULO_BY_ZERO);
+	print_diagnostics = true;
+}
+
+fn jit_tests() : void {
+	begin("JitNestedNativeCallPreservesCallDepth");
+	t_JitNestedNativeCallPreservesCallDepth();
+	end();
+	begin("JitIndirectCallNullFunctionTrapsCleanly");
+	t_JitIndirectCallNullFunctionTrapsCleanly();
+	end();
+	begin("JitIndirectCallVmCalleeTrapPreservesFrameAndDepth");
+	t_JitIndirectCallVmCalleeTrapPreservesFrameAndDepth();
+	end();
+	begin("JitCastEnumHighBitMatchesVm");
+	t_JitCastEnumHighBitMatchesVm();
+	end();
+	begin("JitCastFloatToBoolMatchesVm");
+	t_JitCastFloatToBoolMatchesVm();
+	end();
+	begin("JitLoadStorePtr16OverlapMatchesMemmove");
+	t_JitLoadStorePtr16OverlapMatchesMemmove();
+	end();
+	begin("JitDeepRecursionIndirectFallbackGrowsCallStackSafely");
+	t_JitDeepRecursionIndirectFallbackGrowsCallStackSafely();
+	end();
+	begin("VmCallDirectToJitRuntimeErrorPreservesErrorCode");
+	t_VmCallDirectToJitRuntimeErrorPreservesErrorCode();
+	end();
+	begin("JitNativeCallExposesValidCallerFrameAndNeverReadsOob");
+	t_JitNativeCallExposesValidCallerFrameAndNeverReadsOob();
+	end();
+	begin("JitPinnedLeafTrapSpillsLocalsForDebugger");
+	t_JitPinnedLeafTrapSpillsLocalsForDebugger();
+	end();
+	begin("JitNativeCallSeesCurrentCallDepth");
+	t_JitNativeCallSeesCurrentCallDepth();
+	end();
+	begin("JitTrapCallStackAllocFailureCapsDepth");
+	t_JitTrapCallStackAllocFailureCapsDepth();
+	end();
+	begin("JitCompilesFormerVmOnlyOpsAndMatchesVm");
+	t_JitCompilesFormerVmOnlyOpsAndMatchesVm();
+	end();
+}

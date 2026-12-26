@@ -1,0 +1,958 @@
+// SSA IR -> x64 machine code (Win64 ABI) in a COFF object via MIR, with no C compiler involved.
+
+import "std:mem" as mem
+import "capi_types"
+import "bytecode"
+import "jit_x64"
+import "vec"
+import "base"
+import "ssa/ir" as ssa
+import "native/codeview"
+import "native/coff"
+import "native/implib"
+import "native/mir"
+
+
+def NAT_TRAP_COUNT = 9;
+
+fn trap_text(kind : u32) : []const u8 {
+	match kind {
+		case 0: return "evox trap: division by zero";
+		case 1: return "evox trap: modulo by zero";
+		case 2: return "evox trap: index out of bounds";
+		case 3: return "evox trap: slice out of bounds";
+		case 4: return "evox trap: invalid indirect call";
+		case 5: return "evox trap: null C function pointer call";
+		case 6: return "evox trap: unreachable";
+		case 7: return "evox trap: bytes_from_ptr: invalid pointer or length";
+		case: return "evox trap: memcpy: source slice exceeds destination";
+	}
+}
+
+// "path:line: " text in rdata, written before trap and panic messages.
+struct NatSite {
+	unit : u32;
+	line : u32;
+	offset : u32;
+	length : u32;
+}
+
+struct NatSitePatch {
+	offset_pos : u32;
+	loc : u32;
+}
+
+struct NatSave {
+	reg : i32;
+	is_xmm : bool;
+	offset : u32;
+	code_end : u32; // prologue offset just past the saving instruction
+}
+
+struct NatEmitBuf {
+	code : cptr;
+	code_size : u32;
+	prologue_start : u32;
+	prolog_size : u32;
+	frame_size : u32;
+	saves : [18]NatSave;
+	save_count : i32;
+	ok : bool;
+	relocs : Vec(ObjReloc);
+	extern_names : Vec([]const u8);
+	site_patches : Vec(NatSitePatch);
+	debug_lines : Vec(DebugLine);
+	debug_locals : Vec(DebugLocal);
+}
+
+struct NatModule {
+	mod : *ssa.Module;
+	host : *ex_host;
+	arena : *ex_arena;
+	obj : ObjFile;
+	text : *JitCodeBuf;
+	local_emit : ?*NatEmitBuf;
+	fn_symbols : Vec(u32);
+	fn_text_secs : Vec(u32);
+	fn_text_syms : Vec(u32);
+	extern_symbols : Vec(u32);
+	string_offsets : Vec(u32);
+	trap_offsets : [9]u32;
+	sites : Vec(NatSite);
+	site_buckets : []u32; // open-addressing hash table of site indices + 1 (0 = empty)
+	newline_offset : u32;
+	table_offset : u32;
+	trap_helper : u32;
+	panic_helper : u32;
+	panic_lit_helper : u32;
+	cur_text_sec : u32;
+	use_comdat : bool;
+	ok : bool;
+	debug : ?*NativeDebug; // null: no debug info
+	debug_functions : Vec(DebugFunction);
+	debug_lines : Vec(DebugLine);
+	debug_locals : Vec(DebugLocal);
+	regs : *MirRegScratch;
+}
+
+fn report_failure(m : *NatModule, message : []const u8) : void {
+	m.ok = false;
+	if m.host.print != null {
+		m.host.print(m.host.diagnostics_userdata, view_of("[native] "));
+		m.host.print(m.host.diagnostics_userdata, view_of(message));
+		var newline : [1]u8 = [10];
+		m.host.print(m.host.diagnostics_userdata, view_of(newline[0:1]));
+	}
+}
+
+fn u8x3(b : *JitCodeBuf, a : u8, c : u8, d : u8) : void { jb_u8(b, a); jb_u8(b, c); jb_u8(b, d); }
+fn patch_here(b : *JitCodeBuf, pos : u32) : void { patch_rel32(b, pos, b.size); }
+
+fn extern_symbol(m : *NatModule, name : []const u8) : u32 {
+	for i in 0..m.extern_symbols.size {
+		const index = m.extern_symbols.get(i);
+		if m.obj.symbols.at(index as i32).name == name { return index; }
+	}
+	if const eb = m.local_emit {
+		for i in 0..eb.extern_names.size {
+			if eb.extern_names.get(i) == name { return 0x80000000 | (i as u32); }
+		}
+		const local_idx = eb.extern_names.size as u32;
+		_ = eb.extern_names.push(name);
+		return 0x80000000 | local_idx;
+	}
+	const index = obj_add_symbol(&m.obj, name, 0, 0, true, true);
+	_ = m.extern_symbols.push(index);
+	return index;
+}
+
+fn add_text_reloc(m : *NatModule, offset : u32, symbol : u32, kind : u32) : void {
+	if const eb = m.local_emit {
+		_ = eb.relocs.push(ObjReloc { offset, symbol, kind });
+		return;
+	}
+	obj_add_section_reloc(&m.obj, m.cur_text_sec, offset, symbol, kind);
+}
+
+fn call_symbol(m : *NatModule, symbol : u32) : void {
+	const pos = emit_call_rel32(m.text);
+	add_text_reloc(m, pos, symbol, OBJ_REL_REL32);
+}
+
+fn emit_runtime_call(m : *NatModule, name : []const u8) : void { call_symbol(m, extern_symbol(m, name)); }
+
+// lea reg, [rip + symbol + addend]
+fn lea_symbol(m : *NatModule, reg : i32, symbol : u32, addend : u32) : void {
+	const b = m.text;
+	jb_rex(b, true, reg, 0, 0);
+	jb_u8(b, 0x8D);
+	jb_u8(b, (((reg & 7) << 3) | 5) as u8);
+	add_text_reloc(m, b.size, symbol, OBJ_REL_REL32);
+	jb_u32(b, addend);
+}
+
+fn rdata_number(r : *JitCodeBuf, value : u32) : void {
+	if value >= 10 { rdata_number(r, value / 10); }
+	jb_u8(r, (48 + value % 10) as u8);
+}
+
+fn site_hash(unit : u32, line : u32) : u32 {
+	var h = (unit * 0x9e3779b1) ^ (line * 0x85ebca77);
+	h = (h ^ (h >> 16)) * 0x45d9f3b;
+	return h ^ (h >> 16);
+}
+
+fn site_table_grow(m : *NatModule) : void {
+	const old_cap = m.site_buckets.length as u32;
+	const new_cap : u32 = old_cap == 0 ? 1024 as u32 : old_cap * 2;
+	const buckets = alloc_slice_zeroed(m.arena, u32, new_cap);
+	const mask = new_cap - 1;
+	for i in 0..m.sites.size {
+		const s = m.sites.at(i);
+		var slot = site_hash(s.unit, s.line) & mask;
+		while buckets[slot] != 0 { slot = (slot + 1) & mask; }
+		buckets[slot] = (i + 1) as u32;
+	}
+	m.site_buckets = buckets;
+}
+
+// The text for a source location, shared by everything on the same line.
+fn source_site(m : *NatModule, loc : u32) : NatSite {
+	const mod = m.mod;
+	if loc == ssa.INVALID_LOC or loc >= (mod.locations.size as u32) { return NatSite { 0, 0, m.newline_offset, 0 }; }
+	const location = mod.locations.at(loc as i32);
+	const unit = location.unit_index;
+	const line = location.line;
+	if unit >= (mod.units.size as u32) { return NatSite { 0, 0, m.newline_offset, 0 }; }
+	if m.site_buckets.length == 0 or ((m.sites.size as u32) + 1) * 2 > (m.site_buckets.length as u32) { site_table_grow(m); }
+	const mask = (m.site_buckets.length as u32) - 1;
+	var slot = site_hash(unit, line) & mask;
+	while true {
+		const entry = m.site_buckets[slot];
+		if entry == 0 { break; }
+		const site = m.sites.at((entry - 1) as i32);
+		if site.unit == unit and site.line == line { return site.*; }
+		slot = (slot + 1) & mask;
+	}
+	const r = obj_data(&m.obj, .RDATA);
+	const offset = r.size;
+	obj_bytes(r, string_from_view(mod.units.at(unit as i32).source_name));
+	jb_u8(r, 58); // ':'
+	rdata_number(r, line);
+	obj_bytes(r, ": ");
+	const length = r.size - offset;
+	jb_u8(r, 0);
+	const site = NatSite { unit, line, offset, length };
+	const idx = m.sites.size;
+	_ = m.sites.push(site);
+	m.site_buckets[slot] = (idx + 1) as u32;
+	return site;
+}
+
+fn write_unwind_info(x : *JitCodeBuf, frame : u32, prolog_size : u32, saves : ?*NatSave, save_count : i32) : void {
+	const alloc_slots : i32 = frame == 0 ? 0 : (frame <= 128 ? 1 : (frame <= 524280 ? 2 : 3));
+	var push_bytes : u32 = 0;
+	var save_slots : i32 = 0;
+	for i in 0..save_count {
+		const s = element_at(saves, i);
+		if s.is_xmm {
+			save_slots += 2;
+		} else {
+			save_slots += 1;
+			push_bytes += s.reg >= 8 ? 2 : 1 as u32;
+		}
+	}
+	const alloc_end = push_bytes + (frame == 0 ? 0 : (frame >= 4096 ? 13 : (frame <= 127 ? 4 : 7 as u32)));
+	jb_u8(x, 1);
+	jb_u8(x, prolog_size as u8);
+	jb_u8(x, (alloc_slots + save_slots) as u8);
+	jb_u8(x, 0);
+	// codes are listed from the end of the prologue backwards: XMM saves, then stack alloc, then GPR pushes
+	var i = save_count - 1;
+	while i >= 0 {
+		const s = element_at(saves, i);
+		if s.is_xmm {
+			jb_u8(x, s.code_end as u8);
+			jb_u8(x, (8 | (s.reg << 4)) as u8);
+			obj_u16(x, (s.offset / 16) as u16);
+		}
+		i -= 1;
+	}
+	if frame > 0 {
+		jb_u8(x, alloc_end as u8);
+		if frame <= 128 {
+			jb_u8(x, (2 | (((frame - 8) / 8) << 4)) as u8);
+		} else if frame <= 524280 {
+			jb_u8(x, 1);
+			obj_u16(x, (frame / 8) as u16);
+		} else {
+			jb_u8(x, 0x11);
+			jb_u32(x, frame);
+		}
+	}
+	i = save_count - 1;
+	while i >= 0 {
+		const s = element_at(saves, i);
+		if not s.is_xmm {
+			jb_u8(x, s.code_end as u8);
+			jb_u8(x, (0 | (s.reg << 4)) as u8); // UWOP_PUSH_NONVOL
+		}
+		i -= 1;
+	}
+	obj_align(x, 4, 0);
+}
+
+fn unwind(m : *NatModule, start : u32, end : u32, frame : u32, prolog_size : u32, saves : ?*NatSave, save_count : i32) : void {
+	if frame == 0 and save_count == 0 { return; }
+	const x = obj_data(&m.obj, .XDATA);
+	const p = obj_data(&m.obj, .PDATA);
+	obj_align(x, 4, 0);
+	const info = x.size;
+	write_unwind_info(x, frame, prolog_size, saves, save_count);
+
+	obj_add_reloc(&m.obj, .PDATA, p.size, obj_section_symbol(.TEXT), OBJ_REL_ADDR32NB);
+	jb_u32(p, start);
+	obj_add_reloc(&m.obj, .PDATA, p.size, obj_section_symbol(.TEXT), OBJ_REL_ADDR32NB);
+	jb_u32(p, end);
+	obj_add_reloc(&m.obj, .PDATA, p.size, obj_section_symbol(.XDATA), OBJ_REL_ADDR32NB);
+	jb_u32(p, info);
+}
+
+fn unwind_comdat(m : *NatModule, text_sec : u32, text_sym : u32, start : u32, end : u32, frame : u32, prolog_size : u32, saves : ?*NatSave, save_count : i32) : void {
+	if frame == 0 and save_count == 0 { return; }
+	var xdata_sym : u32 = 0;
+	const xdata_sec = obj_add_comdat_section(&m.obj, ".xdata", 0x40301040, 5, (text_sec + 1) as u16, &xdata_sym);
+	const xsec = m.obj.sections.at(xdata_sec as i32);
+	write_unwind_info(&xsec.data, frame, prolog_size, saves, save_count);
+
+	var pdata_sym : u32 = 0;
+	const pdata_sec = obj_add_comdat_section(&m.obj, ".pdata", 0x40301040, 5, (text_sec + 1) as u16, &pdata_sym);
+	const psec = m.obj.sections.at(pdata_sec as i32);
+	const p = &psec.data;
+	obj_add_section_reloc(&m.obj, pdata_sec, p.size, text_sym, OBJ_REL_ADDR32NB);
+	jb_u32(p, start);
+	obj_add_section_reloc(&m.obj, pdata_sec, p.size, text_sym, OBJ_REL_ADDR32NB);
+	jb_u32(p, end);
+	obj_add_section_reloc(&m.obj, pdata_sec, p.size, xdata_sym, OBJ_REL_ADDR32NB);
+	jb_u32(p, 0);
+}
+
+fn prologue(m : *NatModule, frame : u32) : u32 {
+	if frame == 0 { return 0; }
+	const b = m.text;
+	const start = b.size;
+	if frame >= 4096 {
+		emit_mov_ri32(b, R_RAX, frame);
+		emit_runtime_call(m, "__chkstk");
+		emit_alu_rr(b, true, 0x29, R_RSP, R_RAX);
+	} else {
+		emit_alu_ri(b, true, 5, R_RSP, frame as i32);
+	}
+	return b.size - start;
+}
+
+fn emit_function_mir(m : *NatModule, f : *ssa.Function, index : i32, scratch : *ex_arena) : void {
+	const b = m.text;
+	if m.local_emit == null { obj_align(b, 16, 0xCC); }
+	const start = b.size;
+	if m.local_emit == null {
+		const own_sym = m.obj.symbols.at(m.fn_symbols.get(index) as i32);
+		own_sym.value = start;
+	}
+	const first_line = m.debug_lines.size;
+	const first_local = m.debug_locals.size;
+
+	var sp_local : Vec(MirSitePatch) = undefined;
+	sp_local.init_cap(scratch, 8);
+	var ctx = MirEmitCtx {
+		m.mod,
+		scratch,
+		&m.obj,
+		b,
+		m.cur_text_sec,
+		null,
+		null,
+		&sp_local,
+		&m.fn_symbols,
+		&m.extern_symbols,
+		&m.string_offsets,
+		m.trap_offsets,
+		m.newline_offset,
+		m.table_offset,
+		m.trap_helper,
+		m.panic_helper,
+		m.panic_lit_helper,
+		null,
+		null,
+		null
+	};
+	if m.debug != null {
+		ctx.debug_lines = &m.debug_lines;
+		ctx.debug_locals = &m.debug_locals;
+	}
+	if const eb = m.local_emit {
+		ctx.local_relocs = &eb.relocs;
+		ctx.local_externs = &eb.extern_names;
+	}
+
+	var mf : MirFunc = undefined;
+	mir_init(&mf, scratch);
+	if not mir_select_function(m.mod, f, &mf, &ctx) {
+		report_failure(m, "MIR instruction selection failed");
+		return;
+	}
+	mir_peephole(&mf);
+	mir_regalloc(&mf, m.regs);
+	mir_rewrite_regs(&mf);
+	mir_post_peephole(&mf);
+	const res = mir_emit_function(&ctx, &mf, index);
+	if not res.ok { m.ok = false; return; }
+
+	if const eb = m.local_emit {
+		for pi in 0..sp_local.size {
+			const sp = sp_local.at(pi);
+			_ = eb.site_patches.push(NatSitePatch { sp.offset_pos, sp.loc });
+		}
+		eb.prologue_start = res.prologue_start;
+		eb.prolog_size = res.prolog_size;
+		eb.frame_size = res.frame_size;
+		eb.save_count = res.save_count;
+		for i in 0..res.save_count {
+			const s = res.saves[i];
+			eb.saves[i] = NatSave { s.reg, s.is_xmm, s.offset, s.code_end };
+		}
+		eb.ok = m.ok;
+		return;
+	}
+
+	for pi in 0..sp_local.size {
+		const sp = sp_local.at(pi);
+		const site = source_site(m, sp.loc);
+		from_cptr(offset_ptr(b.data, sp.offset_pos), u32).* = site.offset;
+	}
+	var nsaves : [18]NatSave = undefined;
+	for i in 0..res.save_count {
+		const s = res.saves[i];
+		nsaves[i] = NatSave { s.reg, s.is_xmm, s.offset, s.code_end };
+	}
+	if m.use_comdat {
+		unwind_comdat(m, m.fn_text_secs.get(index), m.fn_text_syms.get(index), res.prologue_start, b.size, res.frame_size, res.prolog_size, &nsaves[0], res.save_count);
+	} else {
+		unwind(m, res.prologue_start, b.size, res.frame_size, res.prolog_size, &nsaves[0], res.save_count);
+	}
+	if m.debug != null {
+		const line_count = m.debug_lines.size - first_line;
+		if line_count > 0 {
+			_ = m.debug_functions.push(DebugFunction { f.name, m.fn_symbols.get(index), b.size - start, first_line, line_count, first_local, m.debug_locals.size - first_local, f.is_export });
+		}
+	}
+}
+
+struct NatEmitCtx {
+	m : *NatModule;
+	results : *NatEmitBuf;
+	worker_bufs : *JitCodeBuf;
+	worker_out : *ex_arena;
+	worker_scratch : *ex_arena;
+	worker_count : u32;
+	worker_regs : [32]?*MirRegScratch; // made by the worker when it first needs them
+}
+
+export fn ex_self_nat_emit_task(ud : cptr, index : u32, worker_idx : u32) : void {
+	const ctx = from_cptr(ud, NatEmitCtx);
+	const f = ctx.m.mod.functions.at(index as i32).* else return;
+	if not f.has_body or f.is_extern { return; }
+	const w = worker_idx < ctx.worker_count ? worker_idx : 0;
+	const out_arena = raw_element_at(ctx.worker_out as cptr, w, ex_arena);
+	const scratch_arena = raw_element_at(ctx.worker_scratch as cptr, w, ex_arena);
+	const buf = raw_element_at(ctx.worker_bufs as cptr, w, JitCodeBuf);
+	buf.size = 0;
+
+	const eb = raw_element_at(ctx.results as cptr, index, NatEmitBuf);
+	eb.code = null;
+	eb.code_size = 0;
+	eb.ok = true;
+	eb.relocs.init_cap(out_arena, 16);
+	eb.extern_names.init_cap(out_arena, 4);
+	eb.site_patches.init_cap(out_arena, 8);
+	eb.debug_lines.init_cap(out_arena, ctx.m.debug != null ? 16 : 0);
+	eb.debug_locals.init_cap(out_arena, ctx.m.debug != null ? 8 : 0);
+
+	var local_m = ctx.m.*;
+	local_m.arena = scratch_arena;
+	if ctx.worker_regs[w] == null { ctx.worker_regs[w] = mir_reg_scratch(out_arena); }
+	if const regs = ctx.worker_regs[w] { local_m.regs = regs; }
+	local_m.text = buf;
+	local_m.local_emit = eb;
+	local_m.ok = true;
+	local_m.debug_lines = eb.debug_lines;
+	local_m.debug_locals = eb.debug_locals;
+
+	emit_function_mir(&local_m, f, index as i32, scratch_arena);
+
+	eb.debug_lines = local_m.debug_lines;
+	eb.debug_locals = local_m.debug_locals;
+	eb.ok = local_m.ok and not buf.oom;
+	if eb.ok and buf.size > 0 {
+		const dst = out_arena.allocate(out_arena.user_data, buf.size as u64, 1);
+		if dst == null { eb.ok = false; }
+		else {
+			mem.memcpy(mem.bytes_from_ptr(dst, buf.size as i64), mem.bytes_from_ptr(buf.data, buf.size as i64));
+			eb.code = dst;
+			eb.code_size = buf.size;
+		}
+	}
+	scratch_arena.restore(scratch_arena.user_data, null);
+}
+
+fn write_stderr(m : *NatModule, offset : u32, length : u32) : void {
+	lea_symbol(m, ARG1_REG, obj_section_symbol(.RDATA), offset);
+	emit_mov_ri32(m.text, ARG0_REG, 2);
+	emit_mov_ri32(m.text, ARG2_REG, length);
+	emit_runtime_call(m, "_write");
+}
+
+fn rdata_string(m : *NatModule, text : []const u8) : u32 {
+	const r = obj_data(&m.obj, .RDATA);
+	const offset = r.size;
+	obj_bytes(r, text);
+	jb_u8(r, 0);
+	return offset;
+}
+
+fn runtime_helpers(m : *NatModule) : void {
+	const b = m.text;
+	for i in 0..NAT_TRAP_COUNT { m.trap_offsets[i] = rdata_string(m, trap_text(i as u32)); }
+	const prefix = rdata_string(m, "evox panic: ");
+	m.newline_offset = obj_data(&m.obj, .RDATA).size;
+	jb_u8(obj_data(&m.obj, .RDATA), 10);
+	jb_u8(obj_data(&m.obj, .RDATA), 0);
+
+	// write_cstr(rcx = nul-terminated string): writes to stderr if non-empty
+	obj_align(b, 16, 0xCC);
+	const write_cstr_start = b.size;
+	const write_cstr_sym = obj_add_symbol(&m.obj, "evox.write_cstr", obj_section_number(.TEXT), write_cstr_start, true, false);
+	var prolog = prologue(m, 40);
+	emit_mov_rr(b, true, ARG1_REG, ARG0_REG);
+	emit_alu_rr(b, false, 0x31, ARG2_REG, ARG2_REG);
+	const len_loop = b.size;
+	jb_rex(b, false, 0, ARG2_REG, ARG1_REG);
+	u8x3(b, 0x80, 0x3C, 0x02);
+	jb_u8(b, 0);
+	const len_done = emit_jcc_rel32(b, CC_E);
+	emit_alu_ri(b, true, 0, ARG2_REG, 1);
+	patch_rel32(b, emit_jmp_rel32(b), len_loop);
+	patch_here(b, len_done);
+	emit_test_rr(b, true, ARG2_REG, ARG2_REG);
+	const write_done = emit_jcc_rel32(b, CC_E);
+	emit_mov_ri32(b, ARG0_REG, 2);
+	emit_runtime_call(m, "_write");
+	patch_here(b, write_done);
+	emit_alu_ri(b, true, 0, R_RSP, 40);
+	emit_ret(b);
+	unwind(m, write_cstr_start, b.size, 40, prolog, null, 0);
+
+	// trap(rcx = message cstr, rdx = location cstr)
+	obj_align(b, 16, 0xCC);
+	const trap_start = b.size;
+	m.trap_helper = obj_add_symbol(&m.obj, "evox.trap", obj_section_number(.TEXT), trap_start, true, false);
+	prolog = prologue(m, 56);
+	emit_mov_mr(b, true, R_RSP, 32, ARG0_REG);
+	emit_mov_rr(b, true, ARG0_REG, ARG1_REG);
+	call_symbol(m, write_cstr_sym);
+	emit_mov_rm(b, true, ARG0_REG, R_RSP, 32);
+	call_symbol(m, write_cstr_sym);
+	write_stderr(m, m.newline_offset, 1);
+	emit_runtime_call(m, "abort");
+	jb_u8(b, 0xCC);
+	unwind(m, trap_start, b.size, 56, prolog, null, 0);
+
+	// panic(rcx = pointer to the message slice, rdx = location, r8d = location length)
+	obj_align(b, 16, 0xCC);
+	const panic_start = b.size;
+	m.panic_helper = obj_add_symbol(&m.obj, "evox.panic", obj_section_number(.TEXT), panic_start, true, false);
+	prolog = prologue(m, 56);
+	emit_mov_mr(b, true, R_RSP, 32, ARG0_REG);
+	emit_mov_ri32(b, ARG0_REG, 2);
+	emit_runtime_call(m, "_write");
+	write_stderr(m, prefix, 12);
+	emit_mov_rm(b, true, R_RAX, R_RSP, 32);
+	emit_mov_rm(b, true, ARG2_REG, R_RAX, 8);
+	emit_mov_rm(b, true, ARG1_REG, R_RAX, 0);
+	emit_test_rr(b, true, ARG2_REG, ARG2_REG);
+	const empty = emit_jcc_rel32(b, CC_E);
+	emit_mov_ri32(b, ARG0_REG, 2);
+	emit_runtime_call(m, "_write");
+	patch_here(b, empty);
+	write_stderr(m, m.newline_offset, 1);
+	emit_runtime_call(m, "abort");
+	jb_u8(b, 0xCC);
+	unwind(m, panic_start, b.size, 56, prolog, null, 0);
+
+	// panic_lit(rcx = message cstr, rdx = location cstr)
+	obj_align(b, 16, 0xCC);
+	const panic_lit_start = b.size;
+	m.panic_lit_helper = obj_add_symbol(&m.obj, "evox.panic_lit", obj_section_number(.TEXT), panic_lit_start, true, false);
+	prolog = prologue(m, 56);
+	emit_mov_mr(b, true, R_RSP, 32, ARG0_REG);
+	emit_mov_rr(b, true, ARG0_REG, ARG1_REG);
+	call_symbol(m, write_cstr_sym);
+	write_stderr(m, prefix, 12);
+	emit_mov_rm(b, true, ARG0_REG, R_RSP, 32);
+	call_symbol(m, write_cstr_sym);
+	write_stderr(m, m.newline_offset, 1);
+	emit_runtime_call(m, "abort");
+	jb_u8(b, 0xCC);
+	unwind(m, panic_lit_start, b.size, 56, prolog, null, 0);
+}
+
+// Exports and externs keep their names, everything else becomes a file local symbol.
+fn declare_functions(m : *NatModule) : void {
+	const mod = m.mod;
+	for i in 0..mod.functions.size {
+		var symbol : u32 = 0;
+		var text_sec : u32 = SectionId.TEXT as u32;
+		var text_sym : u32 = obj_section_symbol(.TEXT);
+		if const f = mod.functions.at(i).* {
+			if (f.is_export and f.has_body) or (f.has_body and not f.is_extern) {
+				var sec_num = obj_section_number(.TEXT);
+				if m.use_comdat {
+					text_sec = obj_add_comdat_section(&m.obj, ".text$mn", 0x60501020, 1, 0, &text_sym);
+					sec_num = text_sec + 1;
+				}
+				if f.is_export {
+					symbol = obj_add_symbol(&m.obj, f.name, sec_num, 0, true, true);
+				} else {
+					symbol = obj_add_symbol(&m.obj, local_name(m, f.name, i), sec_num, 0, true, false);
+				}
+			}
+		}
+		_ = m.fn_symbols.push(symbol);
+		_ = m.fn_text_secs.push(text_sec);
+		_ = m.fn_text_syms.push(text_sym);
+	}
+	for i in 0..mod.functions.size {
+		const f = mod.functions.at(i).* else continue;
+		if not f.is_extern or f.is_builtin_native { continue; }
+		var symbol : u32 = 0;
+		for k in 0..mod.functions.size {
+			const other = mod.functions.at(k).* else continue;
+			if other.is_export and other.has_body and other.name == f.name { symbol = m.fn_symbols.get(k); }
+		}
+		if symbol == 0 { symbol = extern_symbol(m, f.name); }
+		const slot = m.fn_symbols.at(i);
+		slot.* = symbol;
+	}
+}
+
+// "<name>.<index>"
+fn local_name(m : *NatModule, name : []const u8, index : i32) : []const u8 {
+	var digits : [12]u8 = zero;
+	var count : i32 = 0;
+	var v = index;
+	while count == 0 or v > 0 {
+		digits[count] = (48 + v % 10) as u8;
+		v = v / 10;
+		count += 1;
+	}
+	const length = name.length + 1 + count as isize;
+	const data = m.arena.allocate(m.arena.user_data, length as u64, 1);
+	var out : []u8 = mem.bytes_from_ptr(data, length as i64) as []u8;
+	const s = name;
+	for i in 0..name.length { out[i] = s[i]; }
+	out[name.length] = 46;
+	for i in 0..count { out[name.length + 1 + i as isize] = digits[count - 1 - i]; }
+	return make_string(data, length);
+}
+
+fn data_sections(m : *NatModule) : void {
+	const mod = m.mod;
+	const rdata = obj_data(&m.obj, .RDATA);
+	for i in 0..mod.strings.size {
+		const s = mod.strings.at(i).*;
+		_ = m.string_offsets.push(rdata.size);
+		obj_bytes(rdata, string_from_view(s));
+		jb_u8(rdata, 0);
+	}
+
+	var has_fn_table_call = false;
+	for i in 0..mod.functions.size {
+		const f = mod.functions.at(i).* else continue;
+		if not f.has_body { continue; }
+		for k in 0..f.insts.size {
+			const inst = f.insts.at(k);
+			if inst.op == .CALL_INDIRECT and inst.op0 < f.insts.size as u32
+				and ssa.inst_at(f, inst.op0).value_type != ssa.TYPE_PTR {
+				has_fn_table_call = true;
+				break;
+			}
+		}
+		if has_fn_table_call { break; }
+	}
+	obj_align(rdata, 8, 0);
+	m.table_offset = rdata.size;
+	if has_fn_table_call {
+		for i in 0..mod.functions.size {
+			const symbol = m.fn_symbols.get(i);
+			if symbol != 0 { obj_add_reloc(&m.obj, .RDATA, rdata.size, symbol, OBJ_REL_ADDR64); }
+			jb_u64(rdata, 0);
+		}
+	}
+
+	const data = obj_data(&m.obj, .DATA);
+	for i in 0..mod.const_data.size { jb_u8(data, mod.const_data.at(i).*); }
+	for i in 0..mod.const_relocs.size {
+		obj_add_reloc(&m.obj, .DATA, mod.const_relocs.at(i).*, obj_section_symbol(.DATA), OBJ_REL_ADDR64);
+	}
+
+	m.obj.bss_size = mod.global_size;
+}
+
+struct NativeExe {
+	dlls : Vec([]const u8);
+	lib_write : cptr;
+	lib_userdata : cptr;
+}
+
+fn entry_point(m : *NatModule) : void {
+	const mod = m.mod;
+	var main_index : i32 = -1;
+	for i in 0..mod.functions.size {
+		const f = mod.functions.at(i).* else continue;
+		if f.has_body and not f.is_extern and f.name == "main" { main_index = i; }
+	}
+	if main_index < 0 { report_failure(m, "an executable needs a main function"); return; }
+	const main_function = mod.functions.at(main_index).* else return;
+	const parameters = main_function.param_types.size;
+	if parameters != 0 and parameters != 2 { report_failure(m, "main of an executable takes either nothing or (argc : i32, argv : cptr)"); return; }
+	if parameters == 2 {
+		const p0 = ssa.get_type(mod, main_function.param_types.at(0).*);
+		const p1 = ssa.get_type(mod, main_function.param_types.at(1).*);
+		if not ssa.type_is_int(p0.kind) or p1.kind != .PTR {
+			report_failure(m, "main of an executable takes either nothing or (argc : i32, argv : cptr)");
+			return;
+		}
+	}
+	if main_function.return_type != ssa.TYPE_VOID {
+		const ret_kind = ssa.get_type(mod, main_function.return_type).kind;
+		if not ssa.type_is_int(ret_kind) and ret_kind != .BOOL {
+			report_failure(m, "main of an executable must return void or an integer");
+			return;
+		}
+	}
+
+	const b = m.text;
+	obj_align(b, 16, 0xCC);
+	const start = b.size;
+	_ = obj_add_symbol(&m.obj, "evox_start", obj_section_number(.TEXT), start, true, true);
+	const prolog = prologue(m, 40);
+	if mod.has_global_init { call_symbol(m, m.fn_symbols.get(mod.functions.size - 1)); }
+	if parameters == 2 {
+		emit_mov_ri32(b, ARG0_REG, 1);
+		emit_runtime_call(m, "_configure_narrow_argv");
+		emit_runtime_call(m, "_initialize_narrow_environment");
+		emit_runtime_call(m, "__p___argc");
+		emit_mov_rm(b, false, R_RAX, R_RAX, 0);
+		emit_mov_mr(b, false, R_RSP, 32, R_RAX);
+		emit_runtime_call(m, "__p___argv");
+		emit_mov_rm(b, true, ARG1_REG, R_RAX, 0);
+		emit_mov_rm(b, false, ARG0_REG, R_RSP, 32);
+	}
+	call_symbol(m, m.fn_symbols.get(main_index));
+	if main_function.return_type == ssa.TYPE_VOID { emit_mov_ri32(b, ARG0_REG, 0); }
+	else { emit_mov_rr(b, false, ARG0_REG, R_RAX); }
+	emit_runtime_call(m, "exit");
+	jb_u8(b, 0xCC);
+	unwind(m, start, b.size, 40, prolog, null, 0);
+}
+
+// The DLL an `extern` declaration names for a function.
+struct DeclaredLibrary {
+	name : []const u8;     // empty slot when the length is 0
+	library : []const u8;
+	conflict : bool;       // other declarations name another one
+}
+
+// An open-addressing table by name of the functions declared with a library.
+fn declared_libraries(m : *NatModule) : Vec(DeclaredLibrary) {
+	var count : u32 = 0;
+	for i in 0..m.mod.functions.size {
+		const f = m.mod.functions.at(i).* else continue;
+		if f.is_extern and f.library.length > 0 { count += 1; }
+	}
+	var cap : u32 = 16;
+	while cap < count * 2 { cap *= 2; }
+	var table : Vec(DeclaredLibrary) = undefined;
+	table.init_cap(m.arena, cap as i32);
+	for _ in 0..cap { _ = table.push(DeclaredLibrary { "", "", false }); }
+	for i in 0..m.mod.functions.size {
+		const f = m.mod.functions.at(i).* else continue;
+		if not f.is_extern or f.library.length == 0 { continue; }
+		const entry = declared_library(&table, f.name);
+		if entry.name.length > 0 and entry.library != f.library { entry.conflict = true; }
+		entry.name = f.name;
+		entry.library = f.library;
+	}
+	return table;
+}
+
+// The entry of `name`, or the empty one where it would go.
+fn declared_library(table : *Vec(DeclaredLibrary), name : []const u8) : *DeclaredLibrary {
+	const mask = table.size - 1;
+	var slot = hash_str_bytes(name) as i32 & mask;
+	while true {
+		const entry = table.at(slot);
+		if entry.name.length == 0 or entry.name == name { return entry; }
+		slot = (slot + 1) & mask;
+	}
+	return table.at(0);
+}
+
+fn import_library(m : *NatModule, exe : *NativeExe) : void {
+	var imports : Vec(ImportSymbol) = undefined;
+	imports.init_cap(m.arena, 64);
+	var libraries = declared_libraries(m);
+	for i in 0..m.obj.symbols.size {
+		const symbol = m.obj.symbols.at(i);
+		if symbol.section != 0 or not symbol.is_external { continue; }
+		const declared = declared_library(&libraries, symbol.name);
+		if declared.conflict {
+			report_failure(m, "extern declarations name different libraries for this function:");
+			report_failure(m, symbol.name);
+		}
+		var dll = declared.library;
+		if dll.length > 0 {
+			if not dll_exports(m.arena, dll, symbol.name) {
+				report_failure(m, "the library named by `extern` can not be loaded or does not export the function:");
+				report_failure(m, dll);
+				report_failure(m, symbol.name);
+				continue;
+			}
+		} else {
+			dll = find_export(m.arena, &exe.dlls, symbol.name);
+			if dll.length == 0 {
+				report_failure(m, "no DLL exports this symbol (name its DLL after `extern`, or pass --lib):");
+				report_failure(m, symbol.name);
+				continue;
+			}
+		}
+		_ = imports.push(ImportSymbol { symbol.name, dll });
+	}
+	if m.ok and not implib_write(&imports, exe.lib_write, exe.lib_userdata) { m.ok = false; }
+}
+
+fn ssa_emit_native_parallel(mod : *ssa.Module, host : *ex_host, arena : *ex_arena, worker_out : ?*ex_arena, worker_scratch : ?*ex_arena, worker_count : u32, write_fn : cptr, userdata : cptr, exe : ?*NativeExe, debug : ?*NativeDebug) : bool {
+	var m : NatModule = undefined;
+	m.mod = mod;
+	m.host = host;
+	m.arena = arena;
+	m.ok = true;
+	m.local_emit = null;
+	m.regs = mir_reg_scratch(arena);
+	m.debug = debug;
+	m.debug_functions.init_cap(arena, 64);
+	m.debug_lines.init_cap(arena, 256);
+	m.debug_locals.init_cap(arena, 256);
+	m.sites.init_cap(arena, 64);
+	m.site_buckets = zero;
+	m.use_comdat = debug == null and mod.functions.size <= 16000;
+	m.cur_text_sec = SectionId.TEXT as u32;
+	obj_init(&m.obj, arena, debug != null);
+	if m.use_comdat { obj_reserve_sections(&m.obj, mod.functions.size * 3 + 16); }
+	m.text = obj_data(&m.obj, .TEXT);
+	m.fn_symbols.init_cap(arena, mod.functions.size);
+	m.fn_text_secs.init_cap(arena, mod.functions.size);
+	m.fn_text_syms.init_cap(arena, mod.functions.size);
+	m.extern_symbols.init_cap(arena, 32);
+	m.string_offsets.init_cap(arena, mod.strings.size);
+
+	declare_functions(&m);
+	m.text = obj_data(&m.obj, .TEXT);
+	data_sections(&m);
+	runtime_helpers(&m);
+
+	const use_parallel = host.parallel_for != null and worker_count > 1 and worker_out != null and worker_scratch != null and mod.functions.size > 16;
+	if use_parallel {
+		const wout = worker_out else return false;
+		const wscratch = worker_scratch else return false;
+		const results_mem = arena.allocate(arena.user_data, array_bytes(NatEmitBuf, mod.functions.size), alignof(NatEmitBuf));
+		const bufs_mem = arena.allocate(arena.user_data, array_bytes(JitCodeBuf, worker_count), alignof(JitCodeBuf));
+		for wi in 0..worker_count {
+			raw_element_at(bufs_mem, wi, JitCodeBuf).* = JitCodeBuf { null, 0, 0, false, null };
+		}
+		var ctx = NatEmitCtx { &m, from_cptr(results_mem, NatEmitBuf), from_cptr(bufs_mem, JitCodeBuf), wout, wscratch, worker_count, zero };
+		host.parallel_for(host.parallel_for_userdata, mod.functions.size as u32, ex_self_nat_emit_task as cptr, (&ctx) as cptr);
+		for wi in 0..worker_count {
+			const buf = raw_element_at(bufs_mem, wi, JitCodeBuf);
+			if buf.data != null { host_free(null, buf.data); }
+		}
+
+		for i in 0..mod.functions.size {
+			if not m.ok { break; }
+			const f = mod.functions.at(i).* else continue;
+			if not f.has_body or f.is_extern { continue; }
+			const eb = raw_element_at(results_mem, i, NatEmitBuf);
+			if not eb.ok { m.ok = false; break; }
+			if m.use_comdat {
+				const text_sec_idx = m.fn_text_secs.get(i);
+				const text_sec_sym = m.fn_text_syms.get(i);
+				const sec = m.obj.sections.at(text_sec_idx as i32);
+				sec.external_data = eb.code;
+				sec.external_size = eb.code_size;
+				for pi in 0..eb.site_patches.size {
+					const patch = eb.site_patches.at(pi);
+					const site = source_site(&m, patch.loc);
+					from_cptr(offset_ptr(eb.code, patch.offset_pos), u32).* = site.offset;
+				}
+				for ri in 0..eb.relocs.size {
+					const reloc = eb.relocs.at(ri);
+					var sym = reloc.symbol;
+					if (sym & 0x80000000) != 0 {
+						sym = extern_symbol(&m, eb.extern_names.get((sym & 0x7fffffff) as i32));
+					}
+					obj_add_section_reloc(&m.obj, text_sec_idx, reloc.offset, sym, reloc.kind);
+				}
+				unwind_comdat(&m, text_sec_idx, text_sec_sym, eb.prologue_start, eb.code_size, eb.frame_size, eb.prolog_size, &eb.saves[0], eb.save_count);
+			} else {
+				const b = obj_data(&m.obj, .TEXT);
+				obj_align(b, 16, 0xCC);
+				const start = b.size;
+				const own_symbol = m.obj.symbols.at(m.fn_symbols.get(i) as i32);
+				own_symbol.value = start;
+				if eb.code_size > 0 {
+					jb_reserve(b, eb.code_size);
+					if b.oom { m.ok = false; break; }
+					mem.memcpy(mem.bytes_from_ptr(offset_ptr(b.data, start), eb.code_size as i64), mem.bytes_from_ptr(eb.code, eb.code_size as i64));
+					b.size += eb.code_size;
+				}
+				for pi in 0..eb.site_patches.size {
+					const patch = eb.site_patches.at(pi);
+					const site = source_site(&m, patch.loc);
+					from_cptr(offset_ptr(b.data, start + patch.offset_pos), u32).* = site.offset;
+				}
+				for ri in 0..eb.relocs.size {
+					const reloc = eb.relocs.at(ri);
+					var sym = reloc.symbol;
+					if (sym & 0x80000000) != 0 {
+						sym = extern_symbol(&m, eb.extern_names.get((sym & 0x7fffffff) as i32));
+					}
+					obj_add_reloc(&m.obj, .TEXT, start + reloc.offset, sym, reloc.kind);
+				}
+				unwind(&m, start + eb.prologue_start, start + eb.code_size, eb.frame_size, eb.prolog_size, &eb.saves[0], eb.save_count);
+				if eb.debug_lines.size > 0 {
+					const first_line = m.debug_lines.size;
+					for li in 0..eb.debug_lines.size { _ = m.debug_lines.push(eb.debug_lines.at(li).*); }
+					const first_local = m.debug_locals.size;
+					for li in 0..eb.debug_locals.size { _ = m.debug_locals.push(eb.debug_locals.at(li).*); }
+					_ = m.debug_functions.push(DebugFunction { f.name, m.fn_symbols.get(i), eb.code_size, first_line, eb.debug_lines.size, first_local, eb.debug_locals.size, f.is_export });
+				}
+			}
+		}
+	} else {
+		for i in 0..mod.functions.size {
+			if not m.ok { break; }
+			const f = mod.functions.at(i).* else continue;
+			if f.has_body and not f.is_extern {
+				if m.use_comdat {
+					m.cur_text_sec = m.fn_text_secs.get(i);
+					const tsec = m.obj.sections.at(m.cur_text_sec as i32);
+					m.text = &tsec.data;
+				}
+				emit_function_mir(&m, f, i, m.arena);
+				if m.use_comdat {
+					m.cur_text_sec = SectionId.TEXT as u32;
+					m.text = obj_data(&m.obj, .TEXT);
+				}
+			}
+		}
+	}
+	m.cur_text_sec = SectionId.TEXT as u32;
+	m.text = obj_data(&m.obj, .TEXT);
+
+	var is_exe = false;
+	if const request = exe {
+		is_exe = true;
+		if m.ok { entry_point(&m); }
+		if m.ok { import_library(&m, request); }
+	}
+
+	if m.ok and mod.has_global_init and not is_exe {
+		const crt = obj_data(&m.obj, .CRT);
+		obj_add_reloc(&m.obj, .CRT, 0, m.fn_symbols.get(mod.functions.size - 1), OBJ_REL_ADDR64);
+		jb_u64(crt, 0);
+	}
+
+	if const info = debug {
+		if m.ok {
+			codeview_write(&m.obj, info, mod, arena, &m.debug_functions, &m.debug_lines, &m.debug_locals);
+		}
+	}
+
+	const ok = m.ok and obj_write(&m.obj, write_fn, userdata);
+	obj_destroy(&m.obj);
+	return ok;
+}
+
+fn ssa_emit_native(mod : *ssa.Module, host : *ex_host, arena : *ex_arena, write_fn : cptr, userdata : cptr, exe : ?*NativeExe, debug : ?*NativeDebug) : bool {
+	return ssa_emit_native_parallel(mod, host, arena, null, null, 0, write_fn, userdata, exe, debug);
+}

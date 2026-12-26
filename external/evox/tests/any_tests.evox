@@ -1,0 +1,243 @@
+import "../tests/harness"
+
+fn any_tests() : void {
+	compiles("AnyPrimitiveMatch", "
+fn inspect(value : any) : i32 {
+	match value {
+		case i32:
+			return value;
+		case:
+			return -1;
+	}
+}
+	");
+
+	compiles("AnyStructMatch", "
+struct Vec2 { x : f32; y : f32; }
+fn inspect(value : any) : f32 {
+	match value {
+		case Vec2:
+			return value.x + value.y;
+		case:
+			return -1;
+	}
+}
+	");
+
+	compiles("AnyArrayMatch", "
+fn inspect(value : any) : i32 {
+	match value {
+		case [3]i32:
+			return value[0] + value[1] + value[2];
+		case:
+			return -1;
+	}
+}
+	");
+
+	compiles("AnySliceMatch", "
+fn inspect(value : any) : i32 {
+	match value {
+		case []const u8:
+			return value.length as i32;
+		case:
+			return -1;
+	}
+}
+	");
+
+	compiles("AnyNullableMatch", "
+fn inspect(value : any) : i32 {
+	match value {
+		case ?i32:
+			if const unwrapped = value { return unwrapped; }
+			return -1;
+		case:
+			return -2;
+	}
+}
+	");
+
+	compiles("AnyFunctionMatch", "
+fn add(value : i32) : i32 { return value + 1; }
+fn inspect(value : any) : i32 {
+	match value {
+		case fn(i32) : i32:
+			return value(4);
+		case:
+			return -1;
+	}
+}
+	");
+
+	compiles("AnyLiteralMaterializesTemporary", "
+fn inspect(value : any) : i32 {
+	match value {
+		case i32: return value;
+		case: return -1;
+	}
+}
+fn main() : i32 {
+	return inspect(42);
+}
+	");
+
+	compiles("AnyStructRvalueMaterializesTemporary", "
+struct Pair { a : i32; b : i32; }
+fn inspect(value : any) : i32 {
+	match value {
+		case Pair: return value.a + value.b;
+		case: return -1;
+	}
+}
+fn main() : i32 { return inspect(Pair { 10, 32 }); }
+	");
+
+	compiles("AnyReferencesOriginalLvalue", "
+fn inspect(value : any) : i32 {
+	match value { case i32: return value; case: return -1; }
+}
+fn main() : i32 {
+	var value : i32 = 7;
+	var erased : any = value;
+	value = 9;
+	return inspect(erased);
+}
+	");
+
+	compiles("AnyMultipleCasesAndFallback", "
+struct S { value : i32; }
+fn inspect(value : any) : i32 {
+	match value {
+		case i32, u32: return 1;
+		case S: return 2;
+		case: return 3;
+	}
+}
+	");
+
+	compiles("AnyCasePromotesOnlyInsideArm", "
+fn inspect(value : any) : i32 {
+	match value {
+		case i32: return value + 1;
+		case: return 0;
+	}
+}
+	");
+
+	rejects("AnyMatchRequiresFallback", "
+fn inspect(value : any) : i32 {
+	match value { case i32: return value; }
+}
+	");
+
+	rejects("AnyRejectsDirectMemberAccess", "
+struct S { value : i32; }
+fn inspect(value : any) : i32 { return value.value; }
+	");
+
+	rejects("AnyRejectsDirectArithmetic", "
+fn inspect(value : any) : i32 { return value + 1; }
+	");
+
+	rejects("AnyRejectsIsAndAs", "
+fn inspect(value : any) : i32 {
+	if value is i32 { return value as i32; }
+	return 0;
+}
+	");
+
+	rejects("AnyRejectsComptimeOnlyValue", "
+comptime T = i32;
+fn inspect() : any { return T; }
+	");
+
+	rejects("AnyRejectsDanglingLocalEscape", "
+fn invalid() : any {
+	var value : i32 = 42;
+	return value;
+}
+	");
+
+	rejects("AnyRejectsDanglingTemporaryGlobal", "
+var global : any = 42;
+	");
+
+	compiles("AnyExactTypeMatch", "
+fn inspect(value : any) : i32 {
+	match value {
+		case i32: return 1;
+		case i64: return 2;
+		case: return 3;
+	}
+}
+	");
+
+	returns("AnyRuntimePrimitiveMatch", "
+fn main() : i32 {
+	var value : any = 42;
+	match value {
+		case i32: return value + 1;
+		case: return -1;
+	}
+}
+	", "main", 43);
+
+	returns("AnyRuntimeFallbackMatch", "
+fn main() : i32 {
+	var value : any = true;
+	match value {
+		case i32: return 1;
+		case: return 2;
+	}
+}
+	", "main", 2);
+
+	returns("AnyRuntimeStructMatch", "
+struct Pair { first : i32; second : i32; }
+fn main() : i32 {
+	var value : any = Pair { 10, 32 };
+	match value {
+		case Pair: return value.first + value.second;
+		case: return -1;
+	}
+}
+	", "main", 42);
+
+	returns("AnyRuntimeDistinguishesStructTypes", "
+struct First { value : i32; }
+struct Second { value : i32; }
+fn classify(value : any) : i32 {
+	match value {
+		case First: return 1;
+		case Second: return 2;
+		case: return 3;
+	}
+}
+fn main() : i32 {
+	return classify(First { 10 }) * 10 + classify(Second { 20 });
+}
+	", "main", 12);
+
+	returns("AnyRuntimeRvalueArgumentMatch", "
+fn inspect(value : any) : i32 {
+	match value {
+		case i32: return value;
+		case: return -1;
+	}
+}
+fn main() : i32 { return inspect(123); }
+	", "main", 123);
+
+	returns("AnyRuntimeOriginalLvalueMatch", "
+fn main() : i32 {
+	var original : i32 = 7;
+	var value : any = original;
+	original = 9;
+	match value {
+		case i32: return value;
+		case: return -1;
+	}
+}
+	", "main", 9);
+}

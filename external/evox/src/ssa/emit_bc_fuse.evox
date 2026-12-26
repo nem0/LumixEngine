@@ -4,7 +4,7 @@ import "capi_types"
 import "bytecode"
 import "list"
 import "base"
-import "ssa/ir"
+import "ssa/ir" as ssa
 import "ssa/emit_bc"
 import "ssa/emit_bc_layout"
 import "ssa/emit_bc_inst"
@@ -24,36 +24,36 @@ fn set_skipped(e : *BcEmitter, v : u32) : void {
 }
 
 // Matches `[-]*(mul(a, b))`, folding negations into `neg`.
-fn match_mul(f : *SsaFunction, value : u32, a : *u32, b : *u32, neg : *bool) : bool {
+fn match_mul(f : *ssa.Function, value : u32, a : *u32, b : *u32, neg : *bool) : bool {
 	neg.* = false;
 	var v = value;
-	while v != SSA_INVALID_VAL and ssa_inst_at(f, v).op == .NEG {
+	while v != ssa.INVALID_VAL and ssa.inst_at(f, v).op == .NEG {
 		neg.* = not neg.*;
-		v = ssa_inst_at(f, v).op0;
+		v = ssa.inst_at(f, v).op0;
 	}
-	if v == SSA_INVALID_VAL or ssa_inst_at(f, v).op != .MUL { return false; }
-	a.* = ssa_inst_at(f, v).op0;
-	b.* = ssa_inst_at(f, v).op1;
-	if ssa_inst_at(f, a.*).op == .NEG {
+	if v == ssa.INVALID_VAL or ssa.inst_at(f, v).op != .MUL { return false; }
+	a.* = ssa.inst_at(f, v).op0;
+	b.* = ssa.inst_at(f, v).op1;
+	if ssa.inst_at(f, a.*).op == .NEG {
 		neg.* = not neg.*;
-		a.* = ssa_inst_at(f, a.*).op0;
+		a.* = ssa.inst_at(f, a.*).op0;
 	}
-	if ssa_inst_at(f, b.*).op == .NEG {
+	if ssa.inst_at(f, b.*).op == .NEG {
 		neg.* = not neg.*;
-		b.* = ssa_inst_at(f, b.*).op0;
+		b.* = ssa.inst_at(f, b.*).op0;
 	}
 	return true;
 }
 
-fn match_fma(e : *BcEmitter, f : *SsaFunction, inst : *SsaInst, out : *FmaMatch) : bool {
+fn match_fma(e : *BcEmitter, f : *ssa.Function, inst : *ssa.Inst, out : *FmaMatch) : bool {
 	if not e.do_optimize { return false; }
 	if inst.op != .ADD and inst.op != .SUB { return false; }
-	const tk = ssa_get_type(e.mod, inst.value_type).kind;
+	const tk = ssa.get_type(e.mod, inst.value_type).kind;
 	if tk != .F32 and tk != .F64 { return false; }
 
-	var a : u32 = SSA_INVALID_VAL;
-	var b : u32 = SSA_INVALID_VAL;
-	var addend : u32 = SSA_INVALID_VAL;
+	var a : u32 = ssa.INVALID_VAL;
+	var b : u32 = ssa.INVALID_VAL;
+	var addend : u32 = ssa.INVALID_VAL;
 	var prod_neg = false;
 	var add_neg = false;
 	if inst.op == .ADD {
@@ -84,9 +84,9 @@ fn match_fma(e : *BcEmitter, f : *SsaFunction, inst : *SsaInst, out : *FmaMatch)
 	return true;
 }
 
-fn is_comparison(op : SsaOp) : bool { return op >= SsaOp.EQ and op <= SsaOp.GE; }
+fn is_comparison(op : ssa.Opcode) : bool { return op >= ssa.Opcode.EQ and op <= ssa.Opcode.GE; }
 
-fn negated_comparison(op : SsaOp) : SsaOp {
+fn negated_comparison(op : ssa.Opcode) : ssa.Opcode {
 	match op {
 		case .EQ: return .NE;
 		case .NE: return .EQ;
@@ -98,7 +98,7 @@ fn negated_comparison(op : SsaOp) : SsaOp {
 	}
 }
 
-fn cmp_jump_op(comparison : SsaOp, tk : SsaTypeKind, jump_if_true : bool, out : *Op) : bool {
+fn cmp_jump_op(comparison : ssa.Opcode, tk : ssa.TypeKind, jump_if_true : bool, out : *Op) : bool {
 	const cmp = jump_if_true ? comparison : negated_comparison(comparison);
 	if tk == .I32 {
 		match cmp {
@@ -138,7 +138,7 @@ fn cmp_jump_op(comparison : SsaOp, tk : SsaTypeKind, jump_if_true : bool, out : 
 	return false;
 }
 
-fn cmp_jump_imm_op(comparison : SsaOp, jump_if_true : bool, out : *Op) : bool {
+fn cmp_jump_imm_op(comparison : ssa.Opcode, jump_if_true : bool, out : *Op) : bool {
 	const cmp = jump_if_true ? comparison : negated_comparison(comparison);
 	match cmp {
 		case .EQ: out.* = .JE_I32_S8;
@@ -152,9 +152,9 @@ fn cmp_jump_imm_op(comparison : SsaOp, jump_if_true : bool, out : *Op) : bool {
 	return true;
 }
 
-fn i32_s8_imm(f : *SsaFunction, v : u32, out : *u8) : bool {
-	if v == SSA_INVALID_VAL or v >= (f.insts.size as u32) { return false; }
-	const ci = ssa_inst_at(f, v);
+fn i32_s8_imm(f : *ssa.Function, v : u32, out : *u8) : bool {
+	if v == ssa.INVALID_VAL or v >= (f.insts.size as u32) { return false; }
+	const ci = ssa.inst_at(f, v);
 	if ci.op == .CONST_INT {
 		const sv = (ci.imm_u64 as u32) as i32;
 		if sv >= -128 and sv <= 127 {
@@ -175,7 +175,7 @@ fn emit_cmp_jump_placeholder(e : *BcEmitter, op : Op, lhs : u8, rhs : u8) : Jump
 	return JumpPatch { operand, 0 };
 }
 
-fn emit_cmp_jump_for_inst(e : *BcEmitter, ci : *SsaInst, jump_if_true : bool) : JumpPatch {
+fn emit_cmp_jump_for_inst(e : *BcEmitter, ci : *ssa.Inst, jump_if_true : bool) : JumpPatch {
 	const tk = operand_kind(e, ci.op0);
 	var imm : u8 = 0;
 	var op = Op.JZ;
@@ -190,18 +190,18 @@ fn emit_cmp_jump_for_inst(e : *BcEmitter, ci : *SsaInst, jump_if_true : bool) : 
 }
 
 // The only live instruction of a block, or invalid.
-fn only_live_inst(e : *BcEmitter, f : *SsaFunction, block_id : u32) : u32 {
-	const block = ssa_block_at(f, block_id);
+fn only_live_inst(e : *BcEmitter, f : *ssa.Function, block_id : u32) : u32 {
+	const block = ssa.block_at(f, block_id);
 	var count : u32 = 0;
-	var only : u32 = SSA_INVALID_VAL;
+	var only : u32 = ssa.INVALID_VAL;
 	for i in 0..block.insts.size {
 		const id = block.insts.at(i).*;
-		if ssa_inst_at(f, id).op != .NOP and not is_skipped(e, id) {
+		if ssa.inst_at(f, id).op != .NOP and not is_skipped(e, id) {
 			only = id;
 			count += 1;
 		}
 	}
-	return count == 1 ? only : SSA_INVALID_VAL;
+	return count == 1 ? only : ssa.INVALID_VAL;
 }
 
 struct FuseState {
@@ -215,41 +215,41 @@ fn add_use(list : *List(u32), v : u32, n : u32) : void {
 }
 
 // Fuses INDEX_PTR(ALLOCA, idx) + BOUNDS_CHECK into LOAD_INDEXED / STORE_INDEXED.
-fn fuse_indexed(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
+fn fuse_indexed(e : *BcEmitter, f : *ssa.Function, s : *FuseState) : void {
 	const n = f.insts.size as u32;
 	for bi in 0..f.blocks.size {
 		const blk = f.blocks.at(bi);
 		for k in 0..blk.insts.size {
 			const ep = blk.insts.at(k).*;
-			const ip = ssa_inst_at(f, ep);
+			const ip = ssa.inst_at(f, ep);
 			if ip.op != .INDEX_PTR or get_u32(&s.raw_uses, ep) == 0 { continue; }
-			if ip.op0 >= n or ssa_inst_at(f, ip.op0).op != .ALLOCA { continue; }
+			if ip.op0 >= n or ssa.inst_at(f, ip.op0).op != .ALLOCA { continue; }
 			if ip.aux_u32 == 0 or ip.aux_u32 > 255 { continue; }
 
 			var raw_idx = ip.op1;
-			var cast_val : u32 = SSA_INVALID_VAL;
-			if raw_idx < n and ssa_inst_at(f, raw_idx).op == .CAST and ssa_inst_at(f, raw_idx).block == (bi as u32) {
+			var cast_val : u32 = ssa.INVALID_VAL;
+			if raw_idx < n and ssa.inst_at(f, raw_idx).op == .CAST and ssa.inst_at(f, raw_idx).block == (bi as u32) {
 				cast_val = raw_idx;
-				raw_idx = ssa_inst_at(f, raw_idx).op0;
+				raw_idx = ssa.inst_at(f, raw_idx).op0;
 			}
 			if raw_idx >= n { continue; }
 			const ik = operand_kind(e, raw_idx);
 			if ik != .I32 and ik != .U32 and ik != .I64 and ik != .U64 { continue; }
 
 			// The BOUNDS_CHECK sits right before the INDEX_PTR.
-			var bc_val : u32 = SSA_INVALID_VAL;
+			var bc_val : u32 = ssa.INVALID_VAL;
 			var b = k - 1;
 			while b >= 0 and b >= k - 6 {
 				const cand = blk.insts.at(b).*;
-				const ci = ssa_inst_at(f, cand);
+				const ci = ssa.inst_at(f, cand);
 				if ci.op == .BOUNDS_CHECK and ci.op0 == raw_idx and not is_skipped(e, cand) {
 					bc_val = cand;
 					break;
 				}
 				b -= 1;
 			}
-			if bc_val != SSA_INVALID_VAL and ssa_inst_at(f, bc_val).imm_u64 > 65535 { continue; }
-			const fused_len : u64 = bc_val != SSA_INVALID_VAL ? ssa_inst_at(f, bc_val).imm_u64 : 0;
+			if bc_val != ssa.INVALID_VAL and ssa.inst_at(f, bc_val).imm_u64 > 65535 { continue; }
+			const fused_len : u64 = bc_val != ssa.INVALID_VAL ? ssa.inst_at(f, bc_val).imm_u64 : 0;
 
 			// All uses must be scalar LOAD/STORE of the element size in this block, with no side effect
 			// between the bounds check and the first use.
@@ -259,10 +259,10 @@ fn fuse_indexed(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
 			var u = k + 1;
 			while u < blk.insts.size {
 				const uid = blk.insts.at(u).*;
-				const ui = ssa_inst_at(f, uid);
+				const ui = ssa.inst_at(f, uid);
 				u += 1;
 				if ui.op == .LOAD and ui.op0 == ep {
-					if bc_val != SSA_INVALID_VAL and matched == 0 and seen_side_effect {
+					if bc_val != ssa.INVALID_VAL and matched == 0 and seen_side_effect {
 						all_ok = false;
 						break;
 					}
@@ -272,7 +272,7 @@ fn fuse_indexed(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
 					}
 					matched += 1;
 				} else if ui.op == .STORE and ui.op0 == ep {
-					if bc_val != SSA_INVALID_VAL and matched == 0 and seen_side_effect {
+					if bc_val != ssa.INVALID_VAL and matched == 0 and seen_side_effect {
 						all_ok = false;
 						break;
 					}
@@ -280,14 +280,14 @@ fn fuse_indexed(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
 						all_ok = false;
 						break;
 					}
-					const stored_type = ssa_inst_at(f, ui.op1).value_type;
+					const stored_type = ssa.inst_at(f, ui.op1).value_type;
 					if type_size(e, stored_type) != ip.aux_u32 or not is_scalar_type(e, stored_type) {
 						all_ok = false;
 						break;
 					}
 					matched += 1;
 				} else if matched == 0 and ui.op != .NOP and not is_skipped(e, uid)
-					and not ssa_op_is_pure(ui.op) and ui.op != .LOAD and ui.op != .BOUNDS_CHECK {
+					and not ssa.op_is_pure(ui.op) and ui.op != .LOAD and ui.op != .BOUNDS_CHECK {
 					seen_side_effect = true;
 				}
 			}
@@ -296,22 +296,22 @@ fn fuse_indexed(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
 			var w = k + 1;
 			while w < blk.insts.size {
 				const uid = blk.insts.at(w).*;
-				const ui = ssa_inst_at(f, uid);
+				const ui = ssa.inst_at(f, uid);
 				w += 1;
 				if (ui.op == .LOAD or ui.op == .STORE) and ui.op0 == ep {
 					const slot = e.indexed_fusion.at(uid as i32);
 					slot.* = IndexedFusion { ip.op0, raw_idx, fused_len, ip.aux_u32 };
 				}
 			}
-			if bc_val != SSA_INVALID_VAL { set_skipped(e, bc_val); }
+			if bc_val != ssa.INVALID_VAL { set_skipped(e, bc_val); }
 			set_skipped(e, ep);
-			if cast_val != SSA_INVALID_VAL { add_use(&s.fused_uses, cast_val, n); }
+			if cast_val != ssa.INVALID_VAL { add_use(&s.fused_uses, cast_val, n); }
 		}
 	}
 }
 
 // Instruction selection: indexed load/store, FMA and s8 immediates.
-fn select_and_fuse(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
+fn select_and_fuse(e : *BcEmitter, f : *ssa.Function, s : *FuseState) : void {
 	if not e.do_optimize { return; }
 	const n = f.insts.size;
 	const un = n as u32;
@@ -327,7 +327,7 @@ fn select_and_fuse(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
 		add_use(&s.raw_uses, inst.op0, un);
 		add_use(&s.raw_uses, inst.op1, un);
 		add_use(&s.raw_uses, inst.op2, un);
-		if ssa_op_has_extra_vals(inst.op) {
+		if ssa.op_has_extra_vals(inst.op) {
 			for k in 0..(inst.extra_count as u32) { add_use(&s.raw_uses, extra_of(f, inst, k), un); }
 		}
 	}
@@ -343,10 +343,10 @@ fn select_and_fuse(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
 			const chain = inst.op0 != fma.c ? inst.op0 : inst.op1;
 			add_use(&s.fused_uses, chain, un);
 		} else if inst.op == .ADD or inst.op == .SUB {
-			const tk = ssa_get_type(e.mod, inst.value_type).kind;
+			const tk = ssa.get_type(e.mod, inst.value_type).kind;
 			const is32 = tk == .I32 or tk == .U32;
-			if (is32 or tk == .I64 or tk == .U64) and inst.op1 < un and ssa_inst_at(f, inst.op1).op == .CONST_INT {
-				const raw = ssa_inst_at(f, inst.op1).imm_u64;
+			if (is32 or tk == .I64 or tk == .U64) and inst.op1 < un and ssa.inst_at(f, inst.op1).op == .CONST_INT {
+				const raw = ssa.inst_at(f, inst.op1).imm_u64;
 				var imm : i64 = raw as i64;
 				if is32 { imm = ((raw as u32) as i32) as i64; }
 				if inst.op == .SUB { imm = ((0 as u64) - (imm as u64)) as i64; }
@@ -365,42 +365,44 @@ fn select_and_fuse(e : *BcEmitter, f : *SsaFunction, s : *FuseState) : void {
 			if is_skipped(e, v) { continue; }
 			const uses = get_u32(&s.raw_uses, v);
 			if uses == 0 or get_u32(&s.fused_uses, v) != uses { continue; }
-			const inst = ssa_inst_at(f, v);
-			if inst.op == .CONST_INT or inst.op == .CAST {
-				set_skipped(e, v);
-				changed = true;
-			} else if inst.op == .NEG {
-				set_skipped(e, v);
-				changed = true;
-				const a = inst.op0;
-				if a != SSA_INVALID_VAL and a < un and (ssa_inst_at(f, a).op == .NEG or ssa_inst_at(f, a).op == .MUL) {
-					add_use(&s.fused_uses, a, un);
-				}
-			} else if inst.op == .MUL {
-				set_skipped(e, v);
-				changed = true;
-				const a = inst.op0;
-				const b = inst.op1;
-				if a != SSA_INVALID_VAL and a < un and ssa_inst_at(f, a).op == .NEG { add_use(&s.fused_uses, a, un); }
-				if b != SSA_INVALID_VAL and b < un and ssa_inst_at(f, b).op == .NEG { add_use(&s.fused_uses, b, un); }
+			const inst = ssa.inst_at(f, v);
+			match inst.op {
+				case .CONST_INT, .CAST:
+					set_skipped(e, v);
+					changed = true;
+				case .NEG:
+					set_skipped(e, v);
+					changed = true;
+					const a = inst.op0;
+					if a != ssa.INVALID_VAL and a < un and (ssa.inst_at(f, a).op == .NEG or ssa.inst_at(f, a).op == .MUL) {
+						add_use(&s.fused_uses, a, un);
+					}
+				case .MUL:
+					set_skipped(e, v);
+					changed = true;
+					const a = inst.op0;
+					const b = inst.op1;
+					if a != ssa.INVALID_VAL and a < un and ssa.inst_at(f, a).op == .NEG { add_use(&s.fused_uses, a, un); }
+					if b != ssa.INVALID_VAL and b < un and ssa.inst_at(f, b).op == .NEG { add_use(&s.fused_uses, b, un); }
+				case: {}
 			}
 		}
 	}
 }
 
-fn is_coalesceable_def(e : *BcEmitter, inst : *SsaInst) : bool {
+fn is_coalesceable_def(e : *BcEmitter, inst : *ssa.Inst) : bool {
 	match inst.op {
 		case .CONST_INT, .CONST_FLOAT, .CONST_BOOL, .ADD, .SUB, .MUL, .DIV,
 			.MOD, .NEG, .NOT, .BIT_NOT, .BIT_AND, .BIT_OR, .BIT_XOR,
 			.SHL, .SHR, .CAST, .LOAD:
-			return inst.value_type != SSA_TYPE_VOID and is_scalar_type(e, inst.value_type);
+			return inst.value_type != ssa.TYPE_VOID and is_scalar_type(e, inst.value_type);
 		case: return false;
 	}
 }
 
 // 0/1-argument direct calls whose result slot sits above all live caller slots get their
 // argument window placed there, so the callee writes the result in place.
-fn place_call_windows(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
+fn place_call_windows(e : *BcEmitter, f : *ssa.Function, ls : *LayoutState) : void {
 	const n = f.insts.size;
 	var static_end : u32 = 0;
 	for i in 0..n {
@@ -411,7 +413,7 @@ fn place_call_windows(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : voi
 	}
 	for i in 0..n {
 		const ri = f.insts.at(i);
-		if not ssa_op_is_region(ri.op) or ri.result_count == 0 { continue; }
+		if not ssa.op_is_region(ri.op) or ri.result_count == 0 { continue; }
 		const base = get_u32(&e.region_res_base, i as u32);
 		for r in 0..(ri.result_count as u32) {
 			const slot = get_u32(&e.region_res_slots, base + r);
@@ -427,10 +429,10 @@ fn place_call_windows(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : voi
 
 	for oi in 0..ls.ordered.size {
 		const id = ls.ordered.at(oi).*;
-		const inst = ssa_inst_at(f, id);
+		const inst = ssa.inst_at(f, id);
 		if inst.op != .CALL_DIRECT or inst.extra_count > 1 { continue; }
 		const own = get_u32(&e.val_slot, id);
-		if inst.value_type == SSA_TYPE_VOID or own == NO_SLOT { continue; }
+		if inst.value_type == ssa.TYPE_VOID or own == NO_SLOT { continue; }
 		const p = get_u32(&ls.def_pos, id);
 		var live_end = static_end;
 		for i in 0..n {
@@ -449,22 +451,22 @@ fn place_call_windows(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : voi
 }
 
 // Zero-copy coalescing for single-argument calls, call results and returned values.
-fn coalesce_calls_and_returns(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
+fn coalesce_calls_and_returns(e : *BcEmitter, f : *ssa.Function, ls : *LayoutState) : void {
 	var oi : i32 = 0;
 	while oi + 1 < ls.ordered.size {
 		const id = ls.ordered.at(oi).*;
 		oi += 1;
 		if is_skipped(e, id) { continue; }
-		const inst = ssa_inst_at(f, id);
+		const inst = ssa.inst_at(f, id);
 		var next_oi = oi;
 		while next_oi < ls.ordered.size {
 			const candidate = ls.ordered.at(next_oi).*;
-			if ssa_inst_at(f, candidate).op != .NOP and not is_skipped(e, candidate) { break; }
+			if ssa.inst_at(f, candidate).op != .NOP and not is_skipped(e, candidate) { break; }
 			next_oi += 1;
 		}
 		if next_oi >= ls.ordered.size { break; }
 		const nid = ls.ordered.at(next_oi).*;
-		const next = ssa_inst_at(f, nid);
+		const next = ssa.inst_at(f, nid);
 		if next.block != inst.block { continue; }
 		if get_u32(&ls.use_count, id) != 1 { continue; }
 
@@ -473,7 +475,7 @@ fn coalesce_calls_and_returns(e : *BcEmitter, f : *SsaFunction, ls : *LayoutStat
 			// write the argument directly into the call window
 			set_u32(&e.val_slot, id, get_u32(&e.call_arg_base, nid));
 		} else if inst.op == .CALL_DIRECT and get_u32(&e.call_arg_base, id) < 2040
-			and inst.value_type != SSA_TYPE_VOID and is_scalar_type(e, inst.value_type)
+			and inst.value_type != ssa.TYPE_VOID and is_scalar_type(e, inst.value_type)
 			and next.op != .CALL_DIRECT and next.op != .CALL_INDIRECT
 			and next.op != .MEMCPY and next.op != .MEMZERO
 			and next.op != .IF and next.op != .LOOP and next.op != .BLOCK

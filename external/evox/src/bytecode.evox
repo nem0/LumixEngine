@@ -5,13 +5,34 @@ import "std:mem" as mem
 import "capi_types"
 import "base"
 
-extern fn malloc(size : u64) : cptr;
-extern fn free(ptr : cptr) : void;
-
 def EX_TYPE_INDEX_NONE = 0xffffffff;
 def EX_MAX_CALL_DEPTH = 4096;
 def BYTECODE_IMAGE_MAGIC = 0x43425845;
 def BYTECODE_IMAGE_VERSION = 6;
+
+// Runtime allocations go through the host's allocator. The default heap is used only when the host has none.
+fn host_alloc(host_ptr : cptr, size : u64, align : u64) : cptr {
+	if host_ptr != null {
+		var h : *ex_host = from_cptr(host_ptr, ex_host);
+		if h.allocator.allocate != null {
+			return h.allocator.allocate(h.allocator.user_data, size, align);
+		}
+	}
+	return mem.alloc(size as isize, align as isize) as cptr;
+}
+
+fn host_free(host_ptr : cptr, ptr : cptr) : void {
+	if ptr == null { return; }
+	if host_ptr != null {
+		var h : *ex_host = from_cptr(host_ptr, ex_host);
+		// memory of a host allocator must never reach the default heap, even without `deallocate`
+		if h.allocator.allocate != null {
+			if h.allocator.deallocate != null { h.allocator.deallocate(h.allocator.user_data, ptr); }
+			return;
+		}
+	}
+	mem.free(mem.bytes_from_ptr(ptr, 0));
+}
 
 fn insn_abc(op : u8, a : u8, b : u8, c : u8) : u32 {
 	return (op as u32) | ((a as u32) << 8) | ((b as u32) << 16) | ((c as u32) << 24);
@@ -461,7 +482,7 @@ fn bytecode_relocate_const_data(bc : *ex_bytecode, data : cptr, to_pointers : bo
 export fn ex_bytecode_destroy(maybe_bc : ?*ex_bytecode) : void {
 	const bc = maybe_bc else return;
 	if bc.breakpoints != null {
-		free(cptr_of(bc.breakpoints));
+		host_free(bc.host, cptr_of(bc.breakpoints));
 		bc.breakpoints = null;
 		bc.breakpoint_count = 0;
 		bc.breakpoint_capacity = 0;
@@ -822,12 +843,12 @@ export fn ex_bytecode_save(maybe_bc : ?*ex_bytecode, write_fn : cptr, userdata :
 
 	bcw_u32(&w, bc.const_data_size);
 	if bc.const_data_size > 0 {
-		var tmp : cptr = malloc(bc.const_data_size as u64);
+		var tmp : cptr = host_alloc(bc.host, bc.const_data_size as u64, 16);
 		if tmp == null { return .EX_RESULT_FAILURE; }
 		mem.memcpy(mem.bytes_from_ptr(tmp, bc.const_data_size as i64), mem.bytes_from_ptr(cptr_of(bc.const_data), bc.const_data_size as i64));
 		bytecode_relocate_const_data(bc, tmp, false);
 		bcw_bytes(&w, tmp, bc.const_data_size as u64);
-		free(tmp);
+		host_free(bc.host, tmp);
 	}
 	bcw_u32(&w, bc.const_reloc_count);
 	for i in 0..bc.const_reloc_count {

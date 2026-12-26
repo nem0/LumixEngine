@@ -3,17 +3,17 @@
 import "capi_types"
 import "list"
 import "base"
-import "ssa/ir"
+import "ssa/ir" as ssa
 
 struct VerifyFrame {
-	kind : SsaOp; // IF, LOOP or BLOCK
+	kind : ssa.Opcode; // IF, LOOP or BLOCK
 	region_val : u32;
 	body_block : u32; // LOOP and BLOCK
 }
 
 struct Verifier {
-	mod : *SsaModule;
-	f : *SsaFunction;
+	mod : *ssa.Module;
+	f : *ssa.Function;
 	host : ?*ex_host;
 	ok : bool;
 	// A value dominates a use iff it is defined earlier in the same block or in an enclosing one.
@@ -62,7 +62,7 @@ fn set_defined(v : *Verifier, id : u32, value : bool) : void {
 }
 
 fn check_val(v : *Verifier, value : u32, user : u32) : bool {
-	if value == SSA_INVALID_VAL or value >= (v.f.insts.size as u32) {
+	if value == ssa.INVALID_VAL or value >= (v.f.insts.size as u32) {
 		verify_fail(v, "invalid operand value id", user);
 		return false;
 	}
@@ -70,7 +70,7 @@ fn check_val(v : *Verifier, value : u32, user : u32) : bool {
 		verify_fail(v, "use of value not dominating use site", user);
 		return false;
 	}
-	if ssa_inst_at(v.f, value).op == .NOP {
+	if ssa.inst_at(v.f, value).op == .NOP {
 		verify_fail(v, "use of NOP instruction as operand", user);
 		return false;
 	}
@@ -81,8 +81,8 @@ fn types_structurally_equal(v : *Verifier, a : u32, b : u32) : bool {
 	if a == b { return true; }
 	const count = v.mod.types.size as u32;
 	if a >= count or b >= count { return false; }
-	const ta = ssa_get_type(v.mod, a);
-	const tb = ssa_get_type(v.mod, b);
+	const ta = ssa.get_type(v.mod, a);
+	const tb = ssa.get_type(v.mod, b);
 	if ta.kind != tb.kind or ta.byte_size != tb.byte_size or ta.alignment != tb.alignment { return false; }
 	if ta.kind == .SLICE { return types_structurally_equal(v, ta.element_type, tb.element_type); }
 	if ta.kind == .AGGREGATE {
@@ -101,39 +101,39 @@ fn check_types(v : *Verifier, a : u32, b : u32, msg : []const u8, inst_id : u32)
 	if not types_structurally_equal(v, a, b) { verify_fail(v, msg, inst_id); }
 }
 
-fn type_of_val(v : *Verifier, value : u32) : u32 { return ssa_inst_at(v.f, value).value_type; }
+fn type_of_val(v : *Verifier, value : u32) : u32 { return ssa.inst_at(v.f, value).value_type; }
 
-fn kind_of_val(v : *Verifier, value : u32) : SsaTypeKind { return ssa_get_type(v.mod, type_of_val(v, value)).kind; }
+fn kind_of_val(v : *Verifier, value : u32) : ssa.TypeKind { return ssa.get_type(v.mod, type_of_val(v, value)).kind; }
 
 // The operand must be valid and of type `expected`.
 fn check_typed(v : *Verifier, value : u32, expected : u32, msg : []const u8, id : u32) : void {
 	if check_val(v, value, id) and type_of_val(v, value) != expected { verify_fail(v, msg, id); }
 }
 
-fn operand_at(v : *Verifier, inst : *SsaInst, i : u32) : u32 {
+fn operand_at(v : *Verifier, inst : *ssa.Inst, i : u32) : u32 {
 	return v.f.extra_vals.at((inst.extra_start + i) as i32).*;
 }
 
-fn result_type_at(v : *Verifier, region : *SsaInst, i : u32) : u32 {
+fn result_type_at(v : *Verifier, region : *ssa.Inst, i : u32) : u32 {
 	return v.f.region_result_types.at((region.result_start + i) as i32).*;
 }
 
-fn check_result_range(v : *Verifier, inst : *SsaInst, msg : []const u8, id : u32) : void {
+fn check_result_range(v : *Verifier, inst : *ssa.Inst, msg : []const u8, id : u32) : void {
 	if (inst.result_start as u64) + (inst.result_count as u64) > (v.f.region_result_types.size as u64) { verify_fail(v, msg, id); }
 }
 
-fn push_frame(v : *Verifier, kind : SsaOp, id : u32, body : u32) : void {
+fn push_frame(v : *Verifier, kind : ssa.Opcode, id : u32, body : u32) : void {
 	_ = v.regions.push(VerifyFrame { kind, id, body });
 }
 
 fn pop_frame(v : *Verifier) : void { v.regions.size -= 1; }
 
 fn verify_block(v : *Verifier, bid : u32, owner_region : u32) : void {
-	if bid == SSA_INVALID_BLOCK or bid >= (v.f.blocks.size as u32) {
+	if bid == ssa.INVALID_BLOCK or bid >= (v.f.blocks.size as u32) {
 		verify_fail(v, "invalid block id", bid);
 		return;
 	}
-	const blk = ssa_block_at(v.f, bid);
+	const blk = ssa.block_at(v.f, bid);
 	if blk.owner_region != owner_region { verify_fail(v, "block owner_region mismatch", bid); }
 
 	// Values defined here go out of scope on exit.
@@ -147,7 +147,7 @@ fn verify_block(v : *Verifier, bid : u32, owner_region : u32) : void {
 			verify_fail(v, "invalid param id", pid);
 			continue;
 		}
-		const param = ssa_inst_at(v.f, pid);
+		const param = ssa.inst_at(v.f, pid);
 		if param.op != .PARAM or param.block != bid { verify_fail(v, "non-PARAM in block params", pid); }
 		_ = check_type(v, param.value_type, pid);
 		set_defined(v, pid, true);
@@ -161,7 +161,7 @@ fn verify_block(v : *Verifier, bid : u32, owner_region : u32) : void {
 			verify_fail(v, "invalid inst id in block", id);
 			continue;
 		}
-		const inst = ssa_inst_at(v.f, id);
+		const inst = ssa.inst_at(v.f, id);
 		if inst.op == .NOP { continue; }
 		if saw_terminator {
 			verify_fail(v, "instruction after block terminator", id);
@@ -170,7 +170,7 @@ fn verify_block(v : *Verifier, bid : u32, owner_region : u32) : void {
 		if inst.block != bid { verify_fail(v, "instruction block back-pointer mismatch", id); }
 		_ = check_type(v, inst.value_type, id);
 		verify_inst(v, id, inst);
-		if ssa_op_is_terminator(inst.op) { saw_terminator = true; }
+		if ssa.op_is_terminator(inst.op) { saw_terminator = true; }
 		set_defined(v, id, true);
 		_ = scope.push(id);
 	}
@@ -194,7 +194,7 @@ fn find_frame(v : *Verifier, depth_in : u32, loops_only : bool) : i32 {
 	return -1;
 }
 
-fn check_exit_values(v : *Verifier, inst : *SsaInst, region : *SsaInst, arity_msg : []const u8, type_msg : []const u8, id : u32) : void {
+fn check_exit_values(v : *Verifier, inst : *ssa.Inst, region : *ssa.Inst, arity_msg : []const u8, type_msg : []const u8, id : u32) : void {
 	if inst.extra_count != region.result_count {
 		verify_fail(v, arity_msg, id);
 		return;
@@ -205,29 +205,29 @@ fn check_exit_values(v : *Verifier, inst : *SsaInst, region : *SsaInst, arity_ms
 	}
 }
 
-fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
+fn verify_inst(v : *Verifier, id : u32, inst : *ssa.Inst) : void {
 	match inst.op {
 		case .NOP, .PARAM: verify_fail(v, "unexpected PARAM in block body", id);
 		case .CONST_INT, .CONST_FLOAT, .CONST_BOOL, .CONST_ZERO, .CONST_BYTES,
 			.CONST_STRING, .CONST_FUNC, .GLOBAL_PTR, .CONST_PTR, .YIELD, .UNREACHABLE: {}
 		case .ALLOCA:
 			_ = check_type(v, inst.aux_u32, id);
-			if inst.value_type != SSA_TYPE_PTR { verify_fail(v, "ALLOCA must return PTR", id); }
+			if inst.value_type != ssa.TYPE_PTR { verify_fail(v, "ALLOCA must return PTR", id); }
 		case .PTR_OFFSET:
-			check_typed(v, inst.op0, SSA_TYPE_PTR, "PTR_OFFSET op0 must be PTR", id);
-			if inst.value_type != SSA_TYPE_PTR { verify_fail(v, "PTR_OFFSET must return PTR", id); }
+			check_typed(v, inst.op0, ssa.TYPE_PTR, "PTR_OFFSET op0 must be PTR", id);
+			if inst.value_type != ssa.TYPE_PTR { verify_fail(v, "PTR_OFFSET must return PTR", id); }
 		case .INDEX_PTR:
-			check_typed(v, inst.op0, SSA_TYPE_PTR, "INDEX_PTR op0 must be PTR", id);
-			if check_val(v, inst.op1, id) and not ssa_type_is_int(kind_of_val(v, inst.op1)) { verify_fail(v, "INDEX_PTR op1 must be integer", id); }
-			if inst.value_type != SSA_TYPE_PTR { verify_fail(v, "INDEX_PTR must return PTR", id); }
-		case .LOAD: check_typed(v, inst.op0, SSA_TYPE_PTR, "LOAD op0 must be PTR", id);
+			check_typed(v, inst.op0, ssa.TYPE_PTR, "INDEX_PTR op0 must be PTR", id);
+			if check_val(v, inst.op1, id) and not ssa.type_is_int(kind_of_val(v, inst.op1)) { verify_fail(v, "INDEX_PTR op1 must be integer", id); }
+			if inst.value_type != ssa.TYPE_PTR { verify_fail(v, "INDEX_PTR must return PTR", id); }
+		case .LOAD: check_typed(v, inst.op0, ssa.TYPE_PTR, "LOAD op0 must be PTR", id);
 		case .STORE:
-			check_typed(v, inst.op0, SSA_TYPE_PTR, "STORE op0 must be PTR", id);
+			check_typed(v, inst.op0, ssa.TYPE_PTR, "STORE op0 must be PTR", id);
 			_ = check_val(v, inst.op1, id);
 		case .MEMCPY:
-			check_typed(v, inst.op0, SSA_TYPE_PTR, "MEMCPY dst must be PTR", id);
-			check_typed(v, inst.op1, SSA_TYPE_PTR, "MEMCPY src must be PTR", id);
-		case .MEMZERO: check_typed(v, inst.op0, SSA_TYPE_PTR, "MEMZERO dst must be PTR", id);
+			check_typed(v, inst.op0, ssa.TYPE_PTR, "MEMCPY dst must be PTR", id);
+			check_typed(v, inst.op1, ssa.TYPE_PTR, "MEMCPY src must be PTR", id);
+		case .MEMZERO: check_typed(v, inst.op0, ssa.TYPE_PTR, "MEMZERO dst must be PTR", id);
 		case .EXTRACT: _ = check_val(v, inst.op0, id);
 		case .INSERT:
 			_ = check_val(v, inst.op0, id);
@@ -240,7 +240,7 @@ fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
 		case .SHL, .SHR:
 			if check_val(v, inst.op0, id) and check_val(v, inst.op1, id) {
 				check_types(v, inst.value_type, type_of_val(v, inst.op0), "shift result type mismatch", id);
-				if not ssa_type_is_int(kind_of_val(v, inst.op1)) { verify_fail(v, "shift count must be integer", id); }
+				if not ssa.type_is_int(kind_of_val(v, inst.op1)) { verify_fail(v, "shift count must be integer", id); }
 			}
 		case .NEG, .SQRT, .NOT, .BIT_NOT:
 			if check_val(v, inst.op0, id) { check_types(v, inst.value_type, type_of_val(v, inst.op0), "unary result type mismatch", id); }
@@ -248,36 +248,36 @@ fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
 			if check_val(v, inst.op0, id) and check_val(v, inst.op1, id) {
 				check_types(v, type_of_val(v, inst.op0), type_of_val(v, inst.op1), "compare operand type mismatch", id);
 			}
-			if inst.value_type != SSA_TYPE_BOOL { verify_fail(v, "comparison must return BOOL", id); }
+			if inst.value_type != ssa.TYPE_BOOL { verify_fail(v, "comparison must return BOOL", id); }
 		case .CAST: _ = check_val(v, inst.op0, id);
 		case .SELECT:
-			check_typed(v, inst.op0, SSA_TYPE_BOOL, "SELECT condition must be BOOL", id);
+			check_typed(v, inst.op0, ssa.TYPE_BOOL, "SELECT condition must be BOOL", id);
 			if check_val(v, inst.op1, id) and check_val(v, inst.op2, id) {
 				check_types(v, type_of_val(v, inst.op1), type_of_val(v, inst.op2), "SELECT arms type mismatch", id);
 				check_types(v, inst.value_type, type_of_val(v, inst.op1), "SELECT result type mismatch", id);
 			}
 		case .BOUNDS_CHECK:
-			if check_val(v, inst.op0, id) and not ssa_type_is_int(kind_of_val(v, inst.op0)) { verify_fail(v, "BOUNDS_CHECK index must be integer", id); }
+			if check_val(v, inst.op0, id) and not ssa.type_is_int(kind_of_val(v, inst.op0)) { verify_fail(v, "BOUNDS_CHECK index must be integer", id); }
 		case .SLICE_MAKE:
-			check_typed(v, inst.op0, SSA_TYPE_PTR, "SLICE_MAKE base must be PTR", id);
-			check_typed(v, inst.op1, SSA_TYPE_I64, "SLICE_MAKE len must be I64", id);
+			check_typed(v, inst.op0, ssa.TYPE_PTR, "SLICE_MAKE base must be PTR", id);
+			check_typed(v, inst.op1, ssa.TYPE_I64, "SLICE_MAKE len must be I64", id);
 		case .SLICE_SUB:
 			_ = check_val(v, inst.op0, id);
-			if inst.op1 != SSA_INVALID_VAL { _ = check_val(v, inst.op1, id); }
-			if inst.op2 != SSA_INVALID_VAL { _ = check_val(v, inst.op2, id); }
+			if inst.op1 != ssa.INVALID_VAL { _ = check_val(v, inst.op1, id); }
+			if inst.op2 != ssa.INVALID_VAL { _ = check_val(v, inst.op2, id); }
 		case .SLICE_PTR:
 			if check_val(v, inst.op0, id) and kind_of_val(v, inst.op0) != .SLICE { verify_fail(v, "SLICE_PTR op0 must be SLICE", id); }
-			if check_val(v, inst.op1, id) and not ssa_type_is_int(kind_of_val(v, inst.op1)) { verify_fail(v, "SLICE_PTR index must be integer", id); }
-			if inst.value_type != SSA_TYPE_PTR { verify_fail(v, "SLICE_PTR must return PTR", id); }
+			if check_val(v, inst.op1, id) and not ssa.type_is_int(kind_of_val(v, inst.op1)) { verify_fail(v, "SLICE_PTR index must be integer", id); }
+			if inst.value_type != ssa.TYPE_PTR { verify_fail(v, "SLICE_PTR must return PTR", id); }
 		case .SLICE_LEN:
 			if check_val(v, inst.op0, id) and kind_of_val(v, inst.op0) != .SLICE { verify_fail(v, "SLICE_LEN op0 must be SLICE", id); }
-			if inst.value_type != SSA_TYPE_I64 { verify_fail(v, "SLICE_LEN must return I64", id); }
+			if inst.value_type != ssa.TYPE_I64 { verify_fail(v, "SLICE_LEN must return I64", id); }
 		case .SLICE_EQ:
 			_ = check_val(v, inst.op0, id);
 			_ = check_val(v, inst.op1, id);
-			if inst.value_type != SSA_TYPE_BOOL { verify_fail(v, "SLICE_EQ must return BOOL", id); }
+			if inst.value_type != ssa.TYPE_BOOL { verify_fail(v, "SLICE_EQ must return BOOL", id); }
 		case .CALL_DIRECT: {
-			var found : ?*SsaFunction = null;
+			var found : ?*ssa.Function = null;
 			if inst.aux_u32 < (v.mod.functions.size as u32) { found = v.mod.functions.at(inst.aux_u32 as i32).*; }
 			if found == null {
 				verify_fail(v, "CALL_DIRECT target function index out of range", id);
@@ -300,20 +300,20 @@ fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
 			for i in 0..(inst.extra_count as u32) { _ = check_val(v, operand_at(v, inst, i), id); }
 		case .PANIC: _ = check_val(v, inst.op0, id);
 		case .IF:
-			check_typed(v, inst.op0, SSA_TYPE_BOOL, "IF condition must be BOOL", id);
-			if inst.result_count > 0 and inst.block1 == SSA_INVALID_BLOCK { verify_fail(v, "IF with results must have else_block", id); }
+			check_typed(v, inst.op0, ssa.TYPE_BOOL, "IF condition must be BOOL", id);
+			if inst.result_count > 0 and inst.block1 == ssa.INVALID_BLOCK { verify_fail(v, "IF with results must have else_block", id); }
 			check_result_range(v, inst, "IF region_result_types out of range", id);
-			push_frame(v, .IF, id, SSA_INVALID_BLOCK);
+			push_frame(v, .IF, id, ssa.INVALID_BLOCK);
 			verify_block(v, inst.block0, id);
-			if inst.block1 != SSA_INVALID_BLOCK { verify_block(v, inst.block1, id); }
+			if inst.block1 != ssa.INVALID_BLOCK { verify_block(v, inst.block1, id); }
 			pop_frame(v);
 		case .LOOP: {
 			const body_id = inst.block0;
-			if body_id == SSA_INVALID_BLOCK or body_id >= (v.f.blocks.size as u32) {
+			if body_id == ssa.INVALID_BLOCK or body_id >= (v.f.blocks.size as u32) {
 				verify_fail(v, "LOOP missing body block", id);
 			} else {
 				check_result_range(v, inst, "LOOP region_result_types out of range", id);
-				const body = ssa_block_at(v.f, body_id);
+				const body = ssa.block_at(v.f, body_id);
 				if (body.params.size as u32) != (inst.extra_count as u32) {
 					verify_fail(v, "LOOP init count != body param count", id);
 				} else {
@@ -336,8 +336,8 @@ fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
 			pop_frame(v);
 		case .REGION_RESULT:
 			if check_val(v, inst.op0, id) {
-				const region = ssa_inst_at(v.f, inst.op0);
-				if not ssa_op_is_region(region.op) { verify_fail(v, "REGION_RESULT op0 must be IF/LOOP/BLOCK", id); }
+				const region = ssa.inst_at(v.f, inst.op0);
+				if not ssa.op_is_region(region.op) { verify_fail(v, "REGION_RESULT op0 must be IF/LOOP/BLOCK", id); }
 				else if inst.aux_u32 >= (region.result_count as u32) { verify_fail(v, "REGION_RESULT index out of range", id); }
 				else { check_types(v, inst.value_type, result_type_at(v, region, inst.aux_u32), "REGION_RESULT type mismatch", id); }
 			}
@@ -349,7 +349,7 @@ fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
 				if top.kind == .LOOP {
 					verify_fail(v, "LOOP body must terminate with CONTINUE/BREAK/RETURN/UNREACHABLE, not YIELD_BLOCK", id);
 				} else {
-					check_exit_values(v, inst, ssa_inst_at(v.f, top.region_val), "YIELD_BLOCK arity mismatch", "YIELD_BLOCK result type mismatch", id);
+					check_exit_values(v, inst, ssa.inst_at(v.f, top.region_val), "YIELD_BLOCK arity mismatch", "YIELD_BLOCK result type mismatch", id);
 				}
 			}
 		}
@@ -358,7 +358,7 @@ fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
 			if found < 0 {
 				verify_fail(v, "BREAK depth out of range", id);
 			} else {
-				const target = ssa_inst_at(v.f, v.regions.at(found).region_val);
+				const target = ssa.inst_at(v.f, v.regions.at(found).region_val);
 				check_exit_values(v, inst, target, "BREAK arity mismatch with target region results", "BREAK result type mismatch", id);
 			}
 		}
@@ -367,7 +367,7 @@ fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
 			if found < 0 {
 				verify_fail(v, "CONTINUE depth out of range", id);
 			} else {
-				const body = ssa_block_at(v.f, v.regions.at(found).body_block);
+				const body = ssa.block_at(v.f, v.regions.at(found).body_block);
 				if (inst.extra_count as u32) != (body.params.size as u32) {
 					verify_fail(v, "CONTINUE arity != LOOP param count", id);
 				} else {
@@ -381,15 +381,15 @@ fn verify_inst(v : *Verifier, id : u32, inst : *SsaInst) : void {
 			}
 		}
 		case .RETURN:
-			if v.f.return_type == SSA_TYPE_VOID {
-				if inst.op0 != SSA_INVALID_VAL { verify_fail(v, "void function RETURN has value", id); }
+			if v.f.return_type == ssa.TYPE_VOID {
+				if inst.op0 != ssa.INVALID_VAL { verify_fail(v, "void function RETURN has value", id); }
 			} else if check_val(v, inst.op0, id) {
 				check_types(v, type_of_val(v, inst.op0), v.f.return_type, "RETURN type mismatch", id);
 			}
 	}
 }
 
-fn ssa_verify_function(mod : *SsaModule, f : *SsaFunction, host : ?*ex_host) : bool {
+fn ssa_verify_function(mod : *ssa.Module, f : *ssa.Function, host : ?*ex_host) : bool {
 	if not f.has_body { return true; }
 	const v = alloc_zeroed(mod.arena, Verifier);
 	v.mod = mod;
@@ -399,11 +399,11 @@ fn ssa_verify_function(mod : *SsaModule, f : *SsaFunction, host : ?*ex_host) : b
 	v.defined.init(mod.arena);
 	v.regions.init(mod.arena);
 	for i in 0..f.insts.size { _ = v.defined.push(false); }
-	verify_block(v, f.entry_block, SSA_INVALID_VAL);
+	verify_block(v, f.entry_block, ssa.INVALID_VAL);
 	return v.ok;
 }
 
-fn ssa_verify_module(mod : *SsaModule, host : *ex_host) : bool {
+fn ssa_verify_module(mod : *ssa.Module, host : *ex_host) : bool {
 	var ok = true;
 	for i in 0..mod.functions.size {
 		const f = mod.functions.at(i).*;
@@ -412,7 +412,7 @@ fn ssa_verify_module(mod : *SsaModule, host : *ex_host) : bool {
 	return ok;
 }
 
-fn ssa_op_name(op : SsaOp) : []const u8 {
+fn ssa_op_name(op : ssa.Opcode) : []const u8 {
 	match op {
 		case .NOP: return "nop";
 		case .PARAM: return "param";
@@ -480,13 +480,12 @@ fn ssa_op_name(op : SsaOp) : []const u8 {
 }
 
 struct Dumper {
-	f : *SsaFunction;
+	f : *ssa.Function;
 	print : extern fn(cptr, ex_string_view) : void;
 	userdata : cptr;
 }
 
-fn newline() : []const u8 { return "
-"; }
+fn newline() : []const u8 { return "\n"; }
 
 fn dump_view(d : *Dumper, text : []const u8) : void { d.print(d.userdata, view_of(text)); }
 
@@ -507,7 +506,7 @@ fn dump_number(d : *Dumper, value : u64) : void {
 }
 
 fn dump_value(d : *Dumper, prefix : []const u8, value : u32) : void {
-	if value == SSA_INVALID_VAL { return; }
+	if value == ssa.INVALID_VAL { return; }
 	dump_text(d, prefix);
 	dump_number(d, value as u64);
 }
@@ -517,10 +516,10 @@ fn dump_indent(d : *Dumper, indent : i32) : void {
 }
 
 fn dump_block(d : *Dumper, bid : u32, indent : i32) : void {
-	const blk = ssa_block_at(d.f, bid);
+	const blk = ssa.block_at(d.f, bid);
 	for i in 0..blk.params.size {
 		const pid = blk.params.at(i).*;
-		const param = ssa_inst_at(d.f, pid);
+		const param = ssa.inst_at(d.f, pid);
 		dump_indent(d, indent);
 		dump_value(d, "%v", pid);
 		dump_text(d, " = param #");
@@ -532,10 +531,10 @@ fn dump_block(d : *Dumper, bid : u32, indent : i32) : void {
 	}
 	for i in 0..blk.insts.size {
 		const id = blk.insts.at(i).*;
-		const inst = ssa_inst_at(d.f, id);
+		const inst = ssa.inst_at(d.f, id);
 		if inst.op == .NOP { continue; }
 		dump_indent(d, indent);
-		if inst.value_type != SSA_TYPE_VOID {
+		if inst.value_type != ssa.TYPE_VOID {
 			dump_value(d, "%v", id);
 			dump_text(d, ":t");
 			dump_number(d, inst.value_type as u64);
@@ -549,30 +548,32 @@ fn dump_block(d : *Dumper, bid : u32, indent : i32) : void {
 			dump_text(d, " ");
 			dump_number(d, inst.imm_u64);
 		}
-		if inst.op == .IF {
-			dump_text(d, " {");
-			dump_view(d, newline());
-			dump_block(d, inst.block0, indent + 1);
-			if inst.block1 != SSA_INVALID_BLOCK {
-				dump_indent(d, indent);
-				dump_text(d, "} else {");
+		match inst.op {
+			case .IF:
+				dump_text(d, " {");
 				dump_view(d, newline());
-				dump_block(d, inst.block1, indent + 1);
-			}
-			dump_indent(d, indent);
-			dump_text(d, "}");
-		} else if inst.op == .LOOP or inst.op == .BLOCK {
-			dump_text(d, " {");
-			dump_view(d, newline());
-			dump_block(d, inst.block0, indent + 1);
-			dump_indent(d, indent);
-			dump_text(d, "}");
+				dump_block(d, inst.block0, indent + 1);
+				if inst.block1 != ssa.INVALID_BLOCK {
+					dump_indent(d, indent);
+					dump_text(d, "} else {");
+					dump_view(d, newline());
+					dump_block(d, inst.block1, indent + 1);
+				}
+				dump_indent(d, indent);
+				dump_text(d, "}");
+			case .LOOP, .BLOCK:
+				dump_text(d, " {");
+				dump_view(d, newline());
+				dump_block(d, inst.block0, indent + 1);
+				dump_indent(d, indent);
+				dump_text(d, "}");
+			case: {}
 		}
 		dump_view(d, newline());
 	}
 }
 
-fn ssa_dump_function(f : *SsaFunction, print : cptr, userdata : cptr) : void {
+fn ssa_dump_function(f : *ssa.Function, print : cptr, userdata : cptr) : void {
 	if print == null or not f.has_body { return; }
 	var d : Dumper = undefined;
 	d.f = f;

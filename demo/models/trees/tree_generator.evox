@@ -605,14 +605,20 @@ fn generateSized(seed : u32, form : Form, material : []const u8, big : bool) : M
         // children: spread around the branch by the golden angle, leaning away from it, from the upper part of it
         var count = childrenOf(b.level);
         if big {
-            if b.level == 0 { count = BIG_COUNT_0; }
-            else if b.level == 1 { count = BIG_COUNT_1; }
-            else if b.level == 2 { count = BIG_COUNT_2; }
+            match b.level {
+                case 0: count = BIG_COUNT_0;
+                case 1: count = BIG_COUNT_1;
+                case 2: count = BIG_COUNT_2;
+                case: {}
+            }
         }
         if meadow {
-            if b.level == 0 { count = 18; }
-            else if b.level == 1 { count = 6; }
-            else if b.level == 2 { count = 5; }
+            match b.level {
+                case 0: count = 18;
+                case 1: count = 6;
+                case 2: count = 5;
+                case: {}
+            }
         }
         const turn = random.randFloat() * 6.2831853;
         for k in 0..count {

@@ -1,0 +1,112 @@
+// The language server, driven through its message handler.
+
+import "../tests/harness"
+import "base"
+import "lsp/json"
+import "lsp/server"
+
+// Handles `message` and checks what changed. The replies stay in `server.output` for lsp_said.
+fn lsp_send(server : *LspServer, message : []const u8) : void {
+	server.output.size = 0;
+	lsp_handle(server, message);
+	lsp_update(server);
+}
+
+fn lsp_said(server : *LspServer, name : []const u8, expected : []const u8) : void {
+	const output = buf_text(&server.output);
+	var found = false;
+	for i in 0..output.length {
+		if i + expected.length > output.length { break; }
+		if output[i:i + expected.length] == expected {
+			found = true;
+			break;
+		}
+	}
+	report(name, found, output);
+}
+
+fn lsp_open(server : *LspServer, uri : []const u8, text : []const u8) : void {
+	var message : Buffer = zero;
+	defer buf_free(&message);
+	buf_add(&message, "{\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"uri\":");
+	buf_add_quoted(&message, uri);
+	buf_add(&message, ",\"text\":");
+	buf_add_quoted(&message, text);
+	buf_add(&message, "}}}");
+	lsp_send(server, buf_text(&message));
+}
+
+fn lsp_change(server : *LspServer, uri : []const u8, text : []const u8) : void {
+	var message : Buffer = zero;
+	defer buf_free(&message);
+	buf_add(&message, "{\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":2,\"uri\":");
+	buf_add_quoted(&message, uri);
+	buf_add(&message, "},\"contentChanges\":[{\"text\":");
+	buf_add_quoted(&message, text);
+	buf_add(&message, "}]}}");
+	lsp_send(server, buf_text(&message));
+}
+
+// A request about `uri`, `rest` is what follows the textDocument parameter.
+fn lsp_request(server : *LspServer, method : []const u8, uri : []const u8, rest : []const u8) : void {
+	var message : Buffer = zero;
+	defer buf_free(&message);
+	buf_add(&message, "{\"id\":7,\"method\":");
+	buf_add_quoted(&message, method);
+	buf_add(&message, ",\"params\":{\"textDocument\":{\"uri\":");
+	buf_add_quoted(&message, uri);
+	buf_add(&message, "}");
+	buf_add(&message, rest);
+	buf_add(&message, "}}");
+	lsp_send(server, buf_text(&message));
+}
+
+fn lsp_tests() : void {
+	current_test = "lsp";
+	var server : LspServer = zero;
+	defer lsp_destroy(&server);
+	const main = "file:///c%3A/evox_lsp_test/main.evox";
+	const util = "file:///c%3A/evox_lsp_test/util.evox";
+
+	lsp_send(&server, "{\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+	lsp_said(&server, "LspInitialize", "\"definitionProvider\":true");
+
+	lsp_open(&server, util, "fn twice(v : i32) : i32 { return v * 2; }");
+	lsp_said(&server, "LspCleanDocument", "\"diagnostics\":[]");
+
+	// the import is found among the open documents
+	lsp_open(&server, main, "import \"util\"\nfn main() : i32 { return twice(1); }");
+	lsp_said(&server, "LspImportOfOpenDocument", "\"diagnostics\":[]");
+
+	lsp_request(&server, "textDocument/definition", main, ",\"position\":{\"line\":1,\"character\":26}");
+	lsp_said(&server, "LspDefinitionInImport", "util.evox\",\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":8}}}");
+
+	// the column is in UTF-16 units: each of the two emojis is two units and four bytes
+	lsp_change(&server, main, "fn main() : void { const s = \"😀😀\"; const b : bool = s; }");
+	lsp_said(&server, "LspColumnsAreUtf16", "\"start\":{\"line\":0,\"character\":37}");
+
+	lsp_change(&server, main, "fn main() : void {\r\n\treturn +;\r\n}");
+	lsp_said(&server, "LspParseError", "\"start\":{\"line\":1,");
+	lsp_request(&server, "textDocument/formatting", main, "");
+	lsp_said(&server, "LspNoFormattingOfBrokenCode", "\"result\":null");
+
+	lsp_change(&server, main, "import \"nothing\"\n");
+	lsp_said(&server, "LspMissingImport", "\"end\":{\"line\":0,\"character\":16}},\"severity\":1,\"source\":\"evox\",\"message\":\"Import not found: nothing");
+
+	lsp_change(&server, util, "fn twice(v : i32) : i32 { return true; }");
+	lsp_change(&server, main, "import \"util\"\n");
+	lsp_said(&server, "LspErrorInImport", "\"relatedInformation\":[{\"location\":{\"uri\":\"file:///");
+
+	lsp_change(&server, main, "fn main() : void {\n  var a=1;\n}\n");
+	lsp_request(&server, "textDocument/formatting", main, "");
+	lsp_said(&server, "LspFormatting", "var a = 1;");
+
+	lsp_request(&server, "textDocument/nothing", main, "");
+	lsp_said(&server, "LspUnknownRequest", "-32601");
+
+	lsp_request(&server, "textDocument/didClose", main, "");
+	lsp_said(&server, "LspCloseClearsDiagnostics", "\"diagnostics\":[]");
+
+	lsp_send(&server, "{ not json");
+	lsp_said(&server, "LspBadJson", "-32700");
+}

@@ -3,7 +3,7 @@
  */
 
 #include <stdio.h>
-#include "../evox.h"
+#include "bench_timer.h"
 
 static int fannkuch(int n, int* perm1, int* perm, int* count) {
 	for (int i = 0; i < n; i++) {
@@ -81,9 +81,9 @@ int main(void) {
 	int perm[9];
 	int count[9];
 
-	const double start = ex_platform_now_ms();
+	const double start = bench_now_ms();
 	const int result = fannkuch(9, perm1, perm, count);
-	const double elapsed = ex_platform_now_ms() - start;
+	const double elapsed = bench_now_ms() - start;
 	fprintf(stderr, "Time: %.2f ms\n", elapsed);
 	printf("%d\n", result);
 	return 0;

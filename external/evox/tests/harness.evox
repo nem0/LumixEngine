@@ -1,0 +1,915 @@
+// Test helpers. The tests are linked with the compiler sources and call them directly.
+
+import "base"
+import "capi_types"
+import "arena"
+import "bytecode"
+import "runtime"
+import "debugger"
+import "capi"
+import "std:io" as io
+import "std:mem" as mem
+
+var passed : i32 = 0;
+var failed : i32 = 0;
+var print_diagnostics : bool = true;
+// optimize the bytecode of the next compiled source
+var optimize : bool = false;
+var current_test : []const u8 = "";
+
+extern fn AddVectoredExceptionHandler(first : u32, handler : cptr) : cptr;
+
+struct ExceptionRecord { code : u32; }
+struct ExceptionPointers { record : *ExceptionRecord; }
+
+export fn test_crash(info : cptr) : i32 {
+	const code = from_cptr(info, ExceptionPointers).record.code;
+	// errors only, debug output and the like are raised as exceptions too
+	if code >= 0xc0000000 { io.print(`CRASHED in {current_test}, exception {code}`); }
+	return 0; // EXCEPTION_CONTINUE_SEARCH
+}
+
+// a crash ends the run, this says which test did it
+fn report_crashes() : void {
+	_ = AddVectoredExceptionHandler(0, test_crash as cptr);
+}
+
+// bytes of diagnostics reported so far, printed or not
+var diagnostics_size : i64 = 0;
+
+// the diagnostics of the last compilation and what ran after it, truncated
+var diagnostics : [2048]u8 = undefined;
+var diagnostics_length : isize = 0;
+
+export fn test_print(userdata : cptr, message : ex_string_view) : void {
+	diagnostics_size += message.length;
+	const text = string_from_view(message);
+	for i in 0..text.length {
+		if diagnostics_length == diagnostics.length { break; }
+		diagnostics[diagnostics_length] = text[i];
+		diagnostics_length += 1;
+	}
+	if print_diagnostics { io.write(mem.cstr_bytes(message.begin)[0:message.length]); }
+}
+
+fn view(text : []const u8) : ex_string_view {
+	return ex_string_view { ((text as []byte) as cptr) as cstr, text.length as i64 };
+}
+
+fn report(name : []const u8, ok : bool, message : []const u8) : void {
+	if ok {
+		passed += 1;
+		return;
+	}
+	failed += 1;
+	io.print(`FAILED {name}: {message}`);
+}
+
+// a unit which the next test can import
+struct File {
+	path : []const u8;
+	source : []const u8;
+}
+
+var files : [16]File = undefined;
+var file_count : i32 = 0;
+
+fn file(path : []const u8, source : []const u8) : void {
+	files[file_count] = File { path, source };
+	file_count += 1;
+}
+
+export fn test_resolve(userdata : cptr, path : ex_string_view, alias : ex_string_view, source : *ex_string_view) : i32 {
+	const wanted = mem.cstr_bytes(path.begin)[0:path.length];
+	for i in 0..file_count {
+		if files[i].path == wanted {
+			source.* = view(files[i].source);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+struct Compiled {
+	host : ex_host;
+	module : ?*CModule;
+	bytecode : ?*ex_bytecode;
+	checked : bool;
+}
+
+fn compile(c : *Compiled, name : []const u8, source : []const u8) : void {
+	current_test = name;
+	diagnostics_length = 0;
+	c.host = zero;
+	ex_default_arena_create(&c.host.arena);
+	c.host.print = (test_print as cptr) as extern fn(cptr, ex_string_view) : void;
+	c.module = ex_module_create(&c.host);
+	c.bytecode = null;
+	c.checked = false;
+	if const module = c.module {
+		var resolver : cptr = null;
+		if file_count > 0 { resolver = test_resolve as cptr; }
+		c.checked = ex_module_compile(module, view(source), view(name), resolver, null) == ex_result.EX_RESULT_OK;
+		if c.checked {
+			var options = ex_bytecode_compile_options { optimize };
+			c.bytecode = ex_bytecode_compile(module, &c.host, &options);
+		}
+	}
+}
+
+fn destroy(c : *Compiled) : void {
+	if const bytecode = c.bytecode { ex_bytecode_destroy(bytecode); }
+	if const module = c.module { ex_module_destroy(module); }
+	ex_default_arena_destroy(&c.host.arena);
+	file_count = 0;
+}
+
+// `source` has to compile
+fn compiles(name : []const u8, source : []const u8) : void {
+	var c : Compiled = undefined;
+	compile(&c, name, source);
+	var ok = false;
+	if const bytecode = c.bytecode { ok = true; }
+	report(name, ok, "did not compile");
+	destroy(&c);
+}
+
+// `source` has to be rejected
+fn rejects(name : []const u8, source : []const u8) : void {
+	print_diagnostics = false;
+	var c : Compiled = undefined;
+	compile(&c, name, source);
+	print_diagnostics = true;
+	report(name, not c.checked, "compiled, but should not");
+	destroy(&c);
+}
+
+// calls `function` in a new runtime and leaves the task with its result
+struct Run {
+	compiled : Compiled;
+	runtime : ?*ex_runtime;
+	task : ?*ex_task;
+}
+
+fn start(r : *Run, name : []const u8, source : []const u8, function : []const u8, expected : ex_call_result) : bool {
+	r.runtime = null;
+	r.task = null;
+	compile(&r.compiled, name, source);
+	const bytecode = r.compiled.bytecode else return false;
+	r.runtime = ex_runtime_create(bytecode, &r.compiled.host, null);
+	const runtime = r.runtime else return false;
+	r.task = ex_task_create(runtime);
+	const task = r.task else return false;
+	// errors which the test expects are not printed
+	print_diagnostics = expected == .EX_CALL_RESULT_OK;
+	const result = ex_call(task, view(function), null, 0);
+	print_diagnostics = true;
+	if result != expected { io.print(`{name}: call returned {result as i32}, expected {expected as i32}`); }
+	return result == expected;
+}
+
+fn finish(r : *Run, name : []const u8, ok : bool) : void {
+	report(name, ok, "did not compile, failed to run or returned a wrong value");
+	if const task = r.task { ex_task_destroy(task); }
+	if const runtime = r.runtime { ex_runtime_destroy(runtime); }
+	destroy(&r.compiled);
+}
+
+// calling `function` has to end with `expected`
+fn calls(name : []const u8, source : []const u8, function : []const u8, expected : ex_call_result) : void {
+	var r : Run = undefined;
+	const ok = start(&r, name, source, function, expected);
+	finish(&r, name, ok);
+}
+
+fn returns(name : []const u8, source : []const u8, function : []const u8, expected : i32) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_i32(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_bool(name : []const u8, source : []const u8, function : []const u8, expected : i32) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_bool(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_i8(name : []const u8, source : []const u8, function : []const u8, expected : i8) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_i8(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_u8(name : []const u8, source : []const u8, function : []const u8, expected : u8) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_u8(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_i16(name : []const u8, source : []const u8, function : []const u8, expected : i16) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_i16(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_u16(name : []const u8, source : []const u8, function : []const u8, expected : u16) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_u16(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_u32(name : []const u8, source : []const u8, function : []const u8, expected : u32) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_u32(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_i64(name : []const u8, source : []const u8, function : []const u8, expected : i64) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_i64(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_u64(name : []const u8, source : []const u8, function : []const u8, expected : u64) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task { ok = ex_task_to_u64(task, -1) == expected; }
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_f32(name : []const u8, source : []const u8, function : []const u8, expected : f32) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task {
+			const diff = ex_task_to_f32(task, -1) - expected;
+			ok = diff < 0.01 and diff > -0.01;
+		}
+	}
+	finish(&r, name, ok);
+}
+
+fn returns_f64(name : []const u8, source : []const u8, function : []const u8, expected : f64) : void {
+	var r : Run = undefined;
+	var ok = start(&r, name, source, function, .EX_CALL_RESULT_OK);
+	if ok {
+		if const task = r.task {
+			const diff = ex_task_to_f64(task, -1) - expected;
+			ok = diff < 0.01 and diff > -0.01;
+		}
+	}
+	finish(&r, name, ok);
+}
+
+// `source` has to type check, no bytecode is needed
+fn checks(name : []const u8, source : []const u8) : void {
+	var c : Compiled = undefined;
+	compile(&c, name, source);
+	report(name, c.checked, "did not type check");
+	destroy(&c);
+}
+
+// Tests with several steps: `begin`, `load`, then `push_*`, `call` and `expect_*` as needed, and `end`.
+// The first failed step fails the test.
+var step : Run = undefined;
+var step_name : []const u8 = "";
+var step_ok : bool = false;
+var loaded : bool = false;
+var args : [64]u64 = undefined;
+var args_size : i64 = 0;
+
+// Native functions available to the following `load`s, until `end`. An empty unit matches any.
+struct Native {
+	unit : []const u8;
+	name : []const u8;
+	callback : cptr;
+}
+
+var natives : [8]Native = undefined;
+var native_count : i32 = 0;
+// how many times the runtime asked for a native function
+var resolve_count : i32 = 0;
+
+fn native_in(unit : []const u8, name : []const u8, callback : cptr) : void {
+	natives[native_count] = Native { unit, name, callback };
+	native_count += 1;
+}
+
+fn native(name : []const u8, callback : cptr) : void {
+	native_in("", name, callback);
+}
+
+export fn test_native_resolver(runtime : cptr, function : ex_native_function_desc, userdata : cptr) : cptr {
+	resolve_count += 1;
+	const name = string_from_view(function.name);
+	const unit = string_from_view(function.unit_path);
+	for i in 0..native_count {
+		if natives[i].name == name and (natives[i].unit.length == 0 or natives[i].unit == unit) { return natives[i].callback; }
+	}
+	return null;
+}
+
+// replaces the task, to go on after a failed call
+fn abort_task() : void {
+	const runtime = step.runtime else return;
+	if const task = step.task { ex_task_destroy(task); }
+	step.task = ex_task_create(runtime);
+}
+
+fn check(condition : bool, what : []const u8) : void {
+	if step_ok and not condition {
+		io.print(`{step_name}: {what}`);
+		step_ok = false;
+	}
+}
+
+// raw bytes of the last result
+fn result_bytes(size : *u32) : cptr {
+	size.* = 0;
+	const task = step.task else return null;
+	return ex_task_result(task, size);
+}
+
+// Debugger. These act on the task of the current `begin` test.
+var pause_event : ex_debug_event = undefined;
+
+fn breakpoint(source_name : []const u8, line : u32) : void {
+	const bytecode = step.compiled.bytecode else return;
+	check(ex_debug_set_breakpoint(bytecode, view(source_name), line, null) == ex_result.EX_RESULT_OK, "cannot set a breakpoint");
+}
+
+fn remove_breakpoint(source_name : []const u8, line : u32) : void {
+	const bytecode = step.compiled.bytecode else return;
+	check(ex_debug_remove_breakpoint(bytecode, view(source_name), line) == ex_result.EX_RESULT_OK, "cannot remove a breakpoint");
+}
+
+fn clear_breakpoints() : void {
+	const bytecode = step.compiled.bytecode else return;
+	ex_debug_remove_all_breakpoints(bytecode);
+}
+
+fn resume(action : ex_debug_action, expected : ex_call_result) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	print_diagnostics = expected == .EX_CALL_RESULT_OK;
+	const result = ex_debug_resume(task, action);
+	print_diagnostics = true;
+	if result != expected {
+		io.print(`{step_name}: resume returned {result as i32}, expected {expected as i32}`);
+		step_ok = false;
+	}
+}
+
+fn pause() : void {
+	pause_event = zero;
+	const task = step.task else return;
+	check(ex_debug_pause_event(task, &pause_event) == ex_result.EX_RESULT_OK, "not paused");
+}
+
+fn expect_reason(reason : ex_debug_pause_reason) : void { check(pause_event.reason == reason, "wrong pause reason"); }
+fn expect_line(line : u32) : void { check(pause_event.location.line == line, "paused on a wrong line"); }
+fn expect_column(column : u32) : void { check(pause_event.location.column == column, "paused on a wrong column"); }
+
+fn expect_depth(depth : u32) : void {
+	const task = step.task else return;
+	check(ex_debug_stack_depth(task) == depth, "wrong stack depth");
+}
+
+fn expect_frame(frame : u32, function : []const u8) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	check(string_from_view(ex_debug_frame_function_name(task, frame)) == function, "wrong function in a frame");
+}
+
+fn expect_frame_line(frame : u32, line : u32) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	var location : ex_debug_location = zero;
+	check(ex_debug_frame_location(task, frame, &location) == ex_result.EX_RESULT_OK and location.line == line, "wrong frame location");
+}
+
+fn expect_local_count(frame : u32, count : u32) : void {
+	const task = step.task else return;
+	check(ex_debug_frame_local_count(task, frame) == count, "wrong local count");
+}
+
+fn expect_local_name(frame : u32, local : u32, name : []const u8) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	check(string_from_view(ex_debug_local_name(task, frame, local)) == name, "wrong local name");
+}
+
+fn expect_local_i32(frame : u32, local : u32, expected : i32) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	var size : u32 = 0;
+	const value = ex_debug_local_value(task, frame, local, &size);
+	check(value != null and size == 4, "no i32 local");
+	if step_ok { check(from_cptr(value, i32).* == expected, "wrong local value"); }
+}
+
+fn expect_suspended(suspended : bool) : void {
+	const task = step.task else return;
+	check((ex_task_get_state(task) == .EX_TASK_SUSPENDED) == suspended, "wrong task state");
+}
+
+// calls a function without arguments and checks its i64 result
+fn expect_case(function : []const u8, expected : i64) : void {
+	call(function, .EX_CALL_RESULT_OK);
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_i64(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: {function} returned {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn last_i32() : i32 {
+	const task = step.task else return 0;
+	if not step_ok { return 0; }
+	return ex_task_to_i32(task, -1);
+}
+
+// `source` has to be rejected, with a diagnostic
+fn must_reject_reported(source : []const u8) : void {
+	const before = diagnostics_size;
+	must_reject(source);
+	check(diagnostics_size > before, "rejected without a diagnostic");
+}
+
+fn diagnosed(text : []const u8) : bool {
+	var i : isize = 0;
+	while i + text.length <= diagnostics_length {
+		if diagnostics[i:i + text.length] == text { return true; }
+		i += 1;
+	}
+	return false;
+}
+
+fn push_string(value : []const u8) : void {
+	var slice = ex_slice { (value as []byte) as cptr, value.length as i64 };
+	push_bytes((&slice) as cptr, sizeof(ex_slice));
+}
+
+fn expect_string(expected : []const u8) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = string_from_view(ex_task_to_string(task, -1));
+	if actual != expected {
+		io.print(`{step_name}: got "{actual}", expected "{expected}"`);
+		step_ok = false;
+	}
+}
+
+fn expect_near(expected : f64, tolerance : f64) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const diff = ex_task_to_f64(task, -1) - expected;
+	check(diff < tolerance and diff > -tolerance, "wrong f64 result");
+}
+
+// the raw bytes of the last result, empty if it has a different size
+fn result_of_size(size : u32) : []u8 {
+	var actual : u32 = 0;
+	const result = result_bytes(&actual);
+	check(result != null and actual == size, "wrong result size");
+	if not step_ok { return mem.bytes_from_ptr(null, 0) as []u8; }
+	return mem.bytes_from_ptr(result, size as i64) as []u8;
+}
+
+// Inspection of the bytecode of the loaded source
+fn find_function(name : []const u8) : ?*ex_function_bc {
+	const bytecode = step.compiled.bytecode else return null;
+	const functions = bytecode.functions else return null;
+	for i in 0..bytecode.function_count {
+		const function = raw_element_at(functions as cptr, i, ex_function_bc);
+		if string_from_view(function.name) == name { return function; }
+	}
+	return null;
+}
+
+fn count_op(function : *ex_function_bc, op : Op) : i32 {
+	const code = mem.bytes_from_ptr(function.code, function.code_size as i64) as []u8;
+	var count : i32 = 0;
+	var offset : isize = 0;
+	while offset + 4 <= code.length {
+		const found = code[offset] as Op;
+		if found == op { count += 1; }
+		offset += ((1 + op_extra_words(found)) * 4) as isize;
+	}
+	return count;
+}
+
+fn uses_op(op : Op) : bool {
+	const bytecode = step.compiled.bytecode else return false;
+	const functions = bytecode.functions else return false;
+	for i in 0..bytecode.function_count {
+		if count_op(raw_element_at(functions as cptr, i, ex_function_bc), op) > 0 { return true; }
+	}
+	return false;
+}
+
+// resumes a suspended task without a value
+fn resume_task(expected : ex_call_result) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	print_diagnostics = expected == .EX_CALL_RESULT_OK;
+	const result = ex_task_resume(task, null, null, 0);
+	print_diagnostics = true;
+	if result != expected {
+		io.print(`{step_name}: resume returned {result as i32}, expected {expected as i32}`);
+		step_ok = false;
+	}
+}
+
+// resumes a suspended task with a value of a primitive type
+fn send(kind : ex_type_kind, value : cptr, size : u32, expected : ex_call_result) : void {
+	const task = step.task else return;
+	const runtime = step.runtime else return;
+	if not step_ok { return; }
+	const type_handle = ex_primitive_type_from_kind(runtime, kind);
+	check(type_handle != null, "no primitive type");
+	print_diagnostics = expected == .EX_CALL_RESULT_OK;
+	const result = ex_task_resume(task, type_handle, value, size);
+	print_diagnostics = true;
+	if result != expected {
+		io.print(`{step_name}: resume returned {result as i32}, expected {expected as i32}`);
+		step_ok = false;
+	}
+}
+
+// Type metadata. These take the handles the C API returns.
+fn as_type(handle : cptr) : ?*ex_type {
+	if handle == null { return null; }
+	return from_cptr(handle, ex_type);
+}
+
+fn type_name_of(handle : cptr) : []const u8 {
+	return string_from_view(ex_type_get_name(as_type(handle)));
+}
+
+// the struct type called `name` in the bytecode of the loaded source
+fn find_type(name : []const u8) : cptr {
+	const bytecode = step.compiled.bytecode else return null;
+	for i in 0..ex_bytecode_type_count(bytecode) {
+		const handle = ex_bytecode_type(bytecode, i);
+		if ex_type_get_kind(as_type(handle)) == .EX_TYPE_STRUCT and type_name_of(handle) == name { return handle; }
+	}
+	return null;
+}
+
+// the i32 at `offset` bytes from `base`
+fn i32_at(base : cptr, offset : u32) : i32 {
+	const bytes = mem.bytes_from_ptr(base, (offset + 4) as i64) as []u8;
+	var value : i32 = 0;
+	mem.memcpy(mem.bytes_from_ptr((&value) as cptr, 4), mem.bytes_from_ptr((&bytes[offset]) as cptr, 4));
+	return value;
+}
+
+fn global_value_i32(index : u32) : i32 {
+	const runtime = step.runtime else return -1;
+	var size : u32 = 0;
+	const value = ex_debug_global_value(runtime, index, &size);
+	if value == null or size != 4 { return -1; }
+	return from_cptr(value, i32).*;
+}
+
+// a saved bytecode image
+var image : [1048576]u8 = undefined;
+var image_size : isize = 0;
+
+export fn save_chunk(userdata : cptr, data : cptr, size : u64) : void {
+	if image_size + size as isize > image.length { return; }
+	mem.memcpy(mem.bytes_from_ptr((&image[image_size]) as cptr, size as i64), mem.bytes_from_ptr(data, size as i64));
+	image_size += size as isize;
+}
+
+fn save_image(bytecode : *ex_bytecode) : bool {
+	image_size = 0;
+	return ex_bytecode_save(bytecode, save_chunk as cptr, null) == ex_result.EX_RESULT_OK;
+}
+
+fn image_ptr() : cptr { return (&image[0]) as cptr; }
+
+fn new_host(host : *ex_host) : void {
+	host.* = zero;
+	ex_default_arena_create(&host.arena);
+	host.print = (test_print as cptr) as extern fn(cptr, ex_string_view) : void;
+}
+
+fn function_index(bytecode : *ex_bytecode, name : []const u8) : u32 {
+	if const functions = bytecode.functions {
+		for i in 0..bytecode.function_count {
+			if string_from_view(raw_element_at(functions as cptr, i, ex_function_bc).name) == name { return i as u32; }
+		}
+	}
+	return 0xffffffff;
+}
+
+// generated sources and outputs
+struct Text {
+	bytes : [262144]u8;
+	length : isize;
+}
+
+var generated : Text = undefined;
+
+fn clear_text() : void { generated.length = 0; }
+
+fn append(value : []const u8) : void {
+	for i in 0..value.length {
+		if generated.length == generated.bytes.length { return; }
+		generated.bytes[generated.length] = value[i];
+		generated.length += 1;
+	}
+}
+
+fn append_number(value : i32) : void {
+	if value >= 10 { append_number(value / 10); }
+	const digit = [('0' as u8 + (value % 10) as u8)];
+	append(digit);
+}
+
+fn text_view() : []const u8 { return generated.bytes[0:generated.length]; }
+
+fn text_contains(value : []const u8) : bool {
+	var i : isize = 0;
+	while i + value.length <= generated.length {
+		if generated.bytes[i:i + value.length] == value { return true; }
+		i += 1;
+	}
+	return false;
+}
+
+export fn write_text(userdata : cptr, data : cptr, size : u64) : void {
+	append(mem.bytes_from_ptr(data, size as i64) as []const u8);
+}
+
+fn unload() : void {
+	if not loaded { return; }
+	if const task = step.task { ex_task_destroy(task); }
+	if const runtime = step.runtime { ex_runtime_destroy(runtime); }
+	destroy(&step.compiled);
+	loaded = false;
+}
+
+// something a test needs is not there
+fn missing() : void {
+	check(false, "the test could not go on");
+}
+
+fn begin(name : []const u8) : void {
+	current_test = name;
+	step_name = name;
+	step_ok = true;
+	args_size = 0;
+	native_count = 0;
+	resolve_count = 0;
+}
+
+fn load(source : []const u8, optimized : bool) : void {
+	unload();
+	step.runtime = null;
+	step.task = null;
+	optimize = optimized;
+	compile(&step.compiled, step_name, source);
+	optimize = false;
+	loaded = true;
+	const bytecode = step.compiled.bytecode else { step_ok = false; return; };
+	step.runtime = ex_runtime_create(bytecode, &step.compiled.host, null);
+	const runtime = step.runtime else { step_ok = false; return; };
+	_ = ex_runtime_set_native_resolver(runtime, test_native_resolver as cptr, null);
+	step.task = ex_task_create(runtime);
+	const task = step.task else { step_ok = false; return; };
+}
+
+fn push_bytes(data : cptr, size : i64) : void {
+	const buffer = mem.bytes_from_ptr((&args[0]) as cptr, sizeof(u64) * 64);
+	mem.memcpy(buffer[args_size:args_size + size], mem.bytes_from_ptr(data, size));
+	args_size += size;
+}
+
+fn call(function : []const u8, expected : ex_call_result) : void {
+	const size = args_size;
+	args_size = 0;
+	const task = step.task else return;
+	if not step_ok { return; }
+	print_diagnostics = expected == .EX_CALL_RESULT_OK;
+	const result = ex_call(task, view(function), size > 0 ? (&args[0]) as cptr : null, size as u32);
+	print_diagnostics = true;
+	if result != expected {
+		io.print(`{step_name}: {function} returned {result as i32}, expected {expected as i32}`);
+		step_ok = false;
+	}
+}
+
+// `source` has to compile, or be rejected by the type checker
+fn must_compile(source : []const u8) : void {
+	var c : Compiled = undefined;
+	compile(&c, step_name, source);
+	var ok = false;
+	if const bytecode = c.bytecode { ok = true; }
+	if not ok {
+		io.print(`{step_name}: did not compile`);
+		step_ok = false;
+	}
+	destroy(&c);
+}
+
+fn must_reject(source : []const u8) : void {
+	var c : Compiled = undefined;
+	print_diagnostics = false;
+	compile(&c, step_name, source);
+	print_diagnostics = true;
+	if c.checked {
+		io.print(`{step_name}: compiled, but should not`);
+		step_ok = false;
+	}
+	destroy(&c);
+}
+
+fn end() : void {
+	report(step_name, step_ok, "did not compile, failed to run or returned a wrong value");
+	unload();
+}
+
+fn expect_bool(expected : i32) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_bool(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_i8(expected : i8) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_i8(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_u8(expected : u8) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_u8(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_i16(expected : i16) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_i16(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_u16(expected : u16) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_u16(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_i32(expected : i32) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_i32(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_u32(expected : u32) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_u32(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_i64(expected : i64) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_i64(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_u64(expected : u64) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_u64(task, -1);
+	if actual != expected {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_f32(expected : f32) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_f32(task, -1);
+	const diff = actual - expected;
+	if not (diff < 0.01 and diff > -0.01) {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn expect_f64(expected : f64) : void {
+	const task = step.task else return;
+	if not step_ok { return; }
+	const actual = ex_task_to_f64(task, -1);
+	const diff = actual - expected;
+	if not (diff < 0.01 and diff > -0.01) {
+		io.print(`{step_name}: got {actual}, expected {expected}`);
+		step_ok = false;
+	}
+}
+
+fn push_bool(value : u8) : void {
+	var copy = value;
+	push_bytes((&copy) as cptr, sizeof(u8));
+}
+
+fn push_i32(value : i32) : void {
+	var copy = value;
+	push_bytes((&copy) as cptr, sizeof(i32));
+}
+
+fn push_u32(value : u32) : void {
+	var copy = value;
+	push_bytes((&copy) as cptr, sizeof(u32));
+}
+
+fn push_i64(value : i64) : void {
+	var copy = value;
+	push_bytes((&copy) as cptr, sizeof(i64));
+}
+
+fn push_u64(value : u64) : void {
+	var copy = value;
+	push_bytes((&copy) as cptr, sizeof(u64));
+}
+
+fn push_f32(value : f32) : void {
+	var copy = value;
+	push_bytes((&copy) as cptr, sizeof(f32));
+}
+
+fn push_f64(value : f64) : void {
+	var copy = value;
+	push_bytes((&copy) as cptr, sizeof(f64));
+}
+
+// prints the totals, returns the exit code
+fn summary() : i32 {
+	const total = passed + failed;
+	io.print(`{passed}/{total} Evox tests passed`);
+	return failed == 0 ? 0 : 1;
+}

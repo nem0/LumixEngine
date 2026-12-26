@@ -332,14 +332,11 @@ Surface getSurfaceEx(VSOutput input) {
 		Surface data = getSurface(input, material_index);
 	#endif
 	#ifdef CLUSTER_DEBUG
-		// random color per cluster, or per triangle of a cluster
-		uint h = input.cluster_id * 747796405u + 2891336453u;
+		uint debug_id = input.cluster_id;
 		#ifdef CLUSTER_DEBUG_TRIANGLES
-			h += g_primitive_id * 2654435761u;
+			debug_id += g_primitive_id * 2654435761u;
 		#endif
-		h = ((h >>((h >> 28u) + 4u)) ^ h) * 277803737u;
-		h = (h >> 22u) ^ h;
-		data.albedo = float3(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u) / 255.0 * 0.8 + 0.1;
+		data.albedo = clusterDebugColor(debug_id);
 	#endif
 	float4 p = mul(float4(input.pos_ws, 1), Global_ws_to_ndc_no_jitter);
 	#if defined HAS_MATERIAL_INDEX_ATTR && !defined DEPTH

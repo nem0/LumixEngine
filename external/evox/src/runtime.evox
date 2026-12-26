@@ -2,8 +2,8 @@
 
 import "std:mem" as mem
 import "std:math" as math
+import "std:os" as os
 import "capi_types"
-import "platform"
 import "bytecode"
 import "jit_loader"
 import "base"
@@ -13,28 +13,6 @@ def EX_INITIAL_CALL_STACK_CAPACITY = 64;
 def EX_STRING_RING_SIZE = 64 * 1024;
 
 // Uses enum Op defined in self/bytecode.evox
-
-fn rt_alloc(host_ptr : cptr, size : u64, align : u64) : cptr {
-	if host_ptr != null {
-		var h : *ex_host = from_cptr(host_ptr, ex_host);
-		if h.allocator.allocate != null {
-			return h.allocator.allocate(h.allocator.user_data, size, align);
-		}
-	}
-	return ex_platform_allocate(size, align);
-}
-
-fn rt_free(host_ptr : cptr, ptr : cptr) : void {
-	if ptr == null { return; }
-	if host_ptr != null {
-		var h : *ex_host = from_cptr(host_ptr, ex_host);
-		if h.allocator.deallocate != null {
-			h.allocator.deallocate(h.allocator.user_data, ptr);
-			return;
-		}
-	}
-	ex_platform_deallocate(ptr);
-}
 
 fn rt_zero(ptr : cptr, size : u64) : void {
 	if ptr != null and size > 0 {
@@ -188,13 +166,16 @@ extern fn log(x : f64) : f64;
 extern fn hypot(x : f64, y : f64) : f64;
 extern fn fmod(x : f64, y : f64) : f64;
 extern fn strlen(s : cstr) : u64;
+extern fn _write(fd : i32, data : cptr, count : u32) : i32;
+extern fn _gcvt(value : f64, digits : i32, buffer : cptr) : cptr;
 
 fn native_alloc(rt_ptr : cptr, frame : ex_call_frame) : void {
 	var rt : *ex_runtime = from_cptr(rt_ptr, ex_runtime);
 	var size : i64 = rd_i64(frame.args as u64);
 	var align : i64 = rd_i64((frame.args as u64) + 8);
 	var ptr : cptr = null;
-	if size > 0 { ptr = rt_alloc(rt.host, size as u64, align as u64); }
+	if size > 0 { ptr = host_alloc(rt.host, size as u64, align as u64); }
+	rt_zero(ptr, size as u64);
 	var actual : i64 = 0;
 	if ptr != null { actual = size; }
 	wr_u64(frame.result as u64, ptr as u64);
@@ -204,7 +185,7 @@ fn native_alloc(rt_ptr : cptr, frame : ex_call_frame) : void {
 fn native_free(rt_ptr : cptr, frame : ex_call_frame) : void {
 	var rt : *ex_runtime = from_cptr(rt_ptr, ex_runtime);
 	var ptr : cptr = rd_u64(frame.args as u64) as cptr;
-	rt_free(rt.host, ptr);
+	host_free(rt.host, ptr);
 }
 
 fn native_bytes_from_ptr(rt_ptr : cptr, frame : ex_call_frame) : void {
@@ -261,10 +242,9 @@ fn native_cstr_bytes(rt_ptr : cptr, frame : ex_call_frame) : void {
 var g_entropy_seq : u64 = 1;
 
 fn native_seed_entropy(rt_ptr : cptr, frame : ex_call_frame) : void {
-	var ms : f64 = ex_platform_now_ms();
 	var seq : u64 = g_entropy_seq;
 	g_entropy_seq += 1;
-	var bits : u64 = ((ms * 1000.0) as u64) ^ (seq * 0x9e3779b97f4a7c15) ^ ((rt_ptr as u64) >> 4) ^ ((frame.args as u64) >> 3);
+	var bits : u64 = os.ticks() ^ (seq * 0x9e3779b97f4a7c15) ^ ((rt_ptr as u64) >> 4) ^ ((frame.args as u64) >> 3);
 	bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9;
 	bits = (bits ^ (bits >> 27)) * 0x94d049bb133111eb;
 	bits = bits ^ (bits >> 31);
@@ -312,6 +292,20 @@ fn native_leading_zeros(rt_ptr : cptr, frame : ex_call_frame) : void {
 	wr_u32(frame.result as u64, math.leading_zeros(rd_u32(frame.args as u64)));
 }
 
+// std:io
+fn native_write_bytes(rt_ptr : cptr, frame : ex_call_frame) : void {
+	const data = from_cptr(frame.args, ex_slice);
+	if data.data != null and data.length > 0 { _ = _write(1, data.data, data.length as u32); }
+}
+
+fn native_format_f64(rt_ptr : cptr, frame : ex_call_frame) : void {
+	const value = rd_f64(frame.args as u64);
+	const buffer = from_cptr(((frame.args as u64) + 8) as cptr, ex_slice);
+	const digits = rd_u32((frame.args as u64) + 24) as i32;
+	// _gcvt has no length parameter; require a buffer large enough for any formatted double
+	if buffer.data != null and buffer.length >= 32 { _ = _gcvt(value, digits, buffer.data); }
+}
+
 fn rt_invoke_builtin_native(rt : *ex_runtime, f : *ex_function_bc, frame : ex_call_frame) : bool {
 	if sv_eq_lit(f.name, "sin") { native_sin_f32(rt as cptr, frame); return true; }
 	else if sv_eq_lit(f.name, "cos") { native_cos_f32(rt as cptr, frame); return true; }
@@ -356,6 +350,8 @@ fn rt_invoke_builtin_native(rt : *ex_runtime, f : *ex_function_bc, frame : ex_ca
 	else if sv_eq_lit(f.name, "memmove") { native_memmove(rt as cptr, frame); return true; }
 	else if sv_eq_lit(f.name, "memset") { native_memset(rt as cptr, frame); return true; }
 	else if sv_eq_lit(f.name, "cstr_bytes") { native_cstr_bytes(rt as cptr, frame); return true; }
+	else if sv_eq_lit(f.name, "write_bytes") { native_write_bytes(rt as cptr, frame); return true; }
+	else if sv_eq_lit(f.name, "format_f64") { native_format_f64(rt as cptr, frame); return true; }
 	return false;
 }
 
@@ -371,7 +367,7 @@ fn rt_create_base(maybe_bc : ?*ex_bytecode, host : *ex_host) : ?*ex_runtime {
 	}
 	if host_ptr == null { return null; }
 	var h_eff : *ex_host = from_cptr(host_ptr, ex_host);
-	var raw : cptr = rt_alloc(host_ptr, sizeof(ex_runtime), 8);
+	var raw : cptr = host_alloc(host_ptr, sizeof(ex_runtime), 8);
 	if raw == null { return null; }
 	rt_zero(raw, sizeof(ex_runtime));
 	var rt : *ex_runtime = from_cptr(raw, ex_runtime);
@@ -380,20 +376,20 @@ fn rt_create_base(maybe_bc : ?*ex_bytecode, host : *ex_host) : ?*ex_runtime {
 	rt.arena = (&h_eff.arena) as cptr;
 	rt.global_size = bc.global_size;
 	if bc.global_size > 0 {
-		rt.globals = rt_alloc(host_ptr, bc.global_size as u64, 8);
+		rt.globals = host_alloc(host_ptr, bc.global_size as u64, 8);
 		if rt.globals == null {
-			rt_free(host_ptr, raw);
+			host_free(host_ptr, raw);
 			return null;
 		}
 		rt_zero(rt.globals, bc.global_size as u64);
 	}
-	rt.string_ring = rt_alloc(host_ptr, EX_STRING_RING_SIZE as u64, 8);
+	rt.string_ring = host_alloc(host_ptr, EX_STRING_RING_SIZE as u64, 8);
 	rt.string_ring_size = EX_STRING_RING_SIZE;
 	rt.string_ring_cursor = 0;
 	rt.native_resolver = (h_eff.native_resolver as cptr);
 	rt.native_resolver_userdata = h_eff.native_resolver_userdata;
 	if bc.function_count > 0 {
-		rt.native_callbacks = rt_alloc(host_ptr, (bc.function_count as u64) * 8, 8);
+		rt.native_callbacks = host_alloc(host_ptr, (bc.function_count as u64) * 8, 8);
 		if rt.native_callbacks != null {
 			rt_zero(rt.native_callbacks, (bc.function_count as u64) * 8);
 			rt.native_callback_count = bc.function_count;
@@ -430,32 +426,21 @@ export fn ex_runtime_create(bc : *ex_bytecode, host : *ex_host, options : cptr) 
 	return rt;
 }
 
-export fn ex_runtime_create_aot(bc : *ex_bytecode, host : *ex_host, maybe_mod : ?*ex_aot_module) : ?*ex_runtime {
-	const mod = maybe_mod else return null;
-	var rt = rt_create_base(bc, host) else return null;
-	rt.jit = ex_jit_attach_aot(rt, mod);
-	if rt.jit == null or not rt_run_global_init(rt, bc) {
-		ex_runtime_destroy(rt);
-		return null;
-	}
-	return rt;
-}
-
 export fn ex_runtime_destroy(maybe_rt : ?*ex_runtime) : void {
 	const rt = maybe_rt else return;
 	var h : cptr = rt.host;
 	ex_jit_destroy(rt.jit, h);
-	rt_free(h, rt.string_ring);
-	rt_free(h, rt.globals);
-	rt_free(h, rt.native_callbacks);
-	rt_free(h, rt as cptr);
+	host_free(h, rt.string_ring);
+	host_free(h, rt.globals);
+	host_free(h, rt.native_callbacks);
+	host_free(h, rt as cptr);
 }
 
 export fn ex_task_create(maybe_rt : ?*ex_runtime) : ?*ex_task {
 	const rt = maybe_rt else return null;
 	if rt.bytecode == null { return null; }
 	var h : cptr = rt.host;
-	var raw : cptr = rt_alloc(h, sizeof(ex_task), 8);
+	var raw : cptr = host_alloc(h, sizeof(ex_task), 8);
 	if raw == null { return null; }
 	rt_zero(raw, sizeof(ex_task));
 	var task : *ex_task = from_cptr(raw, ex_task);
@@ -463,17 +448,17 @@ export fn ex_task_create(maybe_rt : ?*ex_runtime) : ?*ex_task {
 	task.host = h;
 	task.bytecode = rt.bytecode;
 	task.globals = rt.globals;
-	task.stack = rt_alloc(h, EX_STACK_CAPACITY_BYTES, 8);
+	task.stack = host_alloc(h, EX_STACK_CAPACITY_BYTES, 8);
 	if task.stack == null {
-		rt_free(h, raw);
+		host_free(h, raw);
 		return null;
 	}
 	rt_zero(task.stack, EX_STACK_CAPACITY_BYTES);
 	var cs_bytes : u64 = array_bytes(runtime_call_frame, EX_INITIAL_CALL_STACK_CAPACITY);
-	task.call_stack = rt_alloc(h, cs_bytes, 8);
+	task.call_stack = host_alloc(h, cs_bytes, 8);
 	if task.call_stack == null {
-		rt_free(h, task.stack);
-		rt_free(h, raw);
+		host_free(h, task.stack);
+		host_free(h, raw);
 		return null;
 	}
 	task.call_stack_capacity = EX_INITIAL_CALL_STACK_CAPACITY;
@@ -487,9 +472,9 @@ export fn ex_task_create(maybe_rt : ?*ex_runtime) : ?*ex_task {
 export fn ex_task_destroy(maybe_task : ?*ex_task) : void {
 	const task = maybe_task else return;
 	var h : cptr = task.host;
-	rt_free(h, task.call_stack);
-	rt_free(h, task.stack);
-	rt_free(h, task as cptr);
+	host_free(h, task.call_stack);
+	host_free(h, task.stack);
+	host_free(h, task as cptr);
 }
 
 export fn ex_task_get_state(maybe_task : ?*ex_task) : ex_task_state {
@@ -701,7 +686,7 @@ fn rt_grow_call_stack(task : *ex_task, min_cap : u32) : bool {
 	while new_cap < min_cap and new_cap < max_cap { new_cap = new_cap * 2; }
 	if new_cap > max_cap { new_cap = max_cap; }
 	var stride : u64 = sizeof(runtime_call_frame);
-	var grown : cptr = rt_alloc(task.host, (new_cap as u64) * stride, 8);
+	var grown : cptr = host_alloc(task.host, (new_cap as u64) * stride, 8);
 	if grown == null { return false; }
 	var copy_count : u32 = task.call_depth;
 	if copy_count > task.call_stack_capacity { copy_count = task.call_stack_capacity; }
@@ -711,7 +696,7 @@ fn rt_grow_call_stack(task : *ex_task, min_cap : u32) : bool {
 	if new_cap > copy_count {
 		rt_zero(((grown as u64) + (copy_count as u64) * stride) as cptr, ((new_cap - copy_count) as u64) * stride);
 	}
-	rt_free(task.host, task.call_stack);
+	host_free(task.host, task.call_stack);
 	task.call_stack = grown;
 	task.call_stack_capacity = new_cap;
 	return true;
@@ -1131,8 +1116,7 @@ fn rt_report_panic(task : *ex_task, message : ex_string_view) : void {
 		h.print(h.diagnostics_userdata, ex_string_view { ((suffix as []byte) as cptr) as cstr, suffix.length as i64 });
 	}
 	if (message.begin as cptr) != null { h.print(h.diagnostics_userdata, message); }
-	h.print(h.diagnostics_userdata, ex_string_view { "
-", 1 });
+	h.print(h.diagnostics_userdata, ex_string_view { "\n", 1 });
 }
 
 fn rt_suspend(task : *ex_task, cur_fn : *ex_function_bc, ip : u64, frame : u64, stack_top : u64, reason : ex_debug_pause_reason, msg : ex_string_view, ret_res : ex_call_result) : ex_call_result {

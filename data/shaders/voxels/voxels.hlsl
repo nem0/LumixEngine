@@ -46,15 +46,6 @@ struct VSOutput {
 };
 #endif
 
-#ifdef CLUSTER_DEBUG
-float3 voxelDebugColor(uint id) {
-	uint h = id * 747796405u + 2891336453u;
-	h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-	h = (h >> 22u) ^ h;
-	return float3(h & 255u, (h >> 8) & 255u, (h >> 16) & 255u) / 255.0 * 0.8 + 0.1;
-}
-#endif
-
 VSOutput mainVS(uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID) {
 	const uint at = (instance_id + draw.id) * VOXEL_BRICK_STRIDE;
 	const uint4 q = bindless_buffers[u.quads].Load4(at);	// packed ndc_min.xy, packed ndc_max.xy, qz, sub_packed
@@ -154,11 +145,11 @@ Hit makeHit(VSOutput input, uint2 mask, uint bit, float t, bool is_ortho) {
 		hit.normal = rotateByQuat(input.rot, local_normal);	// both are unit length
 		#ifdef CLUSTER_DEBUG
 			#ifdef VOXEL_DEBUG_BRICKS
-				hit.color = voxelDebugColor(input.brick.z);	// the offset of the attributes is unique for each brick
+				hit.color = clusterDebugColor(input.brick.z);	// the offset of the attributes is unique for each brick
 			#elif defined CLUSTER_DEBUG_TRIANGLES
-				hit.color = voxelDebugColor(input.debug_id * 2654435761u + bit + input.brick.z);
+				hit.color = clusterDebugColor(input.debug_id * 2654435761u + bit + input.brick.z);
 			#else
-				hit.color = voxelDebugColor(input.debug_id);
+				hit.color = clusterDebugColor(input.debug_id);
 			#endif
 		#else
 			hit.color = float3(voxel.y & 0xff, (voxel.y >> 8) & 0xff, (voxel.y >> 16) & 0xff) * (1.0 / 255.0);

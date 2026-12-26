@@ -3,7 +3,6 @@
 import "bytecode"
 import "jit_loader"
 import "jit_x64"
-import "aot_coff"
 import "runtime"
 import "debugger"
 // formatter is imported by capi

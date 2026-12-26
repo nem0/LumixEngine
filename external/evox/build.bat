@@ -1,131 +1,62 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 
-REM build.bat - Build standalone evoxc.exe / tests.exe from the self-hosted C99 bootstrap
+REM build.bat - Build evoxc.exe, the library or the tests
 REM
 REM Usage:
-REM   build.bat [release|debug] [clang]
-REM   build.bat tests [clang]
-REM   build.bat bootstrap
+REM   build.bat                  replaces bin\evoxc.exe with a compiler built from src
+REM   build.bat bootstrap        builds build\bootstrap\native\lib.obj, leaves bin\evoxc.exe alone
+REM   build.bat tests            bootstrap, then build\tests.exe
+REM
+REM Every target builds the compiler with bin\evoxc.exe, then with the result of that, and checks
+REM that both generate the same code. No C compiler is needed.
+REM
+REM bin\evoxc.exe is committed, as it is what a fresh checkout builds with. So compiler sources
+REM can't use a new language feature until it supports it: add the feature, build, then use it.
 
-set SCRIPT_DIR=%~dp0
-set SRC_DIR=%SCRIPT_DIR%..\..\src
-set EXT_DIR=%SCRIPT_DIR%.
-set OUT_DIR=%SCRIPT_DIR%build
-set BOOTSTRAP_C=%SCRIPT_DIR%bootstrap\evox_bootstrap.c
-set TARGET=evoxc
-set COMPILER=cl
-set USE_CLANG=0
-set VSDEV_CMD=
+set "ROOT=%~dp0"
+set "SRC=%ROOT%src"
+set "STAGE0=%ROOT%bin\evoxc.exe"
+set "LINKER=%ROOT%bin\radlink.exe"
+set "OUT=%ROOT%build"
+set "BOOT=%OUT%\bootstrap"
+set "STAGE1=%BOOT%\stage1\evoxc.exe"
+set "STAGE2=%BOOT%\stage2\evoxc.exe"
+set "LIB_OBJ=%BOOT%\native\lib.obj"
 
-if /I "%~1"=="bootstrap" (
-    call "%SCRIPT_DIR%bootstrap\run.bat"
-    exit /b !errorlevel!
-)
+set "TARGET=%~1"
+if not defined TARGET set "TARGET=evoxc"
+for %%T in (evoxc bootstrap tests) do if /I "%TARGET%"=="%%T" goto :bootstrap
+echo ERROR: Unknown target "%TARGET%". Use no argument, bootstrap or tests.
+exit /b 1
 
-if /I "%~1"=="tests" set TARGET=tests
-if /I "%~2"=="tests" set TARGET=tests
+:bootstrap
+if not exist "%STAGE0%" (echo ERROR: "%STAGE0%" not found. Restore it from git. & exit /b 1)
+for %%D in (stage1 stage2 native) do if not exist "%BOOT%\%%D" mkdir "%BOOT%\%%D"
+REM evoxc links with the radlink.exe next to it
+for %%D in (stage1 stage2) do copy /y "%LINKER%" "%BOOT%\%%D" >nul || exit /b 1
 
-if /I "%~1"=="clang" set COMPILER=clang-cl
-if /I "%~1"=="clang-cl" set COMPILER=clang-cl
-if /I "%~1"=="/clang" set COMPILER=clang-cl
-if /I "%~2"=="clang" set COMPILER=clang-cl
-if /I "%~2"=="clang-cl" set COMPILER=clang-cl
-if /I "%~2"=="/clang" set COMPILER=clang-cl
+call :stage 1 "%STAGE0%" || exit /b 1
+call :stage 2 "%STAGE1%" || exit /b 1
 
-if /I "%COMPILER%"=="clang-cl" set USE_CLANG=1
+echo === Fixed-point check ===
+fc /b "%BOOT%\stage1\evoxc.obj" "%BOOT%\stage2\evoxc.obj" >nul || (echo ERROR: The compiler does not reproduce itself & exit /b 1)
 
-set CONFIG=release
-if /I "%~1"=="debug" set CONFIG=debug
-if /I "%~2"=="debug" set CONFIG=debug
-if /I "%~3"=="debug" set CONFIG=debug
-if /I "%~1"=="release" set CONFIG=release
-if /I "%~2"=="release" set CONFIG=release
-if /I "%~3"=="release" set CONFIG=release
-
-if not exist "%BOOTSTRAP_C%" (
-    echo ERROR: Bootstrap C source not found at "%BOOTSTRAP_C%"
-    exit /b 1
-)
-
-if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
-
-if "%USE_CLANG%"=="0" (
-    where cl.exe >nul 2>&1
-    if errorlevel 1 (
-        for /f "usebackq delims=" %%I in (`where vswhere.exe 2^>nul`) do (
-            for /f "usebackq delims=" %%J in (`"%%I" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do set "VSDEV_CMD=%%J\Common7\Tools\VsDevCmd.bat"
-        )
-        if not defined VSDEV_CMD if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\Common7\Tools\VsDevCmd.bat" set "VSDEV_CMD=%ProgramFiles%\Microsoft Visual Studio\2022\Community\Common7\Tools\VsDevCmd.bat"
-        if not defined VSDEV_CMD if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Professional\Common7\Tools\VsDevCmd.bat" set "VSDEV_CMD=%ProgramFiles%\Microsoft Visual Studio\2022\Professional\Common7\Tools\VsDevCmd.bat"
-        if not defined VSDEV_CMD if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" set "VSDEV_CMD=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat"
-        if not defined VSDEV_CMD if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Insiders\Common7\Tools\VsDevCmd.bat" set "VSDEV_CMD=%ProgramFiles%\Microsoft Visual Studio\2022\Insiders\Common7\Tools\VsDevCmd.bat"
-        if not defined VSDEV_CMD if exist "%ProgramFiles%\Microsoft Visual Studio\18\Insiders\Common7\Tools\VsDevCmd.bat" set "VSDEV_CMD=%ProgramFiles%\Microsoft Visual Studio\18\Insiders\Common7\Tools\VsDevCmd.bat"
-        if defined VSDEV_CMD (
-            call "!VSDEV_CMD!" -no_logo -arch=x64 -host_arch=x64
-            if errorlevel 1 exit /b !errorlevel!
-        )
-    )
-    cl.exe 2>&1 | findstr /C:"for x64" >nul 2>&1
-    if errorlevel 1 (
-        echo Warning: cl.exe is not targeting x64.
-    )
-) else (
-    where clang-cl >nul 2>&1
-    if errorlevel 1 (
-        echo Error: clang-cl is not available in PATH.
-        exit /b 1
-    )
-)
-
-set COMMON_FLAGS=/nologo /EHsc /Zi /I"%SRC_DIR%" /I"%EXT_DIR%"
-set CFLAGS=%COMMON_FLAGS% /TC /D_CRT_NONSTDC_NO_DEPRECATE /D_CRT_SECURE_NO_WARNINGS /DSTATIC_PLUGINS
-set CXXFLAGS=%COMMON_FLAGS% /std:c++20 /D_CRT_NONSTDC_NO_DEPRECATE /D_CRT_SECURE_NO_WARNINGS /DSTATIC_PLUGINS
-if /I "%TARGET%"=="tests" (
-    set CFLAGS=%CFLAGS% /O2 /MD /DEX_TESTS /DEX_SELF_HOSTED
-    set CXXFLAGS=%CXXFLAGS% /Od /MD /DEX_TESTS /DEX_SELF_HOSTED
-) else (
-    if /I "%CONFIG%"=="release" (
-        set CFLAGS=%CFLAGS% /O2 /Gy /Gw /MD /DNDEBUG
-    ) else (
-        set CFLAGS=%CFLAGS% /Od /MDd
-    )
-)
-
-if /I "%TARGET%"=="tests" (
-    set LDFLAGS=/nologo /DEBUG /INCREMENTAL:NO /OUT:"%OUT_DIR%\tests.exe"
-) else (
-    set LDFLAGS=/nologo /DEBUG /INCREMENTAL:NO /OUT:"%OUT_DIR%\evoxc.exe"
-)
-
-pushd "%OUT_DIR%"
-
-if /I "%TARGET%"=="tests" (
-    %COMPILER% %CFLAGS% /w /c "%BOOTSTRAP_C%" /Fo"%OUT_DIR%\evox_bootstrap.obj"
-    if errorlevel 1 goto :fail
-    %COMPILER% %CXXFLAGS% /c "%SCRIPT_DIR%tests\main.cpp" /Fo"%OUT_DIR%\main.obj"
-    if errorlevel 1 goto :fail
-    link.exe %LDFLAGS% "%OUT_DIR%\main.obj" "%OUT_DIR%\evox_bootstrap.obj"
-    if errorlevel 1 goto :fail
-) else (
-    %COMPILER% %CFLAGS% /c "%SCRIPT_DIR%tools\evoxc.c" /Fo"%OUT_DIR%\evoxc.obj"
-    if errorlevel 1 goto :fail
-    %COMPILER% %CFLAGS% /DEX_AOT_MAIN /c "%SCRIPT_DIR%tools\aot_main.c" /Fo"%OUT_DIR%\aot_main.obj"
-    if errorlevel 1 goto :fail
-    %COMPILER% %CFLAGS% /w /c "%BOOTSTRAP_C%" /Fo"%OUT_DIR%\evox_bootstrap.obj"
-    if errorlevel 1 goto :fail
-    link.exe %LDFLAGS% "%OUT_DIR%\evoxc.obj" "%OUT_DIR%\evox_bootstrap.obj"
-    if errorlevel 1 goto :fail
-    lib.exe /NOLOGO /OUT:"%OUT_DIR%\evox_rt.lib" "%OUT_DIR%\aot_main.obj" "%OUT_DIR%\evox_bootstrap.obj"
-    if errorlevel 1 goto :fail
-)
-
-del /q /f "%OUT_DIR%\*.obj" >nul 2>&1
-popd
+if /I not "%TARGET%"=="evoxc" goto :library
+copy /y "%STAGE2%" "%STAGE0%" >nul || exit /b 1
+echo Built %STAGE0%
 exit /b 0
 
-:fail
-set RESULT=%errorlevel%
-del /q /f "%OUT_DIR%\*.obj" >nul 2>&1
-popd
-exit /b %RESULT%
+:library
+"%STAGE2%" build --verify-ir --kind obj -o "%LIB_OBJ%" "%SRC%\lib.evox" || (echo ERROR: Library build failed & exit /b 1)
+if /I "%TARGET%"=="bootstrap" (echo Bootstrap OK & exit /b 0)
+
+"%STAGE2%" build --import-dir "%SRC%" -o "%OUT%\tests.exe" "%ROOT%tests\main.evox"
+exit /b %ERRORLEVEL%
+
+REM stage number compiler: builds the next compiler, which then emits the object file to compare
+:stage
+echo === Stage %1 ===
+%2 build -o "%BOOT%\stage%1\evoxc.exe" "%SRC%\evoxc.evox" || (echo ERROR: Stage %1 build failed & exit /b 1)
+"%BOOT%\stage%1\evoxc.exe" build --verify-ir --kind obj -o "%BOOT%\stage%1\evoxc.obj" "%SRC%\evoxc.evox" || (echo ERROR: Stage %1 emit-obj failed & exit /b 1)
+exit /b 0

@@ -22,13 +22,25 @@ struct Parser {
 	tokenizer : Tokenizer;
 	current : Token;
 	out : Output;
+	depth : i32; // how deeply the syntax tree is nested at this point
 	// Counter for hidden index names of `for v in arr`, so nested loops never shadow one another.
 	for_index_counter : i32;
 }
 
+// The parser and every pass after it recurse over the tree, so its depth is bounded by their stack.
+def MAX_NESTING = 256;
+
+// One level down. Callers restore `depth` when they are done.
+fn deepen(p : *Parser) : bool {
+	p.depth += 1;
+	if p.depth <= MAX_NESTING { return true; }
+	error_at(&p.out, p.current, "Code is nested too deeply");
+	return false;
+}
+
 // Turns the packed line/column of the tokenizer into an index into the location table.
 fn lex(p : *Parser) : Token {
-	var token = tok_next(&p.tokenizer);
+	var token = next(&p.tokenizer);
 	if token.src_loc != EX_INVALID_SOURCE_LOC {
 		const index = p.src_locs.size as u32;
 		_ = p.src_locs.push(SourceLocEntry { p.tokenizer.unit_index, token.src_loc >> 12, token.src_loc & 0xfff });
@@ -94,7 +106,7 @@ fn new_stmt(p : *Parser, T : comptime type, kind : StatementKind, token : Token)
 
 fn upcast(node : *$T) : *Expression { return cast(node, Expression); }
 fn upcast_stmt(node : *$T) : *Statement { return cast(node, Statement); }
-fn no_token() : Token { return Token { empty_string(), .END_OF_FILE, EX_INVALID_SOURCE_LOC }; }
+fn no_token() : Token { return {}; }
 
 fn new_call(p : *Parser, paren : Token, callee : *Expression) : *CallExpression {
 	const call = new_node(p, CallExpression, .CALL, paren);
@@ -107,7 +119,7 @@ fn new_bracket(p : *Parser, token : Token, subject : *Expression) : *BracketExpr
 	const br = new_node(p, BracketExpression, .BRACKET, token);
 	br.subject = subject;
 	br.args.init(p.unit.arena);
-	br.struct_field_name = empty_string();
+	br.struct_field_name = "";
 	br.tuple_index = -1;
 	return br;
 }
@@ -123,7 +135,6 @@ fn new_member(p : *Parser, token : Token, object : ?*Expression, name : Token) :
 
 fn new_identifier(p : *Parser, token : Token) : *IdentifierExpression {
 	const id = new_node(p, IdentifierExpression, .IDENTIFIER, token);
-	id.name = token.value;
 	return id;
 }
 
@@ -150,6 +161,9 @@ fn new_function(p : *Parser) : *FunctionExpression {
 	function.params.init(p.unit.arena);
 	function.template_function_instances.init(p.unit.arena);
 	function.bytecode_index = NO_INDEX;
+	function.library = "";
+	function.instances_by_args = zero;
+	function.body_check = zero;
 	return function;
 }
 
@@ -189,30 +203,20 @@ fn hash_string_view(s : []const u8) : u32 {
 	return h;
 }
 
-struct SymbolSlot {
-	hash : u32;
-	sym : ?*Symbol;
-}
-
 fn ensure_symbol_table(unit : *Unit) : void {
 	const total = unit.symbols.size;
 	if unit.symbols_indexed >= total { return; }
 
-	var cap = unit.symbol_table_capacity;
-	var rebuild = unit.symbol_table == null or (total as u32) * 2 >= cap;
-	if rebuild {
+	var cap = unit.symbol_table.length as u32;
+	if cap == 0 or (total as u32) * 2 >= cap {
 		var ncap : u32 = cap > 0 ? cap * 2 : 64;
 		while (total as u32) * 2 >= ncap { ncap *= 2; }
-		const bytes = (ncap as u64) * sizeof(SymbolSlot);
-		const mem_ptr = unit.arena.allocate(unit.arena.user_data, bytes, alignof(SymbolSlot));
-		mem.memset(mem.bytes_from_ptr(mem_ptr, bytes as i64), 0);
-		unit.symbol_table = mem_ptr;
-		unit.symbol_table_capacity = ncap;
+		unit.symbol_table = alloc_slice_zeroed(unit.arena, SymbolSlot, ncap);
 		unit.symbols_indexed = 0;
 		cap = ncap;
 	}
 	const mask = cap - 1;
-	const table = mem.bytes_from_ptr(unit.symbol_table, (cap as i64) * (sizeof(SymbolSlot) as i64)) as []SymbolSlot;
+	const table = unit.symbol_table;
 	var i = unit.symbols_indexed;
 	while i < total {
 		const sym = unit.symbols.at(i);
@@ -230,9 +234,8 @@ fn ensure_symbol_table(unit : *Unit) : void {
 fn find_symbol_in(unit : *Unit, name : []const u8) : ?*Symbol {
 	if unit.symbols.size == 0 { return null; }
 	if unit.symbols_indexed < unit.symbols.size { ensure_symbol_table(unit); }
-	const cap = unit.symbol_table_capacity;
-	const mask = cap - 1;
-	const table = mem.bytes_from_ptr(unit.symbol_table, (cap as i64) * (sizeof(SymbolSlot) as i64)) as []SymbolSlot;
+	const table = unit.symbol_table;
+	const mask = (table.length as u32) - 1;
 	const h = hash_string_view(name);
 	var slot = h & mask;
 	while true {
@@ -245,21 +248,7 @@ fn find_symbol_in(unit : *Unit, name : []const u8) : ?*Symbol {
 }
 
 fn new_symbol(kind : SymbolKind, name : []const u8, token : Token, type_expr : ?*Expression, init : ?*Expression) : Symbol {
-	const value_slot = StorageSlot { 0, unresolved_type(), .LOCAL };
-	const no_value = ComptimeValue { .FAILURE, unresolved_type(), null };
-	return Symbol {
-		kind,
-		.UNCHECKED,
-		name,
-		token,
-		type_expr,
-		unresolved_type(),
-		init,
-		value_slot,
-		null,
-		0,
-		no_value
-	};
+	return { .kind = kind, .name = name, .token = token, .type_expr = type_expr, .expression = init };
 }
 
 // Operator overloads may share a name with other overloads; all other symbols reject redeclarations.
@@ -377,7 +366,16 @@ fn rune_literal(p : *Parser, token : Token) : ?*Expression {
 	var i : isize = 0;
 	var value : u32 = 0;
 	if end == 0 { return invalid_rune(p, token); }
-	if s[0] < 0x80 {
+	if s[0] == '\\' {
+		i = 1;
+		const escaped = decode_escape(s, &i);
+		if escaped < 0 {
+			error_at(&p.out, token, "Unknown escape sequence in rune literal");
+			return null;
+		}
+		value = escaped as u32;
+	}
+	else if s[0] < 0x80 {
 		value = s[0] as u32;
 		i = 1;
 	}
@@ -516,32 +514,75 @@ fn bracket_primary(p : *Parser, token : Token) : ?*Expression {
 	return upcast(array_type);
 }
 
-fn interpolated_segment(p : *Parser, token : Token) : *Expression {
-	var value = token.value;
-	const s = value;
-	var escaped : isize = 0;
+fn hex_digit(c : u8) : i32 {
+	if c >= '0' and c <= '9' { return (c - '0') as i32; }
+	if c >= 'a' and c <= 'f' { return (c - 'a') as i32 + 10; }
+	if c >= 'A' and c <= 'F' { return (c - 'A') as i32 + 10; }
+	return -1;
+}
+
+// The byte written by the escape sequence whose backslash precedes s[i.*]. Advances `i` past it.
+// Returns -1 for an unknown escape.
+fn decode_escape(s : []const u8, i : *isize) : i32 {
+	const pos = i.*;
+	if pos >= s.length { return -1; }
+	const kind = s[pos];
+	i.* = pos + 1;
+	match kind {
+		case 'n': return '\n';
+		case 't': return '\t';
+		case 'r': return '\r';
+		case '0': return 0;
+		case '\\', '\'', '"', '`': return kind as i32;
+		case 'x':
+			if pos + 2 < s.length and hex_digit(s[pos + 1]) >= 0 and hex_digit(s[pos + 2]) >= 0 {
+				i.* = pos + 3;
+				return (hex_digit(s[pos + 1]) * 16 + hex_digit(s[pos + 2])) as i32;
+			}
+		case:
+	}
+	return -1;
+}
+
+// Replaces escape sequences in the text of a string token, and `{{` with `{` in interpolated strings.
+// Returns null after reporting an unknown escape.
+fn decode_string(p : *Parser, token : Token, interpolated : bool) : ?[]const u8 {
+	const s = token.value;
+	var needs_decoding = false;
+	for i in 0..s.length {
+		if s[i] == '\\' or (interpolated and s[i] == '{') { needs_decoding = true; }
+	}
+	if not needs_decoding { return s; }
+
+	// decoded text is never longer than the source
+	const memory = p.unit.arena.allocate(p.unit.arena.user_data, s.length as u64, 1);
+	const decoded = mem.bytes_from_ptr(memory, s.length as i64) as []u8;
+	var written : isize = 0;
 	var i : isize = 0;
-	while i + 1 < value.length {
-		if s[i] == '{' and s[i + 1] == '{' {
-			escaped += 1;
-			i += 1;
-		}
+	while i < s.length {
+		var c = s[i];
 		i += 1;
-	}
-	if escaped > 0 {
-		const length = value.length - escaped;
-		const memory = p.unit.arena.allocate(p.unit.arena.user_data, length as u64, 1);
-		const decoded = mem.bytes_from_ptr(memory, length as i64) as []u8;
-		var written : isize = 0;
-		var k : isize = 0;
-		while k < value.length {
-			decoded[written] = s[k];
-			written += 1;
-			if s[k] == '{' and k + 1 < value.length and s[k + 1] == '{' { k += 1; }
-			k += 1;
+		if interpolated and c == '{' and i < s.length and s[i] == '{' { i += 1; }
+		else if c == '\\' {
+			if i == s.length {
+				error_at(&p.out, token, "Unknown escape sequence in string");
+				return null;
+			}
+			const escaped = decode_escape(s, &i);
+			if escaped < 0 {
+				error_at(&p.out, token, "Unknown escape sequence in string");
+				return null;
+			}
+			c = escaped as u8;
 		}
-		value = make_string(memory, length);
+		decoded[written] = c;
+		written += 1;
 	}
+	return make_string(memory, written);
+}
+
+fn interpolated_segment(p : *Parser, token : Token) : ?*Expression {
+	const value = decode_string(p, token, true) else return null;
 	var string_token = token;
 	string_token.type = .STRING;
 	const expr = new_node(p, StringLiteralExpression, .STRING_LITERAL, string_token);
@@ -554,7 +595,7 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 	const token = consume_token(p);
 	match token.type {
 		case .END_OF_FILE:
-			output_error(&p.out, "Unexpected end of file", empty_string());
+			output_error(&p.out, "Unexpected end of file", "");
 			return null;
 		case .DOT:
 			if peek_type(p) == .LEFT_BRACE {
@@ -649,7 +690,8 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 			return upcast(boolean);
 		case .STRING:
 			const string_expr = new_node(p, StringLiteralExpression, .STRING_LITERAL, token);
-			string_expr.value = token.value;
+			const text = decode_string(p, token, false) else return null;
+			string_expr.value = text;
 			return upcast(string_expr);
 		case .INTERPOLATED_STRING_SEGMENT: return interpolated_segment(p, token);
 		case:
@@ -681,7 +723,7 @@ fn type_member_kind(name : []const u8, kind : *TypeMemberKind) : bool {
 fn call_arguments(p : *Parser, call : *CallExpression) : bool {
 	while peek_type(p) != .RIGHT_PAREN {
 		if peek_type(p) == .END_OF_FILE {
-			output_error(&p.out, "Unexpected end of file", empty_string());
+			output_error(&p.out, "Unexpected end of file", "");
 			return false;
 		}
 		var arg = expression(p, .FULL) else return false;
@@ -698,7 +740,10 @@ fn call_arguments(p : *Parser, call : *CallExpression) : bool {
 
 fn postfix_suffixes(p : *Parser, start : *Expression, mode : ExprMode) : ?*Expression {
 	var expr = start;
+	const depth = p.depth;
+	defer p.depth = depth;
 	while true {
+		if not deepen(p) { return null; }
 		match peek_type(p) {
 			case .ELLIPSIS:
 				const unpack = new_node(p, UnpackTupleExpression, .UNPACK_TUPLE, consume_token(p));
@@ -732,7 +777,7 @@ fn postfix_suffixes(p : *Parser, start : *Expression, mode : ExprMode) : ?*Expre
 				}
 				const member = new_node(p, TypeMemberExpression, .TYPE_MEMBER, colon);
 				member.expression = expr;
-				member.comptime_string = empty_string();
+				member.comptime_string = "";
 				if not type_member_kind(member_name.value, &member.member) {
 					error_at(&p.out, member_name, "Unsupported type member");
 					return null;
@@ -746,11 +791,23 @@ fn postfix_suffixes(p : *Parser, start : *Expression, mode : ExprMode) : ?*Expre
 				const call = new_call(p, paren, expr);
 				if not call_arguments(p, call) { return null; }
 				if call.callee.kind == .IDENTIFIER
-					and cast(call.callee, IdentifierExpression).name == "panic"
+					and cast(call.callee, IdentifierExpression).base.token.value == "panic"
 					and call.args.size == 1 {
 					const panic_expr = new_node(p, PanicExpression, .PANIC, paren);
 					panic_expr.message = call.args.at(0).*;
 					expr = upcast(panic_expr);
+				}
+				else if call.callee.kind == .IDENTIFIER
+					and cast(call.callee, IdentifierExpression).base.token.value == "embed"
+					and call.args.size == 1 {
+					// a string literal, filled with the file's contents once imports are resolved
+					const path = call.args.at(0).*;
+					if path.kind != .STRING_LITERAL {
+						error_at(&p.out, paren, "embed expects a string literal path");
+						return null;
+					}
+					_ = p.unit.embeds.push(cast(path, StringLiteralExpression));
+					expr = path;
 				}
 				else {
 					expr = upcast(call);
@@ -807,13 +864,11 @@ fn struct_literal_body(p : *Parser, type_expr : ?*Expression, start_token : Toke
 	var has_entry_kind = false;
 	while peek_type(p) != .RIGHT_BRACE {
 		if peek_type(p) == .END_OF_FILE {
-			output_error(&p.out, "Unexpected end of file", empty_string());
+			output_error(&p.out, "Unexpected end of file", "");
 			return null;
 		}
 		var item = expression(p, .FULL) else return null;
-		var entry : StructLiteralEntry = undefined;
-		entry.name = no_token();
-		entry.resolved_field_index = -1;
+		var entry = StructLiteralEntry { .value = item };
 		if peek_type(p) == .EQUAL {
 			if item.kind != .MEMBER or cast(item, MemberExpression).expression != null {
 				error_at(&p.out, p.current, "Expected .field before = in designated initializer");
@@ -834,7 +889,6 @@ fn struct_literal_body(p : *Parser, type_expr : ?*Expression, start_token : Toke
 				error_at(&p.out, item.token, "Cannot mix designated and positional struct literal entries");
 				return null;
 			}
-			entry.value = item;
 		}
 		has_entry_kind = true;
 		_ = result.entries.push(entry);
@@ -846,6 +900,8 @@ fn struct_literal_body(p : *Parser, type_expr : ?*Expression, start_token : Toke
 }
 
 fn unary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
+	defer p.depth -= 1;
+	if not deepen(p) { return null; }
 	const token = p.current;
 	match token.type {
 		case .AMPERSAND:
@@ -881,7 +937,10 @@ fn unary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 
 fn cast_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 	var expr = unary_expression(p, mode) else return null;
+	const depth = p.depth;
+	defer p.depth = depth;
 	while peek_type(p) == .AS {
+		if not deepen(p) { return null; }
 		const conversion = new_node(p, CastExpression, .CAST, consume_token(p));
 		conversion.expression = expr;
 		var type_expr_node = parse_type(p) else return null;
@@ -895,10 +954,13 @@ fn cast_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 fn binary_expression(p : *Parser, min_precedence : i32, mode : ExprMode) : ?*Expression {
 	var lhs = cast_expression(p, mode) else return null;
 
+	const depth = p.depth;
+	defer p.depth = depth;
 	while true {
 		const op = p.current;
 		const prec = precedence(op.type);
 		if prec < min_precedence { return lhs; }
+		if not deepen(p) { return null; }
 
 		_ = consume_token(p);
 		var rhs = binary_expression(p, prec + 1, mode) else return null;
@@ -919,6 +981,8 @@ fn expression(p : *Parser, mode : ExprMode) : ?*Expression {
 	if peek_type(p) != .QUESTION { return condition; }
 
 	const question = consume_token(p);
+	defer p.depth -= 1;
+	if not deepen(p) { return null; }
 	var true_expr = expression(p, mode) else return null;
 	if not expect(p, .COLON) { return null; }
 	var false_expr = expression(p, mode) else return null;
@@ -1006,8 +1070,7 @@ fn function_params(p : *Parser, function : *FunctionExpression, signature : *Fun
 			error_at(&p.out, signature.base.token, "Function parameters require names");
 			return false;
 		}
-		const slot = StorageSlot { 0, unresolved_type(), .LOCAL };
-		const param = function.params.push(FunctionParam { type_param.name, type_param.is_comptime, type_param.type_expr, unresolved_type(), slot });
+		const param = function.params.push({ .name = type_param.name, .is_comptime = type_param.is_comptime, .type_expr = type_param.type_expr });
 		for i in 0..function.params.size - 1 {
 			if not function.params.at(i).name.value == param.name.value { continue; }
 			output_error(&p.out, "Duplicate parameter: ", param.name.value);
@@ -1046,6 +1109,8 @@ fn union_type(p : *Parser, token : Token) : ?*Expression {
 }
 
 fn parse_type(p : *Parser) : ?*Expression {
+	defer p.depth -= 1;
+	if not deepen(p) { return null; }
 	const token = consume_token(p);
 	var result : ?*Expression = null;
 	match token.type {
@@ -1136,7 +1201,7 @@ fn parse_type(p : *Parser) : ?*Expression {
 		const index = new_bracket(p, consume_token(p), indexed);
 		while peek_type(p) != .RIGHT_BRACKET {
 			if peek_type(p) == .END_OF_FILE {
-				output_error(&p.out, "Unexpected end of file", empty_string());
+				output_error(&p.out, "Unexpected end of file", "");
 				return null;
 			}
 			var arg = expression(p, .HEAD) else return null;
@@ -1246,6 +1311,8 @@ fn for_statement(p : *Parser) : ?*ForStatement {
 }
 
 fn if_statement(p : *Parser) : ?*Statement {
+	defer p.depth -= 1;
+	if not deepen(p) { return null; }
 	const if_token = consume_token(p);
 	const result = new_stmt(p, IfStatement, .IF, if_token);
 	if peek_type(p) == .CONST {
@@ -1316,7 +1383,7 @@ fn match_arm_body(p : *Parser) : ?*BlockStatement {
 	while true {
 		match peek_type(p) {
 			case .END_OF_FILE:
-				output_error(&p.out, "Unexpected end of file", empty_string());
+				output_error(&p.out, "Unexpected end of file", "");
 				return null;
 			case .CASE, .RIGHT_BRACE: return body;
 			case:
@@ -1337,7 +1404,7 @@ fn match_statement(p : *Parser) : ?*Statement {
 	if not expect(p, .LEFT_BRACE) { return null; }
 	while peek_type(p) != .RIGHT_BRACE {
 		if peek_type(p) == .END_OF_FILE {
-			output_error(&p.out, "Unexpected end of file", empty_string());
+			output_error(&p.out, "Unexpected end of file", "");
 			return null;
 		}
 		if not expect(p, .CASE) { return null; }
@@ -1417,19 +1484,21 @@ fn identifier_statement(p : *Parser) : ?*Statement {
 }
 
 fn statement(p : *Parser) : ?*Statement {
+	defer p.depth -= 1;
+	if not deepen(p) { return null; }
 	match peek_type(p) {
 		case .END_OF_FILE:
-			output_error(&p.out, "Unexpected end of file", empty_string());
+			output_error(&p.out, "Unexpected end of file", "");
 			return null;
 		case .CONTINUE:
 			const skip = new_stmt(p, ContinueStatement, .CONTINUE, consume_token(p));
-			skip.label = empty_string();
+			skip.label = "";
 			if peek_type(p) == .IDENTIFIER { skip.label = consume_token(p).value; }
 			if not expect(p, .SEMICOLON) { return null; }
 			return upcast_stmt(skip);
 		case .BREAK:
 			const stop = new_stmt(p, BreakStatement, .BREAK, consume_token(p));
-			stop.label = empty_string();
+			stop.label = "";
 			if peek_type(p) == .IDENTIFIER { stop.label = consume_token(p).value; }
 			if not expect(p, .SEMICOLON) { return null; }
 			return upcast_stmt(stop);
@@ -1493,7 +1562,7 @@ fn block_statement(p : *Parser) : ?*BlockStatement {
 	while true {
 		match peek_type(p) {
 			case .END_OF_FILE:
-				output_error(&p.out, "Unexpected end of file", empty_string());
+				output_error(&p.out, "Unexpected end of file", "");
 				return null;
 			case .RIGHT_BRACE:
 				_ = consume_token(p);
@@ -1659,7 +1728,7 @@ fn parse_attribute_list(p : *Parser) : ?*List(Attribute) {
 		var type_expr = postfix_suffixes(p, upcast(new_identifier(p, name)), .HEAD) else return null;
 		const brace = consume_token(p);
 		var value = struct_literal_body(p, type_expr, brace) else return null;
-		_ = attributes.push(Attribute { type_expr, cast(value, StructLiteralExpression), name, unresolved_type(), null, 0 });
+		_ = attributes.push({ .type_expr = type_expr, .value = cast(value, StructLiteralExpression), .token = name });
 		if peek_type(p) != .COMMA { break; }
 		_ = consume_token(p);
 	}
@@ -1671,14 +1740,14 @@ fn struct_expression(p : *Parser) : ?*StructExpression {
 	const st = new_node(p, StructExpression, .STRUCT, no_token());
 	st.fields.init(p.unit.arena);
 	st.operators.init(p.unit.arena);
-	st.cached_name = empty_string();
+	st.cached_name = "";
 	if not expect(p, .LEFT_BRACE) { return null; }
 	while peek_type(p) != .RIGHT_BRACE {
 		if peek_type(p) == .END_OF_FILE {
-			output_error(&p.out, "Unexpected end of file", empty_string());
+			output_error(&p.out, "Unexpected end of file", "");
 			return null;
 		}
-		const field = st.fields.push(StructFieldDecl { no_token(), null, null });
+		const field = st.fields.push({});
 		if peek_type(p) == .HASH {
 			_ = consume_token(p);
 			field.attributes = parse_attribute_list(p);
@@ -1699,6 +1768,11 @@ fn struct_expression(p : *Parser) : ?*StructExpression {
 		if not expect(p, .COLON) { return null; }
 		var field_type = parse_type(p) else return null;
 		field.type_expr = field_type;
+		if peek_type(p) == .EQUAL {
+			_ = consume_token(p);
+			var default_expr = expression(p, .FULL) else return null;
+			field.default_expr = default_expr;
+		}
 		if not expect(p, .SEMICOLON) { return null; }
 	}
 	if not expect(p, .RIGHT_BRACE) { return null; }
@@ -1709,7 +1783,7 @@ fn enum_expression(p : *Parser) : ?*EnumExpression {
 	const en = new_node(p, EnumExpression, .ENUM, no_token());
 	en.members.init(p.unit.arena);
 	en.cached_values.init(p.unit.arena);
-	en.cached_name = empty_string();
+	en.cached_name = "";
 	if peek_type(p) == .COLON {
 		_ = consume_token(p);
 		en.backing_type_expr = parse_type(p);
@@ -1718,7 +1792,7 @@ fn enum_expression(p : *Parser) : ?*EnumExpression {
 	if not expect(p, .LEFT_BRACE) { return null; }
 	while peek_type(p) != .RIGHT_BRACE {
 		if peek_type(p) == .END_OF_FILE {
-			output_error(&p.out, "Unexpected end of file", empty_string());
+			output_error(&p.out, "Unexpected end of file", "");
 			return null;
 		}
 		const member = en.members.push(EnumMember { consume_token(p), null });
@@ -1794,7 +1868,8 @@ fn import_decl(p : *Parser) : bool {
 		error_at(&p.out, path, "Expected import path string");
 		return false;
 	}
-	var imported = Import { path.value, empty_string(), null };
+	const import_path = decode_string(p, path, false) else return false;
+	var imported = Import { import_path, "", null };
 	var alias_token = no_token();
 	if peek_type(p) == .AS {
 		_ = consume_token(p);
@@ -1813,9 +1888,24 @@ fn import_decl(p : *Parser) : bool {
 	return true;
 }
 
-// Parse `extern fn foo(a : i32) : i32;` or `extern struct Foo { ... }`.
+// Parse `extern fn foo(a : i32) : i32;`, `extern "user32.dll" fn foo();` or
+// `extern struct Foo { ... }`.
 fn extern_decl(p : *Parser) : bool {
-	const declaration = consume_token(p);
+	var declaration = consume_token(p);
+	var library = "";
+	if declaration.type == .STRING {
+		const name = decode_string(p, declaration, false) else return false;
+		library = name;
+		if library.length == 0 {
+			error_at(&p.out, declaration, "Expected a library name");
+			return false;
+		}
+		declaration = consume_token(p);
+		if declaration.type != .FN {
+			error_at(&p.out, declaration, "Only extern functions can name a library");
+			return false;
+		}
+	}
 	if declaration.type == .STRUCT { return struct_decl(p, null, true); }
 	if declaration.type != .FN {
 		error_at(&p.out, declaration, "Expected extern fn or extern struct declaration");
@@ -1828,6 +1918,7 @@ fn extern_decl(p : *Parser) : bool {
 	}
 	const function = new_function(p);
 	function.is_extern = true;
+	function.library = library;
 	if not function_signature(p, function) { return false; }
 	for i in 0..function.params.size {
 		const param = function.params.at(i);
@@ -1945,10 +2036,11 @@ fn module_init(module : *Module, arena : *ex_arena) : void {
 	module.union_types.init(arena);
 	module.worker_arenas.init(arena);
 	module.function_count = 1;
+	module.root_import_name = "";
 }
 
 fn copy_string(arena : *ex_arena, text : []const u8) : []const u8 {
-	if text.length == 0 { return empty_string(); }
+	if text.length == 0 { return ""; }
 	const memory = arena.allocate(arena.user_data, text.length as u64, 1);
 	mem.memcpy(mem.bytes_from_ptr(memory, text.length as i64), text as []const byte);
 	return make_string(memory, text.length);
@@ -1961,6 +2053,7 @@ fn new_unit_in(module : *Module, arena : *ex_arena, path : []const u8) : *Unit {
 	unit.path = path;
 	unit.symbols.init(arena);
 	unit.imports.init(arena);
+	unit.embeds.init(arena);
 	unit.native_symbols.init(arena);
 	unit.anonymous_functions.init(arena);
 	unit.src_locs.init(arena);
@@ -1984,6 +2077,7 @@ fn parse_unit_detached(module : *Module, host : *ex_host, arena : *ex_arena, sou
 	parser.src_loc_tag = 0x80000000 | ((unit_index & 0x7ff) << 20);
 	parser.out = Output { host, module, false };
 	parser.for_index_counter = 0;
+	parser.depth = 0;
 	if not parse_source(&parser, owned, unit_index) { return null; }
 	return unit;
 }
@@ -1991,6 +2085,7 @@ fn parse_unit_detached(module : *Module, host : *ex_host, arena : *ex_arena, sou
 // Parse a module source, as ex_module_parse does.
 fn module_parse(module : *Module, host : *ex_host, source : []const u8, source_name : []const u8) : bool {
 	const unit = new_unit(module, copy_string(module.arena, source_name));
+	if module.units.size == 1 { unit.import_name = module.root_import_name; }
 	const owned = copy_string(module.arena, source);
 	var parser : Parser = undefined;
 	parser.unit = unit;
@@ -1998,5 +2093,6 @@ fn module_parse(module : *Module, host : *ex_host, source : []const u8, source_n
 	parser.src_loc_tag = 0;
 	parser.out = Output { host, module, false };
 	parser.for_index_counter = 0;
+	parser.depth = 0;
 	return parse_source(&parser, owned, (module.units.size - 1) as u32);
 }

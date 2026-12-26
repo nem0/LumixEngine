@@ -72,6 +72,55 @@ fn evaluate(c : *Checker, unit : *Unit, expr : *Expression, frame : *ComptimeFra
 	return eval_comptime(c, unit, expr, no_context(), no_bindings(), frame, no_type());
 }
 
+// Iterations of all loops in one evaluation, so an endless loop is reported instead of hanging the compiler.
+def MAX_LOOP_STEPS = 1000000;
+
+struct LoopStep {
+	stack_mark : u64;
+	outer_keeps : bool;
+}
+
+// Starts an iteration. Fails when the evaluation used up its iterations.
+fn begin_step(c : *Checker, token : Token, it : *LoopStep) : bool {
+	c.loop_steps += 1;
+	if c.loop_steps > MAX_LOOP_STEPS {
+		abort_comptime(c, token, "Compile-time loop limit of 1000000 iterations exceeded");
+		return false;
+	}
+	it.stack_mark = c.comptime_stack_used;
+	it.outer_keeps = c.keeps_temporaries;
+	c.keeps_temporaries = false;
+	return true;
+}
+
+// Frees the temporaries of an iteration, unless a variable may still point to them.
+fn end_step(c : *Checker, it : *LoopStep) : void {
+	if not c.keeps_temporaries { c.comptime_stack_used = it.stack_mark; }
+	c.keeps_temporaries = c.keeps_temporaries or it.outer_keeps;
+}
+
+// A copy of a value of such a type does not refer to other memory.
+fn is_plain_data(t : *ResolvedType) : bool {
+	match t.kind {
+		case .BOOL, .BYTE, .ENUM, .META: return true;
+		case .ARRAY: return is_plain_data(cast(t, ArrayResolvedType).element_type);
+		case .NULLABLE: return is_plain_data(cast(t, NullableResolvedType).inner);
+		case .TUPLE:
+			const tuple_type = cast(t, TupleResolvedType);
+			for i in 0..tuple_type.elements.size {
+				if not is_plain_data(tuple_type.elements.get(i)) { return false; }
+			}
+			return true;
+		case .STRUCT:
+			const st = cast(t, StructResolvedType);
+			for i in 0..st.fields.size {
+				if not is_plain_data(st.fields.at(i).value_type) { return false; }
+			}
+			return true;
+		case: return is_numeric_type(t);
+	}
+}
+
 // Storage of the variables of a comptime for loop, overwritten each iteration.
 struct LoopLocals {
 	value : *ComptimeLocal;
@@ -106,6 +155,8 @@ fn eval_sequence_for(c : *Checker, unit : *Unit, fs : *ForStatement, frame : *Co
 	const element_size = type_byte_size(element_type);
 	const locals = add_loop_locals(c, unit, frame, fs, element_type);
 	for i in 0..elements.values.size {
+		var iteration : LoopStep = undefined;
+		if not begin_step(c, fs.base.token, &iteration) { return no_value(); }
 		const element = evaluate(c, unit, elements.values.get(i), frame);
 		if failed(element) { return element; }
 		var convertible = element.kind == .VALUE;
@@ -118,6 +169,7 @@ fn eval_sequence_for(c : *Checker, unit : *Unit, fs : *ForStatement, frame : *Co
 		store_index(locals.key, i as i64);
 		const body = eval_statement(c, unit, cast(fs.body, Statement), frame);
 		if failed(body) or body.kind != .VOID { return body; }
+		end_step(c, &iteration);
 	}
 	return void_value();
 }
@@ -140,11 +192,14 @@ fn eval_for(c : *Checker, unit : *Unit, fs : *ForStatement, frame : *ComptimeFra
 	if not is_integer { loop_type = primitive(c, .I64); }
 	const locals = add_loop_locals(c, unit, frame, fs, loop_type);
 	for value in begin_value..end_value {
+		var iteration : LoopStep = undefined;
+		if not begin_step(c, fs.base.token, &iteration) { return no_value(); }
 		var bits = value as u64;
 		_ = write_comptime_numeric(storage_of(locals.value), cast((&bits), u8), .U64, loop_type.kind);
 		store_index(locals.key, value);
 		const body = eval_statement(c, unit, cast(fs.body, Statement), frame);
 		if failed(body) or body.kind != .VOID { return body; }
+		end_step(c, &iteration);
 	}
 	return void_value();
 }
@@ -157,7 +212,7 @@ struct LValue {
 fn resolve_comptime_lvalue(c : *Checker, unit : *Unit, expr : *Expression, frame : *ComptimeFrame, out_value : *LValue) : bool {
 	match expr.kind {
 		case .IDENTIFIER:
-			var local = find_frame_local(frame, cast(expr, IdentifierExpression).name) else { return false; };
+			var local = find_frame_local(frame, cast(expr, IdentifierExpression).base.token.value) else { return false; };
 			out_value.bytes = storage_of(local);
 			out_value.value_type = local.value_type;
 			return true;
@@ -248,6 +303,7 @@ fn eval_assign(c : *Checker, unit : *Unit, assign : *AssignStatement, frame : *C
 	var target : LValue = undefined;
 	if not resolve_comptime_lvalue(c, unit, assign.lhs, frame, &target) { return interpret_error(c, assign.lhs.token, "Comptime assignment lhs is not writable"); }
 	const lhs_type = target.value_type;
+	if not is_plain_data(lhs_type) { c.keeps_temporaries = true; }
 	if not can_implicitly_convert(value.value_type, lhs_type) {
 		_ = error_type(c, assign.lhs.token, "Cannot assign comptime value to variable of type ", lhs_type);
 		return no_value();
@@ -308,6 +364,8 @@ fn eval_statement(c : *Checker, unit : *Unit, statement : *Statement, frame : *C
 		case .WHILE:
 			const ws = cast(statement, WhileStatement);
 			while true {
+				var iteration : LoopStep = undefined;
+				if not begin_step(c, statement.token, &iteration) { return no_value(); }
 				const cond = evaluate(c, unit, ws.condition, frame);
 				if failed(cond) { return cond; }
 				if cond.kind != .VALUE or cond.value_type.kind != .BOOL {
@@ -317,6 +375,7 @@ fn eval_statement(c : *Checker, unit : *Unit, statement : *Statement, frame : *C
 				if bytes_of(cond).* == 0 { break; }
 				const body = eval_statement(c, unit, cast(ws.body, Statement), frame);
 				if failed(body) or body.kind != .VOID { return body; }
+				end_step(c, &iteration);
 			}
 			return void_value();
 		case .ASSIGN: return eval_assign(c, unit, cast(statement, AssignStatement), frame);

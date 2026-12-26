@@ -70,6 +70,8 @@ See the [benchmark results](benchmarks/results.md) for current performance compa
 	- [Argument-dependent lookup](#argument-dependent-lookup)
 	- [UFCS](#ufcs)
 - [Memory](#memory)
+- [Printing](#printing)
+- [Windows and events](#windows-and-events)
 - [Compile-time introspection](#compile-time-introspection)
 	- [typeof](#typeof)
 	- [Type members](#type-members)
@@ -86,6 +88,9 @@ See the [benchmark results](benchmarks/results.md) for current performance compa
 	- [Instantiation limits](#instantiation-limits)
 - [Runtime model](#runtime-model)
 	- [Native functions](#native-functions)
+- [Command line](#command-line)
+	- [Running in memory](#running-in-memory)
+	- [Building executables](#building-executables)
 - [Diagnostic](#diagnostic)
 - [Known underspecified areas](#known-underspecified-areas)
 - [Design decisions](#design-decisions)
@@ -123,6 +128,7 @@ fn main() : void {
 
 - A unit contains top-level `import`, `comptime` (or its alias `def`), `struct`, `extern struct`, `enum`, `fn`, `extern fn`, and variable declarations.
 - Whitespace is not significant.
+- A UTF-8 byte order mark at the start of a unit is ignored.
 - Line comments start with `//`.
 
 ## Declarations
@@ -166,7 +172,7 @@ fn main() : f32 {
 ```
 
 Builtin math functions live under `std:`. Use `std:math` for `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sqrt`, `pow`, `exp`, `log`, `hypot`, `fmod`, `floor`, `ceil`, `round` and `abs` (each also has an `_f64` variant, e.g. `atan2_f64`), the generic `min(a, b)` and `max(a, b)` that work on any ordered type such as `i32` or `f32` (both arguments must have the same type, so write `math.max(x, 0.0 as f32)` or put the typed value first), plus the untyped comptime constant `pi`, which takes the type of its use (`f32` or `f64`). `leading_zeros(v : u32) : u32` counts the zero bits above the highest set bit, and is 32 for `0`.
-The `std:` prefix is reserved for builtin modules and cannot be used for user-defined imports.
+The `std:` prefix is reserved for the standard library and cannot be used for user-defined imports.
 
 Rules:
 
@@ -211,8 +217,10 @@ expression; see [Comptime](#comptime).
 
 #### Fields
 
-- fields are declared as `name : type;`; the semicolon after every field is
-  required
+- fields are declared as `name : type;` or `name : type = default_expr;`; the
+  semicolon after every field is required
+- a default value expression is typechecked against the field's declared type
+  in the struct's defining scope
 - field names must be unique within the struct
 - fields are ordered; that order is used by positional literals, reflection,
   and the runtime representation
@@ -281,7 +289,7 @@ var empty : Transform = undefined;
 ```
 
 A designated literal names each field explicitly with `.field = value`. Fields
-may be supplied in any order, but every field must be supplied exactly once:
+may be supplied in any order, and any field with a default value may be omitted:
 
 ```cpp
 const t : Transform = { .visible = true, .x = 1.0, .y = 2.0 };
@@ -290,13 +298,16 @@ const u = Transform { .y = 4.0, .x = 3.0, .visible = false };
 
 - `{ ... }` requires an expected struct type from its context
 - `Type { ... }` supplies the struct type explicitly
-- a positional literal must contain exactly one value per field, in declaration
-  order
-- a designated literal must contain exactly one value for every field; its
-  entries may appear in any order
+- a non-empty positional literal must contain exactly one value per field, in
+  declaration order
+- a designated literal may supply each field at most once, in any order;
+  omitted fields must have a default value
+- an empty literal (`{}` or `Type {}`) is valid when the struct has no fields
+  or every field has a default value
 - designated and positional entries cannot be mixed in the same literal
 - each value is checked against its field type; untyped numeric literals may
   be concretized to that type
+- a field's default expression is evaluated only when that field is omitted
 
 #### Access and assignment
 
@@ -1261,9 +1272,27 @@ String literals have no dedicated runtime type. They use ordinary slice
 operations such as indexing, slicing, iteration, and `.length`. Their elements
 cannot be modified because the slice is `const`.
 
+A backslash starts an escape sequence, in ordinary strings, interpolated strings and [rune literals](#numeric-literals):
+
+| Escape | Byte |
+| --- | --- |
+| `\n`, `\r`, `\t`, `\0` | line feed, carriage return, tab, NUL |
+| `\\`, `\'`, `\"`, `` \` `` | backslash, single quote, double quote, backtick |
+| `\xNN` | the byte with the hexadecimal value `NN` |
+
+Any other escape is a compile-time error, so write `"C:\\games"` for a Windows path. `embed`ded files are taken as they are.
+
 There is no built-in concatenation operator. In particular, `"a" + "b"` is a
 compile-time error. Code that needs concatenation must copy the bytes into an
 owned container supplied by a library or application allocator.
+
+`embed("path")` is a string literal holding the contents of a file, read when the program is compiled:
+
+```cpp
+const shader : []const u8 = embed("shaders/blit.hlsl");
+```
+
+The argument must be a string literal, and the path is relative to the file that contains the `embed`. The bytes are taken as they are. `evoxc` reads the file itself. A host that embeds Evox gets the request in its import resolver, as the path with an `embed:` prefix and, in place of the alias, the name of the source that asked; a host that does not handle it does not let scripts read files.
 
 Interpolated string literals are delimited by backticks and are supported when
 passed as function-call arguments. Ordinary string literals treat braces as
@@ -1335,6 +1364,14 @@ extern fn MessageBoxA(window : cptr, text : cstr, caption : cstr, flags : u32) :
 
 MessageBoxA(null, "Hello", "Evox", 0);
 ```
+
+An `extern fn` can name the DLL that exports it:
+
+```cpp
+extern "user32.dll" fn MessageBoxA(window : cptr, text : cstr, caption : cstr, flags : u32) : i32;
+```
+
+`evoxc build` imports the function from that DLL, and fails if the DLL does not export it. Without a name it searches `kernel32.dll`, `ucrtbase.dll`, `ntdll.dll` and the DLLs given with `--lib`. The name has no effect elsewhere: scripts that run inside a host get their native functions from the host, and the output of `--kind c` and `--kind obj` is linked by your own linker, with the libraries you give it. Only functions can name a library.
 
 ### Function types
 
@@ -2253,7 +2290,7 @@ Separators do not affect the value. A separator cannot be leading, trailing,
 repeated, adjacent to the decimal point, or adjacent to `0x`; forms such as
 `_1`, `1_`, `1__0`, `1_.0`, and `0x_FF` are not numeric literals.
 
-Rune literals are enclosed in single quotes and represent one Unicode code point. They are untyped integer constants, like integer literals, and are concretized by their context. For example, `'0'` can be used with a `u8` value and has the value `48` (`U+0030`).
+Rune literals are enclosed in single quotes and represent one Unicode code point. They are untyped integer constants, like integer literals, and are concretized by their context. For example, `'0'` can be used with a `u8` value and has the value `48` (`U+0030`). They accept the same [escape sequences](#string-literals) as strings, so a single quote is written `'\''` and a backslash `'\\'`.
 
 Double-quoted literals produce `[]const u8`; see [String literals](#string-literals).
 
@@ -2827,6 +2864,58 @@ fn seedEntropy() : u32
 - `seedEntropy()` returns a non-zero `u32` that differs from run to run (clock, CPU time, a counter and an address, mixed; not for cryptography). Successive calls in one run return different values.
 - It is bound by `ex_runtime_create` itself, like the `std:math` and `std:mem` functions, so it can be called from a global initializer, which runs inside `ex_runtime_create` before the host can do anything. Native functions that come from the host's resolver cannot be called there unless the resolver is set in `ex_host` before the runtime is created.
 - The generator itself is plain Evox code. `core:random` in the Lumix scripts seeds its Marsaglia generator from this function.
+## Printing
+
+`std:io` writes to standard output. It works under `evoxc run`, in built executables and in C source output. Like the other `std:` modules it is built into the compiler, so neither `evoxc` nor a host needs any file for it. The sources are in `std/`.
+
+```cpp
+import "std:io" as io
+
+fn main() : i32 {
+	const count = 3;
+	io.print(`found {count} files`); // found 3 files
+	io.write("done");                // no newline
+	io.print();                      // newline only
+	return 0;
+}
+```
+
+- `print(values : ...any)` writes the values one after another, then a newline. Nothing is inserted between them.
+- `write(values : ...any)` does the same without the newline.
+- `write_bytes(data : []const u8)` writes a slice as it is.
+- Strings and byte slices, `cstr`, `bool`, integers and floats are formatted. A value of any other type prints as `?`, so print the fields of a struct one by one.
+- `f32` is printed with up to 7 significant digits and `f64` with up to 15.
+- Output is not buffered. It goes to the standard output of the process, not through `ex_host`.
+
+## Windows and events
+
+`std:os` opens windows and reports their events. It is written in Evox on top of the Win32 functions in `std:os/windows`, so it works only in programs made by `evoxc build`: `evoxc run` cannot call DLL functions, and a script inside a host gets its `extern` functions from the host.
+
+```cpp
+import "std:os" as os
+
+export fn main() : i32 {
+	var window = os.open_window("Hello", 800, 600, .RESIZABLE) else { return 1; };
+	var event : os.Event = zero;
+	while os.wait_event(&event) {
+		if event.kind == .CLOSE or (event.kind == .KEY_DOWN and event.key == .ESCAPE) {
+			os.close_window(window);
+		}
+	}
+	return 0;
+}
+```
+
+- `open_window(title : cstr, width : i32, height : i32, style : WindowStyle) : ?Window` gives a visible window whose client area has that size. `window.handle` is the `HWND`, to render into. `style` is `.RESIZABLE`, or `.FIXED` for a window that the user can't resize or maximize.
+- `wait_event(event : *Event) : bool` waits for an event, and returns false once no window is open. `poll_event` returns false as soon as nothing is pending, for a loop that renders every frame.
+- `Event.kind` is `CLOSE`, `RESIZE`, `PAINT`, `KEY_DOWN`, `KEY_UP`, `MOUSE_MOVE`, `MOUSE_DOWN` or `MOUSE_UP`. A window stays open after `CLOSE` until `close_window` is called.
+- `Event.key` is an `os.Key` (`.ESCAPE`, `.A`, `.NUM_1`, `.F5`), `.NONE` for a key it does not list. `Event.button` is an `os.MouseButton`.
+- While the user drags or resizes a window, Windows does not return from the event call, and the events arrive afterwards.
+- `ticks() : u64` returns a high-resolution monotonic counter value, and `ticks_per_second() : u64` returns its frequency.
+- `page_size() : u64` returns the virtual memory page size in bytes; `cpu_count() : u32` returns the logical processor count; `stack_limits(left : *u64, size : *u64)` reports remaining and total stack size for the calling thread.
+- `reserve(size : u64) : cptr`, `commit(address : cptr, size : u64) : bool`, and `release(address : cptr, size : u64)` manage virtual memory regions. `alloc_exec`, `protect_exec`, and `free_exec` allocate, mark executable, and release JIT code pages.
+- `Mutex` is a zero-initialized mutual exclusion lock used with `lock(m : *Mutex)` and `unlock(m : *Mutex)`.
+
 ## Compile-time introspection
 
 Types are compile-time values (see [Comptime](#comptime)). Introspection lets compile-time code ask what a type *is* and enumerate its structure, so a single function template can handle every type in the language.
@@ -3275,14 +3364,13 @@ fn f(v : $T) : void {
 }
 ```
 
-Template instantiation therefore has an implementation-defined depth limit, using the same mechanism as the [comptime step limit](#comptime). Exceeding it is a compile-time error reporting the instantiation stack:
+The compiler recurses while it instantiates templates, evaluates compile-time calls and walks nested code, so each of them has a limit. Exceeding one is a compile-time error.
 
-```txt
-demo.evox: line 12, column 2: instantiation depth limit exceeded
-  in f([][]i32)
-  in f([]i32)
-  in f(i32)
-```
+Template instantiations and compile-time calls can nest as deep as the stack of the compiling thread allows. What one level takes depends on the code in it, so there is no fixed count. `evoxc` compiles with a 16 MB stack; a host calling `ex_module_compile` provides its own.
+
+The loops of one compile-time evaluation can run 1000000 iterations in total, so that an endless loop is an error instead of hanging the compiler.
+
+Nested code is limited to 256 levels of brackets, blocks, operators in one chain and `else if` chains.
 
 ## Runtime model
 
@@ -3377,6 +3465,88 @@ This returns `EX_CALL_RESULT_PANIC`, reports the message, and pauses the task
 with `EX_DEBUG_PAUSE_ERROR`. The message bytes must remain valid while the
 failed task may be inspected (use static storage or storage owned by the task).
 A null `begin` means no panic. For an empty panic message, use `{"", 0}`.
+
+## Command line
+
+`bin/evoxc.exe` runs scripts, builds programs and formats source.
+
+```
+evoxc run   [options] <script.evox> [args...]   compile and run in memory
+evoxc build [options] <script.evox>             build an executable
+evoxc check [options] <script.evox>             report compile errors
+evoxc fmt   <script.evox>                       print the formatted source
+evoxc lsp                                       language server on stdin and stdout
+evoxc <script.evox> [args...]                   the same as run
+```
+
+Options go before the script path. An option that a command does not use is an error.
+
+### Running in memory
+
+`evoxc run script.evox` compiles the script and calls `main` without writing any files. It prints the return value, if there is one, and the time the call took. The arguments after the script are passed to the function by their form: `3` as `i64`, `3.5` or `1e3` as `f64`, `true` and `false` as `bool`, anything else as `[]const u8`.
+
+For output use [`std:io`](#printing). The only native function `evoxc` itself provides to such a script is `extern fn print(value : []const u8) : void;`, which `evoxc build` cannot link.
+
+| Option | Effect |
+| --- | --- |
+| `--entry NAME` | Call `NAME` instead of `main`. |
+| `--no-jit` | Run on the bytecode interpreter. |
+
+### Building executables
+
+`evoxc build app.evox` writes `app.exe` to the current directory. It needs no C compiler or Windows SDK, only `radlink.exe`, which it looks for next to `evoxc.exe`.
+
+In an executable:
+
+- `main` takes either nothing or `(argc : i32, argv : cptr)`, and its return value is the exit code.
+- There is no host, so every `extern fn` must be exported by a DLL. `print` is not available. See [Extern structs](#extern-structs) and `cstr` under [String literals](#string-literals) for declaring native functions, including `extern "user32.dll" fn`.
+
+| Option | Effect |
+| --- | --- |
+| `-o FILE` | The file to write. |
+| `--kind exe\|obj\|c` | An executable (the default), an x64 COFF object to link with your own linker and the C runtime libraries, or C99 source. C source does not support `yield`. |
+| `--subsystem console\|windows` | The subsystem of an executable, `console` by default. With `windows` no console window opens, so trap and panic messages are not visible unless stderr is redirected. |
+| `--lib DLL` | Also search `DLL` for extern functions that do not name their library. Repeatable. `kernel32.dll`, `ucrtbase.dll` and `ntdll.dll` are always searched. |
+| `-g` | Debug info. An executable gets a `.pdb` next to it; an object carries CodeView line tables, so link it with `/DEBUG`. Not for `--kind c`. |
+
+With `-g` a native debugger can set breakpoints, step through the source, name the functions on the call stack and show parameters, local and global variables. The code is not optimized, so it is slower and uses more stack. The `.pdb` and the object contain the absolute paths of the source files.
+
+Limits of the variable view: all variables of a function are listed everywhere in it, including ones not yet initialized and ones of other scopes with the same name; tuples show as bytes; a union shows its tag and the payload as each member type; locals aligned to more than 16 bytes are missing.
+
+Executables and objects report where a trap or panic happened on standard error, as `file:line: message`. An imported file is named by its import path:
+
+```txt
+C:\game\main.evox:9: evox panic: no level loaded
+core:vec3:28: evox trap: index out of bounds
+```
+
+The path of the script is stored in the binary as it was given to `evoxc`, so build with a relative path to keep your directory layout out of it. C source output carries no locations.
+
+### Imports
+
+These apply to `run`, `build` and `check`.
+
+| Option | Effect |
+| --- | --- |
+| `--import-dir DIR` | Root of ordinary imports. Defaults to the directory of the script. |
+| `--core-dir DIR` | Root containing the `core/` directory for `core:` imports. Defaults to the import directory. |
+| `--plugins-dir DIR` | Resolves `<plugin>:<name>` to `DIR/<plugin>/scripts/<name>.evox`. |
+
+### Language server
+
+`evoxc lsp` speaks the Language Server Protocol on stdin and stdout. It reports errors as you type, goes to definitions and formats files. [editors/vscode](editors/vscode/README.md) is a VS Code extension for it.
+
+It takes `importDir`, `coreDir`, `pluginsDir` and `stdDir` in `initializationOptions`, the counterparts of the options below. Without `importDir`, each file uses the directory above it, up to the workspace, that resolves the most of its imports.
+
+### Compiler development
+
+`evoxc help internal` lists these.
+
+| Option | Effect |
+| --- | --- |
+| `--dump-bytecode` | With `run` or `check`: print the bytecode instead of running. |
+| `--verify-ir` | Check the compiler's intermediate representation. |
+| `--export-macro M` | With `--kind c`: prefix the definitions of `export fn` with `M`. |
 
 ## Diagnostic
 

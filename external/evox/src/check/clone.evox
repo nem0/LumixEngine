@@ -41,7 +41,7 @@ fn new_expr_in(arena : *ex_arena, T : comptime type, kind : ExpressionKind) : *T
 	const node = alloc_zeroed(arena, T);
 	const header = cast(node, Expression);
 	header.kind = kind;
-	header.token.value = empty_string();
+	header.token.value = "";
 	header.token.src_loc = EX_INVALID_SOURCE_LOC;
 	header.resolved_type = unresolved_type();
 	return node;
@@ -51,7 +51,7 @@ fn new_statement_in(arena : *ex_arena, T : comptime type, kind : StatementKind) 
 	const node = alloc_zeroed(arena, T);
 	const header = cast(node, Statement);
 	header.kind = kind;
-	header.token.value = empty_string();
+	header.token.value = "";
 	header.token.src_loc = EX_INVALID_SOURCE_LOC;
 	return node;
 }
@@ -81,14 +81,11 @@ fn clone_attributes(c : *Checker, unit : *Unit, attributes : ?*List(Attribute), 
 	result.init(unit.arena);
 	for i in 0..from.size {
 		const source = from.at(i);
-		var copy : Attribute = undefined;
-		copy.token = source.token;
-		copy.type_expr = clone_expression(c, unit, source.type_expr, bindings);
-		copy.value = cast(clone_expression(c, unit, cast(source.value, Expression), bindings), StructLiteralExpression);
-		copy.resolved_type = unresolved_type();
-		copy.comptime_bytes = null;
-		copy.comptime_byte_size = 0;
-		_ = result.push(copy);
+		_ = result.push({
+			.token = source.token,
+			.type_expr = clone_expression(c, unit, source.type_expr, bindings),
+			.value = cast(clone_expression(c, unit, cast(source.value, Expression), bindings), StructLiteralExpression)
+		});
 	}
 	return result;
 }
@@ -99,18 +96,19 @@ fn clone_function(c : *Checker, unit : *Unit, source : *FunctionExpression, bind
 	function.template_function_instances.init(unit.arena);
 	function.bytecode_index = NO_INDEX;
 	function.is_extern = source.is_extern;
+	function.library = source.library;
+	function.instances_by_args = zero;
+	function.body_check = zero;
 	function.is_export = source.is_export;
 	function.is_template = source.is_template;
 	function.is_variadic = source.is_variadic;
 	for i in 0..source.params.size {
 		const param = source.params.at(i);
-		var copy : FunctionParam = undefined;
-		copy.name = param.name;
-		copy.is_comptime = param.is_comptime;
-		copy.type_expr = clone_expression(c, unit, param.type_expr, bindings);
-		copy.resolved_type = unresolved_type();
-		copy.slot = StorageSlot { 0, unresolved_type(), .LOCAL };
-		_ = function.params.push(copy);
+		_ = function.params.push({
+			.name = param.name,
+			.is_comptime = param.is_comptime,
+			.type_expr = clone_expression(c, unit, param.type_expr, bindings)
+		});
 	}
 	function.return_type = clone_expression(c, unit, source.return_type, bindings);
 	function.body = clone_optional_statement(c, unit, source.body, bindings);
@@ -121,9 +119,9 @@ fn clone_function(c : *Checker, unit : *Unit, source : *FunctionExpression, bind
 fn clone_name(c : *Checker, unit : *Unit, src : *Expression, bindings : ?*TemplateBindings) : *Expression {
 	if src.kind == .IDENTIFIER {
 		const id = cast(src, IdentifierExpression);
-		if const binding = find_template_binding(bindings, id.name) { return make_comptime_value_expression(c, unit, binding.arg); }
+		if const binding = find_template_binding(bindings, id.base.token.value) { return make_comptime_value_expression(c, unit, binding.arg); }
 		const copy = new_expr_in(unit.arena, IdentifierExpression, .IDENTIFIER);
-		copy.name = id.name;
+		copy.base.token = src.token;
 		return cast(copy, Expression);
 	}
 	const generic = cast(src, GenericIdentifierExpression);
@@ -319,7 +317,7 @@ fn clone_expression(c : *Checker, unit : *Unit, src : *Expression, bindings : ?*
 			const enum_copy = new_expr_in(arena, EnumExpression, src.kind);
 			enum_copy.members.init(arena);
 			enum_copy.cached_values.init(arena);
-			enum_copy.cached_name = empty_string();
+			enum_copy.cached_name = "";
 			enum_copy.backing_type_expr = clone_optional(c, unit, enum_source.backing_type_expr, bindings);
 			for i in 0..enum_source.members.size {
 				const member = enum_source.members.at(i);
@@ -340,11 +338,10 @@ fn clone_member(c : *Checker, unit : *Unit, source : *MemberExpression, bindings
 	var alias = false;
 	if const object = source.expression {
 		if object.kind == .IDENTIFIER {
-			alias = find_imported_unit_by_alias(c, unit, cast(object, IdentifierExpression).name) != null;
+			alias = find_imported_unit_by_alias(c, unit, cast(object, IdentifierExpression).base.token.value) != null;
 		}
 		if alias {
 			const id = new_expr_in(unit.arena, IdentifierExpression, .IDENTIFIER);
-			id.name = cast(object, IdentifierExpression).name;
 			id.base.token = object.token;
 			copy.expression = cast(id, Expression);
 		}
@@ -363,16 +360,17 @@ fn clone_struct(c : *Checker, unit : *Unit, source : *StructExpression, bindings
 	const copy = new_expr_in(unit.arena, StructExpression, .STRUCT);
 	copy.fields.init(unit.arena);
 	copy.operators.init(unit.arena);
-	copy.cached_name = empty_string();
+	copy.cached_name = "";
 	copy.is_extern = source.is_extern;
 	copy.attributes = clone_attributes(c, unit, source.attributes, bindings);
 	for i in 0..source.fields.size {
 		const field = source.fields.at(i);
-		var cloned : StructFieldDecl = undefined;
-		cloned.name = field.name;
-		cloned.type_expr = clone_optional(c, unit, field.type_expr, bindings);
-		cloned.attributes = clone_attributes(c, unit, field.attributes, bindings);
-		_ = copy.fields.push(cloned);
+		_ = copy.fields.push({
+			.name = field.name,
+			.type_expr = clone_optional(c, unit, field.type_expr, bindings),
+			.default_expr = clone_optional(c, unit, field.default_expr, bindings),
+			.attributes = clone_attributes(c, unit, field.attributes, bindings)
+		});
 	}
 	return cast(copy, Expression);
 }

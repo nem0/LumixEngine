@@ -243,6 +243,47 @@ fn types_equal(a : *ResolvedType, b : *ResolvedType) : bool {
 	return types_equal_compound(a, b);
 }
 
+// Equal for types that are `types_equal`.
+fn type_hash(t : *ResolvedType) : u64 {
+	const h = (t.kind as u64 + 1) * 0x9E3779B97F4A7C15;
+	if t.kind < TypeKind.META { return h; }
+	match t.kind {
+		case .META: return h;
+		case .FUNCTION:
+			const function = cast(t, FunctionResolvedType);
+			var result = hash_mix(h, function.is_extern ? 1 : 0);
+			result = hash_mix(result, type_hash(function.return_type));
+			for i in 0..function.params.size {
+				const param = function.params.at(i);
+				result = hash_mix(result, param.is_comptime ? 1 : 0);
+				result = hash_mix(result, type_hash(param.value_type));
+			}
+			return result;
+		case .TUPLE:
+			const elements = cast(t, TupleResolvedType).elements;
+			var result = h;
+			for i in 0..elements.size { result = hash_mix(result, type_hash(elements.at(i).*)); }
+			return result;
+		case .ARRAY:
+			const array = cast(t, ArrayResolvedType);
+			return hash_mix(hash_mix(h, array.size as u64), type_hash(array.element_type));
+		case .POINTER:
+			const pointer = cast(t, PointerResolvedType);
+			return hash_mix(hash_mix(h, pointer.is_const ? 1 : 0), type_hash(pointer.inner));
+		case .SLICE:
+			const slice = cast(t, SliceResolvedType);
+			return hash_mix(hash_mix(h, slice.is_const ? 1 : 0), type_hash(slice.element_type));
+		case .NULLABLE: return hash_mix(h, type_hash(cast(t, NullableResolvedType).inner));
+		// only equal to itself
+		case: return hash_mix(h, t as cptr as u64);
+	}
+}
+
+fn hash_mix(h : u64, value : u64) : u64 {
+	const x = (h ^ value) * 0x9E3779B97F4A7C15;
+	return x ^ (x >> 29);
+}
+
 fn contains_type(types : *Vec(*ResolvedType), t : *ResolvedType) : bool {
 	for i in 0..types.size {
 		if types_equal(types.at(i).*, t) { return true; }
@@ -489,7 +530,7 @@ fn append_type_name(out : *TextBuilder, t : *ResolvedType) : void {
 }
 
 fn builder_to_arena(arena : *ex_arena, out : *TextBuilder) : []const u8 {
-	if out.length == 0 { return empty_string(); }
+	if out.length == 0 { return ""; }
 	const memory = arena.allocate(arena.user_data, out.length as u64, 1);
 	const bytes = mem.bytes_from_ptr(memory, out.length as i64) as []u8;
 	for i in 0..out.length { bytes[i] = out.data[i]; }

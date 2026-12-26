@@ -92,14 +92,6 @@ struct MeshGroupCull {
 
 // ---- items ------------------------------------------------------------------------------------------------------------------------------------------------------
 
-float3 toView(Instance instance, float3 local_pos) {
-	return instance.pos + rotateByQuat(instance.rot, local_pos * instance.scale);
-}
-
-float maxScale(float3 scale) {
-	return max(scale.x, max(scale.y, scale.z));
-}
-
 // An item of pass 1: the slot of a model instance, or with ITEM_CHUNK the index of a chunk instance in u.items.
 TreeItem loadItem(uint item) {
 	TreeItem r;
@@ -176,36 +168,15 @@ bool isGroupNeeded(MeshGroupCull group, TreeItem item) {
 
 // ---- level of detail of a cluster -------------------------------------------------------------------------------------------------------------------------------
 
-// The rows of the two groups that decide about a cluster: its own group (the error of its parent, the flags of the cluster) and the group of its children
-// (the error of the cluster, whether the children are loaded). The finest clusters have no children, `children` is then their own group again.
-struct ClusterRows {
-	MeshGroupRow own;
-	MeshGroupRow children;
-	bool finest;
-};
-
-ClusterRows loadClusterRows(ByteAddressBuffer data, MeshDesc desc, MeshCluster cluster) {
-	ClusterRows r;
-	r.finest = cluster.children_group == NO_GROUP;
-	r.own = data.Load<MeshGroupRow>(desc.groups + cluster.group * GROUP_STRIDE);
-	r.children = data.Load<MeshGroupRow>(desc.groups + (r.finest ? cluster.group : cluster.children_group) * GROUP_STRIDE);
-	return r;
-}
-
-struct ClusterLod {
-	bool accurate;				// the cluster is accurate enough, or it is one of the finest
-	uint children_flags;		// the flags of the group of its children, GROUP_FLAG_LOADED if they do not matter (the cluster is accurate)
-};
-
-ClusterLod computeClusterLod(TreeItem item, ClusterRows rows) {
-	ClusterLod r;
-	r.accurate = rows.finest || isAccurateEnough(item, rows.children.parent_error, rows.children.parent_center, rows.children.parent_radius);
-	r.children_flags = r.accurate ? GROUP_FLAG_LOADED : rows.children.flags;
-	return r;
-}
-
-bool areChildrenLoaded(ClusterLod lod) {
-	return (lod.children_flags & GROUP_FLAG_LOADED) != 0;
+// True if `cluster` is accurate enough to draw (or its children are not loaded yet). Outputs `missing_page` (`NO_GROUP` if children are not needed).
+bool evalClusterLod(ByteAddressBuffer data, TreeItem item, MeshCluster cluster, out uint missing_page) {
+	missing_page = NO_GROUP;
+	if (cluster.children_group == NO_GROUP) return true;
+	const MeshGroupRow children = data.Load<MeshGroupRow>(item.desc.groups + cluster.children_group * GROUP_STRIDE);
+	if (isAccurateEnough(item, children.parent_error, children.parent_center, children.parent_radius)) return true;
+	if ((children.flags & GROUP_FLAG_LOADED) != 0) return false;
+	missing_page = children.flags >> GROUP_PAGE_SHIFT;
+	return true;
 }
 
 void markFeedback(RWByteAddressBuffer feedback, uint page) {
@@ -216,11 +187,11 @@ void markFeedback(RWByteAddressBuffer feedback, uint page) {
 }
 
 // A drawn cluster keeps the page of its group loaded, and requests the page of its children if it is not accurate enough.
-void reportStreamFeedback(uint own_flags, ClusterLod lod) {
+void reportStreamFeedback(uint own_flags, uint missing_page) {
 	if (u.feedback_capacity == 0) return;
 	RWByteAddressBuffer feedback = bindless_rw_buffers[u.feedback];
 	markFeedback(feedback, own_flags >> GROUP_PAGE_SHIFT);
-	if (!areChildrenLoaded(lod)) markFeedback(feedback, lod.children_flags >> GROUP_PAGE_SHIFT);
+	markFeedback(feedback, missing_page);
 }
 
 // ---- output lists -----------------------------------------------------------------------------------------------------------------------------------------------
@@ -241,8 +212,8 @@ void appendSelected(bool active, bool is_voxel, TreeItem item, uint cluster, flo
 	const bool to_selected = active && !to_voxels;
 	RWByteAddressBuffer voxels = bindless_rw_buffers[u.voxel_clusters];
 	RWByteAddressBuffer selected = bindless_rw_buffers[u.selected];
-	const uint voxel_at = waveAppend(voxels, SELECTED_COUNT, to_voxels ? 1 : 0);
-	const uint selected_at = waveAppend(selected, SELECTED_COUNT, to_selected ? 1 : 0);
+	const uint voxel_at = waveAppend(voxels, SELECTED_COUNT, to_voxels);
+	const uint selected_at = waveAppend(selected, SELECTED_COUNT, to_selected);
 
 	const uint4 value = uint4(item.slot, item.desc.mesh_index, cluster | (computeDepthBin(center) << SELECTED_DEPTH_BIN_SHIFT), item.instance_ref);
 	if (to_voxels) {
@@ -256,7 +227,7 @@ void appendSelected(bool active, bool is_voxel, TreeItem item, uint cluster, flo
 // Appends to u.occluded, for pass 2. `cluster` is a cluster or a group with OCCLUDED_GROUP_FLAG.
 void appendOccluded(bool active, TreeItem item, uint cluster) {
 	RWByteAddressBuffer list = bindless_rw_buffers[u.occluded];
-	const uint at = waveAppend(list, SELECTED_COUNT, active ? 1 : 0);
+	const uint at = waveAppend(list, SELECTED_COUNT, active);
 	if (active && at < u.occluded_capacity) {
 		list.Store4(SELECTED_HEADER + at * SELECTED_STRIDE, uint4(item.slot, item.desc.mesh_index, cluster, item.instance_ref));
 	}
@@ -336,32 +307,28 @@ struct ClusterSelection {
 	float3 center;				// view space
 	float radius;
 	uint own_flags;				// the flags of the cluster's group
-	ClusterLod lod;
+	uint missing_page;
 };
 
 // A cluster is selected if it is accurate enough and its parent is not, it is in the frustum and its group is loaded.
 ClusterSelection selectCluster(TreeItem item, uint cluster_index) {
 	ClusterSelection s = (ClusterSelection)0;
-	s.lod.children_flags = GROUP_FLAG_LOADED;
+	s.missing_page = NO_GROUP;
 
 	ByteAddressBuffer data = bindless_buffers[u.cluster_data];
 	const MeshCluster cluster = data.Load<MeshCluster>(item.desc.clusters + cluster_index * CLUSTER_STRIDE);
-	const ClusterRows rows = loadClusterRows(data, item.desc, cluster);
+	const MeshGroupRow own = data.Load<MeshGroupRow>(item.desc.groups + cluster.group * GROUP_STRIDE);
 
-	// the parent is drawn instead
-	if (isAccurateEnough(item, rows.own.parent_error, rows.own.parent_center, rows.own.parent_radius)) return s;	
+	if (isAccurateEnough(item, own.parent_error, own.parent_center, own.parent_radius)) return s;
 
 	s.center = toView(item.instance, cluster.bounds.xyz);
 	s.radius = cluster.bounds.w * item.max_scale;
-	// not in frustum
 	if (!insideFrustum(u.planes, s.center, s.radius)) return s;
 
-	s.own_flags = rows.own.flags;
-	// not loaded
+	s.own_flags = own.flags;
 	if ((s.own_flags & GROUP_FLAG_LOADED) == 0) return s;
 
-	s.lod = computeClusterLod(item, rows);
-	s.selected = s.lod.accurate || !areChildrenLoaded(s.lod);
+	s.selected = evalClusterLod(data, item, cluster, s.missing_page);
 	s.is_voxel = (cluster.index_count_material & CLUSTER_INDEX_COUNT_MASK) == 0;
 	return s;
 }
@@ -385,7 +352,7 @@ void leafCull(uint index) {
 		appendOccluded(hidden, item, cluster);
 	#endif
 	const bool drawn = s.selected && !hidden;
-	if (drawn) reportStreamFeedback(s.own_flags, s.lod);
+	if (drawn) reportStreamFeedback(s.own_flags, s.missing_page);
 	appendSelected(drawn, s.is_voxel, item, cluster, s.center);
 }
 
@@ -422,8 +389,10 @@ bool retestCluster(TreeItem item, uint cluster_index, out float3 center, out boo
 	is_voxel = false;
 	if (isOccluded(center, cluster.bounds.w * item.max_scale)) return false;
 
-	const ClusterRows rows = loadClusterRows(data, item.desc, cluster);
-	reportStreamFeedback(rows.own.flags, computeClusterLod(item, rows));
+	uint missing_page;
+	evalClusterLod(data, item, cluster, missing_page);
+	const uint own_flags = data.Load(item.desc.groups + cluster.group * GROUP_STRIDE + GROUP_FLAGS);
+	reportStreamFeedback(own_flags, missing_page);
 	is_voxel = (cluster.index_count_material & CLUSTER_INDEX_COUNT_MASK) == 0;
 	return true;
 }

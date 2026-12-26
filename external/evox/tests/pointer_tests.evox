@@ -1,0 +1,282 @@
+import "../tests/harness"
+
+fn t_OptimizedPointerParameterWrite() : void {
+	load("
+fn change(v : *i32) : void { v.* = 3; }
+fn main() : i32 { var value : i32 = 0; change(&value); return value; }
+	", true);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(3);
+}
+
+fn t_OptimizedVertexMapPointerCallback() : void {
+	load("
+struct Vec3 { x : f32; y : f32; z : f32; }
+struct Vec2 { x : f32; y : f32; }
+struct Vertex { position : Vec3; normal : Vec3; tangent : Vec3; uv : Vec2; }
+fn modify(p : *Vec3, n : *Vec3, t : *Vec3, uv : *Vec2) : void {
+	p.* = {p.x + 1.0, p.y + 2.0, p.z + 3.0};
+	n.* = {0.0, 1.0, 0.0};
+	t.* = {0.0, 0.0, 1.0};
+	uv.* = {uv.x * 2.0, uv.y + 0.75};
+}
+fn map(vertices : []Vertex, callback : fn(*Vec3, *Vec3, *Vec3, *Vec2) : void) : void {
+	for i in 0..vertices.length {
+		callback(&vertices[i].position, &vertices[i].normal, &vertices[i].tangent, &vertices[i].uv);
+	}
+}
+fn main() : i32 {
+	var vertices : [2]Vertex = [
+		{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0}},
+		{{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0}}
+	];
+	map(vertices[:], modify);
+	if vertices[0].position.x != 1.0 or vertices[0].normal.y != 1.0
+		or vertices[1].tangent.z != 1.0 or vertices[1].uv.y != 0.75 { return 0; }
+	return 42;
+}
+	", true);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(42);
+}
+
+fn pointer_tests() : void {
+	compiles("PointerParameterTypechecks", "
+fn increment(v : *i32) : void {
+	v.* += 1;
+}
+
+fn main() : void {
+	var x : i32 = 10;
+	increment(&x);
+}
+	");
+
+	compiles("ReturnPointerThroughLocalSliceToCallerStorage", "
+fn first(values : []i32) : *i32 {
+	var local_view : []i32 = values;
+	return &local_view[0];
+}
+
+fn main() : i32 {
+	var values : [2]i32 = [10, 32];
+	const ptr = first(values);
+	ptr.* = 42;
+	return values[0];
+}
+	");
+
+	rejects("PointerParameterRequiresPointerArgument", "
+fn increment(v : *i32) : void {
+	v.* += 1;
+}
+
+fn main() : void {
+	var x : i32 = 10;
+	increment(x);
+}
+	");
+
+	rejects("AddressOfRequiresAddressableStorage", "
+fn increment(v : *i32) : void {
+	v.* += 1;
+}
+
+fn main() : void {
+	increment(&(1 + 2));
+}
+	");
+
+	rejects("DereferenceRequiresPointer", "
+fn main() : i32 {
+	var value : i32 = 42;
+	return value.*;
+}
+	");
+
+	rejects("PointerParameterRejectsReadOnlyStorage", "
+fn increment(v : *i32) : void {
+	v.* += 1;
+}
+
+fn main() : void {
+	const x : i32 = 10;
+	increment(&x);
+}
+	");
+
+	compiles("ConstPointerCanReadPointee", "
+fn read(value : *const i32) : i32 {
+	return value.*;
+}
+
+fn main() : i32 {
+	var value : i32 = 42;
+	return read(&value);
+}
+	");
+
+	rejects("ConstPointerCannotWritePointee", "
+fn clear(value : *const i32) : void {
+	value.* = 0;
+}
+	");
+
+	compiles("MutablePointerConvertsToConstPointer", "
+fn read(value : *const i32) : i32 {
+	return value.*;
+}
+
+fn main() : i32 {
+	var value : i32 = 42;
+	var writable : *i32 = &value;
+	var readable : *const i32 = writable;
+	return read(readable);
+}
+	");
+
+	rejects("ConstPointerCannotConvertToMutablePointer", "
+fn write(value : *i32) : void {
+	value.* = 0;
+}
+
+fn main() : void {
+	var value : i32 = 42;
+	var readable : *const i32 = &value;
+	write(readable);
+}
+	");
+
+	compiles("ConstPointerBindingStillAllowsMutablePointee", "
+fn main() : i32 {
+	var value : i32 = 41;
+	const pointer : *i32 = &value;
+	pointer.* += 1;
+	return value;
+}
+	");
+
+	rejects("PointerParameterTypeMismatchFails", "
+fn increment(v : *f32) : void {
+	v.* += 1.0;
+}
+
+fn main() : void {
+	var x : i32 = 10;
+	increment(&x);
+}
+	");
+
+	compiles("PointerParameterAllowsNestedMutableField", "
+struct Stats { hp : i32; }
+struct Player { stats : Stats; }
+
+fn bump(v : *i32) : void {
+	v.* += 1;
+}
+
+fn main() : void {
+	var p = Player { Stats { 10 } };
+	bump(&p.stats.hp);
+}
+	");
+
+	compiles("PointerParameterAllowsRuntimeIndexedNestedField", "
+struct Stats { hp : i32; }
+struct Player { stats : Stats; }
+
+fn bump(v : *i32) : void {
+	v.* += 1;
+}
+
+fn main() : void {
+	var players : [2]Player = undefined;
+	var i : i32 = 1;
+	bump(&players[i].stats.hp);
+}
+	");
+
+	returns("BytecodePointerParameterCall", "
+fn increment(v : *i32) : void {
+	v.* += 1;
+}
+
+fn main() : i32 {
+	var x : i32 = 41;
+	increment(&x);
+	return x;
+}
+	", "main", 42);
+
+	returns("BytecodePointerParameterForwarding", "
+fn increment(v : *i32) : void {
+	v.* += 1;
+}
+
+fn forward(v : *i32) : void {
+	increment(v);
+}
+
+fn main() : i32 {
+	var x : i32 = 40;
+	forward(&x);
+	return x;
+}
+	", "main", 41);
+
+	returns("UFCSPointerReceiverRuntime", "
+struct Counter { value : i32; }
+
+fn increment(counter : *Counter, amount : i32) : void {
+	counter.value += amount;
+}
+
+fn main() : i32 {
+	var counter = Counter { 40 };
+	var pointer : *Counter = &counter;
+	pointer.increment(2);
+	return counter.value;
+}
+	", "main", 42);
+
+	rejects("NullablePointerRequiresNullCheck", "
+fn read(pointer : ?*i32) : i32 {
+	return pointer.*;
+}
+	");
+
+	returns("PointerEqualityComparesAddresses", "
+struct S { x : i32; }
+
+fn same_address(a : *S, b : *S) : bool { return a == b; }
+
+fn main() : i32 {
+	var first : S = S { 1 };
+	var second : S = S { 1 };
+	var result : i32 = 0;
+	if same_address(&first, &first) { result += 1; }
+	if not same_address(&first, &second) { result += 10; }
+	const p = &first;
+	const q = &second;
+	if p != q { result += 100; }
+	if not (p != p) { result += 1000; }
+	return result;
+}
+	", "main", 1111);
+
+	rejects("PointerEqualityRequiresSamePointeeType", "
+fn main() : void {
+	var a : i32 = 0;
+	var b : f32 = 0;
+	const p = &a;
+	const q = &b;
+	const x = p == q;
+}
+	");
+	begin("OptimizedPointerParameterWrite");
+	t_OptimizedPointerParameterWrite();
+	end();
+	begin("OptimizedVertexMapPointerCallback");
+	t_OptimizedVertexMapPointerCallback();
+	end();
+}

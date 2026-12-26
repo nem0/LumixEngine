@@ -13,11 +13,11 @@
 #include "engine/resource.h"
 #include "gpu/gpu.h"
 #include "vertex_decl.h"
-#include "mesh_clusters.h"
 
 
 namespace Lumix {
 
+struct ClusterStream;
 struct Material;
 struct Mesh;
 struct Model;
@@ -135,26 +135,6 @@ struct LUMIX_RENDERER_API Mesh {
 	gpu::BufferHandle index_buffer_handle;
 	gpu::DataType index_type;
 	u32 indices_count;
-
-	// Cluster DAG for GPU-driven LOD (mesh_clusters.h), baked by the model importer.
-	// Meshes with clusters have no vertex/index buffers of their own: their tables and streamed group payloads live in ClusterStreamer's shared GPU buffer.
-	struct MeshClusterData {
-		ClusterStream* stream = nullptr;
-		u32 table_offset = 0;		// MeshClusterGPU[cluster_count]
-		u32 lod_table_offset = 0;	// MeshLodGPU[lod_count], right after the clusters
-		u32 table_size = 0;			// range containing clusters, levels and (16-byte aligned) vertex headers
-		u32 header_offset = 0;		// MeshClusterVertexGPU[cluster_count]
-		u32 group_offset = 0;		// MeshGroupGPU[], a range of its own
-		u32 group_size = 0;
-		u32 cluster_count = 0;
-		u32 lod_count = 0;			// levels of the DAG
-		u32 leaf_cluster_count = 0;	// the finest clusters, no selection has more clusters than that
-		u32 voxel_cluster_count = 0;
-		u32 voxel_brick_count = 0;
-		u32 voxel_count = 0;
-		float voxel_min_size = 0.f;
-	};
-	MeshClusterData clusters;
 };
 
 struct LODMeshIndices
@@ -232,12 +212,13 @@ struct LUMIX_RENDERER_API Model final : Resource {
 	const SOATransform& getInverseBindPose() { return m_inverse_bind; }
 	LocalRigidTransform getInverseBindTransform(i32 bone_idx) const;
 	Span<const i16> getParents() const { return m_parents; }
-	// true if all meshes of the first LOD have cluster DAGs, see Mesh::cluster_table_offset
-	bool hasClusters() const { return m_has_clusters; }
+	// true if the meshes of the first LOD share a baked cluster DAG (getClusters())
+	bool hasClusters() const { return m_clusters != nullptr; }
+	const ClusterStream* getClusters() const { return m_clusters; }
 	// true if the instances of the model are culled and drawn by the GPU (GPUScene): models with clusters, and models of meshes with buffers of their own (rigid or
 	// skinned), which are drawn by one indirect draw for each mesh and material
 	bool canUseGPUScene() const {
-		if (m_has_clusters) return true;
+		if (m_clusters) return true;
 		if (m_meshes.empty()) return false;
 		for (const Mesh& mesh : m_meshes) {
 			if (!mesh.vertex_buffer_handle || !mesh.index_buffer_handle || mesh.indices_count == 0) return false;
@@ -250,9 +231,9 @@ struct LUMIX_RENDERER_API Model final : Resource {
 	}
 	// index of the last mesh that is rendered when using clusters, further meshes are lower LODs which clusters replace
 	i32 getClusterMeshesEnd() const { return m_lod_indices[0].to >= 0 ? m_lod_indices[0].to : (i32)m_meshes.size() - 1; }
-	// Reads the payload of a page of clusters of the mesh from the file, the result goes to Renderer::onClusterPageRead (in a later frame, from the main thread).
+	// Reads the payload of a page of clusters from the file, the result goes to ClusterStreamer::onPageRead (in a later frame, from the main thread).
 	// The model is not unloaded before it arrives.
-	void requestClusterPage(u32 mesh_index, u32 page_index);
+	void requestClusterPage(u32 page_index);
 
 	static constexpr u32 MAX_LOD_COUNT = 4;
 
@@ -291,7 +272,7 @@ private:
 	AABB m_aabb;
 	BoneNameHash m_root_motion_bone;
 	int m_first_nonroot_bone_index;
-	bool m_has_clusters = false;
+	ClusterStream* m_clusters = nullptr;
 	FileSystem::StreamHandle m_stream_handle = {};	// the file is open while the model has clusters that stream pages
 };
 

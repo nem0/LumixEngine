@@ -4,7 +4,7 @@
 
 #include <math.h>
 #include <stdio.h>
-#include "../evox.h"
+#include "bench_timer.h"
 
 static double norm2(double re, double im) {
 	return re * re - im * (-im);
@@ -54,9 +54,9 @@ static int run(void) {
 }
 
 int main(void) {
-	const double start = ex_platform_now_ms();
+	const double start = bench_now_ms();
 	const int result = run();
-	const double elapsed = ex_platform_now_ms() - start;
+	const double elapsed = bench_now_ms() - start;
 	fprintf(stderr, "Time: %.2f ms\n", elapsed);
 	printf("%d\n", result);
 	return 0;

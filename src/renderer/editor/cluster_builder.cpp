@@ -1,4 +1,4 @@
-#include "cluster_builder_internal.h"
+#include "cluster_builder.h"
 
 #include "core/crt.h"
 #include "core/job_system.h"
@@ -13,8 +13,8 @@ namespace Lumix {
 
 namespace {
 
-// The sizes of a cluster. The indices of a cluster are bytes, so it has at most 256 vertices.
-constexpr u32 MAX_CLUSTER_VERTICES = 256;
+// Cluster LOD DAG, voxel, vertex, and page builder (triangle DAG based on meshoptimizer's clusterlod, MIT License, Copyright (c) 2016-2026 Arseny Kapoulkine).
+
 constexpr u32 MAX_CLUSTER_TRIANGLES = 128;
 constexpr u32 MIN_CLUSTER_TRIANGLES = MAX_CLUSTER_TRIANGLES / 3;
 constexpr u32 PARTITION_SIZE = 16;
@@ -24,9 +24,46 @@ constexpr float SIMPLIFY_RATIO = 0.5f;
 constexpr float SIMPLIFY_THRESHOLD = 0.85f;
 constexpr float SIMPLIFY_ERROR_FACTOR_SLOPPY = 2.0f;
 constexpr float UV_STEP = 1.f / 16384.f;
+constexpr float QUAT_RANGE = 0.70710678f;
 constexpr u32 INVALID_INDEX = 0xffFFffFF;
 
-// Cluster LOD DAG builder, based on meshoptimizer's clusterlod (MIT License, Copyright (c) 2016-2026 Arseny Kapoulkine).
+constexpr u32 VOXEL_BRICKS_PER_CLUSTER = 64;
+static_assert(VOXEL_BRICKS_PER_CLUSTER <= 64, "voxel_bricks.hlsl uses 64-bit masks and 6-bit brick indices");
+constexpr u32 VOXEL_GROUP_CLUSTERS = 8;			// clusters of a group that is downsampled to the next level
+constexpr float VOXEL_MAX_RESOLUTION = 4000.f;	// the voxels of the finest level along the longest side of the mesh, so that bricks are less than 1024 apart
+constexpr float VOXEL_HALF_DIAGONAL = 0.8660254f;	// the distance from the center of a voxel to its corner, in voxels: the error of a voxel level
+
+struct DagBounds {
+	Vec3 center;
+	float radius;
+	float error;
+};
+
+struct DagCluster {
+	u32 index_offset;
+	u32 index_count;
+	int refined;
+	u32 material;
+	DagBounds bounds;
+};
+
+struct ClusterBuildContext {
+	ClusterBuildContext(MeshClusters& out, IAllocator& allocator, const Vec3* positions, bool dilate_borders)
+		: out(out)
+		, allocator(allocator)
+		, positions(positions)
+		, dilate_borders(dilate_borders)
+		, level_ranges(allocator)
+	{}
+
+	MeshClusters& out;
+	IAllocator& allocator;
+	const Vec3* positions;
+	bool dilate_borders;
+	Array<u32> level_ranges;	// [first cluster, cluster count] pairs for each emitted level
+	int level = -1;
+	u32 level_first = 0;
+};
 
 template <typename T>
 void appendSlice(Array<T>& dst, const T* src, u32 count) {
@@ -40,10 +77,603 @@ void appendSlice(Array<T>& dst, const T* src, u32 count) {
 	memcpy(dst.data() + offset, src, count * sizeof(T));
 }
 
+u32 packClusterFrame(const Vec3& normal, const Vec3* tangent) {
+	Vec3 n = normal;
+	const float normal_length = length(n);
+	n = normal_length > 0 ? n * (1.f / normal_length) : Vec3(0, 1, 0);
+
+	Vec3 t = tangent ? *tangent : Vec3(0, 0, 0);
+	t = t - n * dot(n, t);
+	float tangent_length = length(t);
+	if (tangent_length < 1e-4f) {
+		t = fabsf(n.x) < 0.9f ? cross(n, Vec3(1, 0, 0)) : cross(n, Vec3(0, 1, 0));
+		tangent_length = length(t);
+	}
+	t = t * (1.f / tangent_length);
+	const Vec3 b = cross(n, t);
+
+	const float m00 = t.x, m01 = b.x, m02 = n.x;
+	const float m10 = t.y, m11 = b.y, m12 = n.y;
+	const float m20 = t.z, m21 = b.z, m22 = n.z;
+	float q[4];
+	const float trace = m00 + m11 + m22;
+	if (trace > 0) {
+		const float s = sqrtf(trace + 1.f) * 2.f;
+		q[3] = 0.25f * s;
+		q[0] = (m21 - m12) / s;
+		q[1] = (m02 - m20) / s;
+		q[2] = (m10 - m01) / s;
+	}
+	else if (m00 > m11 && m00 > m22) {
+		const float s = sqrtf(1.f + m00 - m11 - m22) * 2.f;
+		q[3] = (m21 - m12) / s;
+		q[0] = 0.25f * s;
+		q[1] = (m01 + m10) / s;
+		q[2] = (m02 + m20) / s;
+	}
+	else if (m11 > m22) {
+		const float s = sqrtf(1.f + m11 - m00 - m22) * 2.f;
+		q[3] = (m02 - m20) / s;
+		q[0] = (m01 + m10) / s;
+		q[1] = 0.25f * s;
+		q[2] = (m12 + m21) / s;
+	}
+	else {
+		const float s = sqrtf(1.f + m22 - m00 - m11) * 2.f;
+		q[3] = (m10 - m01) / s;
+		q[0] = (m02 + m20) / s;
+		q[1] = (m12 + m21) / s;
+		q[2] = 0.25f * s;
+	}
+	const float q_length = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+	for (float& v : q) v /= q_length;
+
+	u32 largest = 0;
+	for (u32 i = 1; i < 4; ++i) {
+		if (fabsf(q[i]) > fabsf(q[largest])) largest = i;
+	}
+	const float sign = q[largest] < 0 ? -1.f : 1.f;
+	u32 packed = largest << 30;
+	u32 shift = 0;
+	for (u32 i = 0; i < 4; ++i) {
+		if (i == largest) continue;
+		const float v = clamp(q[i] * sign / QUAT_RANGE, -1.f, 1.f);
+		const i32 iv = (i32)floorf(v * 511.f + 0.5f);
+		packed |= (u32(iv) & 0x3ff) << shift;
+		shift += 10;
+	}
+	return packed;
+}
+
 DagBounds dagBoundsCompute(const Vec3* positions, u32 vertex_count, const u32* indices, u32 index_count, float error) {
 	const meshopt_Bounds b = meshopt_computeClusterBounds(indices, index_count, &positions[0].x, vertex_count, sizeof(Vec3));
 	return { Vec3(b.center[0], b.center[1], b.center[2]), b.radius, error };
 }
+
+DagBounds dagBoundsMerge(const DagBounds* bounds, u32 count, size_t stride) {
+	const meshopt_Bounds merged = meshopt_computeSphereBounds(&bounds[0].center.x, count, stride, &bounds[0].radius, stride);
+	float error = 0.f;
+	for (u32 i = 0; i < count; ++i) {
+		const auto* b = reinterpret_cast<const DagBounds*>(reinterpret_cast<const char*>(bounds) + i * stride);
+		error = maximum(error, b->error);
+	}
+	return { Vec3(merged.center[0], merged.center[1], merged.center[2]), merged.radius, error };
+}
+
+void closeClusterLevel(ClusterBuildContext& ctx) {
+	if (ctx.level < 0) return;
+	const u32 count = ctx.out.clusters.size() - ctx.level_first;
+	if (ctx.level == 0) ctx.out.leaf_cluster_count = count;
+	ctx.level_ranges.push(ctx.level_first);
+	ctx.level_ranges.push(count);
+}
+
+u32 beginClusterGroup(ClusterBuildContext& ctx, u32 count, const DagBounds& parent, int group_depth) {
+	ASSERT(count <= MeshGroupFile::MAX_CLUSTERS);
+	if (group_depth != ctx.level) {
+		closeClusterLevel(ctx);
+		ctx.level = group_depth;
+		ctx.level_first = ctx.out.clusters.size();
+	}
+	const u32 group_id = ctx.out.groups.size();
+	MeshGroupFile group = {};
+	group.first_cluster = ctx.out.clusters.size();
+	group.cluster_count = count;
+	group.parent_center = parent.center;
+	group.parent_radius = parent.radius;
+	group.parent_error = parent.error;
+	ctx.out.groups.push(group);
+	return group_id;
+}
+
+// ---- Voxel levels ----
+
+struct Voxel {
+	u64 key;
+	i32 c[3];
+	Vec3 normal;
+	Vec3 color;
+	float ao;
+	float weight;
+};
+
+struct VoxelCluster {
+	u32 first;		// in the voxels of the level
+	u32 count;
+	DagBounds bounds;
+	int refined;
+};
+
+struct VoxelLevel {
+	explicit VoxelLevel(IAllocator& allocator) : voxels(allocator), clusters(allocator) {}
+	Array<Voxel> voxels;			// the voxels of a cluster are consecutive, sorted by key
+	Array<VoxelCluster> clusters;	// ordered by the Morton code of their centers, so the neighbours are close
+};
+
+struct KeyIndex {
+	u64 key;
+	u32 index;
+};
+
+u64 spreadBits(u64 x) {
+	x &= 0xffff;
+	x = (x | (x << 32)) & 0x1f00000000ffffull;
+	x = (x | (x << 16)) & 0x1f0000ff0000ffull;
+	x = (x | (x << 8)) & 0x100f00f00f00f00full;
+	x = (x | (x << 4)) & 0x10c30c30c30c30c3ull;
+	x = (x | (x << 2)) & 0x1249249249249249ull;
+	return x;
+}
+
+u64 mortonKey(u32 x, u32 y, u32 z) { return spreadBits(x) | (spreadBits(y) << 1) | (spreadBits(z) << 2); }
+
+u64 voxelKey(i32 x, i32 y, i32 z) {
+	const u64 brick = mortonKey(u32(x >> 2), u32(y >> 2), u32(z >> 2));
+	return (brick << 6) | u32((x & 3) + (y & 3) * 4 + (z & 3) * 16);
+}
+
+// LSD radix sort of the 54 bits that the keys have, stable
+template <typename T>
+void radixSort(Array<T>& items, Array<T>& tmp) {
+	tmp.resize(items.size());
+	for (u32 pass = 0; pass < 6; ++pass) {
+		const u32 shift = pass * 9;
+		u32 counts[513] = {};
+		for (const T& i : items) ++counts[((i.key >> shift) & 511) + 1];
+		for (u32 i = 0; i < 512; ++i) counts[i + 1] += counts[i];
+		for (const T& i : items) tmp[counts[(i.key >> shift) & 511]++] = i;
+		items.swap(tmp);
+	}
+}
+
+void sortAndMergeVoxels(Array<Voxel>& voxels, Array<Voxel>& tmp) {
+	if (voxels.empty()) return;
+	radixSort(voxels, tmp);
+	u32 out = 0;
+	for (u32 i = 0; i < (u32)voxels.size(); ++i) {
+		if (out > 0 && voxels[out - 1].key == voxels[i].key) {
+			Voxel& v = voxels[out - 1];
+			v.normal += voxels[i].normal;
+			v.color += voxels[i].color;
+			v.ao += voxels[i].ao;
+			v.weight += voxels[i].weight;
+		}
+		else {
+			voxels[out++] = voxels[i];
+		}
+	}
+	voxels.resize(out);
+}
+
+void clampVoxelWeight(Voxel& v) {
+	if (v.weight > 1.f) {
+		const float s = 1.f / v.weight;
+		v.normal = v.normal * s;
+		v.color = v.color * s;
+		v.ao *= s;
+		v.weight = 1.f;
+	}
+}
+
+void filterVoxelsByCoverage(Array<Voxel>& voxels, float min_coverage) {
+	if (voxels.empty()) return;
+	u32 best = 0;
+	u32 out = 0;
+	for (u32 i = 0; i < (u32)voxels.size(); ++i) {
+		if (voxels[i].weight > voxels[best].weight) best = i;
+		if (voxels[i].weight >= min_coverage) {
+			Voxel v = voxels[i];
+			clampVoxelWeight(v);
+			voxels[out++] = v;
+		}
+	}
+	if (out == 0) {
+		Voxel v = voxels[best];
+		clampVoxelWeight(v);
+		voxels[0] = v;
+		out = 1;
+	}
+	voxels.resize(out);
+}
+
+void voxelizeTriangles(Array<Voxel>& out, const Vec3* positions, const Vec3* normals, const u32* colors, const u32* ao_src, const u32* indices, u32 index_count, const Vec3& origin, float size, i32 max_coord) {
+	const float inv_size = 1.f / size;
+	const float inv_face_area = inv_size * inv_size;
+	for (u32 t = 0; t + 2 < index_count; t += 3) {
+		const u32 i0 = indices[t], i1 = indices[t + 1], i2 = indices[t + 2];
+		const Vec3 p0 = positions[i0], p1 = positions[i1], p2 = positions[i2];
+		const Vec3 e1 = p1 - p0, e2 = p2 - p0;
+		const Vec3 cross_n = cross(e1, e2);
+		const float area = 0.5f * length(cross_n);
+		if (area <= 1e-12f) continue;
+
+		Vec3 normal = normals ? normals[i0] + normals[i1] + normals[i2] : cross_n;
+		if (dot(normal, normal) < 1e-20f) normal = cross_n;
+		if (dot(normal, normal) < 1e-20f) normal = Vec3(0, 1, 0);
+		normal = normalize(normal);
+
+		Vec3 color(1, 1, 1);
+		float alpha_scale = 1.f;
+		if (colors) {
+			color = Vec3(0, 0, 0);
+			float a_sum = 0.f;
+			const u32 tri[3] = { i0, i1, i2 };
+			for (u32 i : tri) {
+				const u32 c = colors[i];
+				color += Vec3(float(c & 0xff), float((c >> 8) & 0xff), float((c >> 16) & 0xff)) * (1.f / 255.f);
+				a_sum += float(c >> 24) * (1.f / 255.f);
+			}
+			color = color * (1.f / 3.f);
+			alpha_scale = clamp(a_sum * (1.f / 3.f), 0.1f, 1.f);
+		}
+		float ao = 1.f;
+		if (ao_src) ao = float((ao_src[i0] & 0xff) + (ao_src[i1] & 0xff) + (ao_src[i2] & 0xff)) * (1.f / (3.f * 255.f));
+
+		const float max_edge = maximum(length(e1), maximum(length(e2), length(p2 - p1)));
+		const u32 n = clamp((u32)ceilf(max_edge * (2.f * inv_size)), 1u, 64u);
+		const float inv_n = 1.f / float(n);
+		const float w = (area * alpha_scale * inv_face_area) / float(n * n);
+		const Vec3 wn = normal * w;
+		const Vec3 wc = color * w;
+		const float wao = ao * w;
+
+		auto emit_sample = [&](float u, float v_bary) {
+			const Vec3 p = p0 + e1 * u + e2 * v_bary;
+			const i32 x = clamp((i32)floorf((p.x - origin.x) * inv_size), 0, max_coord);
+			const i32 y = clamp((i32)floorf((p.y - origin.y) * inv_size), 0, max_coord);
+			const i32 z = clamp((i32)floorf((p.z - origin.z) * inv_size), 0, max_coord);
+			out.push({ voxelKey(x, y, z), { x, y, z }, wn, wc, wao, w });
+		};
+		for (u32 i = 0; i < n; ++i) {
+			for (u32 j = 0; j < n - i; ++j) {
+				emit_sample((float(i) + (1.f / 3.f)) * inv_n, (float(j) + (1.f / 3.f)) * inv_n);
+				if (i + j + 1 < n) {
+					emit_sample((float(i) + (2.f / 3.f)) * inv_n, (float(j) + (2.f / 3.f)) * inv_n);
+				}
+			}
+		}
+	}
+}
+
+void downsampleVoxels(Array<Voxel>& out, const Voxel* voxels, u32 count, float scale) {
+	for (u32 i = 0; i < count; ++i) {
+		Voxel v = voxels[i];
+		v.c[0] >>= 1; v.c[1] >>= 1; v.c[2] >>= 1;
+		v.key = voxelKey(v.c[0], v.c[1], v.c[2]);
+		v.normal = v.normal * scale;
+		v.color = v.color * scale;
+		v.ao *= scale;
+		v.weight *= scale;
+		out.push(v);
+	}
+}
+
+void appendVoxelClusters(VoxelLevel& level, const Array<Voxel>& voxels, int refined, const Vec3& origin, float size, float error) {
+	u32 begin = 0;
+	const u32 count = (u32)voxels.size();
+	while (begin < count) {
+		u32 end = begin;
+		u32 bricks = 0;
+		u64 brick = ~0ull;
+		while (end < count) {
+			const u64 b = voxels[end].key >> 6;
+			if (b != brick) {
+				if (bricks == VOXEL_BRICKS_PER_CLUSTER) break;
+				++bricks;
+				brick = b;
+			}
+			++end;
+		}
+		VoxelCluster cluster;
+		cluster.first = (u32)level.voxels.size();
+		cluster.count = end - begin;
+		cluster.refined = refined;
+		i32 mn[3] = { 0x7fffFFFF, 0x7fffFFFF, 0x7fffFFFF };
+		i32 mx[3] = { -1, -1, -1 };
+		for (u32 i = begin; i < end; ++i) {
+			level.voxels.push(voxels[i]);
+			for (u32 a = 0; a < 3; ++a) {
+				mn[a] = minimum(mn[a], voxels[i].c[a]);
+				mx[a] = maximum(mx[a], voxels[i].c[a]);
+			}
+		}
+		const Vec3 lo = origin + Vec3((float)mn[0], (float)mn[1], (float)mn[2]) * size;
+		const Vec3 hi = origin + Vec3(float(mx[0] + 1), float(mx[1] + 1), float(mx[2] + 1)) * size;
+		cluster.bounds.center = (lo + hi) * 0.5f;
+		cluster.bounds.radius = length(hi - lo) * 0.5f;
+		cluster.bounds.error = error;
+		level.clusters.push(cluster);
+		begin = end;
+	}
+}
+
+void sortVoxelLevel(VoxelLevel& level, VoxelLevel& tmp, const Vec3& origin, float size, IAllocator& allocator) {
+	Array<KeyIndex> order(allocator), order_tmp(allocator);
+	order.resize((u32)level.clusters.size());
+	for (u32 i = 0; i < (u32)level.clusters.size(); ++i) {
+		const Vec3 p = (level.clusters[i].bounds.center - origin) * (1.f / size);
+		order[i].key = mortonKey((u32)clamp(p.x, 0.f, 65535.f), (u32)clamp(p.y, 0.f, 65535.f), (u32)clamp(p.z, 0.f, 65535.f));
+		order[i].index = i;
+	}
+	radixSort(order, order_tmp);
+	tmp.voxels.clear();
+	tmp.clusters.clear();
+	tmp.voxels.reserve((u32)level.voxels.size());
+	for (const KeyIndex& o : order) {
+		VoxelCluster c = level.clusters[o.index];
+		const u32 first = (u32)tmp.voxels.size();
+		for (u32 i = 0; i < c.count; ++i) tmp.voxels.push(level.voxels[c.first + i]);
+		c.first = first;
+		tmp.clusters.push(c);
+	}
+	level.voxels.swap(tmp.voxels);
+	level.clusters.swap(tmp.clusters);
+}
+
+u8 voxelByte(float v) { return (u8)clamp(v * 255.f + 0.5f, 0.f, 255.f); }
+
+u32 packVoxelCluster(MeshClusters& out, const Voxel* voxels, u32 count, const Vec3& origin, float size) {
+	MeshVoxelCluster rec;
+	i32 mn[3] = { 0x7fffFFFF, 0x7fffFFFF, 0x7fffFFFF };
+	for (u32 i = 0; i < count; ++i) {
+		for (u32 a = 0; a < 3; ++a) mn[a] = minimum(mn[a], voxels[i].c[a] >> 2);
+	}
+	rec.first_word = (u32)out.voxel_words.size();
+	rec.base[0] = mn[0] * 4; rec.base[1] = mn[1] * 4; rec.base[2] = mn[2] * 4;
+	rec.size = size;
+	rec.origin = origin;
+	rec.brick_count = 0;
+
+	u32 i = 0;
+	while (i < count) {
+		const u64 brick = voxels[i].key >> 6;
+		u64 mask = 0;
+		u32 j = i;
+		for (; j < count && (voxels[j].key >> 6) == brick; ++j) mask |= 1ull << (voxels[j].key & 63);
+		const i32 bx = (voxels[i].c[0] >> 2) - mn[0], by = (voxels[i].c[1] >> 2) - mn[1], bz = (voxels[i].c[2] >> 2) - mn[2];
+		ASSERT(bx >= 0 && by >= 0 && bz >= 0 && (u32)bx <= MAX_VOXEL_BRICK_COORD && (u32)by <= MAX_VOXEL_BRICK_COORD && (u32)bz <= MAX_VOXEL_BRICK_COORD);
+		out.voxel_words.push((u32)mask);
+		out.voxel_words.push((u32)(mask >> 32));
+		out.voxel_words.push(u32(bx) | (u32(by) << 10) | (u32(bz) << 20));
+		out.voxel_words.push(i);
+		++rec.brick_count;
+		i = j;
+	}
+	for (u32 k = 0; k < count; ++k) {
+		const Voxel& v = voxels[k];
+		Vec3 n = v.normal;
+		n = dot(n, n) > 1e-12f ? normalize(n) : Vec3(0, 1, 0);
+		const float inv = 1.f / maximum(v.weight, 1e-6f);
+		out.voxel_words.push(packClusterFrame(n, nullptr));
+		out.voxel_words.push(u32(voxelByte(v.color.x * inv)) | (u32(voxelByte(v.color.y * inv)) << 8) | (u32(voxelByte(v.color.z * inv)) << 16) | (u32(voxelByte(v.ao * inv)) << 24));
+	}
+	rec.word_count = (u32)out.voxel_words.size() - rec.first_word;
+	out.voxel_clusters.push(rec);
+	return (u32)out.voxel_clusters.size() - 1;
+}
+
+bool hasMoreThanOneBrick(const VoxelLevel& l) {
+	if (l.clusters.empty()) return false;
+	const VoxelCluster& c = l.clusters[0];
+	const u64 brick = l.voxels[c.first].key >> 6;
+	for (u32 i = 1; i < c.count; ++i) {
+		if ((l.voxels[c.first + i].key >> 6) != brick) return true;
+	}
+	return false;
+}
+
+int emitVoxelGroup(ClusterBuildContext& ctx, const VoxelLevel& voxel_level, u32 first, u32 count, const DagBounds& simplified, int group_depth, const Vec3& origin, float size) {
+	const u32 group_id = beginClusterGroup(ctx, count, simplified, group_depth);
+	for (u32 i = 0; i < count; ++i) {
+		const VoxelCluster& c = voxel_level.clusters[first + i];
+		MeshClusterGPU cluster = {};
+		cluster.first_index = packVoxelCluster(ctx.out, voxel_level.voxels.begin() + c.first, c.count, origin, size);
+		cluster.group = group_id;
+		cluster.refined_group = (u32)c.refined;
+		cluster.center = c.bounds.center;
+		cluster.radius = c.bounds.radius;
+		ctx.out.clusters.push(cluster);
+	}
+	return (int)group_id;
+}
+
+float computeAvgEdge(const Vec3* pos, const u32* indices, u32 index_count) {
+	double sum = 0.0;
+	u32 edges = 0;
+	for (u32 t = 0; t + 2 < index_count; t += 3) {
+		const Vec3 p0 = pos[indices[t]], p1 = pos[indices[t + 1]], p2 = pos[indices[t + 2]];
+		sum += length(p1 - p0) + length(p2 - p1) + length(p0 - p2);
+		edges += 3;
+	}
+	return edges > 0 ? float(sum / double(edges)) : 0.f;
+}
+
+struct ClusterVoxelBuilder {
+	explicit ClusterVoxelBuilder(IAllocator& allocator) : allocator(allocator), staged_levels(allocator) {}
+	~ClusterVoxelBuilder() {
+		for (VoxelLevel* lvl : staged_levels) LUMIX_DELETE(allocator, lvl);
+	}
+
+	bool init(const ClusterVoxelSource* src, const Vec3* pos, const Vec3* norm, u32 vertex_count,
+		const Array<DagCluster>& leaf_clusters, const Array<u32>& cluster_indices, bool dilate_borders)
+	{
+		source = src;
+		normals = norm;
+		enabled = false;
+		if (!src) return false;
+
+		min_coverage = clamp(src->min_coverage, 0.f, 1.f);
+		downsample_scale = clamp(src->downsample_scale, 0.125f, 1.f);
+		stall_threshold = clamp(src->stall_threshold, SIMPLIFY_RATIO, 1.f);
+		const float max_res = clamp(float(src->max_resolution), 64.f, VOXEL_MAX_RESOLUTION);
+
+		Vec3 mn(FLT_MAX, FLT_MAX, FLT_MAX), mx(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+		for (u32 i = 0; i < vertex_count; ++i) {
+			mn = minimum(mn, pos[i]);
+			mx = maximum(mx, pos[i]);
+		}
+		const Vec3 ext = mx - mn;
+		const float mesh_diagonal = length(ext);
+		const float max_ext = maximum(ext.x, maximum(ext.y, ext.z));
+		// Leave margin around the initial AABB when border dilation is enabled so dilated vertices do not clamp to the grid walls.
+		const float pad = dilate_borders ? max_ext * 0.05f : 0.f;
+		origin = mn - Vec3(pad);
+		extent = max_ext + pad * 2.f;
+		if (src->error > 0.f && mesh_diagonal > 0.f) error_threshold = src->error * mesh_diagonal;
+		if (extent > 0.f) {
+			float min_avg_edge = FLT_MAX;
+			for (const DagCluster& c : leaf_clusters) {
+				const float e = computeAvgEdge(pos, cluster_indices.data() + c.index_offset, c.index_count);
+				if (e > 0.f) min_avg_edge = minimum(min_avg_edge, e);
+			}
+			if (min_avg_edge == FLT_MAX) min_avg_edge = 0.f;
+			base_size = maximum(min_avg_edge * 0.5f, extent / max_res);
+		}
+		enabled = extent > 0.f && base_size > 0.f;
+		return enabled;
+	}
+
+	float levelSize(u32 k) const { return base_size * float(1u << k); }
+	float levelError(u32 k) const { return levelSize(k) * VOXEL_HALF_DIAGONAL; }
+
+	u32 chooseLevel(float min_error, float group_avg_edge) const {
+		const float target_error = maximum(min_error, group_avg_edge * 0.5f * VOXEL_HALF_DIAGONAL);
+		u32 k = 0;
+		while (k < 20 && levelError(k) < target_error) ++k;
+		if (k > 0 && levelError(k - 1) >= min_error && target_error < levelError(k - 1) * 1.41421356f) --k;
+		return k;
+	}
+
+	bool shouldSwitchGroup(u32 merged_count, u32 simplified_count, float prev_error, float simplify_error, float group_avg_edge) const {
+		const bool stalled = simplified_count > merged_count * stall_threshold || simplified_count >= merged_count;
+		const float next_error = maximum(prev_error, simplify_error);
+		const float err_limit = source->error > 0.f ? error_threshold : group_avg_edge * 0.5f;
+		return stalled || next_error >= err_limit;
+	}
+
+	void voxelizeGroup(ClusterBuildContext& ctx, const u32* tri_indices, u32 tri_index_count, int refined, u32 k) {
+		const float size = levelSize(k);
+		const float error = levelError(k);
+		const i32 max_coord = (i32)(extent / size) + 1;
+		Array<Voxel> vox_temp(allocator), vox_sort(allocator);
+		voxelizeTriangles(vox_temp, ctx.positions, normals, source->colors, source->ao, tri_indices, tri_index_count, origin, size, max_coord);
+		sortAndMergeVoxels(vox_temp, vox_sort);
+		filterVoxelsByCoverage(vox_temp, min_coverage);
+		if (!vox_temp.empty()) {
+			while ((u32)staged_levels.size() <= k) staged_levels.push(LUMIX_NEW(allocator, VoxelLevel)(allocator));
+			appendVoxelClusters(*staged_levels[k], vox_temp, refined, origin, size, error);
+		}
+		else {
+			ctx.out.groups[refined].parent_error = FLT_MAX;
+		}
+	}
+
+	void buildStagedLevels(ClusterBuildContext& ctx, int first_depth) {
+		PROFILE_BLOCK("clod voxels");
+		if (staged_levels.empty()) return;
+		u32 first_k = (u32)staged_levels.size();
+		u32 last_k = 0;
+		for (u32 k = 0; k < (u32)staged_levels.size(); ++k) {
+			if (!staged_levels[k]->clusters.empty()) {
+				first_k = minimum(first_k, k);
+				last_k = maximum(last_k, k);
+			}
+		}
+		if (first_k >= (u32)staged_levels.size()) return;
+
+		VoxelLevel cur(allocator), next(allocator), tmp_level(allocator);
+		Array<Voxel> vox_temp(allocator), vox_sort(allocator);
+		int voxel_depth = first_depth;
+		for (u32 k = first_k; ; ++k) {
+			if (k < (u32)staged_levels.size() && !staged_levels[k]->clusters.empty()) {
+				const VoxelLevel& src_lvl = *staged_levels[k];
+				for (const VoxelCluster& sc : src_lvl.clusters) {
+					VoxelCluster c = sc;
+					c.first = (u32)cur.voxels.size();
+					for (u32 vi = 0; vi < sc.count; ++vi) cur.voxels.push(src_lvl.voxels[sc.first + vi]);
+					cur.clusters.push(c);
+				}
+			}
+			if (cur.clusters.empty()) {
+				if (k >= last_k) break;
+				continue;
+			}
+			const float size = levelSize(k);
+			sortVoxelLevel(cur, tmp_level, origin, size, allocator);
+			if (k >= last_k && cur.clusters.size() <= 1 && !hasMoreThanOneBrick(cur)) {
+				DagBounds bounds = cur.clusters[0].bounds;
+				bounds.error = FLT_MAX;
+				emitVoxelGroup(ctx, cur, 0, 1, bounds, voxel_depth, origin, size);
+				++voxel_depth;
+				break;
+			}
+			const float next_size = levelSize(k + 1);
+			const float next_error = levelError(k + 1);
+			next.voxels.clear();
+			next.clusters.clear();
+			for (u32 first = 0; first < (u32)cur.clusters.size(); first += VOXEL_GROUP_CLUSTERS) {
+				const u32 count = minimum(VOXEL_GROUP_CLUSTERS, (u32)cur.clusters.size() - first);
+				const VoxelCluster* group = &cur.clusters[first];
+				DagBounds child_lods[VOXEL_GROUP_CLUSTERS];
+				for (u32 ci = 0; ci < count; ++ci) {
+					const MeshGroupFile& g = ctx.out.groups[group[ci].refined];
+					child_lods[ci] = { g.parent_center, g.parent_radius, g.parent_error };
+				}
+				DagBounds bounds = dagBoundsMerge(child_lods, count, sizeof(DagBounds));
+				bounds.error = next_error;
+				const int id = emitVoxelGroup(ctx, cur, first, count, bounds, voxel_depth, origin, size);
+				vox_temp.clear();
+				const VoxelCluster& last = group[count - 1];
+				downsampleVoxels(vox_temp, cur.voxels.begin() + group[0].first, last.first + last.count - group[0].first, downsample_scale);
+				sortAndMergeVoxels(vox_temp, vox_sort);
+				filterVoxelsByCoverage(vox_temp, min_coverage);
+				appendVoxelClusters(next, vox_temp, id, origin, next_size, next_error);
+			}
+			cur.voxels.swap(next.voxels);
+			cur.clusters.swap(next.clusters);
+			++voxel_depth;
+		}
+		u32 bricks = 0;
+		for (const MeshVoxelCluster& v : ctx.out.voxel_clusters) bricks += v.brick_count;
+		logInfo("Voxel levels (per-group): base size ", base_size, ", first_k ", first_k, " (size ", levelSize(first_k), "), ", voxel_depth - first_depth, " levels, ", (u32)ctx.out.voxel_clusters.size()
+			, " voxel clusters, ", bricks, " bricks, ", (u32)ctx.out.voxel_words.size() * 4, " bytes, triangle clusters below: ", (u32)ctx.out.clusters.size() - (u32)ctx.out.voxel_clusters.size());
+	}
+
+	IAllocator& allocator;
+	const ClusterVoxelSource* source = nullptr;
+	const Vec3* normals = nullptr;
+	bool enabled = false;
+	Vec3 origin = Vec3(0, 0, 0);
+	float extent = 0.f;
+	float base_size = 0.f;
+	float error_threshold = FLT_MAX;
+	float min_coverage = 0.25f;
+	float downsample_scale = 0.25f;
+	float stall_threshold = 0.65f;
+	Array<VoxelLevel*> staged_levels;
+};
+
+// ---- Triangle DAG ----
 
 void clusterize(Array<DagCluster>& clusters, Array<u32>& cluster_indices, const Vec3* positions, u32 vertex_count, const u32* indices, u32 index_count, int refined = -1, u32 material = 0) {
 	const size_t max_meshlets = meshopt_buildMeshletsBound(index_count, MAX_CLUSTER_VERTICES, MIN_CLUSTER_TRIANGLES);
@@ -385,8 +1015,8 @@ ClusterSphere computeBounds(const Vec3* positions, const u32* indices, u32 count
 	Vec3 mx(-FLT_MAX, -FLT_MAX, -FLT_MAX);
 	for (u32 i = 0; i < count; ++i) {
 		const Vec3 p = positions[indices[i]];
-		mn = Vec3(minimum(mn.x, p.x), minimum(mn.y, p.y), minimum(mn.z, p.z));
-		mx = Vec3(maximum(mx.x, p.x), maximum(mx.y, p.y), maximum(mx.z, p.z));
+		mn = minimum(mn, p);
+		mx = maximum(mx, p);
 	}
 	ClusterSphere res;
 	res.center = (mn + mx) * 0.5f;
@@ -407,19 +1037,17 @@ ClusterSphere unionSpheres(const ClusterSphere* spheres, u32 count) {
 	return res;
 }
 
-static u32 checkedStreamSize(u64 bytes) {
+u32 checkedStreamSize(u64 bytes) {
 	ASSERT(bytes <= MeshGroupFile::MAX_STREAM_SIZE);
 	return u32(bytes);
 }
 
-// Fills what the culling tests for each group of the level (MeshGroupFile::center and the rest) and adds the record of the level (MeshLodGPU). The clusters of the level are
-// [first, first + count). A group is the run of consecutive clusters of one group (the groups of a level are emitted one after another, see beginClusterGroup), so all the clusters
-// of a group have the same parent error and the error bounds of the group are exact. The groups of a level have consecutive numbers (the record has the first one and the count).
-static bool buildLod(MeshClusters& out, u32 first, u32 count) {
+// Fills what the culling tests for each group of the level (MeshGroupFile::center and the rest) and adds the record of the level (MeshLodGPU).
+bool buildLod(MeshClusters& out, u32 first, u32 count) {
 	if (count == 0) return true;
 	constexpr float NO_PARENT = FLT_MAX * 0.5f;
 
-	u32 first_group = MeshClusters::NO_GROUP;
+	u32 first_group = MeshClusterGPU::NO_GROUP;
 	u32 group_count = 0;
 	Array<ClusterSphere> group_lods(out.lods.getAllocator());
 	float level_min_error = FLT_MAX;
@@ -429,11 +1057,11 @@ static bool buildLod(MeshClusters& out, u32 first, u32 count) {
 		n = 1;
 		while (c + n < count && out.clusters[first + c + n].group == group_id) ++n;
 		MeshGroupFile& group = out.groups[group_id];
-		if (group.first_cluster != first + c || group.cluster_count != n || (first_group != MeshClusters::NO_GROUP && group_id != first_group + group_count)) {
+		if (group.first_cluster != first + c || group.cluster_count != n || (first_group != MeshClusterGPU::NO_GROUP && group_id != first_group + group_count)) {
 			logError("The groups of a level of clusters are not consecutive: group ", group_id, " has ", n, " clusters from ", first + c);
 			return false;
 		}
-		if (first_group == MeshClusters::NO_GROUP) first_group = group_id;
+		if (first_group == MeshClusterGPU::NO_GROUP) first_group = group_id;
 		++group_count;
 
 		ClusterSphere bounds[MeshGroupFile::MAX_CLUSTERS];
@@ -445,7 +1073,7 @@ static bool buildLod(MeshClusters& out, u32 first, u32 count) {
 			bounds[i] = { cl.center, cl.radius };
 			// the error of a cluster and the sphere that it is projected from are the parent error and sphere of the group that it was refined from (the finest clusters: 0, their own sphere)
 			float cl_error = 0;
-			if (cl.refined_group != MeshClusters::NO_GROUP) {
+			if (cl.refined_group != MeshClusterGPU::NO_GROUP) {
 				const MeshGroupFile& refined = out.groups[cl.refined_group];
 				lods[lod_count++] = { refined.parent_center, refined.parent_radius };
 				cl_error = refined.parent_error;
@@ -469,8 +1097,7 @@ static bool buildLod(MeshClusters& out, u32 first, u32 count) {
 	}
 
 	const ClusterSphere l = unionSpheres(group_lods.begin(), group_count);
-	MeshLodGPU lod;
-	memset(&lod, 0, sizeof(lod));
+	MeshLodGPU lod = {};
 	lod.lod_center = l.center;
 	lod.lod_radius = l.radius;
 	lod.min_error = level_min_error;
@@ -502,16 +1129,15 @@ struct GroupResult {
 
 int emitTriangleGroup(ClusterBuildContext& ctx, const DagCluster* group, u32 count, const Array<u32>& cluster_indices, const DagBounds& simplified, int group_depth) {
 	PROFILE_BLOCK("clod output group");
-	beginClusterGroup(ctx, count, group_depth);
+	const u32 group_id = beginClusterGroup(ctx, count, simplified, group_depth);
 	for (u32 i = 0; i < count; ++i) {
 		const DagCluster& c = group[i];
 		ASSERT(c.index_count <= CLUSTER_INDEX_COUNT_MASK && c.material <= (0xffffffffu >> CLUSTER_MATERIAL_SHIFT));
-		MeshClusterGPU cluster;
-		memset(&cluster, 0, sizeof(cluster));
+		MeshClusterGPU cluster = {};
 		cluster.first_index = ctx.out.indices.size();
 		cluster.index_count_material = c.index_count | (c.material << CLUSTER_MATERIAL_SHIFT);
-		cluster.group = ctx.group_id_counter;
-		cluster.refined_group = c.refined >= 0 ? (u32)c.refined : MeshClusters::NO_GROUP;
+		cluster.group = group_id;
+		cluster.refined_group = c.refined >= 0 ? (u32)c.refined : MeshClusterGPU::NO_GROUP;
 		const u32* src_indices = cluster_indices.data() + c.index_offset;
 		for (u32 j = 0; j < c.index_count; ++j) {
 			ctx.out.indices.push(src_indices[j]);
@@ -522,9 +1148,7 @@ int emitTriangleGroup(ClusterBuildContext& ctx, const DagCluster* group, u32 cou
 		cluster.radius = bounds.radius;
 		ctx.out.clusters.push(cluster);
 	}
-	setGroupParent(ctx.out.groups.back(), simplified);
-	ctx.group_bounds.push(simplified);
-	return (int)ctx.group_id_counter++;
+	return (int)group_id;
 }
 
 void simplifyAndClassifyGroup(const DagCluster* group, u32 group_size, bool is_single_root, const Array<u32>& cluster_indices,
@@ -538,7 +1162,7 @@ void simplifyAndClassifyGroup(const DagCluster* group, u32 group_size, bool is_s
 	if (is_single_root) {
 		DagBounds bounds = group[0].bounds;
 		if (voxel_builder.enabled) {
-			const float avg_edge = voxel_builder.computeAvgEdge(positions, res.merged.data(), res.merged.size());
+			const float avg_edge = computeAvgEdge(positions, res.merged.data(), res.merged.size());
 			const u32 k = voxel_builder.chooseLevel(bounds.error, avg_edge);
 			bounds.error = voxel_builder.levelError(k);
 			res.bounds = bounds;
@@ -565,7 +1189,7 @@ void simplifyAndClassifyGroup(const DagCluster* group, u32 group_size, bool is_s
 	}
 
 	if (voxel_builder.enabled) {
-		const float group_avg_edge = voxel_builder.computeAvgEdge(positions, res.merged.data(), res.merged.size());
+		const float group_avg_edge = computeAvgEdge(positions, res.merged.data(), res.merged.size());
 		if (voxel_builder.shouldSwitchGroup(res.merged.size(), res.simplified.size(), prev_error, error, group_avg_edge)) {
 			const u32 k = voxel_builder.chooseLevel(prev_error, group_avg_edge);
 			bounds.error = voxel_builder.levelError(k);
@@ -588,58 +1212,24 @@ void simplifyAndClassifyGroup(const DagCluster* group, u32 group_size, bool is_s
 	res.stuck = false;
 }
 
+// edges key[i] -> value[i] as a list for each key, without duplicates: the values of key `k` are list[first[k] .. first[k] + count[k])
+void buildAdjacency(const Array<u32>& key, const Array<u32>& value, u32 key_count, Array<u32>& first, Array<u32>& count, Array<u32>& list) {
+	first.resize(key_count + 1);
+	count.resize(key_count);
+	for (u32& f : first) f = 0;
+	for (u32& c : count) c = 0;
+	for (u32 k : key) ++first[k + 1];
+	for (u32 i = 0; i < key_count; ++i) first[i + 1] += first[i];
+	list.resize(key.size());
+	for (u32 i = 0; i < (u32)key.size(); ++i) {
+		const u32 k = key[i];
+		bool exists = false;
+		for (u32 j = 0; j < count[k]; ++j) exists = exists || list[first[k] + j] == value[i];
+		if (!exists) list[first[k] + count[k]++] = value[i];
+	}
+}
+
 } // anonymous namespace
-
-DagBounds dagBoundsMerge(const DagBounds* bounds, u32 count, size_t stride) {
-	const meshopt_Bounds merged = meshopt_computeSphereBounds(&bounds[0].center.x, count, stride, &bounds[0].radius, stride);
-	float error = 0.f;
-	for (u32 i = 0; i < count; ++i) {
-		const auto* b = reinterpret_cast<const DagBounds*>(reinterpret_cast<const char*>(bounds) + i * stride);
-		error = maximum(error, b->error);
-	}
-	return { Vec3(merged.center[0], merged.center[1], merged.center[2]), merged.radius, error };
-}
-
-void closeClusterLevel(ClusterBuildContext& ctx) {
-	if (ctx.level > 0) {
-		ctx.level_ranges.push(ctx.level_first);
-		ctx.level_ranges.push(ctx.out.clusters.size() - ctx.level_first);
-	}
-}
-
-void beginClusterGroup(ClusterBuildContext& ctx, u32 count, int group_depth) {
-	MeshGroupFile group_entry;
-	group_entry.first_cluster = ctx.out.clusters.size();
-	ASSERT(count <= MeshGroupFile::MAX_CLUSTERS);
-	group_entry.cluster_count = count;
-	group_entry.stream_offset = 0;
-	group_entry.stream_size = 0;
-	group_entry.parent_center = Vec3(0);
-	group_entry.parent_radius = 0;
-	group_entry.parent_error = 0;
-	group_entry.center = Vec3(0);
-	group_entry.radius = 0;
-	group_entry.lod_center = Vec3(0);
-	group_entry.lod_radius = 0;
-	group_entry.min_error = 0;
-	ctx.out.groups.push(group_entry);
-	if (group_depth != ctx.level) {
-		if (ctx.level == 0) {
-			// the finest clusters are the first ones, they contain every triangle once
-			ctx.out.leaf_index_count = ctx.out.indices.size();
-			ctx.out.leaf_cluster_count = ctx.out.clusters.size();
-			ctx.leaves_done = true;
-		}
-		closeClusterLevel(ctx);
-		ctx.level = group_depth;
-		ctx.level_first = ctx.out.clusters.size();
-	}
-}
-
-bool buildMeshClusters(Span<const Vec3> positions, Span<const Vec3> normals, Span<const Vec2> uvs, Span<const u32> indices, bool dilate_borders, MeshClusters& out, IAllocator& allocator, const ClusterVoxelSource* voxels) {
-	const ClusterSubmesh submesh = { indices, 0 };
-	return buildMeshClusters(positions, normals, uvs, Span<const ClusterSubmesh>(&submesh, 1), dilate_borders, out, allocator, voxels);
-}
 
 bool buildMeshClusters(Span<const Vec3> positions, Span<const Vec3> normals, Span<const Vec2> uvs, Span<const ClusterSubmesh> submeshes, bool dilate_borders, MeshClusters& out, IAllocator& allocator, const ClusterVoxelSource* voxels) {
 	PROFILE_FUNCTION();
@@ -730,16 +1320,14 @@ bool buildMeshClusters(Span<const Vec3> positions, Span<const Vec3> normals, Spa
 		jobs::forEach(group_count, 1, [&](u32 from, u32 to) {
 			for (u32 i = from; i < to; ++i) {
 				const DagCluster* group = clusters.data() + groups[i].offset;
-				const u32 group_size = groups[i].count;
-				simplifyAndClassifyGroup(group, group_size, groups[i].is_single_root, cluster_indices, cluster_positions, vertex_count, mesh_normals, locks, voxel_builder, results[i]);
+				simplifyAndClassifyGroup(group, groups[i].count, groups[i].is_single_root, cluster_indices, cluster_positions, vertex_count, mesh_normals, locks, voxel_builder, results[i]);
 			}
 		});
 
 		// 2. Emit pre-dilation clusters for this level and stage any groups switching to voxels.
 		for (u32 i = 0; i < group_count; ++i) {
 			const DagCluster* group = clusters.data() + groups[i].offset;
-			const u32 group_size = groups[i].count;
-			results[i].refined = emitTriangleGroup(ctx, group, group_size, cluster_indices, results[i].bounds, depth);
+			results[i].refined = emitTriangleGroup(ctx, group, groups[i].count, cluster_indices, results[i].bounds, depth);
 			if (results[i].to_voxels) {
 				voxel_builder.voxelizeGroup(ctx, results[i].merged.data(), results[i].merged.size(), results[i].refined, results[i].voxel_level);
 			}
@@ -783,106 +1371,15 @@ bool buildMeshClusters(Span<const Vec3> positions, Span<const Vec3> normals, Spa
 
 	if (voxel_builder.enabled) voxel_builder.buildStagedLevels(ctx, depth);
 
-	if (!ctx.leaves_done) {
-		out.leaf_index_count = out.indices.size();
-		out.leaf_cluster_count = out.clusters.size();
-	}
 	closeClusterLevel(ctx);
 	{
 		PROFILE_BLOCK("build cluster levels");
-		if (!buildLod(out, 0, out.leaf_cluster_count)) return false;
 		for (u32 i = 0; i + 1 < (u32)ctx.level_ranges.size(); i += 2) {
 			if (!buildLod(out, ctx.level_ranges[i], ctx.level_ranges[i + 1])) return false;
 		}
 	}
 
 	return true;
-}
-
-static constexpr float QUAT_RANGE = 0.70710678f;
-
-u32 packClusterFrame(const Vec3& normal, const Vec3* tangent) {
-	Vec3 n = normal;
-	const float normal_length = length(n);
-	n = normal_length > 0 ? n * (1.f / normal_length) : Vec3(0, 1, 0);
-
-	Vec3 t = tangent ? *tangent : Vec3(0, 0, 0);
-	t = t - n * dot(n, t);
-	float tangent_length = length(t);
-	if (tangent_length < 1e-4f) {
-		t = fabsf(n.x) < 0.9f ? cross(n, Vec3(1, 0, 0)) : cross(n, Vec3(0, 1, 0));
-		tangent_length = length(t);
-	}
-	t = t * (1.f / tangent_length);
-	const Vec3 b = cross(n, t);
-
-	const float m00 = t.x, m01 = b.x, m02 = n.x;
-	const float m10 = t.y, m11 = b.y, m12 = n.y;
-	const float m20 = t.z, m21 = b.z, m22 = n.z;
-	float q[4];
-	const float trace = m00 + m11 + m22;
-	if (trace > 0) {
-		const float s = sqrtf(trace + 1.f) * 2.f;
-		q[3] = 0.25f * s;
-		q[0] = (m21 - m12) / s;
-		q[1] = (m02 - m20) / s;
-		q[2] = (m10 - m01) / s;
-	}
-	else if (m00 > m11 && m00 > m22) {
-		const float s = sqrtf(1.f + m00 - m11 - m22) * 2.f;
-		q[3] = (m21 - m12) / s;
-		q[0] = 0.25f * s;
-		q[1] = (m01 + m10) / s;
-		q[2] = (m02 + m20) / s;
-	}
-	else if (m11 > m22) {
-		const float s = sqrtf(1.f + m11 - m00 - m22) * 2.f;
-		q[3] = (m02 - m20) / s;
-		q[0] = (m01 + m10) / s;
-		q[1] = 0.25f * s;
-		q[2] = (m12 + m21) / s;
-	}
-	else {
-		const float s = sqrtf(1.f + m22 - m00 - m11) * 2.f;
-		q[3] = (m10 - m01) / s;
-		q[0] = (m02 + m20) / s;
-		q[1] = (m12 + m21) / s;
-		q[2] = 0.25f * s;
-	}
-	const float q_length = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-	for (float& v : q) v /= q_length;
-
-	u32 largest = 0;
-	for (u32 i = 1; i < 4; ++i) {
-		if (fabsf(q[i]) > fabsf(q[largest])) largest = i;
-	}
-	const float sign = q[largest] < 0 ? -1.f : 1.f;
-	u32 packed = largest << 30;
-	u32 shift = 0;
-	for (u32 i = 0; i < 4; ++i) {
-		if (i == largest) continue;
-		const float v = clamp(q[i] * sign / QUAT_RANGE, -1.f, 1.f);
-		const i32 iv = (i32)floorf(v * 511.f + 0.5f);
-		packed |= (u32(iv) & 0x3ff) << shift;
-		shift += 10;
-	}
-	return packed;
-}
-
-void unpackClusterFrame(u32 packed, Vec3& normal, Vec3& tangent) {
-	const u32 largest = packed >> 30;
-	float abc[3];
-	for (u32 i = 0; i < 3; ++i) {
-		const i32 v = (i32)((packed >> (i * 10)) & 0x3ff);
-		abc[i] = float(v >= 512 ? v - 1024 : v) * (QUAT_RANGE / 511.f);
-	}
-	const float d = sqrtf(maximum(0.f, 1.f - (abc[0] * abc[0] + abc[1] * abc[1] + abc[2] * abc[2])));
-	float q[4];
-	u32 next = 0;
-	for (u32 i = 0; i < 4; ++i) q[i] = i == largest ? d : abc[next++];
-	const float x = q[0], y = q[1], z = q[2], w = q[3];
-	normal = Vec3(2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y));
-	tangent = Vec3(1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y));
 }
 
 bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, IAllocator& allocator) {
@@ -914,9 +1411,9 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 
 	out.vertex_headers.clear();
 	out.vertex_words.clear();
-	out.local_indices.resize(out.indices.size());
-	out.vertex_count = 0;
-	out.leaf_vertex_count = 0;
+	out.local_indices.clear();
+	out.local_indices.reserve(out.indices.size());
+	out.group_index_offsets.resize(out.groups.size() + 1);
 
 	Array<u32> local_of(allocator);
 	local_of.resize(vertex_count);
@@ -926,7 +1423,7 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 
 	u64 bit_cursor = 0;
 	u64 group_start_bit = 0;
-	u32 current_group = MeshClusters::NO_GROUP;
+	u32 current_group = MeshClusterGPU::NO_GROUP;
 	auto align_cursor = [&]() { bit_cursor = (bit_cursor + 31) & ~u64(31); };
 	auto write_bits = [&](u32 value, u32 count) {
 		if (count == 0) return;
@@ -939,25 +1436,35 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 	};
 
 	for (u32 ci = 0; ci < cluster_count; ++ci) {
-		const MeshClusterGPU& cluster = out.clusters[ci];
-		if (cluster.group >= (u32)out.groups.size() || (current_group != MeshClusters::NO_GROUP && cluster.group < current_group)) {
+		MeshClusterGPU& cluster = out.clusters[ci];
+		if (cluster.group >= (u32)out.groups.size() || (current_group != MeshClusterGPU::NO_GROUP && cluster.group < current_group)) {
 			logError("Cluster ", ci, " has an invalid group");
 			return false;
 		}
 		if (cluster.group != current_group) {
 			align_cursor();
-			if (current_group != MeshClusters::NO_GROUP) out.groups[current_group].stream_size = checkedStreamSize(bit_cursor / 8 - out.groups[current_group].stream_offset);
+			const u32 idx_at = (u32)out.local_indices.size();
+			if (current_group != MeshClusterGPU::NO_GROUP) {
+				out.groups[current_group].stream_size = checkedStreamSize(bit_cursor / 8 - out.groups[current_group].stream_offset);
+				for (u32 g = current_group + 1; g <= cluster.group; ++g) out.group_index_offsets[g] = idx_at;
+			}
+			else {
+				for (u32 g = 0; g <= cluster.group; ++g) out.group_index_offsets[g] = 0;
+			}
 			current_group = cluster.group;
 			group_start_bit = bit_cursor;
 			out.groups[current_group].stream_offset = (u32)(bit_cursor / 8);
 		}
 		const u32 idx_count = clusterIndexCount(cluster);
+		const u32 orig_first = cluster.first_index;
+		cluster.first_index = (u32)out.local_indices.size() - out.group_index_offsets[current_group];
+
 		if (idx_count == 0) {
-			if (cluster.first_index >= (u32)out.voxel_clusters.size()) {
+			if (orig_first >= (u32)out.voxel_clusters.size()) {
 				logError("Cluster ", ci, " has no triangles and no voxels");
 				return false;
 			}
-			const MeshVoxelCluster& voxel = out.voxel_clusters[cluster.first_index];
+			const MeshVoxelCluster& voxel = out.voxel_clusters[orig_first];
 			align_cursor();
 			if (bit_cursor + u64(voxel.word_count) * 32 >= (1ull << 32)) {
 				logError("Vertices of clusters are larger than 512 MB");
@@ -980,26 +1487,26 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 		vertices.clear();
 		cluster_lattice.clear();
 		for (u32 k = 0; k < idx_count; ++k) {
-			const u32 g = out.indices[cluster.first_index + k];
+			const u32 g = out.indices[orig_first + k];
 			if (local_of[g] == INVALID_INDEX) {
 				local_of[g] = (u32)vertices.size();
 				vertices.push(g);
 				i32 p[3];
-				to_lattice(out.index_positions.empty() ? source.positions[g] : out.index_positions[cluster.first_index + k], p);
+				to_lattice(out.index_positions.empty() ? source.positions[g] : out.index_positions[orig_first + k], p);
 				cluster_lattice.push(p[0]);
 				cluster_lattice.push(p[1]);
 				cluster_lattice.push(p[2]);
 			}
-			out.local_indices[cluster.first_index + k] = (u16)local_of[g];
-		}
-		if ((u32)vertices.size() > MeshClusters::MAX_CLUSTER_VERTICES) {
-			logError("Cluster ", ci, " has ", (u32)vertices.size(), " vertices");
-			return false;
+			if (local_of[g] >= MAX_CLUSTER_VERTICES) {
+				for (u32 v : vertices) local_of[v] = INVALID_INDEX;
+				logError("Cluster ", ci, " has more than ", MAX_CLUSTER_VERTICES, " vertices");
+				return false;
+			}
+			out.local_indices.push((u8)local_of[g]);
 		}
 		for (u32 g : vertices) local_of[g] = INVALID_INDEX;
 
-		MeshClusterVertexGPU header;
-		memset(&header, 0, sizeof(header));
+		MeshClusterVertexGPU header = {};
 		i32 mn[3] = { 0x7fffFFFF, 0x7fffFFFF, 0x7fffFFFF };
 		i32 mx[3] = { -0x7fffFFFF, -0x7fffFFFF, -0x7fffFFFF };
 		Vec2 uv_min(FLT_MAX, FLT_MAX), uv_max(-FLT_MAX, -FLT_MAX);
@@ -1010,8 +1517,8 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 				mx[a] = maximum(mx[a], cluster_lattice[v * 3 + a]);
 			}
 			if (source.uvs) {
-				uv_min = Vec2(minimum(uv_min.x, source.uvs[g].x), minimum(uv_min.y, source.uvs[g].y));
-				uv_max = Vec2(maximum(uv_max.x, source.uvs[g].x), maximum(uv_max.y, source.uvs[g].y));
+				uv_min = minimum(uv_min, source.uvs[g]);
+				uv_max = maximum(uv_max, source.uvs[g]);
 			}
 		}
 		u32 bits[3];
@@ -1019,7 +1526,7 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 			const u32 range = u32(mx[a] - mn[a]);
 			bits[a] = 0;
 			while (bits[a] < 32 && (range >> bits[a]) != 0) ++bits[a];
-			if (bits[a] > MeshClusters::MAX_POSITION_BITS) {
+			if (bits[a] > MAX_CLUSTER_POSITION_BITS) {
 				logError("Cluster ", ci, " is too large for its positions");
 				return false;
 			}
@@ -1065,16 +1572,118 @@ bool packClusterVertices(const ClusterVertexSource& source, MeshClusters& out, I
 			if (source.ao) write_bits(source.ao[g] & 0xff, 8);
 			if (source.colors) write_bits(source.colors[g], 32);
 		}
-		out.vertex_count += (u32)vertices.size();
 		out.vertex_headers.push(header);
-		if (ci + 1 == out.leaf_cluster_count) out.leaf_vertex_count = out.vertex_count;
+	}
+
+	for (u32 g = (current_group == MeshClusterGPU::NO_GROUP ? 0 : current_group + 1); g <= (u32)out.groups.size(); ++g) {
+		out.group_index_offsets[g] = (u32)out.local_indices.size();
 	}
 
 	// shaders read two words at any bit
 	const u32 words = (u32)((bit_cursor + 31) >> 5) + 2;
 	while ((u32)out.vertex_words.size() < words) out.vertex_words.push(0);
-	if (current_group != MeshClusters::NO_GROUP) out.groups[current_group].stream_size = checkedStreamSize(u64(words) * 4 - out.groups[current_group].stream_offset);
+	if (current_group != MeshClusterGPU::NO_GROUP) out.groups[current_group].stream_size = checkedStreamSize(u64(words) * 4 - out.groups[current_group].stream_offset);
 
+	return true;
+}
+
+bool buildMeshPages(const MeshClusterGPU* clusters, u32 cluster_count, const MeshGroupFile* groups, u32 group_count, MeshPages& out, IAllocator& allocator) {
+	PROFILE_FUNCTION();
+	out.pages.clear();
+	out.parents.clear();
+	out.children.clear();
+	out.root_bytes = 0;
+	if (group_count == 0) return false;
+
+	Array<u32> group_index_bytes(allocator);
+	group_index_bytes.resize(group_count);
+	for (u32& b : group_index_bytes) b = 0;
+	for (u32 i = 0; i < cluster_count; ++i) {
+		if (clusters[i].group >= group_count) return false;
+		if (clusters[i].refined_group != MeshClusterGPU::NO_GROUP && clusters[i].refined_group >= group_count) return false;
+		group_index_bytes[clusters[i].group] += clusterIndexCount(clusters[i]);
+	}
+
+	// Permanent groups are never unloaded: groups without a parent (coarsest level or stuck groups) plus the coarsest of the others up to PERMANENT_BYTES.
+	auto payload_bytes = [&](u32 g) -> u64 { return u64(groups[g].stream_size) + u64(group_index_bytes[g]); };
+	Array<u8> permanent(allocator);
+	permanent.resize(group_count);
+	u64 permanent_bytes = 0;
+	for (u32 g = 0; g < group_count; ++g) {
+		permanent[g] = groups[g].parent_error >= 1e30f ? 1 : 0;
+		if (permanent[g]) permanent_bytes += payload_bytes(g);
+	}
+	out.root_bytes = (u32)minimum(permanent_bytes, (u64)0xffFFffFFu);
+	for (u32 g = group_count; g > 0;) {
+		--g;
+		if (permanent[g]) continue;
+		const u64 bytes = payload_bytes(g);
+		if (permanent_bytes + bytes > MeshPageFile::PERMANENT_BYTES) break;
+		permanent[g] = 1;
+		permanent_bytes += bytes;
+	}
+
+	Array<u32> group_page(allocator);
+	group_page.resize(group_count);
+	u64 page_bytes = 0;
+	for (u32 g = 0; g < group_count; ++g) {
+		const u64 bytes = payload_bytes(g);
+		const u32 is_permanent = permanent[g] ? 1 : 0;
+		if (out.pages.empty() || out.pages.back().permanent != is_permanent || (page_bytes > 0 && page_bytes + bytes > MeshPageFile::PAGE_BYTES)) {
+			out.pages.push(MeshPageFile{g, 0, is_permanent, 0, 0, 0, 0});
+			page_bytes = 0;
+		}
+		out.pages.back().group_count++;
+		group_page[g] = (u32)out.pages.size() - 1;
+		page_bytes += bytes;
+	}
+
+	// Page priority: largest parent_error among its groups (non-negative floats compare as u32). Permanent pages are never requested.
+	Array<float> page_error(allocator);
+	page_error.resize((u32)out.pages.size());
+	for (float& e : page_error) e = 0;
+	for (u32 g = 0; g < group_count; ++g) {
+		const float e = groups[g].parent_error;
+		if (e > 0 && e < 1e30f) page_error[group_page[g]] = maximum(page_error[group_page[g]], e);
+	}
+	for (u32 p = 0; p < (u32)out.pages.size(); ++p) {
+		if (out.pages[p].permanent) out.pages[p].priority = 0xffFFffFFu;
+		else memcpy(&out.pages[p].priority, &page_error[p], sizeof(u32));
+	}
+
+	Array<u32> child_page(allocator), parent_page(allocator);
+	for (u32 i = 0; i < cluster_count; ++i) {
+		if (clusters[i].refined_group == MeshClusterGPU::NO_GROUP) continue;
+		const u32 c = group_page[clusters[i].refined_group];
+		const u32 p = group_page[clusters[i].group];
+		if (c == p) continue;
+		if (p < c) return false;	// must follow level order so there are no cycles
+		child_page.push(c);
+		parent_page.push(p);
+	}
+	Array<u32> first(allocator), count(allocator), list(allocator);
+	buildAdjacency(child_page, parent_page, (u32)out.pages.size(), first, count, list);
+	for (u32 p = 0; p < (u32)out.pages.size(); ++p) {
+		out.pages[p].parent_first = (u32)out.parents.size();
+		out.pages[p].parent_count = count[p];
+		for (u32 j = 0; j < count[p]; ++j) {
+			out.parents.push(list[first[p] + j]);
+			++out.pages[list[first[p] + j]].child_count;
+		}
+	}
+	u32 child_at = 0;
+	for (MeshPageFile& page : out.pages) {
+		page.child_first = child_at;
+		child_at += page.child_count;
+		page.child_count = 0;
+	}
+	out.children.resize(out.parents.size());
+	for (u32 p = 0; p < (u32)out.pages.size(); ++p) {
+		for (u32 j = 0; j < out.pages[p].parent_count; ++j) {
+			MeshPageFile& parent = out.pages[out.parents[out.pages[p].parent_first + j]];
+			out.children[parent.child_first + parent.child_count++] = p;
+		}
+	}
 	return true;
 }
 

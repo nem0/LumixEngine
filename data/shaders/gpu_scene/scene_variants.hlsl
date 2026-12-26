@@ -192,6 +192,14 @@ void count(uint index, uint lane) {
 
 #else // SCATTER
 
+void writeDrawCommand(uint draw_group, uint cmd_idx, uint slot, uint index_count, uint first_index, uint base_vertex) {
+	const uint slice = (u.draw_cmd_first_slice + draw_group) & u.draw_cmd_slice_mask;
+	const uint cmd_at = (slice * u.draw_cmd_capacity + cmd_idx) * COMMAND_STRIDE;
+	RWByteAddressBuffer cmds = bindless_rw_buffers[u.draw_commands];
+	cmds.Store4(cmd_at, uint4(slot, index_count, 1u, first_index));			// draw id, index count, instance count, first index
+	cmds.Store2(cmd_at + COMMAND_BASE_VERTEX, uint2(base_vertex, slot));	// base vertex, base instance (= draw id for Vulkan)
+}
+
 // a mesh without clusters writes its instance and its DrawIndexedIndirect command directly into the draw group's slice of u.draw_commands
 void writeMeshInstance(RWByteAddressBuffer output, uint o, uint slot, uint draw_group, uint cmd_idx, uint4 entry, uint material) {
 	const uint model = entry.w != 0
@@ -203,12 +211,7 @@ void writeMeshInstance(RWByteAddressBuffer output, uint o, uint slot, uint draw_
 	if (entry.w == 0 && u.bone_table != 0) bones = bindless_buffers[u.bone_table].Load(u.bone_table_offset + entry.x * 4);
 	output.Store4(o + DRAW_INSTANCE_SLOT, uint4(entry.x, entry.w, material, mesh_info.y));
 	output.Store(o + DRAW_INSTANCE_BONES, bones);
-
-	const uint slice = (u.draw_cmd_first_slice + draw_group) & u.draw_cmd_slice_mask;
-	const uint cmd_at = (slice * u.draw_cmd_capacity + cmd_idx) * COMMAND_STRIDE;
-	RWByteAddressBuffer cmds = bindless_rw_buffers[u.draw_commands];
-	cmds.Store4(cmd_at, uint4(slot, mesh_info.z, 1u, mesh_info.x));	// draw id, index count, instance count, first index
-	cmds.Store2(cmd_at + COMMAND_BASE_VERTEX, uint2(mesh_info.y, slot));	// base vertex, base instance (= draw id for Vulkan)
+	writeDrawCommand(draw_group, cmd_idx, slot, mesh_info.z, mesh_info.x, mesh_info.y);
 }
 
 // the addresses of the stream, the indices and the header of a cluster are resolved once here, so the vertex pulling skips the chain of loads,
@@ -226,12 +229,7 @@ void writeClusterInstance(RWByteAddressBuffer output, uint o, uint slot, uint dr
 	const uint index_count = indices.y & CLUSTER_INDEX_COUNT_MASK;
 	output.Store4(o + DRAW_INSTANCE_SLOT, uint4(entry.x, entry.w, material, cluster));
 	output.Store4(o + DRAW_INSTANCE_CLUSTER_DATA, uint4(group_address.x, index_address, header_address, index_count));
-
-	const uint slice = (u.draw_cmd_first_slice + draw_group) & u.draw_cmd_slice_mask;
-	const uint cmd_at = (slice * u.draw_cmd_capacity + cmd_idx) * COMMAND_STRIDE;
-	RWByteAddressBuffer cmds = bindless_rw_buffers[u.draw_commands];
-	cmds.Store4(cmd_at, uint4(slot, index_count, 1u, index_address >> 1));	// draw id, index count, instance count, first index
-	cmds.Store2(cmd_at + COMMAND_BASE_VERTEX, uint2(0u, slot));				// base vertex, base instance (= draw id for Vulkan)
+	writeDrawCommand(draw_group, cmd_idx, slot, index_count, index_address >> 1, 0u);
 }
 
 void scatter(uint index, uint lane) {
@@ -362,10 +360,7 @@ void scan(uint g) {
 	}
 
 	// all the lanes of the wave are active here
-	const uint wave_size = WaveActiveSum(size);
-	uint wave_base = 0;
-	if (WaveIsFirstLane() && wave_size > 0) counters.InterlockedAdd(COUNTERS_OUT_CURSOR_AT, wave_size, wave_base);
-	const uint base = WaveReadLaneFirst(wave_base) + WavePrefixSum(size);
+	const uint base = waveAppend(counters, COUNTERS_OUT_CURSOR_AT, size);
 	const uint kept = base < u.out_capacity ? min(size, u.out_capacity - base) : 0;
 
 	// still all the lanes of the wave

@@ -63,17 +63,17 @@ fn fmt_put_range(b : *FmtBuf, src : []const u8, beg : i64, end_pos : i64) : bool
 fn fmt_put_indent(b : *FmtBuf, depth : i32) : bool {
 	var count : i32 = depth * 4;
 	for i in 0..count {
-		if not fmt_putc(b, 32) { return false; }
+		if not fmt_putc(b, ' ') { return false; }
 	}
 	return true;
 }
 
 fn fmt_newline(f : *EvoxFormatter) : void {
-	while f.out.len > 0 and fmt_last(&f.out) == 32 {
+	while f.out.len > 0 and fmt_last(&f.out) == ' ' {
 		f.out.len -= 1;
 	}
-	if f.out.len > 0 and fmt_last(&f.out) != 10 {
-		_ = fmt_putc(&f.out, 10);
+	if f.out.len > 0 and fmt_last(&f.out) != '\n' {
+		_ = fmt_putc(&f.out, '\n');
 	}
 	f.line_start = true;
 	f.space = false;
@@ -84,8 +84,8 @@ fn fmt_start(f : *EvoxFormatter, add_space : bool) : void {
 		_ = fmt_put_indent(&f.out, f.indent);
 		f.line_start = false;
 	}
-	if add_space and f.space and f.out.len > 0 and fmt_last(&f.out) != 10 {
-		_ = fmt_putc(&f.out, 32);
+	if add_space and f.space and f.out.len > 0 and fmt_last(&f.out) != '\n' {
+		_ = fmt_putc(&f.out, ' ');
 	}
 	f.space = false;
 }
@@ -96,14 +96,14 @@ fn fmt_gap(f : *EvoxFormatter, src : []const u8, beg : i64, end_pos : i64) : voi
 	var p : i64 = beg;
 	while p < end_pos {
 		var ch : u8 = src[p];
-		if ch == 10 {
+		if ch == '\n' {
 			newline_count += 1;
 			newline_before_comment = true;
 		}
-		if ch == 47 and p + 1 < end_pos and src[p + 1] == 47 {
+		if ch == '/' and p + 1 < end_pos and src[p + 1] == '/' {
 			if newline_before_comment { fmt_newline(f); }
 			fmt_start(f, not f.line_start);
-			while p < end_pos and src[p] != 10 {
+			while p < end_pos and src[p] != '\n' {
 				_ = fmt_putc(&f.out, src[p]);
 				p += 1;
 			}
@@ -119,7 +119,7 @@ fn fmt_gap(f : *EvoxFormatter, src : []const u8, beg : i64, end_pos : i64) : voi
 		if not f.line_start { fmt_newline(f); }
 		var i : i32 = 1;
 		while i < newline_count {
-			_ = fmt_putc(&f.out, 10);
+			_ = fmt_putc(&f.out, '\n');
 			i += 1;
 		}
 		f.line_start = true;
@@ -129,14 +129,14 @@ fn fmt_gap(f : *EvoxFormatter, src : []const u8, beg : i64, end_pos : i64) : voi
 
 fn fmt_token(f : *EvoxFormatter, t : Token, src : []const u8, beg : i64, end_pos : i64) : void {
 	if f.after_function {
-		if f.out.len >= 1 and fmt_last(&f.out) == 10 and (f.out.len < 2 or fmt_at(&f.out, f.out.len - 2) != 10) {
-			_ = fmt_putc(&f.out, 10);
+		if f.out.len >= 1 and fmt_last(&f.out) == '\n' and (f.out.len < 2 or fmt_at(&f.out, f.out.len - 2) != '\n') {
+			_ = fmt_putc(&f.out, '\n');
 		}
 		f.after_function = false;
 	}
 	if t.type == .FN {
-		if f.out.len >= 1 and fmt_last(&f.out) == 10 and (f.out.len < 2 or fmt_at(&f.out, f.out.len - 2) != 10) {
-			_ = fmt_putc(&f.out, 10);
+		if f.out.len >= 1 and fmt_last(&f.out) == '\n' and (f.out.len < 2 or fmt_at(&f.out, f.out.len - 2) != '\n') {
+			_ = fmt_putc(&f.out, '\n');
 		}
 		f.function_pending = true;
 	}
@@ -160,11 +160,11 @@ fn fmt_token(f : *EvoxFormatter, t : Token, src : []const u8, beg : i64, end_pos
 					f.line_start = false;
 				}
 				if f.space { f.space = false; }
-				_ = fmt_putc(&f.out, 123);
+				_ = fmt_putc(&f.out, '{');
 				f.space = false;
 			} else {
 				fmt_start(f, true);
-				_ = fmt_putc(&f.out, 123);
+				_ = fmt_putc(&f.out, '{');
 				if f.parens == 0 {
 					f.indent += 1;
 					fmt_newline(f);
@@ -175,28 +175,28 @@ fn fmt_token(f : *EvoxFormatter, t : Token, src : []const u8, beg : i64, end_pos
 		case .RIGHT_BRACE:
 			if f.brackets > 0 and f.parens == 0 {
 				fmt_start(f, false);
-				_ = fmt_putc(&f.out, 125);
+				_ = fmt_putc(&f.out, '}');
 			} else if f.parens == 0 {
 				fmt_newline(f);
 				if f.indent > 0 { f.indent -= 1; }
 				fmt_start(f, false);
-				_ = fmt_putc(&f.out, 125);
+				_ = fmt_putc(&f.out, '}');
 				if f.function_body and f.indent == 0 {
 					f.after_function = true;
 					f.function_body = false;
 				}
 			} else {
 				fmt_start(f, true);
-				_ = fmt_putc(&f.out, 125);
+				_ = fmt_putc(&f.out, '}');
 			}
 			f.space = true;
 		case .SEMICOLON:
 			fmt_start(f, false);
-			_ = fmt_putc(&f.out, 59);
+			_ = fmt_putc(&f.out, ';');
 			fmt_newline(f);
 		case .COMMA:
 			fmt_start(f, false);
-			_ = fmt_putc(&f.out, 44);
+			_ = fmt_putc(&f.out, ',');
 			f.space = true;
 		case .LEFT_PAREN:
 			var kw_paren : bool = f.previous == .IF or f.previous == .WHILE or f.previous == .FOR or f.previous == .MATCH or f.previous == .SIZEOF or f.previous == .ALIGNOF or f.previous == .TYPEOF;
@@ -228,7 +228,7 @@ fn fmt_token(f : *EvoxFormatter, t : Token, src : []const u8, beg : i64, end_pos
 			_ = fmt_put_range(&f.out, src, beg, end_pos);
 		case .COLON:
 			fmt_start(f, false);
-			_ = fmt_putc(&f.out, 58);
+			_ = fmt_putc(&f.out, ':');
 			f.space = f.brackets == 0;
 		case .EQUAL:
 			fmt_start(f, true);
@@ -298,12 +298,12 @@ fn fmt_collapse_call_arg_braces(b : *FmtBuf) : void {
 	var u8s : []u8 = b.data as []u8;
 	var pos : i64 = 0;
 	while pos + 1 < b.len {
-		if u8s[pos] == 125 and u8s[pos + 1] == 10 {
+		if u8s[pos] == '}' and u8s[pos + 1] == '\n' {
 			var close : i64 = pos + 2;
-			while close < b.len and (u8s[close] == 32 or u8s[close] == 9) {
+			while close < b.len and (u8s[close] == ' ' or u8s[close] == '\t') {
 				close += 1;
 			}
-			if close + 1 < b.len and u8s[close] == 41 and u8s[close + 1] == 59 {
+			if close + 1 < b.len and u8s[close] == ')' and u8s[close + 1] == ';' {
 				var rm : i64 = close - (pos + 1);
 				var dst : i64 = pos + 1;
 				var src_i : i64 = close;
@@ -338,7 +338,7 @@ fn format_source(src : []const u8, out_buf : []byte) : i64 {
 	var src_base : u64 = (src as []byte) as cptr as u64;
 	var cursor : i64 = 0;
 	while true {
-		var t : Token = tok_next(&tok);
+		var t : Token = next(&tok);
 		if t.type == .END_OF_FILE { break; }
 		var tok_beg : i64 = (((t.value as []byte) as cptr as u64) - src_base) as i64;
 		var tok_end : i64 = tok_beg + (t.value.length as i64);

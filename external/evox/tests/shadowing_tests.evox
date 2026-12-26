@@ -1,0 +1,650 @@
+import "../tests/harness"
+
+fn shadowing_tests() : void {
+	rejects("FirstClassFunctionLiteralShadowsFunctionName", "
+fn foo() : i32 {
+	return 7;
+}
+
+const foo = fn() : i32 {
+	return 1;
+};
+
+fn main() : i32 {
+	return foo();
+}
+	");
+
+	rejects("LocalVariableShadowsFunctionName", "
+fn foo() : i32 {
+	return 7;
+}
+
+fn main() : i32 {
+	var foo : i32 = 42;
+	return foo;
+}
+	");
+
+	rejects("LocalFunctionTypedVariableShadowsFunctionName", "
+fn foo(v : bool) : i32 {
+	return 7;
+}
+
+fn bar(v : i32) : i32 {
+	return v + 1;
+}
+
+fn main() : i32 {
+	const foo : fn(i32) : i32 = bar;
+	return foo(41);
+}
+	");
+
+	rejects("BytecodeLocalVariableShadowsFunctionName", "
+fn foo() : i32 {
+	return 7;
+}
+
+fn main() : i32 {
+	var foo : i32 = 42;
+	return foo;
+}
+	");
+
+	rejects("ComptimeShadowsPrimitiveTypeFails", "
+comptime i32 = 1;
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("ComptimeBindingCanNotBeShadowedByLocalFails", "
+comptime N = 32;
+
+fn main() : i32 {
+	var N : i32 = 1;
+	return N;
+}
+	");
+
+	rejects("ComptimeBindingCanNotShadowGlobalFails", "
+var N : i32 = 1;
+comptime N = 32;
+
+fn main() : i32 {
+	return N;
+}
+	");
+
+	rejects("ExternFnDuplicateSameFile", "
+extern fn foo() : i32;	
+extern fn foo() : i32;	
+fn main() : void {
+	foo();
+}
+	");
+
+	rejects("ExternGlobalCollision", "
+extern fn foo() : i32;	
+const foo = 1;
+fn main() : void {
+	foo();
+}
+	");
+
+	rejects("ExternFnCollision", "
+extern fn foo() : i32;	
+fn foo() : void {}
+fn main() : void {
+	foo();
+}
+	");
+
+	rejects("LocalVarShadowsGlobalVarFails", "
+var x : i32 = 1;
+
+fn main() : i32 {
+	var x : i32 = 2;
+	return x;
+}
+	");
+
+	rejects("LocalVarShadowsGlobalConstFails", "
+const x : i32 = 1;
+
+fn main() : i32 {
+	var x : i32 = 2;
+	return x;
+}
+	");
+
+	rejects("LocalConstShadowsGlobalVarFails", "
+var x : i32 = 1;
+
+fn main() : i32 {
+	const x : i32 = 2;
+	return x;
+}
+	");
+
+	rejects("LocalConstShadowsGlobalConstFails", "
+const x : i32 = 1;
+
+fn main() : i32 {
+	const x : i32 = 2;
+	return x;
+}
+	");
+
+	rejects("LocalConstShadowsComptimeFails", "
+comptime N = 32;
+
+fn main() : i32 {
+	const N : i32 = 1;
+	return N;
+}
+	");
+
+	rejects("ComptimeShadowsGlobalConstFails", "
+const x : i32 = 1;
+comptime x = 32;
+
+fn main() : i32 {
+	return x;
+}
+	");
+
+	rejects("ComptimeShadowsStructFails", "
+struct Foo { x : i32; }
+comptime Foo = 1;
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("ComptimeShadowsEnumFails", "
+enum Foo { A, B }
+comptime Foo = 1;
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("StructShadowsFnFails", "
+fn Foo() : i32 { return 0; }
+struct Foo { x : i32; }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("EnumShadowsFnFails", "
+fn Foo() : i32 { return 0; }
+enum Foo { A, B }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("FnShadowsStructFails", "
+struct Foo { x : i32; }
+fn Foo() : i32 { return 0; }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("FnShadowsEnumFails", "
+enum Foo { A, B }
+fn Foo() : i32 { return 0; }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("StructShadowsComptimeFails", "
+comptime Foo = 1;
+struct Foo { x : i32; }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("EnumShadowsComptimeFails", "
+comptime Foo = 1;
+enum Foo { A, B }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("VarShadowsStructFails", "
+struct Foo { x : i32; }
+var Foo : i32 = 1;
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("VarShadowsEnumFails", "
+enum Foo { A, B }
+var Foo : i32 = 1;
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("ConstShadowsStructFails", "
+struct Foo { x : i32; }
+const Foo : i32 = 1;
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("ConstShadowsEnumFails", "
+enum Foo { A, B }
+const Foo : i32 = 1;
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("StructShadowsVarFails", "
+var Foo : i32 = 1;
+struct Foo { x : i32; }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("StructShadowsConstFails", "
+const Foo : i32 = 1;
+struct Foo { x : i32; }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("EnumShadowsVarFails", "
+var Foo : i32 = 1;
+enum Foo { A, B }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("EnumShadowsConstFails", "
+const Foo : i32 = 1;
+enum Foo { A, B }
+
+fn main() : i32 {
+	return 0;
+}
+	");
+
+	rejects("LocalVarShadowsStructFails", "
+struct Foo { x : i32; }
+
+fn main() : i32 {
+	var Foo : i32 = 1;
+	return Foo;
+}
+	");
+
+	rejects("LocalVarShadowsEnumFails", "
+enum Foo { A, B }
+
+fn main() : i32 {
+	var Foo : i32 = 1;
+	return Foo;
+}
+	");
+
+	rejects("LocalConstShadowsStructFails", "
+struct Foo { x : i32; }
+
+fn main() : i32 {
+	const Foo : i32 = 1;
+	return Foo;
+}
+	");
+
+	rejects("LocalConstShadowsEnumFails", "
+enum Foo { A, B }
+
+fn main() : i32 {
+	const Foo : i32 = 1;
+	return Foo;
+}
+	");
+
+	rejects("VarShadowsFnFails", "
+fn foo() : i32 { return 0; }
+var foo : i32 = 1;
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("ConstShadowsFnFails", "
+fn foo() : i32 { return 0; }
+const foo : i32 = 1;
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("FnShadowsVarFails", "
+var foo : i32 = 1;
+fn foo() : i32 { return 0; }
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("FnShadowsConstFails", "
+const foo : i32 = 1;
+fn foo() : i32 { return 0; }
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("VarShadowsConstFails", "
+const x : i32 = 1;
+var x : i32 = 2;
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("ConstShadowsVarFails", "
+var x : i32 = 1;
+const x : i32 = 2;
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("StructShadowsEnumFails", "
+enum Foo { A, B }
+struct Foo { x : i32; }
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("EnumShadowsStructFails", "
+struct Foo { x : i32; }
+enum Foo { A, B }
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("ComptimeShadowsFnFails", "
+fn foo() : i32 { return 0; }
+comptime foo = 1;
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("FnShadowsComptimeFails", "
+comptime N = 1;
+fn N() : i32 { return 0; }
+
+fn main() : i32 { return 0; }
+	");
+
+	rejects("ExternFnShadowsVarFails", "
+var foo : i32 = 1;
+extern fn foo() : i32;
+
+fn main() : void {}
+	");
+
+	rejects("ExternFnShadowsConstFails", "
+const foo : i32 = 1;
+extern fn foo() : i32;
+
+fn main() : void {}
+	");
+
+	rejects("ExternFnShadowsStructFails", "
+struct foo { x : i32; }
+extern fn foo() : i32;
+
+fn main() : void {}
+	");
+
+	rejects("ExternFnShadowsEnumFails", "
+enum foo { A, B }
+extern fn foo() : i32;
+
+fn main() : void {}
+	");
+
+	rejects("ExternFnShadowsComptimeFails", "
+comptime foo = 1;
+extern fn foo() : i32;
+
+fn main() : void {}
+	");
+
+	rejects("VarShadowsExternFnFails", "
+extern fn foo() : i32;
+var foo : i32 = 1;
+
+fn main() : void {}
+	");
+
+	rejects("ConstShadowsExternFnFails", "
+extern fn foo() : i32;
+const foo : i32 = 1;
+
+fn main() : void {}
+	");
+
+	rejects("StructShadowsExternFnFails", "
+extern fn foo() : i32;
+struct foo { x : i32; }
+
+fn main() : void {}
+	");
+
+	rejects("EnumShadowsExternFnFails", "
+extern fn foo() : i32;
+enum foo { A, B }
+
+fn main() : void {}
+	");
+
+	rejects("ComptimeShadowsExternFnFails", "
+extern fn foo() : i32;
+comptime foo = 1;
+
+fn main() : void {}
+	");
+
+	rejects("LocalConstShadowsComptimeFnFails", "
+fn foo() : i32 { return 0; }
+
+fn main() : i32 {
+	const foo : i32 = 1;
+	return foo;
+}
+	");
+
+	rejects("LocalVarShadowsExternFnFails", "
+extern fn foo() : i32;
+
+fn main() : i32 {
+	var foo : i32 = 1;
+	return foo;
+}
+	");
+
+	rejects("LocalConstShadowsExternFnFails", "
+extern fn foo() : i32;
+
+fn main() : i32 {
+	const foo : i32 = 1;
+	return foo;
+}
+	");
+
+	rejects("ParamShadowsGlobalVarFails", "
+var x : i32 = 1;
+
+fn foo(x : i32) : i32 { return x; }
+
+fn main() : i32 { return foo(0); }
+	");
+
+	rejects("ParamShadowsGlobalConstFails", "
+const x : i32 = 1;
+
+fn foo(x : i32) : i32 { return x; }
+
+fn main() : i32 { return foo(0); }
+	");
+
+	rejects("ParamShadowsGlobalComptimeFails", "
+comptime N = 1;
+
+fn foo(N : i32) : i32 { return N; }
+
+fn main() : i32 { return foo(0); }
+	");
+
+	rejects("ParamShadowsGlobalFnFails", "
+fn bar() : i32 { return 0; }
+
+fn foo(bar : i32) : i32 { return bar; }
+
+fn main() : i32 { return foo(0); }
+	");
+
+	rejects("ParamShadowsStructFails", "
+struct Foo { x : i32; }
+
+fn bar(Foo : i32) : i32 { return Foo; }
+
+fn main() : i32 { return bar(0); }
+	");
+
+	rejects("ParamShadowsEnumFails", "
+enum Foo { A, B }
+
+fn bar(Foo : i32) : i32 { return Foo; }
+
+fn main() : i32 { return bar(0); }
+	");
+
+	rejects("ParamShadowsExternFnFails", "
+extern fn baz() : i32;
+
+fn foo(baz : i32) : i32 { return baz; }
+
+fn main() : i32 { return foo(0); }
+	");
+
+	rejects("LocalVarShadowsParamFails", "
+fn foo(x : i32) : i32 {
+	var x : i32 = 2;
+	return x;
+}
+
+fn main() : i32 { return foo(0); }
+	");
+
+	rejects("LocalConstShadowsParamFails", "
+fn foo(x : i32) : i32 {
+	const x : i32 = 2;
+	return x;
+}
+
+fn main() : i32 { return foo(0); }
+	");
+
+	rejects("InnerVarShadowsOuterVarFails", "
+fn main() : i32 {
+	var x : i32 = 1;
+	{
+		var x : i32 = 2;
+	}
+	return x;
+}
+	");
+
+	rejects("InnerConstShadowsOuterVarFails", "
+fn main() : i32 {
+	var x : i32 = 1;
+	{
+		const x : i32 = 2;
+	}
+	return x;
+}
+	");
+
+	rejects("InnerVarShadowsOuterConstFails", "
+fn main() : i32 {
+	const x : i32 = 1;
+	{
+		var x : i32 = 2;
+	}
+	return x;
+}
+	");
+
+	rejects("InnerConstShadowsOuterConstFails", "
+fn main() : i32 {
+	const x : i32 = 1;
+	{
+		const x : i32 = 2;
+	}
+	return x;
+}
+	");
+
+	rejects("InnerVarShadowsParamFails", "
+fn foo(x : i32) : i32 {
+	{
+		var x : i32 = 2;
+	}
+	return x;
+}
+
+fn main() : i32 { return foo(0); }
+	");
+
+	file("a", "
+fn foo() : i32 { return 0; }
+	");
+	rejects("ImportAliasShadowsGlobalVarFails", "
+import \"a\" as x
+var x : i32 = 1;
+
+fn main() : i32 { return 0; }
+	");
+
+	file("a", "
+fn foo() : i32 { return 0; }
+	");
+	rejects("GlobalVarShadowsImportAliasFails", "
+var x : i32 = 1;
+import \"a\" as x
+
+fn main() : i32 { return 0; }
+	");
+}

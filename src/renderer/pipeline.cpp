@@ -335,15 +335,6 @@ struct PipelineImpl final : Pipeline {
 		u32 mips = 0;
 	};
 
-	struct PostCullState {
-		bool active = false;
-		CameraParams cp;
-		u8 layer = 0;
-		u64 define_mask = 0;
-		gpu::StateFlags state = gpu::StateFlags::NONE;
-		HZBState hzb;
-	};
-
 	struct ScenePassDesc {
 		CameraParams cp;
 		u8 layer = 0xff;	// 0xff: all layers (used by renderEntities)
@@ -783,13 +774,16 @@ struct PipelineImpl final : Pipeline {
 		const u64 define_mask = define && define[0] ? (1ull << m_renderer.getShaderDefineIdx(define)) : 0;
 		const HZBState hzb = snapshotHZB(cp, occlusion);
 
+		ScenePassDesc pass;
+		pass.cp = cp;
+		pass.layer = layer_idx;
+		pass.define_mask = define_mask;
+		pass.state = state;
+		pass.hzb = hzb;
 		if (occlusion == OcclusionMode::TWO_PASS) {
-			m_post_cull.active = hzb.mode == OcclusionMode::TWO_PASS && hzb.valid;
-			m_post_cull.cp = cp;
-			m_post_cull.layer = layer_idx;
-			m_post_cull.define_mask = define_mask;
-			m_post_cull.state = state;
-			m_post_cull.hzb = hzb;
+			m_post_cull = pass;
+			m_post_cull.post = true;
+			m_post_cull_active = hzb.mode == OcclusionMode::TWO_PASS && hzb.valid;
 		}
 
 		gpu::CommandStream& stream = m_renderer.getDrawStream();
@@ -806,12 +800,6 @@ struct PipelineImpl final : Pipeline {
 			}
 		}
 
-		ScenePassDesc pass;
-		pass.cp = cp;
-		pass.layer = layer_idx;
-		pass.define_mask = define_mask;
-		pass.state = state;
-		pass.hzb = hzb;
 		runGPUSceneCulling(stream, pass);
 
 		drawProceduralGeometry(stream, cp, layer_idx, define_mask, state);
@@ -918,17 +906,10 @@ struct PipelineImpl final : Pipeline {
 
 	void renderPostCull() override {
 		// without the pyramids nothing was skipped by the first pass
-		if (!m_post_cull.active || !m_hzb_cur_built) return;
+		if (!m_post_cull_active || !m_hzb_cur_built) return;
 		PROFILE_FUNCTION();
 		beginBlock("cull post pass");
-		ScenePassDesc pass;
-		pass.cp = m_post_cull.cp;
-		pass.layer = m_post_cull.layer;
-		pass.define_mask = m_post_cull.define_mask;
-		pass.state = m_post_cull.state;
-		pass.hzb = m_post_cull.hzb;
-		pass.post = true;
-		runGPUSceneCulling(m_renderer.getDrawStream(), pass);
+		runGPUSceneCulling(m_renderer.getDrawStream(), m_post_cull);
 		endBlock();
 	}
 
@@ -1303,7 +1284,7 @@ struct PipelineImpl final : Pipeline {
 		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, gpu::INVALID_BUFFER, 0, 0);
 		stream.bindUniformBuffer(UniformBuffer::SHADOW, gpu::INVALID_BUFFER, 0, 0);
 
-		m_post_cull.active = false;
+		m_post_cull_active = false;
 		
 		if (only_2d) {
 			render2DOnly();
@@ -2102,24 +2083,18 @@ struct PipelineImpl final : Pipeline {
 		if (!m_scene_counters || !m_scene_variants_shader || !m_scene_variants_shader->isReady()) return;
 		gpu::CommandStream& stream = m_renderer.getDrawStream();
 		beginBlock("clear scene draws");
-		SceneVariantsUniforms ub;
-		memset(&ub, 0, sizeof(ub));
+		SceneVariantsUniforms ub = {};
 		ub.counters = stream.write(m_scene_counters);
-		const TransientSlice ub_slice = alloc(m_renderer.getUniformPool(), &ub, sizeof(ub));
-		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub_slice.buffer, ub_slice.offset, sizeof(ub));
-		stream.useProgram(m_scene_variants_shader->getProgram(1ull << m_renderer.getShaderDefineIdx("FRAME_CLEAR")));
-		stream.dispatch(1, 1, 1);
+		setUniform(ub);
+		dispatch(*m_scene_variants_shader, 1, 1, 1, "FRAME_CLEAR");
 		stream.uavBarrier();
 		// the pool of bricks of voxel clusters is empty too
 		if (m_voxel_bricks && m_voxel_counters && m_voxel_bricks_shader->isReady()) {
-			VoxelBrickUniforms voxel_ub;
-			memset(&voxel_ub, 0, sizeof(voxel_ub));
+			VoxelBrickUniforms voxel_ub = {};
 			voxel_ub.counters = stream.write(m_voxel_counters);
 			voxel_ub.args = stream.write(m_voxel_args);
-			const TransientSlice voxel_ub_slice = alloc(m_renderer.getUniformPool(), &voxel_ub, sizeof(voxel_ub));
-			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, voxel_ub_slice.buffer, voxel_ub_slice.offset, sizeof(voxel_ub));
-			stream.useProgram(m_voxel_bricks_shader->getProgram(1ull << m_renderer.getShaderDefineIdx("FRAME_CLEAR")));
-			stream.dispatch(1, 1, 1);
+			setUniform(voxel_ub);
+			dispatch(*m_voxel_bricks_shader, 1, 1, 1, "FRAME_CLEAR");
 			stream.uavBarrier();
 		}
 		endBlock();
@@ -2196,6 +2171,10 @@ struct PipelineImpl final : Pipeline {
 		bool is_shadow;
 		bool current_hzb;
 		bool clear_occluded;
+		float lod_k;
+		u32 is_ortho;
+		Vec4 cull_planes[6];
+		HZBUniforms hzb;
 	};
 
 	StaticString<64> makeSceneScopeName(const SceneCullContext& ctx, const char* name) const {
@@ -2209,22 +2188,47 @@ struct PipelineImpl final : Pipeline {
 		return 1ull << m_renderer.getShaderDefineIdx(name);
 	}
 
+	void dispatchIndirect(gpu::CommandStream& stream, gpu::ProgramHandle prog, gpu::BufferHandle args, u32 offset, const char* profile_block = nullptr) {
+		stream.useProgram(prog);
+		stream.bindIndirectBuffer(args);
+		if (profile_block) stream.beginProfileBlock(profile_block, 0, false);
+		stream.dispatchIndirect(offset);
+		if (profile_block) stream.endProfileBlock();
+		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+	}
+
+	void readSceneStat(gpu::CommandStream& stream, SceneStatsRead::Kind kind, SceneStatsRead::View view, gpu::BufferHandle buffer, u32 offset, u32 words, u32 capacity0 = 0, u32 capacity1 = 0) {
+		SceneStatsRead* r = LUMIX_NEW(m_allocator, SceneStatsRead);
+		r->allocator = &m_allocator;
+		r->kind = kind;
+		r->view = view;
+		r->capacity0 = capacity0;
+		r->capacity1 = capacity1;
+		stream.readBuffer(buffer, offset, words * sizeof(u32), makeDelegate<&SceneStatsRead::onRead>(r));
+	}
+
 	// the HZB block of the uniforms of the culling: mode 1 in pass 1 of TWO_PASS (prev frame HZB), mode 2 in pass 2 or CURRENT_HZB (this frame's HZB), 0 without occlusion culling
-	void fillHZBUniforms(const SceneCullContext& ctx, HZBUniforms& hzb) {
-		const HZBState& state = ctx.pass.hzb;
-		if (!state.valid || state.mode == OcclusionMode::NONE) return;
-		gpu::CommandStream& stream = ctx.stream;
-		const bool use_cur = ctx.post || ctx.current_hzb;
+	static HZBUniforms makeHZBUniforms(gpu::CommandStream& stream, const HZBState& state, const CameraParams& cull_cp, bool use_cur) {
+		HZBUniforms hzb = {};
+		if (!state.valid || state.mode == OcclusionMode::NONE) return hzb;
 		hzb.mode = use_cur ? 2 : 1;
-		const Matrix cur_vp = ctx.cull_cp.projection * ctx.cull_cp.view;
-		setMatrixRows(cur_vp, hzb.cur_vp);
+		setMatrixRows(cull_cp.projection * cull_cp.view, hzb.cur_vp);
 		for (u32 i = 0; i < 4; ++i) hzb.prev_vp[i] = state.prev_vp[i];
-		hzb.prev_delta = Vec4(Vec3(ctx.cull_cp.pos - state.prev_pos), 0);
+		hzb.prev_delta = Vec4(Vec3(cull_cp.pos - state.prev_pos), 0);
 		hzb.prev = use_cur ? (state.prev ? gpu::getBindlessHandle(state.prev) : gpu::INVALID_BINDLESS_HANDLE) : stream.read(state.prev);
 		hzb.cur = use_cur ? stream.read(state.cur) : (state.cur ? gpu::getBindlessHandle(state.cur) : gpu::INVALID_BINDLESS_HANDLE);
 		hzb.mips = state.mips;
 		hzb.size[0] = (float)state.size.x;
 		hzb.size[1] = (float)state.size.y;
+		return hzb;
+	}
+
+	// a cluster is accurate enough if its error <= lod_k * distance
+	float computeClusterLodK(const CameraParams& cull_cp, bool is_shadow, bool frozen) const {
+		const float lod_multiplier = maximum(m_renderer.getLODMultiplier(), 0.01f);
+		const float view_height = cull_cp.viewport_height > 0 ? (float)cull_cp.viewport_height : (m_viewport.h > 1 ? (float)m_viewport.h : 1.f);
+		const float viewport_height = frozen ? m_cluster_frozen_height : view_height;
+		return 2.f * maximum(m_cluster_error_pixels * (is_shadow ? m_cluster_shadow_error_scale : 1.f), 0.01f) / (viewport_height * maximum(fabsf(cull_cp.projection.columns[1].y), 1e-6f) * lod_multiplier);
 	}
 
 	void cullSceneInstances(const SceneCullContext& ctx) {
@@ -2270,9 +2274,8 @@ struct PipelineImpl final : Pipeline {
 			HZBUniforms hzb;
 		};
 		static_assert(sizeof(Uniforms) == 416);
-		Uniforms ub;
-		memset(&ub, 0, sizeof(ub));
-		toPlanes(ctx.cull_cp, Span(ub.planes));
+		Uniforms ub = {};
+		memcpy(ub.planes, ctx.cull_planes, sizeof(ub.planes));
 		memcpy(ub.cam_p, ctx.cull_view.cam_p, sizeof(ub.cam_p));
 		memcpy(ub.cam_frac, ctx.cull_view.cam_frac, sizeof(ub.cam_frac));
 		ub.unit = ctx.cull_view.unit;
@@ -2295,35 +2298,29 @@ struct PipelineImpl final : Pipeline {
 		ub.chunk_items = stream.write(m_scene_chunk_items);
 		ub.chunk_capacity = m_scene_chunk_capacity;
 		ub.selected_capacity = m_scene_selected_capacity;
-		ub.lod_k = clusterLodK(ctx);
-		ub.is_ortho = ctx.cull_cp.projection.columns[3].w == 1.f ? 1 : 0;
+		ub.lod_k = ctx.lod_k;
+		ub.is_ortho = ctx.is_ortho;
 		ub.cluster_data = stream.read(ctx.streamer.getDataBuffer());
 		ub.scratch = stream.write(ctx.cluster_scratch);
-		fillHZBUniforms(ctx, ub.hzb);
+		ub.hzb = ctx.hzb;
 		if (ctx.pass.has_filter) {
 			ub.filter = stream.read(ctx.pass.filter.buffer);
 			ub.filter_offset = ctx.pass.filter.offset;
 		}
-		{
-			const Vec3 lod_ref = Vec3(m_viewport.pos - ctx.cull_cp.pos);
-			ub.lod_ref[0] = lod_ref.x;
-			ub.lod_ref[1] = lod_ref.y;
-			ub.lod_ref[2] = lod_ref.z;
-			ub.lod_scale = 1.f / maximum(m_renderer.getLODMultiplier(), 0.01f);
-		}
-		const TransientSlice ub_slice = alloc(m_renderer.getUniformPool(), &ub, sizeof(ub));
+		const Vec3 lod_ref = Vec3(m_viewport.pos - ctx.cull_cp.pos);
+		ub.lod_ref[0] = lod_ref.x;
+		ub.lod_ref[1] = lod_ref.y;
+		ub.lod_ref[2] = lod_ref.z;
+		ub.lod_scale = 1.f / maximum(m_renderer.getLODMultiplier(), 0.01f);
 
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "scene instance cull"), 0, false);
-		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, ub_slice.buffer, ub_slice.offset, sizeof(ub));
+		setUniform(ub);
 		stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("PASS0")));
 		stream.dispatch(1, 1, 1);
 		stream.uavBarrier();
 
 		const u64 occlusion_define = ctx.clear_occluded ? sceneDefine("INSTANCE_OCCLUSION") : 0;
-		stream.useProgram(m_scene_cull_shader->getProgram(occlusion_define | (ctx.pass.has_filter ? sceneDefine("FILTER") : 0)));
-		stream.bindIndirectBuffer(m_scene_cull_args);
-		stream.dispatchIndirect(ARGS_MODEL_INSTANCES);
-		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+		dispatchIndirect(stream, m_scene_cull_shader->getProgram(occlusion_define | (ctx.pass.has_filter ? sceneDefine("FILTER") : 0)), m_scene_cull_args, ARGS_MODEL_INSTANCES);
 		stream.uavBarrier();
 
 		if (!ctx.pass.has_filter && getSceneChunkSlotCount(ctx.scene) > 0) {
@@ -2338,41 +2335,22 @@ struct PipelineImpl final : Pipeline {
 			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_INSTANCE_ARGS")));
 			stream.dispatch(1, 1, 1);
 			stream.uavBarrier();
-			stream.useProgram(m_scene_cull_shader->getProgram(sceneDefine("CHUNK_INSTANCE_CULL") | occlusion_define));
-			stream.bindIndirectBuffer(m_scene_cull_args);
-			stream.dispatchIndirect(ARGS_CHUNK_INSTANCES);
-			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+			dispatchIndirect(stream, m_scene_cull_shader->getProgram(sceneDefine("CHUNK_INSTANCE_CULL") | occlusion_define), m_scene_cull_args, ARGS_CHUNK_INSTANCES);
 			stream.uavBarrier();
 		}
 
 		stream.endProfileBlock();	// scene instance cull
-
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "cluster cull"), 0, false);
 	}
 
-	// the camera of the culling - the camera of the drawing, added to the positions that the culling of clusters tests (cluster_cull.hlsl, cluster_tree.hlsli)
-	Vec4 clusterCullOffset(const SceneCullContext& ctx) const {
-		return ctx.frozen ? Vec4(Vec3(ctx.view_cp.pos - m_cluster_frozen_cp.pos), 0) : Vec4(0, 0, 0, 0);
-	}
-
-	// a cluster is accurate enough if its error <= lod_k * distance
-	float clusterLodK(const SceneCullContext& ctx) const {
-		const Matrix& projection = ctx.cull_cp.projection;
-		const float lod_multiplier = maximum(m_renderer.getLODMultiplier(), 0.01f);
-		const float view_height = ctx.cull_cp.viewport_height > 0 ? (float)ctx.cull_cp.viewport_height : (m_viewport.h > 1 ? (float)m_viewport.h : 1.f);
-		const float viewport_height = ctx.frozen ? m_cluster_frozen_height : view_height;
-		return 2.f * maximum(m_cluster_error_pixels * (ctx.view_cp.is_shadow ? m_cluster_shadow_error_scale : 1.f), 0.01f) / (viewport_height * maximum(fabsf(projection.columns[1].y), 1e-6f) * lod_multiplier);
-	}
-
-	void cullClusters(const SceneCullContext& ctx, ClusterViewUniforms& cu) {
+	void cullClusters(const SceneCullContext& ctx) {
 		gpu::CommandStream& stream = ctx.stream;
-		memset(&cu, 0, sizeof(cu));
-		toPlanes(ctx.cull_cp, Span(cu.planes));
-		cu.cull_offset = clusterCullOffset(ctx);
-		cu.lod_k = clusterLodK(ctx);
-		cu.is_ortho = ctx.cull_cp.projection.columns[3].w == 1.f ? 1 : 0;
+		ClusterViewUniforms cu = {};
+		memcpy(cu.planes, ctx.cull_planes, sizeof(cu.planes));
+		cu.cull_offset = ctx.frozen ? Vec4(Vec3(ctx.view_cp.pos - m_cluster_frozen_cp.pos), 0) : Vec4(0, 0, 0, 0);
+		cu.lod_k = ctx.lod_k;
+		cu.is_ortho = ctx.is_ortho;
 		cu.scratch = stream.write(ctx.cluster_scratch);
-		const bool has_clusters = hasClusterModels(ctx.res);
 		memcpy(cu.cam_p, ctx.cull_view.cam_p, sizeof(cu.cam_p));
 		memcpy(cu.cam_frac, ctx.cull_view.cam_frac, sizeof(cu.cam_frac));
 		cu.selected_capacity = m_scene_selected_capacity;
@@ -2388,33 +2366,22 @@ struct PipelineImpl final : Pipeline {
 		cu.args = stream.write(m_scene_cull_args);
 		cu.counts = stream.write(m_scene_cull_counter);
 		cu.cluster_data = stream.read(ctx.streamer.getDataBuffer());
-		const gpu::BufferHandle feedback = ctx.streamer.getFeedbackBuffer();
-		if (feedback) {
+		if (const gpu::BufferHandle feedback = ctx.streamer.getFeedbackBuffer()) {
 			cu.feedback = stream.write(feedback);
 			cu.feedback_capacity = ctx.streamer.getFeedbackCapacity();
 		}
+		cu.hzb = ctx.hzb;
+		if (!ctx.post) cu.items = stream.read(m_scene_tree_items);
 
-		fillHZBUniforms(ctx, cu.hzb);
-
+		setUniform(cu);
 		if (ctx.post) {
-			const TransientSlice cu_slice = alloc(m_renderer.getUniformPool(), &cu, sizeof(cu));
-			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_slice.buffer, cu_slice.offset, sizeof(cu));
 			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("POST_ARGS")));
 			stream.dispatch(1, 1, 1);
 			stream.uavBarrier();
-
-			stream.bindIndirectBuffer(m_scene_cull_args);
-			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("POST_OCCLUDED")));
-			stream.dispatchIndirect(ARGS_POST);
-			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
-		}
-		else {
-			cu.items = stream.read(m_scene_tree_items);
-			const TransientSlice cu_slice = alloc(m_renderer.getUniformPool(), &cu, sizeof(cu));
-			stream.bindUniformBuffer(UniformBuffer::DRAWCALL, cu_slice.buffer, cu_slice.offset, sizeof(cu));
+			dispatchIndirect(stream, m_cluster_shader->getProgram(sceneDefine("POST_OCCLUDED")), m_scene_cull_args, ARGS_POST);
 		}
 
-		if (has_clusters) {
+		if (hasClusterModels(ctx.res)) {
 			if (ctx.post) stream.uavBarrier();
 			const u64 hzb_define = ctx.clear_occluded ? sceneDefine("HZB_OCCLUSION") : (ctx.current_hzb ? sceneDefine("HZB_CURRENT") : 0);
 			const u64 group_define = ctx.post ? sceneDefine("GROUP_CULL_POST") : (sceneDefine("GROUP_CULL") | hzb_define);
@@ -2425,12 +2392,8 @@ struct PipelineImpl final : Pipeline {
 			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("GROUP_ARGS")));
 			stream.dispatch(1, 1, 1);
 			stream.uavBarrier();
-			stream.useProgram(m_cluster_shader->getProgram(group_define));
-			stream.bindIndirectBuffer(m_scene_cull_args);
-			if (!ctx.post) stream.beginProfileBlock(makeSceneScopeName(ctx, "group cull"), 0, false);
-			stream.dispatchIndirect(ARGS_GROUPS);
-			if (!ctx.post) stream.endProfileBlock();
-			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+			const StaticString<64> group_scope = makeSceneScopeName(ctx, "group cull");
+			dispatchIndirect(stream, m_cluster_shader->getProgram(group_define), m_scene_cull_args, ARGS_GROUPS, ctx.post ? nullptr : group_scope.data);
 			stream.uavBarrier();
 
 			// the clusters of the visible groups, 1 thread each
@@ -2438,12 +2401,8 @@ struct PipelineImpl final : Pipeline {
 			stream.useProgram(m_cluster_shader->getProgram(sceneDefine("LEAF_ARGS")));
 			stream.dispatch(1, 1, 1);
 			stream.uavBarrier();
-			stream.useProgram(m_cluster_shader->getProgram(leaf_define));
-			stream.bindIndirectBuffer(m_scene_cull_args);
-			if (!ctx.post) stream.beginProfileBlock(makeSceneScopeName(ctx, "leaf cull"), 0, false);
-			stream.dispatchIndirect(ARGS_LEAVES);
-			if (!ctx.post) stream.endProfileBlock();
-			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+			const StaticString<64> leaf_scope = makeSceneScopeName(ctx, "leaf cull");
+			dispatchIndirect(stream, m_cluster_shader->getProgram(leaf_define), m_scene_cull_args, ARGS_LEAVES, ctx.post ? nullptr : leaf_scope.data);
 		}
 
 		stream.uavBarrier();
@@ -2452,26 +2411,16 @@ struct PipelineImpl final : Pipeline {
 
 	void recordSceneStats(const SceneCullContext& ctx) {
 		const SceneStatsRead::View stats_view = SceneStatsRead::getView(ctx.post, ctx.is_shadow, ctx.view_cp.shadow_slice);
-		auto read_stat = [&](SceneStatsRead::Kind kind, gpu::BufferHandle buffer, u32 words, u32 capacity0, u32 capacity1) {
-			SceneStatsRead* r = LUMIX_NEW(m_allocator, SceneStatsRead);
-			r->allocator = &m_allocator;
-			r->kind = kind;
-			r->view = stats_view;
-			r->capacity0 = capacity0;
-			r->capacity1 = capacity1;
-			ctx.stream.readBuffer(buffer, 0, words * sizeof(u32), makeDelegate<&SceneStatsRead::onRead>(r));
-		};
-		read_stat(SceneStatsRead::SELECTED, m_scene_selected, 1, m_scene_selected_capacity, 0);
-		if (!ctx.post) read_stat(SceneStatsRead::CULL, m_scene_cull_counter, SceneStatsRead::CULL_WORDS, m_scene_work_items, m_scene_chunk_capacity);
-		if (ctx.clear_occluded) read_stat(SceneStatsRead::OCCLUDED, m_scene_occluded, 1, m_scene_selected_capacity, 0);
+		readSceneStat(ctx.stream, SceneStatsRead::SELECTED, stats_view, m_scene_selected, 0, 1, m_scene_selected_capacity);
+		if (!ctx.post) readSceneStat(ctx.stream, SceneStatsRead::CULL, stats_view, m_scene_cull_counter, 0, SceneStatsRead::CULL_WORDS, m_scene_work_items, m_scene_chunk_capacity);
+		if (ctx.clear_occluded) readSceneStat(ctx.stream, SceneStatsRead::OCCLUDED, stats_view, m_scene_occluded, 0, 1, m_scene_selected_capacity);
 	}
 
 	void binAndEmitSceneDraws(const SceneCullContext& ctx) {
 		gpu::CommandStream& stream = ctx.stream;
 		const gpu::BufferHandle cluster_data = ctx.streamer.getDataBuffer();
 
-		SceneVariantsUniforms draw_ub;
-		memset(&draw_ub, 0, sizeof(draw_ub));
+		SceneVariantsUniforms draw_ub = {};
 		draw_ub.selected_capacity = m_scene_selected_capacity;
 		draw_ub.out_capacity = m_scene_draw_slots;
 		draw_ub.selected = stream.write(m_scene_selected);
@@ -2501,30 +2450,23 @@ struct PipelineImpl final : Pipeline {
 			draw_ub.bone_table = stream.read(frame_bones.table);
 			draw_ub.bone_table_offset = frame_bones.table_offset;
 		}
-		const TransientSlice draw_ub_slice = alloc(m_renderer.getUniformPool(), &draw_ub, sizeof(draw_ub));
 
 		auto program = [&](const char* name) { return m_scene_variants_shader->getProgram(sceneDefine(name)); };
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "scene variants"), 0, false);
-		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, draw_ub_slice.buffer, draw_ub_slice.offset, sizeof(draw_ub));
+		setUniform(draw_ub);
 
 		stream.useProgram(program("CLEAR"));
 		stream.dispatch(1, 1, 1);	// also the dispatch args of COUNT and SCATTER
 		stream.uavBarrier();
 
-		stream.useProgram(program("COUNT"));
-		stream.bindIndirectBuffer(m_scene_cull_args);
-		stream.dispatchIndirect(ARGS_BIN);
-		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+		dispatchIndirect(stream, program("COUNT"), m_scene_cull_args, ARGS_BIN);
 		stream.uavBarrier();
 
 		stream.useProgram(program("SCAN"));
 		stream.dispatch((draw_ub.group_count + 63) / 64, 1, 1);	// a thread for each draw group, GROUP_SIZE of scene_variants.hlsl
 		stream.uavBarrier();
 
-		stream.useProgram(program("SCATTER"));
-		stream.bindIndirectBuffer(m_scene_cull_args);
-		stream.dispatchIndirect(ARGS_BIN);
-		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+		dispatchIndirect(stream, program("SCATTER"), m_scene_cull_args, ARGS_BIN);
 		stream.uavBarrier();
 		stream.endProfileBlock();	// scene variants
 
@@ -2587,19 +2529,17 @@ struct PipelineImpl final : Pipeline {
 		}
 	}
 
-	void expandAndDrawVoxels(const SceneCullContext& ctx, const ClusterViewUniforms& cu) {
+	void expandAndDrawVoxels(const SceneCullContext& ctx) {
 		if (ctx.pass.has_filter || !m_voxel_bricks || !m_voxel_bricks_shader->isReady() || !m_voxel_shader->isReady()) return;
 		const u64 voxel_pass_defines = sceneDefine("DEPTH") | sceneDefine("DEFERRED");
 		if (ctx.pass.layer != m_renderer.getLayerIdx("default") || (ctx.pass.define_mask & voxel_pass_defines) == 0) return;
 
 		gpu::CommandStream& stream = ctx.stream;
 		const gpu::BufferHandle cluster_data = ctx.streamer.getDataBuffer();
-		UniformPool& uniform_pool = m_renderer.getUniformPool();
 
-		VoxelBrickUniforms brick_ub;
-		memset(&brick_ub, 0, sizeof(brick_ub));
-		memcpy(brick_ub.planes, cu.planes, sizeof(brick_ub.planes));
-		brick_ub.hzb = cu.hzb;
+		VoxelBrickUniforms brick_ub = {};
+		memcpy(brick_ub.planes, ctx.cull_planes, sizeof(brick_ub.planes));
+		brick_ub.hzb = ctx.hzb;
 		brick_ub.occluded = stream.write(m_voxel_occluded);
 		brick_ub.occluded_capacity = m_voxel_occluded_capacity;
 		memcpy(brick_ub.cam_p, ctx.cull_view.cam_p, sizeof(brick_ub.cam_p));
@@ -2618,68 +2558,38 @@ struct PipelineImpl final : Pipeline {
 		brick_ub.quads = stream.write(m_voxel_quads);
 		setMatrixRows(ctx.view_cp.projection * ctx.view_cp.view, brick_ub.draw_vp);
 		brick_ub.draw_delta = Vec4(ctx.frozen ? Vec3(m_cluster_frozen_cp.pos - ctx.view_cp.pos) : Vec3(0, 0, 0), ctx.view_cp.projection.columns[3].w == 1.f ? 1.f : 0.f);
-		const TransientSlice brick_ub_slice = alloc(uniform_pool, &brick_ub, sizeof(brick_ub));
 
 		static const bool voxel_stats = CommandLineParser::isOn("-voxel_stats");
 		auto brick_program = [&](const char* name) { return m_voxel_bricks_shader->getProgram(sceneDefine(name) | (voxel_stats ? sceneDefine("VOXEL_STATS") : 0)); };
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "voxel bricks"), 0, false);
 		for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) stream.barrier(b.buffer, gpu::BarrierType::READ);
-		if (cu.hzb.mode == 1) stream.barrier(ctx.pass.hzb.prev, gpu::BarrierType::READ);
-		if (cu.hzb.mode == 2) stream.barrier(ctx.pass.hzb.cur, gpu::BarrierType::READ);
-		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, brick_ub_slice.buffer, brick_ub_slice.offset, sizeof(brick_ub));
+		if (ctx.hzb.mode == 1) stream.barrier(ctx.pass.hzb.prev, gpu::BarrierType::READ);
+		if (ctx.hzb.mode == 2) stream.barrier(ctx.pass.hzb.cur, gpu::BarrierType::READ);
+		setUniform(brick_ub);
 
 		stream.useProgram(brick_program("CLEAR"));
 		stream.dispatch(1, 1, 1);
 		stream.uavBarrier();
 
-		stream.beginProfileBlock(makeSceneScopeName(ctx, "voxel expand"), 0, false);
-		stream.useProgram(brick_program("EXPAND"));
-		stream.bindIndirectBuffer(m_voxel_args);
-		stream.dispatchIndirect(VOXEL_ARGS_EXPAND);
-		stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+		const StaticString<64> expand_scope = makeSceneScopeName(ctx, "voxel expand");
+		dispatchIndirect(stream, brick_program("EXPAND"), m_voxel_args, VOXEL_ARGS_EXPAND, expand_scope.data);
 		stream.uavBarrier();
-		stream.endProfileBlock();	// voxel expand
 		if (ctx.post) {
-			stream.beginProfileBlock(makeSceneScopeName(ctx, "voxel retest"), 0, false);
-			stream.useProgram(brick_program("RETEST"));
-			stream.bindIndirectBuffer(m_voxel_args);
-			stream.dispatchIndirect(VOXEL_ARGS_RETEST);
-			stream.bindIndirectBuffer(gpu::INVALID_BUFFER);
+			const StaticString<64> retest_scope = makeSceneScopeName(ctx, "voxel retest");
+			dispatchIndirect(stream, brick_program("RETEST"), m_voxel_args, VOXEL_ARGS_RETEST, retest_scope.data);
 			stream.uavBarrier();
-			stream.endProfileBlock();	// voxel retest
 		}
-		if (cu.hzb.mode == 1) stream.barrier(m_voxel_args, gpu::BarrierType::WRITE);
+		if (ctx.hzb.mode == 1) stream.barrier(m_voxel_args, gpu::BarrierType::WRITE);
 		stream.useProgram(brick_program("ARGS"));
 		stream.dispatch(1, 1, 1);
 		stream.uavBarrier();
 		stream.endProfileBlock();	// voxel bricks
 
 		const u32 view_counters_at = 64 + ctx.view_slot * 64;
-		{
-			SceneStatsRead* r = LUMIX_NEW(m_allocator, SceneStatsRead);
-			r->allocator = &m_allocator;
-			r->kind = SceneStatsRead::VOXELS;
-			r->view = SceneStatsRead::getView(ctx.post, ctx.is_shadow, ctx.view_cp.shadow_slice);
-			r->capacity0 = m_voxel_brick_capacity;
-			r->capacity1 = 0;
-			stream.readBuffer(m_voxel_counters, view_counters_at + 16 + 8, sizeof(u32), makeDelegate<&SceneStatsRead::onRead>(r));
-			if (voxel_stats) {
-				SceneStatsRead* cull = LUMIX_NEW(m_allocator, SceneStatsRead);
-				cull->allocator = &m_allocator;
-				cull->kind = SceneStatsRead::VOXEL_CULL;
-				cull->view = r->view;
-				cull->capacity0 = 0;
-				cull->capacity1 = 0;
-				stream.readBuffer(m_voxel_counters, view_counters_at + 40, 3 * sizeof(u32), makeDelegate<&SceneStatsRead::onRead>(cull));
-			}
-			SceneStatsRead* pool = LUMIX_NEW(m_allocator, SceneStatsRead);
-			pool->allocator = &m_allocator;
-			pool->kind = SceneStatsRead::VOXEL_POOL;
-			pool->view = r->view;
-			pool->capacity0 = m_voxel_brick_capacity;
-			pool->capacity1 = m_voxel_occluded_capacity;
-			stream.readBuffer(m_voxel_counters, 0, 5 * sizeof(u32), makeDelegate<&SceneStatsRead::onRead>(pool));
-		}
+		const SceneStatsRead::View stats_view = SceneStatsRead::getView(ctx.post, ctx.is_shadow, ctx.view_cp.shadow_slice);
+		readSceneStat(stream, SceneStatsRead::VOXELS, stats_view, m_voxel_counters, view_counters_at + 16 + 8, 1, m_voxel_brick_capacity);
+		if (voxel_stats) readSceneStat(stream, SceneStatsRead::VOXEL_CULL, stats_view, m_voxel_counters, view_counters_at + 40, 3);
+		readSceneStat(stream, SceneStatsRead::VOXEL_POOL, stats_view, m_voxel_counters, 0, 5, m_voxel_brick_capacity, m_voxel_occluded_capacity);
 
 		struct VoxelDrawUniforms {
 			gpu::BindlessHandle bricks;
@@ -2692,8 +2602,7 @@ struct PipelineImpl final : Pipeline {
 			u32 padding2;
 		};
 		static_assert(sizeof(VoxelDrawUniforms) == 48);
-		VoxelDrawUniforms voxel_ub;
-		memset(&voxel_ub, 0, sizeof(voxel_ub));
+		VoxelDrawUniforms voxel_ub = {};
 		voxel_ub.bricks = stream.read(m_voxel_bricks);
 		voxel_ub.quads = stream.read(m_voxel_quads);
 		voxel_ub.cluster_data = stream.read(cluster_data);
@@ -2701,7 +2610,6 @@ struct PipelineImpl final : Pipeline {
 		voxel_ub.chunks = stream.read(getSceneChunkTable(ctx.scene));
 		memcpy(voxel_ub.cam_p, ctx.scene_view.cam_p, sizeof(voxel_ub.cam_p));
 		memcpy(voxel_ub.cam_frac, ctx.scene_view.cam_frac, sizeof(voxel_ub.cam_frac));
-		const TransientSlice voxel_ub_slice = alloc(uniform_pool, &voxel_ub, sizeof(voxel_ub));
 
 		u64 voxel_debug_define = 0;
 		if (m_debug_show == DebugShow::MESH_CLUSTERS) voxel_debug_define = sceneDefine("CLUSTER_DEBUG");
@@ -2712,7 +2620,7 @@ struct PipelineImpl final : Pipeline {
 		stream.beginProfileBlock(makeSceneScopeName(ctx, "voxel draw"), 0, false);
 		stream.useProgram(m_voxel_shader->getProgram(ctx.pass.state | gpu::StateFlags::CULL_BACK, gpu::PrimitiveType::TRIANGLES, voxel_defines, ""));
 		stream.bindIndexBuffer(m_voxel_quad_ib);
-		stream.bindUniformBuffer(UniformBuffer::DRAWCALL, voxel_ub_slice.buffer, voxel_ub_slice.offset, sizeof(voxel_ub));
+		setUniform(voxel_ub);
 		for (const GPUSceneInstanceBuffer& b : getSceneChunkInstanceBuffers(ctx.scene)) stream.barrier(b.buffer, gpu::BarrierType::READ);
 		stream.bindIndirectBuffer(m_voxel_counters);
 		stream.drawIndirect(gpu::DataType::U16, view_counters_at + 16, 1);
@@ -2789,7 +2697,7 @@ struct PipelineImpl final : Pipeline {
 		const GPUSceneView scene_view = makeGPUSceneView(view_cp.pos);
 		const bool two_pass_hzb = pass.hzb.mode == OcclusionMode::TWO_PASS && pass.hzb.valid && pass.hzb.prev && pass.hzb.cur;
 		const bool current_hzb = !pass.post && pass.hzb.mode == OcclusionMode::CURRENT_HZB && pass.hzb.valid && pass.hzb.cur;
-		const SceneCullContext ctx = {
+		SceneCullContext ctx = {
 			stream,
 			pass,
 			scene,
@@ -2813,15 +2721,19 @@ struct PipelineImpl final : Pipeline {
 			frozen,
 			view_cp.is_shadow,
 			current_hzb,
-			two_pass_hzb && !pass.post && !view_cp.is_shadow
+			two_pass_hzb && !pass.post && !view_cp.is_shadow,
+			computeClusterLodK(cull_cp, view_cp.is_shadow, frozen),
+			cull_cp.projection.columns[3].w == 1.f ? 1u : 0u,
+			{},
+			makeHZBUniforms(stream, pass.hzb, cull_cp, pass.post || current_hzb)
 		};
+		toPlanes(cull_cp, Span(ctx.cull_planes));
 
-		ClusterViewUniforms cu;
 		cullSceneInstances(ctx);
-		cullClusters(ctx, cu);
+		cullClusters(ctx);
 		recordSceneStats(ctx);
 		binAndEmitSceneDraws(ctx);
-		expandAndDrawVoxels(ctx, cu);
+		expandAndDrawVoxels(ctx);
 	}
 
 	// the only per draw data of vertex pulling are buffers
@@ -3158,7 +3070,8 @@ struct PipelineImpl final : Pipeline {
 	bool m_hzb_frame_cp_valid = false;
 	bool m_hzb_cur_built = false;									// the pyramid after the first pass of this frame is made
 	gpu::ProgramHandle m_blit_screen_program = gpu::INVALID_PROGRAM;
-	PostCullState m_post_cull;
+	ScenePassDesc m_post_cull;
+	bool m_post_cull_active = false;
 	Viewport m_viewport;
 	bool m_is_pixel_jitter_enabled = false;
 	Viewport m_prev_viewport;

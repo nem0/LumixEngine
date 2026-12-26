@@ -1,0 +1,66 @@
+{
+	"name": "evox",
+	"displayName": "Evox",
+	"description": "Highlighting, diagnostics, go to definition and formatting for Evox",
+	"version": "0.1.0",
+	"publisher": "lumix",
+	"private": true,
+	"engines": { "vscode": "^1.91.0" },
+	"categories": ["Programming Languages"],
+	"main": "./extension.js",
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": false,
+			"description": "The extension runs an evoxc.exe that can come from the workspace."
+		}
+	},
+	"contributes": {
+		"languages": [
+			{
+				"id": "evox",
+				"aliases": ["Evox"],
+				"extensions": [".evox"],
+				"configuration": "./language-configuration.json"
+			}
+		],
+		"grammars": [
+			{
+				"language": "evox",
+				"scopeName": "source.evox",
+				"path": "./syntaxes/evox.tmLanguage.json"
+			}
+		],
+		"commands": [
+			{ "command": "evox.restartServer", "title": "Evox: Restart Language Server" }
+		],
+		"configuration": {
+			"title": "Evox",
+			"properties": {
+				"evox.compilerPath": {
+					"type": "string",
+					"default": "",
+					"scope": "machine-overridable",
+					"description": "Path of evoxc.exe. Empty: external/evox/bin/evoxc.exe in the workspace, otherwise bin/evoxc.exe next to the extension."
+				},
+				"evox.importDir": {
+					"type": "string",
+					"default": "",
+					"description": "Root of ordinary imports, relative to the workspace. Empty: found for each file."
+				},
+				"evox.coreDir": {
+					"type": "string",
+					"default": "",
+					"description": "Directory containing core/, relative to the workspace. Empty: data/scripts if it exists, otherwise the import root."
+				},
+				"evox.pluginsDir": {
+					"type": "string",
+					"default": "",
+					"description": "Root of <plugin>:<name> imports, relative to the workspace."
+				}
+			}
+		}
+	},
+	"dependencies": {
+		"vscode-languageclient": "^9.0.1"
+	}
+}

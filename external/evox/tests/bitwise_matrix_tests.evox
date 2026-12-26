@@ -1,0 +1,209 @@
+// A generated matrix: for every integer width, each bitwise operator over a set of bit patterns, with
+// runtime operands, a literal operand and constant operands. The reference values are computed here.
+// Every case is run with and without bytecode optimization.
+
+import "../tests/harness"
+
+// the values of the generated cases, `tN` returns `expected[N]`
+var expected : [1024]i64 = undefined;
+var case_count : i32 = 0;
+
+struct IntType {
+	name : []const u8;
+	bits : u32;
+	is_signed : bool;
+}
+
+fn mask_of(t : IntType) : u64 {
+	return t.bits == 64 ? 0xFFFFFFFFFFFFFFFF : ((1 as u64) << t.bits) - 1;
+}
+
+// `value as T as i64`
+fn extend(t : IntType, value : u64) : i64 {
+	const mask = mask_of(t);
+	var result = value & mask;
+	if t.is_signed and (result >> (t.bits - 1)) != 0 { result = result | (mask ^ 0xFFFFFFFFFFFFFFFF); }
+	return result as i64;
+}
+
+// counts >= the width are defined: `<<` and logical `>>` give 0, arithmetic `>>` gives 0 or -1
+fn shifted(t : IntType, left : bool, value : u64, count : u32) : i64 {
+	const extended = extend(t, value);
+	if left { return count >= t.bits ? 0 as i64 : extend(t, (value & mask_of(t)) << count); }
+	if t.is_signed {
+		if count >= t.bits { return extended < 0 ? -1 as i64 : 0 as i64; }
+		return extended >> count;
+	}
+	return count >= t.bits ? 0 as i64 : ((value & mask_of(t)) >> count) as i64;
+}
+
+fn binary(t : IntType, op : u8, a : u64, b : u64) : i64 {
+	if op == '&' { return extend(t, a & b); }
+	if op == '|' { return extend(t, a | b); }
+	return extend(t, a ^ b);
+}
+
+fn append_digits(value : u64, base : u64) : void {
+	if value >= base { append_digits(value / base, base); }
+	const digits = "0123456789ABCDEF";
+	const digit = (value % base) as isize;
+	append(digits[digit:digit + 1]);
+}
+
+fn append_literal(t : IntType, value : u64) : void {
+	append("(");
+	if t.is_signed {
+		const signed_value = extend(t, value);
+		if signed_value < 0 {
+			append("-");
+			append_digits(0 - signed_value as u64, 10);
+		}
+		else { append_digits(signed_value as u64, 10); }
+	}
+	else {
+		append("0x");
+		append_digits(value & mask_of(t), 16);
+	}
+	append(")");
+}
+
+// In `pattern`, `$T` is the type, `$A` and `$B` the literals of `a` and `b`, `$N` the shift count and `$O` the operator
+fn add_case(t : IntType, pattern : []const u8, a : u64, b : u64, count : u32, op : []const u8, value : i64) : void {
+	append("fn t");
+	append_digits(case_count as u64, 10);
+	append("() : i64 {\n\t");
+	var i : isize = 0;
+	while i < pattern.length {
+		if pattern[i] == '$' {
+			const kind = pattern[i + 1];
+			match kind {
+				case 'T': append(t.name);
+				case 'A': append_literal(t, a);
+				case 'B': append_literal(t, b);
+				case 'N': append_digits(count as u64, 10);
+				case: append(op);
+			}
+			i += 2;
+		}
+		else {
+			append(pattern[i:i + 1]);
+			i += 1;
+		}
+	}
+	append("\n}\n");
+	expected[case_count] = value;
+	case_count += 1;
+}
+
+fn generate(t : IntType) : void {
+	clear_text();
+	case_count = 0;
+	const max_signed = mask_of(t) >> 1;
+	const values : [5]u64 = [1, 0x5555555555555555, 0xAAAAAAAAAAAAAAAA, 0xFFFFFFFFFFFFFFFF, max_signed];
+	const ops = "&|^";
+
+	for o in 0..ops.length {
+		const op = ops[o:o + 1];
+		for i in 0..values.length {
+			for j in i..values.length {
+				const a = values[i];
+				const b = values[j];
+				const value = binary(t, ops[o], a, b);
+				add_case(t, "var a : $T = $A; var b : $T = $B; return (a $O b) as i64;", a, b, 0, op, value);
+				add_case(t, "var a : $T = $A; return (a $O $B) as i64;", a, b, 0, op, value);
+				add_case(t, "return (($A as $T) $O ($B as $T)) as i64;", a, b, 0, op, value);
+			}
+		}
+	}
+
+	// ~ on zero and every pattern
+	const not_values : [6]u64 = [0, 1, 0x5555555555555555, 0xAAAAAAAAAAAAAAAA, 0xFFFFFFFFFFFFFFFF, max_signed];
+	for i in 0..not_values.length {
+		const a = not_values[i];
+		const value = extend(t, a ^ 0xFFFFFFFFFFFFFFFF);
+		add_case(t, "var a : $T = $A; return (~a) as i64;", a, 0, 0, "", value);
+		add_case(t, "return (~($A as $T)) as i64;", a, 0, 0, "", value);
+		add_case(t, "var a : $T = $A; return (~~a) as i64;", a, 0, 0, "", extend(t, a));
+	}
+
+	// shifts, with in-range, boundary and over-wide counts
+	const counts : [7]u32 = [0, 1, t.bits / 2, t.bits - 1, t.bits, t.bits + 1, t.bits * 2];
+	for left in 0..2 {
+		const op = left == 1 ? "<<" : ">>";
+		for i in 0..values.length {
+			const a = values[i];
+			for k in 0..counts.length {
+				const n = counts[k];
+				const value = shifted(t, left == 1, a, n);
+				add_case(t, "var a : $T = $A; var n : u32 = $N; return (a $O n) as i64;", a, 0, n, op, value);
+				add_case(t, "var a : $T = $A; var n : u8 = $N; return (a $O n) as i64;", a, 0, n, op, value);
+				add_case(t, "var a : $T = $A; var n : i64 = $N; return (a $O n) as i64;", a, 0, n, op, value);
+				add_case(t, "var a : $T = $A; return (a $O $N) as i64;", a, 0, n, op, value);
+				add_case(t, "return (($A as $T) $O $N) as i64;", a, 0, n, op, value);
+			}
+		}
+	}
+
+	// compound assignment against the same reference
+	for i in 0..values.length {
+		for j in 0..values.length {
+			const a = values[i];
+			const b = values[j];
+			add_case(t, "var a : $T = $A; a &= $B; return a as i64;", a, b, 0, "", binary(t, '&', a, b));
+			add_case(t, "var a : $T = $A; a |= $B; return a as i64;", a, b, 0, "", binary(t, '|', a, b));
+			add_case(t, "var a : $T = $A; a ^= $B; return a as i64;", a, b, 0, "", binary(t, '^', a, b));
+		}
+	}
+	for i in 0..values.length {
+		const a = values[i];
+		for k in 0..counts.length {
+			const n = counts[k];
+			add_case(t, "var a : $T = $A; a <<= $N; return a as i64;", a, 0, n, "", shifted(t, true, a, n));
+			add_case(t, "var a : $T = $A; a >>= $N; return a as i64;", a, 0, n, "", shifted(t, false, a, n));
+			add_case(t, "var a : $T = $A; var n : u32 = $N; a <<= n; return a as i64;", a, 0, n, "", shifted(t, true, a, n));
+			add_case(t, "var a : $T = $A; var n : u32 = $N; a >>= n; return a as i64;", a, 0, n, "", shifted(t, false, a, n));
+		}
+	}
+}
+
+var case_name : [8]u8 = undefined;
+
+fn name_of_case(index : i32) : []const u8 {
+	var digits : [4]u8 = undefined;
+	var count : isize = 0;
+	var rest = index;
+	while true {
+		digits[count] = '0' as u8 + (rest % 10) as u8;
+		count += 1;
+		rest = rest / 10;
+		if rest == 0 { break; }
+	}
+	case_name[0] = 't';
+	for i in 0..count { case_name[i + 1] = digits[count - 1 - i]; }
+	return case_name[0:count + 1];
+}
+
+fn matrix(name : []const u8, t : IntType) : void {
+	begin(name);
+	generate(t);
+	// a truncated source would lose cases
+	check(generated.length < generated.bytes.length, "the source does not fit");
+	for mode in 0..2 {
+		load(text_view(), mode == 1);
+		for i in 0..case_count {
+			expect_case(name_of_case(i as i32), expected[i]);
+		}
+	}
+	end();
+}
+
+fn bitwise_matrix_tests() : void {
+	matrix("BitwiseMatrixi8", IntType { "i8", 8, true });
+	matrix("BitwiseMatrixu8", IntType { "u8", 8, false });
+	matrix("BitwiseMatrixi16", IntType { "i16", 16, true });
+	matrix("BitwiseMatrixu16", IntType { "u16", 16, false });
+	matrix("BitwiseMatrixi32", IntType { "i32", 32, true });
+	matrix("BitwiseMatrixu32", IntType { "u32", 32, false });
+	matrix("BitwiseMatrixi64", IntType { "i64", 64, true });
+	matrix("BitwiseMatrixu64", IntType { "u64", 64, false });
+}

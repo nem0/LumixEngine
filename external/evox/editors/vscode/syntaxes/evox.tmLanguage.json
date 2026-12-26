@@ -1,0 +1,81 @@
+{
+	"name": "Evox",
+	"scopeName": "source.evox",
+	"patterns": [
+		{ "include": "#comment" },
+		{ "include": "#string" },
+		{ "include": "#interpolated" },
+		{ "include": "#rune" },
+		{ "include": "#attribute" },
+		{ "include": "#number" },
+		{ "include": "#declaration" },
+		{ "include": "#keyword" },
+		{ "include": "#type" },
+		{ "include": "#call" },
+		{ "include": "#operator" }
+	],
+	"repository": {
+		"comment": { "name": "comment.line.double-slash.evox", "match": "//.*$" },
+		"escape": { "name": "constant.character.escape.evox", "match": "\\\\(x[0-9a-fA-F]{2}|[nrt0\\\\'\"`])" },
+		"string": {
+			"name": "string.quoted.double.evox",
+			"begin": "\"",
+			"end": "\"|$",
+			"patterns": [{ "include": "#escape" }]
+		},
+		"interpolated": {
+			"name": "string.interpolated.evox",
+			"begin": "`",
+			"end": "`|$",
+			"patterns": [
+				{ "include": "#escape" },
+				{ "name": "constant.character.escape.evox", "match": "\\{\\{" },
+				{
+					"name": "meta.interpolation.evox",
+					"begin": "\\{",
+					"end": "\\}",
+					"beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.evox" } },
+					"endCaptures": { "0": { "name": "punctuation.section.interpolation.end.evox" } },
+					"patterns": [{ "include": "$self" }]
+				}
+			]
+		},
+		"rune": { "name": "string.quoted.single.evox", "match": "'(\\\\.|[^'\\\\])+'" },
+		"attribute": { "name": "punctuation.definition.attribute.evox", "match": "#(?=\\[)" },
+		"number": {
+			"name": "constant.numeric.evox",
+			"match": "\\b(0[xX][0-9a-fA-F](_?[0-9a-fA-F])*|[0-9](_?[0-9])*(\\.[0-9](_?[0-9])*)?([eE][+-]?[0-9]+)?)\\b"
+		},
+		"declaration": {
+			"patterns": [
+				{
+					"match": "\\b(fn)\\s+([A-Za-z_]\\w*)",
+					"captures": { "1": { "name": "storage.type.function.evox" }, "2": { "name": "entity.name.function.evox" } }
+				},
+				{
+					"match": "\\b(struct|enum)\\s+([A-Za-z_]\\w*)",
+					"captures": { "1": { "name": "storage.type.evox" }, "2": { "name": "entity.name.type.evox" } }
+				}
+			]
+		},
+		"keyword": {
+			"patterns": [
+				{ "name": "keyword.control.evox", "match": "\\b(if|else|match|case|while|for|unroll|in|break|continue|return|defer|yield|import|embed)\\b" },
+				{ "name": "keyword.other.as.evox", "match": "\\bas\\b" },
+				{ "name": "keyword.operator.word.evox", "match": "\\b(and|or|not|is|sizeof|alignof|typeof)\\b" },
+				{ "name": "storage.modifier.evox", "match": "\\b(extern|export|comptime)\\b" },
+				{ "name": "storage.type.evox", "match": "\\b(fn|struct|enum|union|tuple|var|const|def|operator)\\b" },
+				{ "name": "constant.language.evox", "match": "\\b(true|false|null|undefined|zero)\\b" },
+				{ "name": "support.function.builtin.evox", "match": "\\bpanic\\b" }
+			]
+		},
+		"type": {
+			"patterns": [
+				{ "name": "support.type.primitive.evox", "match": "\\b(void|bool|i8|u8|i16|u16|i32|u32|i64|u64|isize|byte|f32|f64|cstr|cptr|any|type|TypeKind)\\b" },
+				{ "name": "entity.name.type.evox", "match": "\\b[A-Z][a-z0-9]\\w*\\b" }
+			]
+		},
+		"call": { "name": "entity.name.function.evox", "match": "\\b[A-Za-z_]\\w*(?=\\s*\\()" },
+		"operator": { "name": "keyword.operator.evox", "match": "\\.\\.\\.|\\.\\.=|\\.\\.|::|<<=|>>=|[-+*/%&|^<>=!]=|<<|>>|\\+\\+|--|[-+*/%&|^~<>=?!$]" }
+	}
+}

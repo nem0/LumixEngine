@@ -6,8 +6,6 @@ import "bytecode"
 import "runtime"
 import "base"
 
-extern fn realloc(ptr : cptr, size : u64) : cptr;
-
 def EX_DEBUG_UNIT_NONE = 0xffffffff;
 
 fn debug_clamped_depth(task : *ex_task) : u32 {
@@ -393,8 +391,13 @@ export fn ex_debug_set_breakpoint(maybe_bc : ?*ex_bytecode, source_name : ex_str
 	if bc.breakpoint_count == bc.breakpoint_capacity {
 		var new_cap : u32 = 8;
 		if bc.breakpoint_capacity != 0 { new_cap = bc.breakpoint_capacity * 2; }
-		var grown : cptr = realloc(cptr_of(bc.breakpoints), array_bytes(ex_bytecode_breakpoint, new_cap));
+		var grown : cptr = host_alloc(bc.host, array_bytes(ex_bytecode_breakpoint, new_cap), alignof(ex_bytecode_breakpoint));
 		if grown == null { return .EX_RESULT_FAILURE; }
+		if bc.breakpoint_count > 0 {
+			const used = array_bytes(ex_bytecode_breakpoint, bc.breakpoint_count) as i64;
+			mem.memcpy(mem.bytes_from_ptr(grown, used), mem.bytes_from_ptr(cptr_of(bc.breakpoints), used));
+		}
+		host_free(bc.host, cptr_of(bc.breakpoints));
 		bc.breakpoints = grown as ?*ex_bytecode_breakpoint;
 		bc.breakpoint_capacity = new_cap;
 	}

@@ -7,7 +7,7 @@ if "%~1"=="" (
 )
 
 set "ROOT_DIR=%~dp0.."
-set "EVOXC=%ROOT_DIR%\external\evox\build\evoxc.exe"
+set "EVOXC=%ROOT_DIR%\external\evox\bin\evoxc.exe"
 set "SOURCE=%~f1"
 
 if not exist "%EVOXC%" (

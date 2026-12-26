@@ -4,7 +4,7 @@ import "capi_types"
 import "bytecode"
 import "list"
 import "base"
-import "ssa/ir"
+import "ssa/ir" as ssa
 import "ssa/emit_bc"
 import "ssa/emit_bc_inst"
 import "ssa/emit_bc_fuse"
@@ -38,13 +38,13 @@ fn align_up(value : u32, alignment : u32) : u32 {
 }
 
 fn type_size(e : *BcEmitter, tid : u32) : u32 {
-	const t = ssa_get_type(e.mod, tid);
+	const t = ssa.get_type(e.mod, tid);
 	return t.byte_size;
 }
 
 fn is_scalar_type(e : *BcEmitter, tid : u32) : bool {
-	const t = ssa_get_type(e.mod, tid);
-	return ssa_type_is_scalar(t.kind);
+	const t = ssa.get_type(e.mod, tid);
+	return ssa.type_is_scalar(t.kind);
 }
 
 fn slot_alloc_size(e : *BcEmitter, tid : u32) : u32 {
@@ -75,11 +75,11 @@ fn words_of(arena : *ex_arena, count : i32) : *List(u32) {
 	return list;
 }
 
-fn alloca_clean_until(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, a : u32, from_pos : u32, to_pos : u32) : bool {
+fn alloca_clean_until(e : *BcEmitter, f : *ssa.Function, ls : *LayoutState, a : u32, from_pos : u32, to_pos : u32) : bool {
 	if e.alloca_needs_ptr.at(a as i32).* { return false; }
 	var k = (from_pos as i32) + 1;
 	while k < (to_pos as i32) and k < ls.ordered.size {
-		const mid = ssa_inst_at(f, ls.ordered.at(k).*);
+		const mid = ssa.inst_at(f, ls.ordered.at(k).*);
 		if (mid.op == .STORE or mid.op == .MEMZERO) and mid.op0 == a { return false; }
 		if mid.op == .IF or mid.op == .LOOP or mid.op == .BLOCK { return false; }
 		k += 1;
@@ -88,10 +88,10 @@ fn alloca_clean_until(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, a : u
 }
 
 // Zero-copy: a LOAD aliases its alloca slot, or a value is computed directly into the slot it is stored to.
-fn coalesce_with_alloca(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, oi : i32, id : u32) : bool {
-	const inst = ssa_inst_at(f, id);
+fn coalesce_with_alloca(e : *BcEmitter, f : *ssa.Function, ls : *LayoutState, oi : i32, id : u32) : bool {
+	const inst = ssa.inst_at(f, id);
 	const n = f.insts.size as u32;
-	if inst.op == .LOAD and inst.op0 < n and ssa_inst_at(f, inst.op0).op == .ALLOCA
+	if inst.op == .LOAD and inst.op0 < n and ssa.inst_at(f, inst.op0).op == .ALLOCA
 		and get_u32(&e.alloca_slot, inst.op0) != NO_SLOT and inst.aux_u32 == 0
 		and alloca_clean_until(e, f, ls, inst.op0, get_u32(&ls.def_pos, id), get_u32(&ls.last_use, id)) {
 		set_u32(&e.val_slot, id, get_u32(&e.alloca_slot, inst.op0));
@@ -100,8 +100,8 @@ fn coalesce_with_alloca(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, oi 
 	}
 	if get_u32(&ls.use_count, id) == 1 and oi + 1 < ls.ordered.size
 		and inst.op != .PARAM and inst.op != .ALLOCA and inst.op != .CALL_DIRECT and inst.op != .CALL_INDIRECT {
-		const next = ssa_inst_at(f, ls.ordered.at(oi + 1).*);
-		if next.op == .STORE and next.op1 == id and next.op0 < n and ssa_inst_at(f, next.op0).op == .ALLOCA
+		const next = ssa.inst_at(f, ls.ordered.at(oi + 1).*);
+		if next.op == .STORE and next.op1 == id and next.op0 < n and ssa.inst_at(f, next.op0).op == .ALLOCA
 			and get_u32(&e.alloca_slot, next.op0) != NO_SLOT and next.aux_u32 == 0 and next.block == inst.block {
 			set_u32(&e.val_slot, id, get_u32(&e.alloca_slot, next.op0));
 			return true;
@@ -130,23 +130,23 @@ fn reset_layout(e : *BcEmitter, n : i32) : void {
 		_ = e.alloca_needs_ptr.push(false);
 		_ = e.region_res_base.push(NO_SLOT);
 		_ = e.skip_inst.push(false);
-		_ = e.indexed_fusion.push(IndexedFusion { SSA_INVALID_VAL, SSA_INVALID_VAL, 0, 0 });
+		_ = e.indexed_fusion.push(IndexedFusion { ssa.INVALID_VAL, ssa.INVALID_VAL, 0, 0 });
 	}
 }
 
-fn mark_pointer_use(e : *BcEmitter, f : *SsaFunction, value : u32) : void {
-	if value == SSA_INVALID_VAL or value >= f.insts.size as u32 { return; }
-	if ssa_inst_at(f, value).op != .ALLOCA { return; }
+fn mark_pointer_use(e : *BcEmitter, f : *ssa.Function, value : u32) : void {
+	if value == ssa.INVALID_VAL or value >= f.insts.size as u32 { return; }
+	if ssa.inst_at(f, value).op != .ALLOCA { return; }
 	const slot = e.alloca_needs_ptr.at(value as i32);
 	slot.* = true;
 }
 
-fn extra_of(f : *SsaFunction, inst : *SsaInst, index : u32) : u32 {
+fn extra_of(f : *ssa.Function, inst : *ssa.Inst, index : u32) : u32 {
 	return f.extra_vals.at((inst.extra_start + index) as i32).*;
 }
 
 // Determine which allocas need a runtime pointer register.
-fn find_pointer_allocas(e : *BcEmitter, f : *SsaFunction) : void {
+fn find_pointer_allocas(e : *BcEmitter, f : *ssa.Function) : void {
 	for i in 0..f.insts.size {
 		const inst = f.insts.at(i);
 		if inst.op == .NOP or is_skipped(e, i as u32) or inst.op == .LOAD or inst.op == .MEMZERO { continue; }
@@ -154,7 +154,7 @@ fn find_pointer_allocas(e : *BcEmitter, f : *SsaFunction) : void {
 			mark_pointer_use(e, f, inst.op1);
 			continue;
 		}
-		if inst.op == .SLICE_SUB and (inst.flags & (SSA_SLICE_SOURCE_IS_ARRAY | SSA_SLICE_SOURCE_IS_SCALAR)) != 0 {
+		if inst.op == .SLICE_SUB and (inst.flags & (ssa.SLICE_SOURCE_IS_ARRAY | ssa.SLICE_SOURCE_IS_SCALAR)) != 0 {
 			mark_pointer_use(e, f, inst.op1);
 			mark_pointer_use(e, f, inst.op2);
 			continue;
@@ -162,7 +162,7 @@ fn find_pointer_allocas(e : *BcEmitter, f : *SsaFunction) : void {
 		mark_pointer_use(e, f, inst.op0);
 		mark_pointer_use(e, f, inst.op1);
 		mark_pointer_use(e, f, inst.op2);
-		if ssa_op_has_extra_vals(inst.op) {
+		if ssa.op_has_extra_vals(inst.op) {
 			for k in 0..(inst.extra_count as u32) { mark_pointer_use(e, f, extra_of(f, inst, k)); }
 		}
 	}
@@ -176,41 +176,42 @@ fn place(ls : *LayoutState, value : u32) : void {
 }
 
 // Linearizes instruction positions and records loop ranges.
-fn walk_order(f : *SsaFunction, ls : *LayoutState, block_id : u32) : void {
-	const block = ssa_block_at(f, block_id);
+fn walk_order(f : *ssa.Function, ls : *LayoutState, block_id : u32) : void {
+	const block = ssa.block_at(f, block_id);
 	for i in 0..block.params.size { place(ls, block.params.at(i).*); }
 	for i in 0..block.insts.size {
 		const id = block.insts.at(i).*;
-		const inst = ssa_inst_at(f, id);
+		const inst = ssa.inst_at(f, id);
 		if inst.op == .NOP { continue; }
 		const p = ls.position;
 		place(ls, id);
-		if inst.op == .IF {
-			walk_order(f, ls, inst.block0);
-			if inst.block1 != SSA_INVALID_BLOCK { walk_order(f, ls, inst.block1); }
+		match inst.op {
+			case .IF:
+				walk_order(f, ls, inst.block0);
+				if inst.block1 != ssa.INVALID_BLOCK { walk_order(f, ls, inst.block1); }
+			case .LOOP:
+				walk_order(f, ls, inst.block0);
+				_ = ls.loops.push(LoopRange { p, ls.position, inst.block0 });
+			case .BLOCK: walk_order(f, ls, inst.block0);
+			case: {}
 		}
-		else if inst.op == .LOOP {
-			walk_order(f, ls, inst.block0);
-			_ = ls.loops.push(LoopRange { p, ls.position, inst.block0 });
-		}
-		else if inst.op == .BLOCK { walk_order(f, ls, inst.block0); }
 	}
 }
 
-fn bump_use(f : *SsaFunction, ls : *LayoutState, value : u32, use_pos : u32) : void {
-	if value == SSA_INVALID_VAL or value >= f.insts.size as u32 { return; }
+fn bump_use(f : *ssa.Function, ls : *LayoutState, value : u32, use_pos : u32) : void {
+	if value == ssa.INVALID_VAL or value >= f.insts.size as u32 { return; }
 	if use_pos > get_u32(&ls.last_use, value) { set_u32(&ls.last_use, value, use_pos); }
 	set_u32(&ls.use_count, value, get_u32(&ls.use_count, value) + 1);
 }
 
-fn compute_liveness(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, fuse : *FuseState) : void {
-	if f.entry_block != SSA_INVALID_BLOCK { walk_order(f, ls, f.entry_block); }
+fn compute_liveness(e : *BcEmitter, f : *ssa.Function, ls : *LayoutState, fuse : *FuseState) : void {
+	if f.entry_block != ssa.INVALID_BLOCK { walk_order(f, ls, f.entry_block); }
 	const cmp_fused = words_of(e.scratch, f.insts.size);
 	for i in 0..ls.ordered.size {
 		const id = ls.ordered.at(i).*;
 		if is_skipped(e, id) { continue; }
 		const p = get_u32(&ls.def_pos, id);
-		const inst = ssa_inst_at(f, id);
+		const inst = ssa.inst_at(f, id);
 		bump_use(f, ls, inst.op0, p);
 		bump_use(f, ls, inst.op1, p);
 		bump_use(f, ls, inst.op2, p);
@@ -221,15 +222,15 @@ fn compute_liveness(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, fuse : 
 			bump_use(f, ls, fma.c, p);
 		}
 		const fused = e.indexed_fusion.at(id as i32);
-		if fused.base_alloca != SSA_INVALID_VAL { bump_use(f, ls, fused.index_val, p); }
-		if e.do_optimize and inst.op == .IF and inst.op0 != SSA_INVALID_VAL {
-			const ci = ssa_inst_at(f, inst.op0);
+		if fused.base_alloca != ssa.INVALID_VAL { bump_use(f, ls, fused.index_val, p); }
+		if e.do_optimize and inst.op == .IF and inst.op0 != ssa.INVALID_VAL {
+			const ci = ssa.inst_at(f, inst.op0);
 			if is_comparison(ci.op) and ci.block == inst.block {
 				const tk = operand_kind(e, ci.op0);
 				var is_if_break = false;
-				if inst.result_count == 0 and inst.block1 == SSA_INVALID_BLOCK {
+				if inst.result_count == 0 and inst.block1 == ssa.INVALID_BLOCK {
 					const only = only_live_inst(e, f, inst.block0);
-					is_if_break = only != SSA_INVALID_VAL and ssa_inst_at(f, only).op == .BREAK and ssa_inst_at(f, only).extra_count == 0;
+					is_if_break = only != ssa.INVALID_VAL and ssa.inst_at(f, only).op == .BREAK and ssa.inst_at(f, only).extra_count == 0;
 				}
 				var jump = Op.JZ;
 				if cmp_jump_op(ci.op, tk, is_if_break, &jump) {
@@ -240,7 +241,7 @@ fn compute_liveness(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, fuse : 
 				}
 			}
 		}
-		if ssa_op_has_extra_vals(inst.op) {
+		if ssa.op_has_extra_vals(inst.op) {
 			for k in 0..(inst.extra_count as u32) { bump_use(f, ls, extra_of(f, inst, k), p); }
 		}
 	}
@@ -249,8 +250,8 @@ fn compute_liveness(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, fuse : 
 		const count = get_u32(cmp_fused, v);
 		if count == 0 or count != get_u32(&ls.use_count, v) { continue; }
 		set_skipped(e, v);
-		const ci = ssa_inst_at(f, v);
-		if not is_comparison(ci.op) or ci.op0 == SSA_INVALID_VAL or ci.op1 == SSA_INVALID_VAL { continue; }
+		const ci = ssa.inst_at(f, v);
+		if not is_comparison(ci.op) or ci.op0 == ssa.INVALID_VAL or ci.op1 == ssa.INVALID_VAL { continue; }
 		var imm : u8 = 0;
 		if operand_kind(e, ci.op0) == .I32 and ci.op0 != ci.op1 and i32_s8_imm(f, ci.op1, &imm) {
 			add_use(&fuse.fused_uses, ci.op1, f.insts.size as u32);
@@ -263,7 +264,7 @@ fn compute_liveness(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, fuse : 
 	// across the whole body.
 	for li in 0..ls.loops.size {
 		const range = ls.loops.at(li);
-		const body = ssa_block_at(f, range.body);
+		const body = ssa.block_at(f, range.body);
 		for pi in 0..body.params.size {
 			const param = body.params.at(pi).*;
 			if get_u32(&ls.last_use, param) < range.end { set_u32(&ls.last_use, param, range.end); }
@@ -277,18 +278,18 @@ fn compute_liveness(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, fuse : 
 	}
 }
 
-fn layout_params(e : *BcEmitter, f : *SsaFunction) : void {
+fn layout_params(e : *BcEmitter, f : *ssa.Function) : void {
 	e.params_relocated = false;
 	e.params_raw_size = 0;
 	e.param_save_base = 0;
 	e.scratch_base = NO_SLOT;
-	if f.entry_block == SSA_INVALID_BLOCK { return; }
-	const entry = ssa_block_at(f, f.entry_block);
+	if f.entry_block == ssa.INVALID_BLOCK { return; }
+	const entry = ssa.block_at(f, f.entry_block);
 	var raw_off : u32 = 0;
 	var aligned_off : u32 = 0;
 	var needs_unpack = false;
 	for i in 0..entry.params.size {
-		const param_type = ssa_inst_at(f, entry.params.at(i).*).value_type;
+		const param_type = ssa.inst_at(f, entry.params.at(i).*).value_type;
 		_ = e.param_raw_offsets.push(raw_off);
 		if raw_off != aligned_off { needs_unpack = true; }
 		raw_off += type_size(e, param_type);
@@ -302,7 +303,7 @@ fn layout_params(e : *BcEmitter, f : *SsaFunction) : void {
 		e.scratch_base = alloc_frame(e, 32, 8);
 		for i in 0..entry.params.size {
 			const param = entry.params.at(i).*;
-			const param_type = ssa_inst_at(f, param).value_type;
+			const param_type = ssa.inst_at(f, param).value_type;
 			if is_scalar_type(e, param_type) { set_u32(&e.val_slot, param, alloc_frame(e, slot_alloc_size(e, param_type), 8)); }
 		}
 		return;
@@ -311,7 +312,7 @@ fn layout_params(e : *BcEmitter, f : *SsaFunction) : void {
 	for i in 0..entry.params.size {
 		const param = entry.params.at(i).*;
 		set_u32(&e.val_slot, param, offset);
-		offset += slot_alloc_size(e, ssa_inst_at(f, param).value_type);
+		offset += slot_alloc_size(e, ssa.inst_at(f, param).value_type);
 	}
 	e.frame_cursor = offset;
 	e.params_need_unpack = needs_unpack;
@@ -323,20 +324,20 @@ fn reserve_scratch_before(e : *BcEmitter, next_size : u32) : void {
 	}
 }
 
-fn is_entry_param(f : *SsaFunction, inst : *SsaInst) : bool {
+fn is_entry_param(f : *ssa.Function, inst : *ssa.Inst) : bool {
 	return inst.op == .PARAM and inst.block == f.entry_block;
 }
 
 fn scalar_reg_class(e : *BcEmitter, tid : u32) : u8 {
-	const k = ssa_get_type(e.mod, tid).kind;
+	const k = ssa.get_type(e.mod, tid).kind;
 	if k == .F32 { return 2; }
 	if k == .F64 { return 3; }
 	if k == .I64 or k == .U64 or k == .PTR { return 1; }
 	return 0;
 }
 
-fn assign_scalar_slot(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, id : u32, pool : *List(LiveInterval)) : void {
-	const value_type = ssa_inst_at(f, id).value_type;
+fn assign_scalar_slot(e : *BcEmitter, f : *ssa.Function, ls : *LayoutState, id : u32, pool : *List(LiveInterval)) : void {
+	const value_type = ssa.inst_at(f, id).value_type;
 	const size = slot_alloc_size(e, value_type);
 	const reg_class = scalar_reg_class(e, value_type);
 	const def_at = get_u32(&ls.def_pos, id);
@@ -371,26 +372,26 @@ fn assign_scalar_slot(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState, id : 
 }
 
 // True for values that need a slot in this allocation pass.
-fn needs_slot(e : *BcEmitter, f : *SsaFunction, id : u32) : bool {
-	const inst = ssa_inst_at(f, id);
+fn needs_slot(e : *BcEmitter, f : *ssa.Function, id : u32) : bool {
+	const inst = ssa.inst_at(f, id);
 	if inst.op == .NOP or is_skipped(e, id) or get_u32(&e.val_slot, id) != NO_SLOT or is_entry_param(f, inst) { return false; }
 	if inst.op == .ALLOCA and not e.alloca_needs_ptr.at(id as i32).* { return false; }
 	return true;
 }
 
-fn region_slot_of(e : *BcEmitter, inst : *SsaInst) : u32 {
+fn region_slot_of(e : *BcEmitter, inst : *ssa.Inst) : u32 {
 	const base = get_u32(&e.region_res_base, inst.op0);
 	return get_u32(&e.region_res_slots, base + inst.aux_u32);
 }
 
-fn needs_scratch_space(e : *BcEmitter, f : *SsaFunction) : bool {
+fn needs_scratch_space(e : *BcEmitter, f : *ssa.Function) : bool {
 	var needs = e.frame_cursor >= 2048;
 	var aggregate_bytes = e.frame_cursor as u64;
 	for i in 0..f.insts.size {
 		if needs { break; }
 		const inst = f.insts.at(i);
 		if inst.op == .NOP or is_skipped(e, i as u32) { continue; }
-		if e.indexed_fusion.at(i).base_alloca != SSA_INVALID_VAL and aggregate_bytes > 60000 {
+		if e.indexed_fusion.at(i).base_alloca != ssa.INVALID_VAL and aggregate_bytes > 60000 {
 			needs = true;
 			break;
 		}
@@ -405,7 +406,7 @@ fn needs_scratch_space(e : *BcEmitter, f : *SsaFunction) : bool {
 	return needs or aggregate_bytes > 60000;
 }
 
-fn allocate_slots(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
+fn allocate_slots(e : *BcEmitter, f : *ssa.Function, ls : *LayoutState) : void {
 	const n = f.insts.size;
 	layout_params(e, f);
 
@@ -420,7 +421,7 @@ fn allocate_slots(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
 	// Region result slots (scalars first)
 	for i in 0..n {
 		const inst = f.insts.at(i);
-		if not ssa_op_is_region(inst.op) or inst.result_count == 0 { continue; }
+		if not ssa.op_is_region(inst.op) or inst.result_count == 0 { continue; }
 		set_u32(&e.region_res_base, i as u32, e.region_res_slots.size as u32);
 		for r in 0..(inst.result_count as u32) {
 			const result_type = f.region_result_types.at((inst.result_start + r) as i32).*;
@@ -439,13 +440,13 @@ fn allocate_slots(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
 	for oi in 0..ls.ordered.size {
 		const id = ls.ordered.at(oi).*;
 		if not needs_slot(e, f, id) { continue; }
-		const inst = ssa_inst_at(f, id);
+		const inst = ssa.inst_at(f, id);
 		if inst.op == .REGION_RESULT {
 			const shared = region_slot_of(e, inst);
 			if shared != NO_SLOT { set_u32(&e.val_slot, id, shared); }
 			continue;
 		}
-		if inst.value_type == SSA_TYPE_VOID or not is_scalar_type(e, inst.value_type) { continue; }
+		if inst.value_type == ssa.TYPE_VOID or not is_scalar_type(e, inst.value_type) { continue; }
 		if e.do_optimize and coalesce_with_alloca(e, f, ls, oi, id) { continue; }
 		assign_scalar_slot(e, f, ls, id, &scalar_pool);
 	}
@@ -462,7 +463,7 @@ fn allocate_slots(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
 	}
 	for i in 0..n {
 		const inst = f.insts.at(i);
-		if not ssa_op_is_region(inst.op) or inst.result_count == 0 { continue; }
+		if not ssa.op_is_region(inst.op) or inst.result_count == 0 { continue; }
 		const base = get_u32(&e.region_res_base, i as u32);
 		for r in 0..(inst.result_count as u32) {
 			if get_u32(&e.region_res_slots, base + r) != NO_SLOT { continue; }
@@ -476,12 +477,12 @@ fn allocate_slots(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
 	for oi in 0..ls.ordered.size {
 		const id = ls.ordered.at(oi).*;
 		if not needs_slot(e, f, id) { continue; }
-		const inst = ssa_inst_at(f, id);
+		const inst = ssa.inst_at(f, id);
 		if inst.op == .REGION_RESULT {
 			set_u32(&e.val_slot, id, region_slot_of(e, inst));
 			continue;
 		}
-		if inst.value_type == SSA_TYPE_VOID { continue; }
+		if inst.value_type == ssa.TYPE_VOID { continue; }
 		const size = type_size(e, inst.value_type);
 		const def_at = get_u32(&ls.def_pos, id);
 		const end_at = get_u32(&ls.last_use, id);
@@ -506,11 +507,11 @@ fn allocate_slots(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
 	}
 
 	// Relocated params: reserve a copy of [0..params_raw_size) above frame_cursor
-	if e.params_relocated and f.entry_block != SSA_INVALID_BLOCK {
+	if e.params_relocated and f.entry_block != ssa.INVALID_BLOCK {
 		const min_base = e.frame_cursor > e.params_raw_size ? e.frame_cursor : e.params_raw_size;
 		e.param_save_base = align_up(min_base, 4);
 		e.frame_cursor = e.param_save_base + align_up(e.params_raw_size, 4);
-		const entry = ssa_block_at(f, f.entry_block);
+		const entry = ssa.block_at(f, f.entry_block);
 		for i in 0..entry.params.size {
 			const param = entry.params.at(i).*;
 			if get_u32(&e.val_slot, param) == NO_SLOT { set_u32(&e.val_slot, param, e.param_save_base + get_u32(&e.param_raw_offsets, i as u32)); }
@@ -529,7 +530,7 @@ fn allocate_slots(e : *BcEmitter, f : *SsaFunction, ls : *LayoutState) : void {
 	}
 }
 
-fn layout_frame(e : *BcEmitter, f : *SsaFunction) : void {
+fn layout_frame(e : *BcEmitter, f : *ssa.Function) : void {
 	const n = f.insts.size;
 	reset_layout(e, n);
 	var ls : LayoutState = undefined;

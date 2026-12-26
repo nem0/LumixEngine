@@ -239,6 +239,8 @@ typedef struct ex_arena {
 //
 // - `arena` is used for compiler and bytecode-owned objects
 // - `allocator`, when provided, is used for runtime-owned objects and std:mem
+// - the host given to ex_bytecode_compile or ex_bytecode_load must outlive the bytecode, which
+//   uses its allocator in ex_bytecode_save, ex_debug_set_breakpoint and ex_bytecode_destroy
 // - diagnostics hooks are used for error output
 typedef struct ex_allocator {
 	void* user_data;
@@ -763,19 +765,8 @@ EVOX_API void* ex_debug_global_value(ex_runtime* runtime, u32 global_index, u32*
 EVOX_API const ex_type* ex_debug_global_type(ex_runtime* runtime, u32 global_index);
 
 //////////////////////////
-// Platform & default arena.
+// Default arena.
 //
-
-EVOX_API size_t ex_platform_page_size(void);
-EVOX_API void* ex_platform_reserve(size_t size);
-EVOX_API bool ex_platform_commit(void* address, size_t size);
-EVOX_API void ex_platform_release(void* address, size_t size);
-EVOX_API double ex_platform_now_ms(void);
-EVOX_API void* ex_platform_allocate(size_t size, size_t align);
-EVOX_API void ex_platform_deallocate(void* ptr);
-EVOX_API void* ex_platform_alloc_exec(size_t size);
-EVOX_API bool ex_platform_protect_exec(void* address, size_t size);
-EVOX_API void ex_platform_free_exec(void* address, size_t size);
 
 // A virtual-memory-backed bump arena. Its control block lives at the start of the reserved region,
 // so creating one needs no heap allocation. `ex_default_arena_destroy` releases the region and clears `*arena`.

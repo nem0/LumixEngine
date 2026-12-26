@@ -249,7 +249,7 @@ fn make_concrete(c : *Checker, expr : *Expression, target : ?*ResolvedType, chec
 	if folded.kind == .VALUE and is_resolved(folded.value_type) and not folded.value_type == concrete {
 		const coerced = coerce_comptime_value(c, folded, concrete);
 		if not failed(coerced) {
-			set_expr_comptime_value(c.module.arena, expr, coerced.kind == .VALUE ? persist(c.module.arena, coerced) : coerced);
+			set_expr_comptime_value(c.work_arena, expr, coerced.kind == .VALUE ? persist(c.work_arena, coerced) : coerced);
 		}
 	}
 	match expr.kind {

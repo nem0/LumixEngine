@@ -1,0 +1,949 @@
+// The language server behind `evoxc lsp`: diagnostics, go to definition and formatting.
+//
+// It talks JSON-RPC over stdin and stdout. Every request compiles from scratch, with the text
+// of open documents taking precedence over the files on disk. Paths are kept absolute, with
+// '/' as the separator.
+
+import "std:mem" as mem
+import "base"
+import "capi_types"
+import "arena"
+import "capi"
+import "token"
+import "tokenizer"
+import "driver"
+import "lsp/json"
+
+extern fn GetStdHandle(which : u32) : cptr;
+extern fn ReadFile(file : cptr, data : cptr, size : u32, read : *u32, overlapped : cptr) : i32;
+extern fn WriteFile(file : cptr, data : cptr, size : u32, written : *u32, overlapped : cptr) : i32;
+extern fn PeekNamedPipe(pipe : cptr, data : cptr, size : u32, read : cptr, available : *u32, left : cptr) : i32;
+
+def STD_INPUT = 0xfffffff6 as u32;  // -10
+def STD_OUTPUT = 0xfffffff5 as u32; // -11
+def CHUNK_SIZE = 65536;
+
+struct Document {
+	uri : Buffer;
+	path : Buffer;
+	text : Buffer;
+	version : i64;
+	dirty : bool; // diagnostics are out of date
+	next : ?*Document;
+}
+
+struct LspServer {
+	documents : ?*Document;
+	// settings, empty when not set
+	import_directory : Buffer;
+	core_directory : Buffer;
+	plugins_directory : Buffer;
+	std_directory : Buffer;
+	workspace : Buffer;
+	output : Buffer; // framed messages that are not written yet
+	shutdown_requested : bool;
+	exited : bool;
+}
+
+// A file read for one compilation.
+struct LoadedFile {
+	data : cptr;
+	next : ?*LoadedFile;
+}
+
+// One compilation of a document.
+struct Session {
+	server : *LspServer;
+	host : ex_host;
+	module : ?*CModule;
+	imports : ImportContext;
+	import_directory : Line;
+	root_name : Line; // the unit path of the document
+	loaded : ?*LoadedFile;
+	messages : Buffer;
+	error_source : Line;
+	error_line : u32; // 1-based, 0: the error has no location
+	error_column : u32;
+	error_length : u32;
+}
+
+// A range in a document, in LSP units: lines and UTF-16 code units, all 0-based.
+struct Span {
+	line : i64;
+	start : i64;
+	end : i64;
+}
+
+fn lower_char(c : u8) : u8 { return c >= 'A' and c <= 'Z' ? c + 32 : c; }
+
+fn same_text_no_case(a : []const u8, b : []const u8) : bool {
+	if a.length != b.length { return false; }
+	for i in 0..a.length {
+		if lower_char(a[i]) != lower_char(b[i]) { return false; }
+	}
+	return true;
+}
+
+// Appends the absolute form of `path`, with '/' separators.
+fn add_absolute_path(out : *Buffer, path : []const u8) : void {
+	var relative : Line = zero;
+	add(&relative, path);
+	var full : [4096]u8 = zero;
+	var length = GetFullPathNameA(terminate(&relative), 4096, ptr_of(full[0:4096]), null) as i32;
+	if length <= 0 or length >= 4096 { length = 0; }
+	for i in 0..length { buf_add_char(out, full[i] == '\\' ? '/' as u8 : full[i]); }
+}
+
+fn file_exists(path : *Line) : bool {
+	const file = fopen(terminate(path), "rb");
+	if file == null { return false; }
+	_ = fclose(file);
+	return true;
+}
+
+// The directory part, without the trailing separator.
+fn parent_directory(path : []const u8) : []const u8 {
+	var end = path.length;
+	while end > 0 and path[end - 1] != '/' { end -= 1; }
+	return end > 0 ? path[0:end - 1] : "";
+}
+
+// The part of `path` below `directory`, empty if it is not below it.
+fn path_below(path : []const u8, directory : []const u8) : []const u8 {
+	var length = directory.length;
+	while length > 0 and directory[length - 1] == '/' { length -= 1; }
+	if length == 0 or path.length <= length + 1 or path[length] != '/' { return ""; }
+	if not same_text_no_case(path[0:length], directory[0:length]) { return ""; }
+	return path[length + 1:path.length];
+}
+
+fn hex_value(c : u8) : i32 {
+	if c >= '0' and c <= '9' { return (c - '0') as i32; }
+	const l = lower_char(c);
+	return l >= 'a' and l <= 'f' ? (l - 'a') as i32 + 10 : -1;
+}
+
+// The path of a file: URI, empty for any other URI.
+fn uri_to_path(uri : []const u8, out : *Buffer) : void {
+	out.size = 0;
+	if not starts_with(uri, "file://") { return; }
+	var decoded : Buffer = zero;
+	defer buf_free(&decoded);
+	var i : isize = 7;
+	if i < uri.length and uri[i] != '/' { buf_add(&decoded, "//"); } // \\server\share
+	while i < uri.length {
+		var c = uri[i];
+		if c == '%' and i + 2 < uri.length and hex_value(uri[i + 1]) >= 0 and hex_value(uri[i + 2]) >= 0 {
+			c = (hex_value(uri[i + 1]) * 16 + hex_value(uri[i + 2])) as u8;
+			i += 2;
+		}
+		buf_add_char(&decoded, c);
+		i += 1;
+	}
+	var path = buf_text(&decoded);
+	if path.length >= 3 and path[0] == '/' and path[2] == ':' { path = path[1:path.length]; } // /c:/...
+	add_absolute_path(out, path);
+}
+
+fn add_uri(out : *Buffer, path : []const u8) : void {
+	const hex = "0123456789ABCDEF";
+	buf_add(out, "file://");
+	var i : isize = 0;
+	if starts_with(path, "//") { i = 2; }
+	else { buf_add_char(out, '/'); }
+	while i < path.length {
+		const c = path[i];
+		const l = lower_char(c);
+		if (l >= 'a' and l <= 'z') or (c >= '0' and c <= '9') or c == '/' or c == '.' or c == '-' or c == '_' or c == '~' {
+			buf_add_char(out, c);
+		} else {
+			buf_add_char(out, '%');
+			buf_add_char(out, hex[(c >> 4) as i32]);
+			buf_add_char(out, hex[(c & 15) as i32]);
+		}
+		i += 1;
+	}
+}
+
+// The text of a 0-based line, without its line break.
+fn line_of(text : []const u8, line : i64) : []const u8 {
+	var begin : isize = 0;
+	var current : i64 = 0;
+	while current < line and begin < text.length {
+		if text[begin] == '\n' { current += 1; }
+		begin += 1;
+	}
+	if current < line { return ""; }
+	var end = begin;
+	while end < text.length and text[end] != '\n' and text[end] != '\r' { end += 1; }
+	return text[begin:end];
+}
+
+// The compiler counts columns in bytes, LSP in UTF-16 code units.
+fn utf16_column(line : []const u8, bytes : i64) : i64 {
+	var units : i64 = 0;
+	var i : isize = 0;
+	while i < line.length and (i as i64) < bytes {
+		const c = line[i];
+		if c < 0x80 or c >= 0xc0 { units += c >= 0xf0 ? 2 : 1; }
+		i += 1;
+	}
+	return units;
+}
+
+fn byte_column(line : []const u8, units : i64) : i64 {
+	var seen : i64 = 0;
+	var i : isize = 0;
+	while i < line.length and seen < units {
+		seen += line[i] >= 0xf0 ? 2 : 1;
+		i += 1;
+		while i < line.length and line[i] >= 0x80 and line[i] < 0xc0 { i += 1; }
+	}
+	return i as i64;
+}
+
+fn make_span(text : []const u8, line : i64, column : i64, length : i64) : Span {
+	const content = line_of(text, line);
+	const start = utf16_column(content, column);
+	var end = utf16_column(content, column + length);
+	if end <= start { end = start + 1; }
+	return Span { line, start, end };
+}
+
+fn add_range(out : *Buffer, span : Span) : void {
+	buf_add(out, "{\"start\":{\"line\":");
+	buf_add_int(out, span.line);
+	buf_add(out, ",\"character\":");
+	buf_add_int(out, span.start);
+	buf_add(out, "},\"end\":{\"line\":");
+	buf_add_int(out, span.line);
+	buf_add(out, ",\"character\":");
+	buf_add_int(out, span.end);
+	buf_add(out, "}}");
+}
+
+fn find_document(server : *LspServer, uri : []const u8) : ?*Document {
+	var next = server.documents;
+	while true {
+		const document = next else break;
+		if buf_text(&document.uri) == uri { return document; }
+		next = document.next;
+	}
+	return null;
+}
+
+fn find_document_by_path(server : *LspServer, path : []const u8) : ?*Document {
+	var next = server.documents;
+	while true {
+		const document = next else break;
+		if same_text_no_case(buf_text(&document.path), path) { return document; }
+		next = document.next;
+	}
+	return null;
+}
+
+fn open_document(server : *LspServer, uri : []const u8) : *Document {
+	if const existing = find_document(server, uri) { return existing; }
+	const memory = mem.alloc(sizeof(Document) as isize, 16) as cptr;
+	if memory == null { panic("out of memory"); }
+	const document = from_cptr(memory, Document);
+	buf_add(&document.uri, uri);
+	uri_to_path(uri, &document.path);
+	document.next = server.documents;
+	server.documents = document;
+	return document;
+}
+
+fn close_document(server : *LspServer, document : *Document) : void {
+	var previous : ?*Document = null;
+	var next = server.documents;
+	while true {
+		const current = next else return;
+		if (current as cptr) == (document as cptr) { break; }
+		previous = current;
+		next = current.next;
+	}
+	if const before = previous { before.next = document.next; }
+	else { server.documents = document.next; }
+	buf_free(&document.uri);
+	buf_free(&document.path);
+	buf_free(&document.text);
+	mem.free(mem.bytes_from_ptr(document as cptr, sizeof(Document) as i64));
+}
+
+// The path of the import on `line`, empty if the line is not an import.
+fn import_on_line(line : []const u8) : []const u8 {
+	var i : isize = 0;
+	while i < line.length and (line[i] == ' ' or line[i] == 9) { i += 1; }
+	if not starts_with(line[i:line.length], "import") { return ""; }
+	while i < line.length and line[i] != '"' { i += 1; }
+	const begin = i + 1;
+	var end = begin;
+	while end < line.length and line[end] != '"' { end += 1; }
+	return end < line.length ? line[begin:end] : "";
+}
+
+// Without a setting, the root of ordinary imports is the closest directory, from the document's
+// own up to the workspace, that resolves the most of the document's imports.
+fn find_import_directory(server : *LspServer, path : []const u8, text : []const u8, out : *Line) : void {
+	if server.import_directory.size > 0 {
+		add(out, buf_text(&server.import_directory));
+		return;
+	}
+	const own = parent_directory(path);
+	var best = own;
+	var best_count : i32 = 0;
+	var directory = own;
+	while directory.length > 0 {
+		var count : i32 = 0;
+		var begin : isize = 0;
+		while begin < text.length {
+			var end = begin;
+			while end < text.length and text[end] != '\n' { end += 1; }
+			const name = import_on_line(text[begin:end]);
+			begin = end + 1;
+			var plain = name.length > 0;
+			for c in name {
+				if c == ':' { plain = false; }
+			}
+			if not plain { continue; }
+			var candidate : Line = zero;
+			add(&candidate, directory);
+			add(&candidate, "/");
+			add(&candidate, name);
+			add(&candidate, ".evox");
+			if file_exists(&candidate) { count += 1; }
+		}
+		if count > best_count {
+			best = directory;
+			best_count = count;
+		}
+		if server.workspace.size > 0 and same_text_no_case(directory, buf_text(&server.workspace)) { break; }
+		directory = parent_directory(directory);
+	}
+	add(out, best);
+}
+
+// Appends the name other units import the file at `path` by: "std:...", "core:...",
+// "<plugin>:..." or the path below the import root. Appends nothing if there is no such name.
+// Paths are absolute, the directories may be empty.
+fn add_import_name(path : []const u8, std_directory : []const u8, core_directory : []const u8, plugins_directory : []const u8, import_directory : []const u8, out : *Line) : void {
+	var name = path;
+	if name.length > 5 and name[name.length - 5:name.length] == ".evox" { name = name[0:name.length - 5]; }
+	const in_std = path_below(name, std_directory);
+	if in_std.length > 0 {
+		add(out, "std:");
+		add(out, in_std);
+		return;
+	}
+	var core : Line = zero;
+	add(&core, core_directory.length > 0 ? core_directory : import_directory);
+	add(&core, "/core");
+	const in_core = path_below(name, line_text(&core));
+	if in_core.length > 0 {
+		add(out, "core:");
+		add(out, in_core);
+		return;
+	}
+	const in_plugins = path_below(name, plugins_directory);
+	const marker : []const u8 = "/scripts/";
+	for i in 0..in_plugins.length {
+		if i + marker.length > in_plugins.length or not (in_plugins[i:i + marker.length] == marker) { continue; }
+		add(out, in_plugins[0:i]);
+		add(out, ":");
+		add(out, in_plugins[i + marker.length:in_plugins.length]);
+		return;
+	}
+	add(out, path_below(name, import_directory));
+}
+
+// The file that an import or a unit path names.
+fn add_unit_file(session : *Session, unit : []const u8, out : *Buffer) : void {
+	if unit == line_text(&session.root_name) {
+		buf_add(out, session.imports.root_path);
+		return;
+	}
+	var filename : Line = zero;
+	if starts_with(unit, "std:") {
+		add(&filename, buf_text(&session.server.std_directory));
+		add(&filename, "/");
+		add(&filename, unit[4:unit.length]);
+		add(&filename, ".evox");
+	} else {
+		add_import_path(&session.imports, &filename, unit);
+	}
+	add_absolute_path(out, line_text(&filename));
+}
+
+// The text of a file: of the open document if there is one, otherwise read from disk.
+// Kept in memory until the session ends.
+fn load_file(session : *Session, path : []const u8) : ?ex_string_view {
+	if const document = find_document_by_path(session.server, path) { return view_of(buf_text(&document.text)); }
+	var filename : Line = zero;
+	add(&filename, path);
+	const contents = read_file(terminate(&filename)) else return null;
+	const loaded = alloc_zeroed(&session.host.arena, LoadedFile);
+	loaded.data = contents.begin as cptr;
+	loaded.next = session.loaded;
+	session.loaded = loaded;
+	return contents;
+}
+
+export fn lsp_resolve_import(userdata : cptr, path : ex_string_view, alias : ex_string_view, source : *ex_string_view) : i32 {
+	const session = from_cptr(userdata, Session);
+	const request = string_from_view(path);
+	var full : Buffer = zero;
+	defer buf_free(&full);
+	if starts_with(request, "embed:") {
+		// relative to the file of the unit named in `alias`
+		var owner : Buffer = zero;
+		defer buf_free(&owner);
+		add_unit_file(session, string_from_view(alias), &owner);
+		var filename : Line = zero;
+		add(&filename, parent_directory(buf_text(&owner)));
+		add(&filename, "/");
+		add(&filename, request[6:request.length]);
+		add_absolute_path(&full, line_text(&filename));
+	} else {
+		add_unit_file(session, request, &full);
+	}
+	const contents = load_file(session, buf_text(&full)) else return 0;
+	source.* = contents;
+	return 1;
+}
+
+export fn lsp_print(userdata : cptr, message : ex_string_view) : void {
+	const session = from_cptr(userdata, Session);
+	if message.begin as cptr != null { buf_add(&session.messages, string_from_view(message)); }
+}
+
+export fn lsp_diagnostic(userdata : cptr, source_name : ex_string_view, line : u32, column : u32, length : u32) : void {
+	const session = from_cptr(userdata, Session);
+	if session.error_line != 0 { return; }
+	add(&session.error_source, string_from_view(source_name));
+	session.error_line = line;
+	session.error_column = column;
+	session.error_length = length;
+}
+
+fn session_begin(session : *Session, server : *LspServer, document : *Document) : void {
+	session.server = server;
+	session.host = zero;
+	session.module = null;
+	session.imports = ImportContext { "", "", "", "" };
+	session.import_directory = zero;
+	session.root_name = zero;
+	session.loaded = null;
+	session.messages = zero;
+	session.error_source = zero;
+	session.error_line = 0;
+	session.error_column = 0;
+	session.error_length = 0;
+	ex_default_arena_create(&session.host.arena);
+	session.host.diagnostics_userdata = session as cptr;
+	session.host.print = (lsp_print as cptr) as extern fn(cptr, ex_string_view) : void;
+	session.host.diagnostic = (lsp_diagnostic as cptr) as extern fn(cptr, ex_string_view, u32, u32, u32) : void;
+
+	const path = buf_text(&document.path);
+	find_import_directory(server, path, buf_text(&document.text), &session.import_directory);
+	const import_directory = line_text(&session.import_directory);
+	add_import_name(path, buf_text(&server.std_directory), buf_text(&server.core_directory),
+		buf_text(&server.plugins_directory), import_directory, &session.root_name);
+	if session.root_name.length == 0 { add(&session.root_name, path); }
+	session.imports.directory = import_directory;
+	session.imports.core_directory = buf_text(&server.core_directory);
+	session.imports.plugins_directory = buf_text(&server.plugins_directory);
+	session.imports.root_path = path;
+	session.module = ex_module_create(&session.host);
+}
+
+fn session_end(session : *Session) : void {
+	if const module = session.module { ex_module_destroy(module); }
+	var next = session.loaded;
+	while true {
+		const loaded = next else break;
+		if loaded.data != null { mem.free(mem.bytes_from_ptr(loaded.data, 0)); }
+		next = loaded.next;
+	}
+	ex_default_arena_destroy(&session.host.arena);
+	buf_free(&session.messages);
+}
+
+// Parses the document and everything it imports.
+fn session_load(session : *Session, document : *Document) : bool {
+	const module = session.module else return false;
+	return ex_module_add_root(module, view_of(buf_text(&document.text)), view_of(line_text(&session.root_name)),
+		lsp_resolve_import as cptr, session as cptr) == .EX_RESULT_OK;
+}
+
+// Wraps `body` in the header of the protocol and queues it.
+fn send(server : *LspServer, body : []const u8) : void {
+	buf_add(&server.output, "Content-Length: ");
+	buf_add_int(&server.output, body.length as i64);
+	buf_add(&server.output, "\r\n\r\n");
+	buf_add(&server.output, body);
+}
+
+fn respond(server : *LspServer, id : []const u8, result : []const u8) : void {
+	var body : Buffer = zero;
+	defer buf_free(&body);
+	buf_add(&body, "{\"jsonrpc\":\"2.0\",\"id\":");
+	buf_add(&body, id);
+	buf_add(&body, ",\"result\":");
+	buf_add(&body, result);
+	buf_add(&body, "}");
+	send(server, buf_text(&body));
+}
+
+fn respond_error(server : *LspServer, id : []const u8, code : i64, message : []const u8) : void {
+	var body : Buffer = zero;
+	defer buf_free(&body);
+	buf_add(&body, "{\"jsonrpc\":\"2.0\",\"id\":");
+	buf_add(&body, id);
+	buf_add(&body, ",\"error\":{\"code\":");
+	buf_add_int(&body, code);
+	buf_add(&body, ",\"message\":");
+	buf_add_quoted(&body, message);
+	buf_add(&body, "}}");
+	send(server, buf_text(&body));
+}
+
+fn begin_diagnostics(out : *Buffer, document : *Document) : void {
+	buf_add(out, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+	buf_add_quoted(out, buf_text(&document.uri));
+	buf_add(out, ",\"diagnostics\":[");
+}
+
+// The message of the compiler without the "file:line:column: " it starts with.
+fn error_message(session : *Session) : []const u8 {
+	var message = buf_text(&session.messages);
+	var prefix : Buffer = zero;
+	defer buf_free(&prefix);
+	buf_add(&prefix, line_text(&session.error_source));
+	buf_add_char(&prefix, ':');
+	buf_add_int(&prefix, session.error_line as i64);
+	buf_add_char(&prefix, ':');
+	buf_add_int(&prefix, session.error_column as i64);
+	buf_add(&prefix, ": ");
+	if starts_with(message, buf_text(&prefix)) { message = message[prefix.size as isize:message.length]; }
+	while message.length > 0 and (message[message.length - 1] == '\n' or message[message.length - 1] == '\r') {
+		message = message[0:message.length - 1];
+	}
+	return message;
+}
+
+// The import in `text` that names `unit`, or the start of the document.
+fn import_span(text : []const u8, unit : []const u8) : Span {
+	var line : i64 = 0;
+	var begin : isize = 0;
+	while begin < text.length {
+		var end = begin;
+		while end < text.length and text[end] != '\n' { end += 1; }
+		const content = text[begin:end];
+		const name = import_on_line(content);
+		if name.length > 0 and name == unit {
+			var column : isize = 0;
+			while content[column] != '"' { column += 1; }
+			return make_span(text, line, column as i64, (name.length + 2) as i64);
+		}
+		begin = end + 1;
+		line += 1;
+	}
+	return make_span(text, 0, 0, line_of(text, 0).length as i64);
+}
+
+// The path named by "Import not found: <path> (while importing from <unit>)".
+fn missing_import(message : []const u8) : []const u8 {
+	const prefix : []const u8 = "Import not found: ";
+	if not starts_with(message, prefix) { return ""; }
+	var end = prefix.length;
+	while end < message.length and message[end] != ' ' { end += 1; }
+	return message[prefix.length:end];
+}
+
+fn publish_diagnostics(server : *LspServer, document : *Document) : void {
+	var session : Session = undefined;
+	session_begin(&session, server, document);
+	defer session_end(&session);
+
+	var ok = false;
+	if const module = session.module {
+		ok = session_load(&session, document) and ex_module_typecheck(module) == .EX_RESULT_OK;
+	}
+
+	var body : Buffer = zero;
+	defer buf_free(&body);
+	begin_diagnostics(&body, document);
+	if not ok {
+		const text = buf_text(&document.text);
+		var message = error_message(&session);
+		if starts_with(message, ":0:0: ") { message = message[6:message.length]; }
+		if message.length == 0 { message = "Compile error"; }
+
+		const source = line_text(&session.error_source);
+		const elsewhere = session.error_line != 0 and source.length > 0 and not (source == line_text(&session.root_name));
+		var span = import_span(text, missing_import(message));
+		var full : Buffer = zero;
+		defer buf_free(&full);
+		var file_path = "";
+		var shown : Buffer = zero;
+		defer buf_free(&shown);
+		var related : Buffer = zero;
+		defer buf_free(&related);
+		if elsewhere {
+			// reported at the import of that file, with a link to the error
+			span = import_span(text, source);
+			add_unit_file(&session, source, &full);
+			file_path = buf_text(&full);
+			var other = "";
+			if const contents = load_file(&session, file_path) { other = string_from_view(contents); }
+			const there = make_span(other, (session.error_line - 1) as i64, (session.error_column - 1) as i64, session.error_length as i64);
+			buf_add(&related, ",\"relatedInformation\":[{\"location\":{\"uri\":");
+			var uri : Buffer = zero;
+			defer buf_free(&uri);
+			add_uri(&uri, file_path);
+			buf_add_quoted(&related, buf_text(&uri));
+			buf_add(&related, ",\"range\":");
+			add_range(&related, there);
+			buf_add(&related, "},\"message\":");
+			buf_add_quoted(&related, message);
+			buf_add(&related, "}]");
+			buf_add(&shown, source);
+			buf_add(&shown, ":");
+			buf_add_int(&shown, session.error_line as i64);
+			buf_add(&shown, ": ");
+			buf_add(&shown, message);
+		} else {
+			if session.error_line != 0 {
+				span = make_span(text, (session.error_line - 1) as i64, (session.error_column - 1) as i64, session.error_length as i64);
+			}
+			buf_add(&shown, message);
+		}
+		buf_add(&body, "{\"range\":");
+		add_range(&body, span);
+		buf_add(&body, ",\"severity\":1,\"source\":\"evox\",\"message\":");
+		buf_add_quoted(&body, buf_text(&shown));
+		buf_add(&body, buf_text(&related));
+		buf_add(&body, "}");
+	}
+	buf_add(&body, "]}}");
+	send(server, buf_text(&body));
+}
+
+// Checks the documents that changed.
+fn lsp_update(server : *LspServer) : void {
+	var next = server.documents;
+	while true {
+		const document = next else break;
+		if document.dirty {
+			document.dirty = false;
+			publish_diagnostics(server, document);
+		}
+		next = document.next;
+	}
+}
+
+fn definition(server : *LspServer, id : []const u8, params : ?*Json) : void {
+	const document = find_document(server, json_string(json_get(json_get(params, "textDocument"), "uri"))) else {
+		respond(server, id, "null");
+		return;
+	};
+	const position = json_get(params, "position");
+	const line = json_int(json_get(position, "line"));
+	const column = byte_column(line_of(buf_text(&document.text), line), json_int(json_get(position, "character")));
+
+	var session : Session = undefined;
+	session_begin(&session, server, document);
+	defer session_end(&session);
+
+	var location = ex_definition_location { view_of(""), 0, 0, 0 };
+	var found = false;
+	if const module = session.module {
+		if session_load(&session, document) {
+			// what was checked before an error is still good for navigation
+			_ = ex_module_typecheck(module);
+			found = ex_module_definition_at(module, view_of(line_text(&session.root_name)), line as u32, column as u32, &location) == .EX_RESULT_OK;
+		}
+	}
+	if not found {
+		respond(server, id, "null");
+		return;
+	}
+
+	var file_path : Buffer = zero;
+	defer buf_free(&file_path);
+	add_unit_file(&session, string_from_view(location.source_name), &file_path);
+	var target_text = "";
+	if const contents = load_file(&session, buf_text(&file_path)) { target_text = string_from_view(contents); }
+	const span = make_span(target_text, location.line as i64, location.column as i64, location.length as i64);
+
+	var result : Buffer = zero;
+	defer buf_free(&result);
+	buf_add(&result, "{\"uri\":");
+	if const target = find_document_by_path(server, buf_text(&file_path)) {
+		buf_add_quoted(&result, buf_text(&target.uri));
+	} else {
+		var uri : Buffer = zero;
+		defer buf_free(&uri);
+		add_uri(&uri, buf_text(&file_path));
+		buf_add_quoted(&result, buf_text(&uri));
+	}
+	buf_add(&result, ",\"range\":");
+	add_range(&result, span);
+	buf_add(&result, "}");
+	respond(server, id, buf_text(&result));
+}
+
+fn same_tokens(a : []const u8, b : []const u8) : bool {
+	var first : Tokenizer = zero;
+	var second : Tokenizer = zero;
+	ex_tok_init(&first, a, 0);
+	ex_tok_init(&second, b, 0);
+	while true {
+		const x = next(&first);
+		const y = next(&second);
+		if x.type != y.type or not (x.value == y.value) { return false; }
+		if x.type == .END_OF_FILE { return true; }
+	}
+	return false;
+}
+
+fn is_space(c : u8) : bool { return c == ' ' or c == '\t' or c == '\r' or c == '\n'; }
+
+// Also compares comments, which the tokenizer skips.
+fn same_except_space(a : []const u8, b : []const u8) : bool {
+	var i : isize = 0;
+	var k : isize = 0;
+	while true {
+		while i < a.length and is_space(a[i]) { i += 1; }
+		while k < b.length and is_space(b[k]) { k += 1; }
+		if i >= a.length or k >= b.length { return i >= a.length and k >= b.length; }
+		if a[i] != b[k] { return false; }
+		i += 1;
+		k += 1;
+	}
+	return false;
+}
+
+fn formatting(server : *LspServer, id : []const u8, params : ?*Json) : void {
+	const document = find_document(server, json_string(json_get(json_get(params, "textDocument"), "uri"))) else {
+		respond(server, id, "null");
+		return;
+	};
+	const source = buf_text(&document.text);
+
+	var session : Session = undefined;
+	session_begin(&session, server, document);
+	defer session_end(&session);
+
+	var formatted : ex_string_view = view_of("");
+	var ok = false;
+	if const module = session.module {
+		// code that does not parse is left alone
+		if ex_module_parse(module, view_of(source), view_of(line_text(&session.root_name))) == .EX_RESULT_OK {
+			ok = evoxc_format_source(view_of(source), &session.host.arena, &formatted) == .EX_RESULT_OK;
+		}
+	}
+	if not ok {
+		respond(server, id, "null");
+		return;
+	}
+	const text = string_from_view(formatted);
+	// never change more than the layout
+	if text == source or not same_tokens(source, text) or not same_except_space(source, text) {
+		respond(server, id, "[]");
+		return;
+	}
+	var lines : i64 = 0;
+	for c in source {
+		if c == '\n' { lines += 1; }
+	}
+	var result : Buffer = zero;
+	defer buf_free(&result);
+	buf_add(&result, "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":");
+	buf_add_int(&result, lines + 1);
+	buf_add(&result, ",\"character\":0}},\"newText\":");
+	buf_add_quoted(&result, text);
+	buf_add(&result, "}]");
+	respond(server, id, buf_text(&result));
+}
+
+fn set_directory(server : *LspServer, out : *Buffer, value : ?*Json) : void {
+	const text = json_string(value);
+	out.size = 0;
+	if text.length > 0 { add_absolute_path(out, text); }
+	while out.size > 0 and buf_text(out)[out.size as isize - 1] == '/' { out.size -= 1; }
+}
+
+fn initialize(server : *LspServer, id : []const u8, params : ?*Json) : void {
+	var root : Buffer = zero;
+	defer buf_free(&root);
+	uri_to_path(json_string(json_get(params, "rootUri")), &root);
+	buf_set(&server.workspace, buf_text(&root));
+
+	const options = json_get(params, "initializationOptions");
+	set_directory(server, &server.import_directory, json_get(options, "importDir"));
+	set_directory(server, &server.core_directory, json_get(options, "coreDir"));
+	set_directory(server, &server.plugins_directory, json_get(options, "pluginsDir"));
+	set_directory(server, &server.std_directory, json_get(options, "stdDir"));
+	if server.std_directory.size == 0 {
+		// next to the bin directory of the compiler
+		var directory : Line = zero;
+		add_exe_directory(&directory);
+		add(&directory, "../std");
+		add_absolute_path(&server.std_directory, line_text(&directory));
+	}
+	respond(server, id, "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"definitionProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"evoxc\"}}");
+}
+
+fn mark_all_dirty(server : *LspServer) : void {
+	var next = server.documents;
+	while true {
+		const document = next else break;
+		document.dirty = true;
+		next = document.next;
+	}
+}
+
+// Handles one message. Replies are queued in `server.output`, diagnostics come from lsp_update.
+fn lsp_handle(server : *LspServer, message : []const u8) : void {
+	var arena : ex_arena = undefined;
+	ex_default_arena_create(&arena);
+	defer ex_default_arena_destroy(&arena);
+	const request = json_parse(message, &arena) else {
+		respond_error(server, "null", -32700 as i64, "Parse error");
+		return;
+	};
+	const method = json_string(json_get(request, "method"));
+	const params = json_get(request, "params");
+	var id = "";
+	if const value = json_get(request, "id") { id = value.raw; }
+	const is_request = id.length > 0;
+
+	if method == "initialize" { initialize(server, id, params); }
+	else if method == "shutdown" {
+		server.shutdown_requested = true;
+		respond(server, id, "null");
+	}
+	else if method == "exit" { server.exited = true; }
+	else if method == "textDocument/didOpen" {
+		const item = json_get(params, "textDocument");
+		const document = open_document(server, json_string(json_get(item, "uri")));
+		buf_set(&document.text, json_string(json_get(item, "text")));
+		document.version = json_int(json_get(item, "version"));
+		document.dirty = true;
+	}
+	else if method == "textDocument/didChange" {
+		const document = find_document(server, json_string(json_get(json_get(params, "textDocument"), "uri"))) else return;
+		// the whole text is sent every time
+		const changes = json_get(params, "contentChanges") else return;
+		var next = changes.first;
+		while true {
+			const change = next else break;
+			buf_set(&document.text, json_string(json_get(change, "text")));
+			next = change.next;
+		}
+		document.version = json_int(json_get(json_get(params, "textDocument"), "version"));
+		document.dirty = true;
+	}
+	// a saved file may be imported by any of the others
+	else if method == "textDocument/didSave" { mark_all_dirty(server); }
+	else if method == "textDocument/didClose" {
+		const document = find_document(server, json_string(json_get(json_get(params, "textDocument"), "uri"))) else return;
+		var body : Buffer = zero;
+		defer buf_free(&body);
+		begin_diagnostics(&body, document);
+		buf_add(&body, "]}}");
+		send(server, buf_text(&body));
+		close_document(server, document);
+	}
+	else if method == "textDocument/definition" { definition(server, id, params); }
+	else if method == "textDocument/formatting" { formatting(server, id, params); }
+	else if is_request and method.length > 0 { respond_error(server, id, -32601 as i64, "Method not found"); }
+}
+
+fn lsp_destroy(server : *LspServer) : void {
+	while true {
+		const document = server.documents else break;
+		close_document(server, document);
+	}
+	buf_free(&server.import_directory);
+	buf_free(&server.core_directory);
+	buf_free(&server.plugins_directory);
+	buf_free(&server.std_directory);
+	buf_free(&server.workspace);
+	buf_free(&server.output);
+}
+
+// The length of the header block including the empty line, 0 while it is incomplete.
+fn header_length(data : []const u8) : isize {
+	for i in 3..data.length {
+		if data[i - 3] == '\r' and data[i - 2] == '\n' and data[i - 1] == '\r' and data[i] == '\n' { return i + 1; }
+	}
+	return 0;
+}
+
+// -1 if there is no Content-Length.
+fn content_length(header : []const u8) : i64 {
+	const name : []const u8 = "content-length:";
+	for i in 0..header.length {
+		if i + name.length > header.length or not same_text_no_case(header[i:i + name.length], name) { continue; }
+		var k = i + name.length;
+		while k < header.length and header[k] == ' ' { k += 1; }
+		var value : i64 = 0;
+		while k < header.length and header[k] >= '0' and header[k] <= '9' {
+			value = value * 10 + (header[k] - '0') as i64;
+			k += 1;
+		}
+		return value;
+	}
+	return -1 as i64;
+}
+
+fn flush_output(server : *LspServer, out : cptr) : bool {
+	var done : i64 = 0;
+	while done < server.output.size {
+		var written : u32 = 0;
+		if WriteFile(out, (&server.output.buf[done]) as cptr, (server.output.size - done) as u32, &written, null) == 0 or written == 0 { return false; }
+		done += written as i64;
+	}
+	server.output.size = 0;
+	return true;
+}
+
+fn run_lsp() : i32 {
+	const input = GetStdHandle(STD_INPUT);
+	const output = GetStdHandle(STD_OUTPUT);
+	var server : LspServer = zero;
+	defer lsp_destroy(&server);
+	var pending : Buffer = zero;
+	defer buf_free(&pending);
+
+	while not server.exited {
+		const data = buf_text(&pending);
+		const header = header_length(data);
+		if header > 0 {
+			const length = content_length(data[0:header]);
+			if length < 0 { return 1; }
+			const total = (header as i64) + length;
+			if pending.size >= total {
+				lsp_handle(&server, data[header:total as isize]);
+				buf_consume(&pending, total);
+				if not flush_output(&server, output) { return 1; }
+				continue;
+			}
+		}
+
+		// compile once there is no more input, not for every keystroke that is already queued
+		var available : u32 = 0;
+		if pending.size == 0 and (PeekNamedPipe(input, null, 0, null, &available, null) == 0 or available == 0) {
+			lsp_update(&server);
+			if not flush_output(&server, output) { return 1; }
+		}
+		buf_reserve(&pending, pending.size + CHUNK_SIZE);
+		var read : u32 = 0;
+		if ReadFile(input, (&pending.buf[pending.size]) as cptr, CHUNK_SIZE, &read, null) == 0 or read == 0 { break; }
+		pending.size += read as i64;
+	}
+	return server.shutdown_requested ? 0 : 1;
+}

@@ -137,11 +137,11 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 	// namespace.member
 	if object.kind == .IDENTIFIER {
 		const id = cast(object, IdentifierExpression);
-		if find_imported_unit_by_alias(c, unit, id.name) != null {
-			if const imported = find_symbol(unit, id.name) { id.symbol = imported; }
-			const sym = resolve_symbol(c, unit, id.name, member.name.value, .CHECKED, no_type());
+		if find_imported_unit_by_alias(c, unit, id.base.token.value) != null {
+			if const imported = find_symbol(unit, id.base.token.value) { id.symbol = imported; }
+			const sym = resolve_symbol(c, unit, id.base.token.value, member.name.value, .CHECKED, no_type());
 			if sym.symbol == null {
-				error_format(c, expr.token, `{member.name.value} not found in {id.name}`);
+				error_format(c, expr.token, `{member.name.value} not found in {id.base.token.value}`);
 				return null;
 			}
 			if sym.check_failed { return null; }
@@ -408,7 +408,7 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 	if const type_expr = lit.type_expr {
 		var is_local_type = false;
 		if ctx != null and type_expr.kind == .IDENTIFIER {
-			if const local = find_local(ctx, cast(type_expr, IdentifierExpression).name) {
+			if const local = find_local(ctx, cast(type_expr, IdentifierExpression).base.token.value) {
 				if local.is_comptime and local.comptime_value.kind == .TYPE {
 					t = local.comptime_value.value_type;
 					is_local_type = true;
@@ -423,7 +423,7 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 	if literal_type.kind != .STRUCT { return error_type(c, expr.token, "Expected struct type, got ", literal_type); }
 	if const type_expr = lit.type_expr { type_expr.resolved_type = literal_type; }
 	const st = cast(literal_type, StructResolvedType);
-	if not lit.is_designated and st.decl.fields.size != lit.entries.size {
+	if not lit.is_designated and lit.entries.size > 0 and st.decl.fields.size != lit.entries.size {
 		error_format(c, expr.token, `Struct literal has {lit.entries.size} values, but struct type has {st.decl.fields.size} fields`);
 		return null;
 	}
@@ -452,7 +452,13 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 			return null;
 		}
 	}
-	if lit.is_designated {
+	expr.resolved_type = literal_type;
+	expr.eval_stage = comptime_stage_for_type(c, literal_type);
+	for i in 0..lit.entries.size {
+		const entry = lit.entries.at(i);
+		if entry.value.eval_stage == .RUNTIME { expr.eval_stage = .RUNTIME; }
+	}
+	if lit.is_designated or lit.entries.size == 0 {
 		for field_index in 0..st.decl.fields.size {
 			var initialized = false;
 			for i in 0..lit.entries.size {
@@ -461,15 +467,13 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 			}
 			if not initialized {
 				const decl_field = st.decl.fields.at(field_index);
-				return error_expr_name(c, expr.token, "Missing initializer for field ", decl_field.name.value);
+				const default_expr = decl_field.default_expr else return error_expr_name(c, expr.token, "Missing initializer for field ", decl_field.name.value);
+				if not is_resolved(default_expr.resolved_type) {
+					return error_expr_name(c, expr.token, "Cyclic default value for field ", decl_field.name.value);
+				}
+				if default_expr.eval_stage == .RUNTIME { expr.eval_stage = .RUNTIME; }
 			}
 		}
-	}
-	expr.resolved_type = literal_type;
-	expr.eval_stage = comptime_stage_for_type(c, literal_type);
-	for i in 0..lit.entries.size {
-		const entry = lit.entries.at(i);
-		if entry.value.eval_stage == .RUNTIME { expr.eval_stage = .RUNTIME; }
 	}
 	return expr;
 }
@@ -565,7 +569,7 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 	}
 
 	if ctx != null {
-		if const local = find_local(ctx, id.name) {
+		if const local = find_local(ctx, id.base.token.value) {
 			if id.slot == null or same_slot(local.slot, id.slot) {
 				id.symbol = null;
 				id.declaration_token = local.declaration_token;
@@ -590,11 +594,13 @@ fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContex
 
 	var ref : SymbolRef = undefined;
 	if const chosen = selected { ref = chosen.*; }
-	else { ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, first_arg_type); }
+	else { ref = resolve_symbol(c, unit, "", id.base.token.value, .CHECKED, first_arg_type); }
 	if ref.check_failed { return null; }
-	// TODO list collisions
-	if ref.ambiguous { return error_expr_name(c, expr.token, "Ambiguous identifier ", id.name); }
-	if not symbol_found(ref) { return error_expr_name(c, expr.token, "Unknown identifier ", id.name); }
+	if ref.ambiguous {
+		error_ambiguous(c, unit, expr.token, id.base.token.value);
+		return null;
+	}
+	if not symbol_found(ref) { return error_expr_name(c, expr.token, "Unknown identifier ", id.base.token.value); }
 	id.symbol = ref.symbol;
 
 	// fn identity(a : $T) : T { return a; }  fn get_identity() : fn(i32) : i32 { return identity; }
@@ -700,7 +706,11 @@ fn check_function_literal(c : *Checker, unit : *Unit, expr : *Expression) : ?*Ex
 			break;
 		}
 	}
-	if not has_symbol { _ = unit.anonymous_functions.push(function); }
+	if not has_symbol {
+		lock_shared(c);
+		_ = unit.anonymous_functions.push(function);
+		unlock_shared(c);
+	}
 	return expr;
 }
 
@@ -811,7 +821,7 @@ fn check_expr_first(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, ex
 fn check_assignable_identifier(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, is_writable : *bool) : ?*Expression {
 	const id = cast(expr, IdentifierExpression);
 	if ctx != null {
-		if const local = find_local(ctx, id.name) {
+		if const local = find_local(ctx, id.base.token.value) {
 			if id.slot == null or same_slot(local.slot, id.slot) {
 				id.declaration_token = local.declaration_token;
 				if local.is_comptime {
@@ -833,13 +843,13 @@ fn check_assignable_identifier(c : *Checker, unit : *Unit, ctx : ?*FunctionCheck
 		}
 	}
 	// Import aliases name namespaces rather than values.
-	if find_imported_unit_by_alias(c, unit, id.name) != null {
-		if const imported = find_symbol(unit, id.name) { id.symbol = imported; }
+	if find_imported_unit_by_alias(c, unit, id.base.token.value) != null {
+		if const imported = find_symbol(unit, id.base.token.value) { id.symbol = imported; }
 		return null;
 	}
-	const ref = resolve_symbol(c, unit, empty_string(), id.name, .CHECKED, no_type());
+	const ref = resolve_symbol(c, unit, "", id.base.token.value, .CHECKED, no_type());
 	if not symbol_found(ref) {
-		error_name(c, expr.token, "Unknown identifier ", id.name);
+		error_name(c, expr.token, "Unknown identifier ", id.base.token.value);
 		is_writable.* = false;
 		return null;
 	}
@@ -857,7 +867,7 @@ fn check_assignable_member(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCont
 	var object = member.expression else { return error_expr_name(c, expr.token, "Cannot resolve .", member.name.value); };
 	var ref : SymbolRef = zero;
 	if object.kind == .IDENTIFIER {
-		ref = resolve_symbol(c, unit, cast(object, IdentifierExpression).name, member.name.value, .CHECKED, no_type());
+		ref = resolve_symbol(c, unit, cast(object, IdentifierExpression).base.token.value, member.name.value, .CHECKED, no_type());
 	}
 	if symbol_found(ref) {
 		if ref.check_failed {

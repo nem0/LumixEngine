@@ -141,7 +141,7 @@ fn check_function_body(c : *Checker, unit : *Unit, function : *FunctionExpressio
 
 	const body = cast(function_body, BlockStatement);
 	for i in 0..body.statements.size {
-		if not check_statement(c, unit, ctx, body.statements.get(i), return_type, empty_string()) { return false; }
+		if not check_statement(c, unit, ctx, body.statements.get(i), return_type, "") { return false; }
 	}
 
 	if return_type.kind != .VOID and not block_always_returns(body) {
@@ -283,7 +283,7 @@ fn check_var_decl_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckCont
 	}
 	if has_else_guard and not residual_return {
 		var guard = var_decl.else_guard else return false;
-		if not check_statement(c, unit, ctx, guard, return_type, empty_string()) { return false; }
+		if not check_statement(c, unit, ctx, guard, return_type, "") { return false; }
 		if not statement_always_terminates(guard) {
 			error_line(c, guard.token, "else guard must terminate on every control-flow path");
 			return false;
@@ -352,7 +352,7 @@ fn assignment_target_type(ctx : *FunctionCheckContext, assign : *AssignStatement
 	var i = ctx.locals.size - 2;
 	while i >= 0 {
 		const binding = ctx.locals.at(i);
-		if binding.name == id.name and same_slot(binding.slot, slot) and binding.value_type.kind == .UNION {
+		if binding.name == id.base.token.value and same_slot(binding.slot, slot) and binding.value_type.kind == .UNION {
 			return binding.value_type;
 		}
 		i -= 1;
@@ -389,7 +389,7 @@ fn check_overloaded_compound(c : *Checker, assign : *AssignStatement, lhs_type :
 
 fn check_assign_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, assign : *AssignStatement) : bool {
 	const token = assign.base.token;
-	if assign.lhs.kind == .IDENTIFIER and cast(assign.lhs, IdentifierExpression).name == "_" {
+	if assign.lhs.kind == .IDENTIFIER and cast(assign.lhs, IdentifierExpression).base.token.value == "_" {
 		return check_discard(c, unit, ctx, assign);
 	}
 	var writable = false;
@@ -483,10 +483,10 @@ fn find_narrowing(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, condi
 	const member = unwrap_meta(bin.rhs.resolved_type);
 	const id = found else return;
 	if not is_resolved(member) { return; }
-	n.name = id.name;
+	n.name = id.base.token.value;
 	n.member = member;
 	n.narrowed_type = narrowed_binding_type(c, unit, n, member);
-	if const local = find_local(ctx, id.name) {
+	if const local = find_local(ctx, id.base.token.value) {
 		n.is_immutable = local.is_immutable;
 		n.slot = local.slot;
 	}
@@ -507,7 +507,7 @@ fn check_branch(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, info : 
 	var payload_binding : ?*VarDeclStatement = null;
 	if const taken = branch { if taken == cast(info.ifst.body, Statement) { payload_binding = info.ifst.nullable_binding; } }
 	var statement = branch else return true;
-	if payload_binding == null and branch_type == null { return check_statement(c, unit, ctx, statement, return_type, empty_string()); }
+	if payload_binding == null and branch_type == null { return check_statement(c, unit, ctx, statement, return_type, ""); }
 	push_scope(ctx);
 	if const binding = payload_binding {
 		_ = add_local(ctx, binding.name, info.payload_type, true, &binding.slot, null);
@@ -515,7 +515,7 @@ fn check_branch(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, info : 
 	else if const narrowed = branch_type {
 		_ = add_local(ctx, info.narrowing.name, narrowed, info.narrowing.is_immutable, info.narrowing.slot, null);
 	}
-	const ok = check_statement(c, unit, ctx, statement, return_type, empty_string());
+	const ok = check_statement(c, unit, ctx, statement, return_type, "");
 	pop_scope(ctx);
 	return ok;
 }
@@ -572,7 +572,7 @@ fn check_if_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, i
 	// A condition made entirely from compile-time values selects one branch.
 	fold_condition(c, unit, ctx, ifst);
 
-	var narrowing = Narrowing { empty_string(), no_type(), no_type(), unresolved_type(), false, false, null, null };
+	var narrowing = Narrowing { "", no_type(), no_type(), unresolved_type(), false, false, null, null };
 	find_narrowing(c, unit, ctx, ifst.condition, &narrowing);
 
 	var residual_type : ?*ResolvedType = null;
@@ -665,7 +665,7 @@ fn expand_unroll(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, fs : *
 		const body = clone_statement(c, unit, cast(fs.body, Statement), no_bindings());
 		push_scope(ctx);
 		bind_unroll_iteration(c, unit, ctx, fs, source, i);
-		const body_ok = check_statement(c, unit, ctx, body, return_type, empty_string());
+		const body_ok = check_statement(c, unit, ctx, body, return_type, "");
 		pop_scope(ctx);
 		if not body_ok { return false; }
 		_ = expanded.statements.push(body);
@@ -754,7 +754,7 @@ fn check_unroll_for(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, fs 
 		const slice = read_slice(bytes_of(elements));
 		var source = UnrollSource { .SLICE, slice.data, cast(elements.value_type, SliceResolvedType).element_type };
 		done.* = true;
-		return expand_unroll(c, unit, ctx, fs, return_type, empty_string(), slice.length, &source);
+		return expand_unroll(c, unit, ctx, fs, return_type, "", slice.length, &source);
 	}
 	if const end_node = fs.end {
 		if not eval_comptime_int_value(c, unit, fs.begin, &fs.unroll_begin) or not eval_comptime_int_value(c, unit, end_node, &fs.unroll_end) {
@@ -804,7 +804,7 @@ fn check_for_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, 
 	if not is_range and fs.is_key_value { _ = add_local(ctx, fs.key_var, primitive(c, .ISIZE), true, &fs.index_slot, &fs.key_token); }
 	_ = add_local(ctx, fs.value_var, element_type, not fs.value_by_reference, &fs.slot, &fs.value_token);
 	_ = ctx.loop_labels.push(pending_label);
-	const ok = check_statement(c, unit, ctx, cast(fs.body, Statement), return_type, empty_string());
+	const ok = check_statement(c, unit, ctx, cast(fs.body, Statement), return_type, "");
 	ctx.loop_labels.size -= 1;
 	pop_scope(ctx);
 	return ok;
@@ -837,7 +837,7 @@ fn check_label_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 		}
 	}
 	_ = ctx.label_names.push(label.name);
-	var pending = empty_string();
+	var pending = "";
 	if labeled_loop { pending = label.name; }
 	const ok = check_statement(c, unit, ctx, label.statement, return_type, pending);
 	ctx.label_names.size -= 1;
@@ -930,7 +930,7 @@ fn check_any_pattern(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, st
 fn named_type_name(t : *ResolvedType) : []const u8 {
 	if t.kind == .STRUCT { return cast(t, StructResolvedType).decl.cached_name; }
 	if t.kind == .ENUM { return cast(t, EnumResolvedType).decl.cached_name; }
-	return empty_string();
+	return "";
 }
 
 fn check_union_pattern(c : *Checker, unit : *Unit, state : *MatchState, pattern : *MatchPattern) : bool {
@@ -939,7 +939,7 @@ fn check_union_pattern(c : *Checker, unit : *Unit, state : *MatchState, pattern 
 	if pattern.end != null { return stmt_error(c, token, "Range patterns are not valid for union matches"); }
 	var found : ?*ResolvedType = null;
 	if pattern.begin.kind == .IDENTIFIER {
-		const name = cast(pattern.begin, IdentifierExpression).name;
+		const name = cast(pattern.begin, IdentifierExpression).base.token.value;
 		for i in 0..un.members.size {
 			const candidate = un.members.get(i);
 			if not name == named_type_name(candidate) { continue; }
@@ -1026,19 +1026,19 @@ fn check_match_arm_body(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext,
 		}
 	}
 	const body = cast(arm.body, Statement);
-	if ms.subject.kind != .IDENTIFIER { return check_statement(c, unit, ctx, body, return_type, empty_string()); }
-	const narrowed = narrowed_type else return check_statement(c, unit, ctx, body, return_type, empty_string());
+	if ms.subject.kind != .IDENTIFIER { return check_statement(c, unit, ctx, body, return_type, ""); }
+	const narrowed = narrowed_type else return check_statement(c, unit, ctx, body, return_type, "");
 	const id = cast(ms.subject, IdentifierExpression);
 	var is_immutable = false;
 	var slot = id.slot;
-	if const local = find_local(ctx, id.name) {
+	if const local = find_local(ctx, id.base.token.value) {
 		is_immutable = local.is_immutable;
 		slot = local.slot;
 	}
 	else if const symbol = id.symbol { is_immutable = symbol.kind != .VARIABLE; }
 	push_scope(ctx);
-	_ = add_local(ctx, id.name, narrowed, is_immutable, slot, null);
-	const ok = check_statement(c, unit, ctx, body, return_type, empty_string());
+	_ = add_local(ctx, id.base.token.value, narrowed, is_immutable, slot, null);
+	const ok = check_statement(c, unit, ctx, body, return_type, "");
 	pop_scope(ctx);
 	return ok;
 }
@@ -1113,7 +1113,7 @@ fn check_match_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 fn check_block(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, block : *BlockStatement, return_type : *ResolvedType) : bool {
 	push_scope(ctx);
 	for i in 0..block.statements.size {
-		if not check_statement(c, unit, ctx, block.statements.get(i), return_type, empty_string()) {
+		if not check_statement(c, unit, ctx, block.statements.get(i), return_type, "") {
 			pop_scope(ctx);
 			return false;
 		}
@@ -1158,7 +1158,7 @@ fn check_return_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContex
 }
 
 fn check_jump_statement(c : *Checker, ctx : *FunctionCheckContext, st : *Statement) : bool {
-	var label = empty_string();
+	var label = "";
 	if st.kind == .BREAK { label = cast(st, BreakStatement).label; }
 	else { label = cast(st, ContinueStatement).label; }
 	var matching = false;
@@ -1189,13 +1189,13 @@ fn check_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, st :
 				return false;
 			}
 			_ = ctx.loop_labels.push(pending_label);
-			const ok = check_statement(c, unit, ctx, cast(ws.body, Statement), return_type, empty_string());
+			const ok = check_statement(c, unit, ctx, cast(ws.body, Statement), return_type, "");
 			ctx.loop_labels.size -= 1;
 			return ok;
 		case .BREAK, .CONTINUE: return check_jump_statement(c, ctx, st);
 		case .DEFER:
 			ctx.in_defer += 1;
-			const deferred_ok = check_statement(c, unit, ctx, cast(st, DeferStatement).statement, return_type, empty_string());
+			const deferred_ok = check_statement(c, unit, ctx, cast(st, DeferStatement).statement, return_type, "");
 			ctx.in_defer -= 1;
 			return deferred_ok;
 		case .YIELD:
