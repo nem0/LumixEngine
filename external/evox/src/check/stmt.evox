@@ -6,6 +6,7 @@ import "list"
 import "base"
 import "ast"
 import "types"
+import "output"
 import "check/core"
 import "check/interpret"
 import "check/clone"
@@ -140,9 +141,14 @@ fn check_function_body(c : *Checker, unit : *Unit, function : *FunctionExpressio
 	}
 
 	const body = cast(function_body, BlockStatement);
+	var ok = true;
 	for i in 0..body.statements.size {
-		if not check_statement(c, unit, ctx, body.statements.get(i), return_type, "") { return false; }
+		if not check_statement(c, unit, ctx, body.statements.get(i), return_type, "") {
+			ok = false;
+			if c.out.error_count >= MAX_ERRORS { break; }
+		}
 	}
+	if not ok { return false; }
 
 	if return_type.kind != .VOID and not block_always_returns(body) {
 		error_line(c, function.base.token, "Function must return a value on all code paths");
@@ -273,7 +279,13 @@ fn check_var_decl_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckCont
 	}
 	if var_decl.is_comptime { return check_comptime_var(c, unit, ctx, var_decl, annotation); }
 
-	var expr_type = check_expr_for_target(c, unit, ctx, var_decl.expression, annotation) else { return false; };
+	var expr_type = check_expr_for_target(c, unit, ctx, var_decl.expression, annotation) else {
+		if const wanted = annotation {
+			var_decl.resolved_type = wanted;
+			_ = add_local(ctx, var_decl.name, wanted, var_decl.is_immutable, &var_decl.slot, &var_decl.name_token);
+		}
+		return false;
+	};
 	if not require_materializable(c, var_decl.expression, "a runtime variable initializer") { return false; }
 
 	const has_else_guard = var_decl.else_guard != null;
@@ -296,6 +308,8 @@ fn check_var_decl_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckCont
 	if const wanted = annotation {
 		if not has_else_guard and not can_implicitly_convert(expr_type, wanted) {
 			error_format(c, token, `Cannot convert initializer expression of type {expr_type} to annotated type {wanted}`);
+			var_decl.resolved_type = wanted;
+			_ = add_local(ctx, var_decl.name, wanted, var_decl.is_immutable, &var_decl.slot, &var_decl.name_token);
 			return false;
 		}
 	}
@@ -1112,14 +1126,15 @@ fn check_match_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 
 fn check_block(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, block : *BlockStatement, return_type : *ResolvedType) : bool {
 	push_scope(ctx);
+	var ok = true;
 	for i in 0..block.statements.size {
 		if not check_statement(c, unit, ctx, block.statements.get(i), return_type, "") {
-			pop_scope(ctx);
-			return false;
+			ok = false;
+			if c.out.error_count >= MAX_ERRORS { break; }
 		}
 	}
 	pop_scope(ctx);
-	return true;
+	return ok;
 }
 
 fn check_expression_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, st : *ExpressionStatement) : bool {

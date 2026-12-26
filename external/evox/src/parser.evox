@@ -2000,6 +2000,29 @@ fn attributed_decl(p : *Parser) : bool {
 	return false;
 }
 
+fn is_top_level_start(kind : TokenType) : bool {
+	match kind {
+		case .END_OF_FILE, .FN, .STRUCT, .ENUM, .IMPORT, .CONST, .VAR, .COMPTIME, .DEF, .EXTERN, .EXPORT, .OPERATOR, .HASH:
+			return true;
+		case: return false;
+	}
+}
+
+// Skips tokens after a syntax error until the next top-level declaration boundary.
+fn sync_top_level(p : *Parser) : void {
+	var brace_depth : i32 = 0;
+	while peek_type(p) != .END_OF_FILE {
+		const kind = peek_type(p);
+		if brace_depth == 0 and is_top_level_start(kind) { return; }
+		_ = consume_token(p);
+		if kind == .LEFT_BRACE { brace_depth += 1; }
+		else if kind == .RIGHT_BRACE {
+			if brace_depth > 0 { brace_depth -= 1; }
+			if brace_depth == 0 { return; }
+		}
+	}
+}
+
 // Parses a whole `.evox` source file into `p.unit`.
 fn parse_source(p : *Parser, source : []const u8, unit_index : u32) : bool {
 	ex_tok_init(&p.tokenizer, source, unit_index);
@@ -2024,7 +2047,10 @@ fn parse_source(p : *Parser, source : []const u8, unit_index : u32) : bool {
 				error_at_name(&p.out, token, "Unexpected ", token.value);
 				ok = false;
 		}
-		if not ok { return false; }
+		if not ok {
+			if p.out.error_count >= MAX_ERRORS { return false; }
+			sync_top_level(p);
+		}
 	}
 	return false;
 }
@@ -2075,7 +2101,7 @@ fn parse_unit_detached(module : *Module, host : *ex_host, arena : *ex_arena, sou
 	parser.unit = unit;
 	parser.src_locs = &unit.src_locs;
 	parser.src_loc_tag = 0x80000000 | ((unit_index & 0x7ff) << 20);
-	parser.out = Output { host, module, false };
+	parser.out = Output { host, module, false, 0 };
 	parser.for_index_counter = 0;
 	parser.depth = 0;
 	if not parse_source(&parser, owned, unit_index) { return null; }
@@ -2091,7 +2117,7 @@ fn module_parse(module : *Module, host : *ex_host, source : []const u8, source_n
 	parser.unit = unit;
 	parser.src_locs = &module.src_locs;
 	parser.src_loc_tag = 0;
-	parser.out = Output { host, module, false };
+	parser.out = Output { host, module, false, 0 };
 	parser.for_index_counter = 0;
 	parser.depth = 0;
 	return parse_source(&parser, owned, (module.units.size - 1) as u32);

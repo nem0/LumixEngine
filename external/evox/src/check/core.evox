@@ -212,11 +212,16 @@ fn err_int(c : *Checker, value : i64) : void {
 	if c.suppress_errors == 0 { print_int(&c.out, value); }
 }
 
-fn err_at(c : *Checker, token : Token) : void {
-	if c.suppress_errors != 0 { return; }
+fn err_at(c : *Checker, token : Token) : bool {
+	if c.suppress_errors != 0 { return false; }
 	lock_shared(c);
+	if not can_report_error(&c.out) {
+		unlock_shared(c);
+		return false;
+	}
 	var t = token;
 	report_location(&c.out, &t);
+	return true;
 }
 
 fn err_end(c : *Checker) : void {
@@ -235,8 +240,7 @@ comptime DiagnosticPart = union { []const u8, i32, i64, isize, *ResolvedType, ?*
 // A whole diagnostic line, meant to be called with an interpolated string:
 //     error_format(c, token, `expected {a}, got {b}`);
 fn error_format(c : *Checker, token : Token, parts : ...DiagnosticPart) : void {
-	if c.suppress_errors != 0 { return; }
-	err_at(c, token);
+	if not err_at(c, token) { return; }
 	for part in parts {
 		match part {
 			case []const u8: err_view(c, part);
@@ -348,7 +352,7 @@ fn add_struct_field(decl : *StructExpression, result : *StructResolvedType, name
 fn init_checker(c : *Checker, module : *Module, host : *ex_host) : void {
 	const arena = module.arena;
 	c.module = module;
-	c.out = Output { host, module, false };
+	c.out = Output { host, module, false, 0 };
 	c.suppress_errors = 0;
 	c.canon_slots = zero;
 	c.canon_count = 0;

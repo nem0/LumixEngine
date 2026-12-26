@@ -1,4 +1,23 @@
 import "../tests/harness"
+import "std:mem" as mem
+
+fn t_AllocHonorsAlignmentNative() : void {
+	const alignments : [6]isize = [16, 32, 64, 128, 256, 4096];
+	for a in alignments {
+		for i in 0..8 {
+			const sz : isize = 37 + (i as isize);
+			const raw = mem.alloc(sz, a);
+			check(raw.length == sz, "wrong alloc length");
+			const addr = (raw as cptr) as u64;
+			check(addr != 0 and (addr & ((a as u64) - 1)) == 0, "misaligned allocation");
+			mem.free(raw);
+		}
+	}
+	check(mem.alloc(64, 0).length == 0, "zero alignment should fail");
+	check(mem.alloc(64, -8).length == 0, "negative alignment should fail");
+	check(mem.alloc(64, 3).length == 0, "non-power-of-two alignment 3 should fail");
+	check(mem.alloc(64, 12).length == 0, "non-power-of-two alignment 12 should fail");
+}
 
 fn t_MemberNullableAssignmentRuntime() : void {
 	load("
@@ -357,4 +376,31 @@ fn main() : void {
 	begin("MemberNullableAssignmentRuntime");
 	t_MemberNullableAssignmentRuntime();
 	end();
+
+	begin("AllocHonorsAlignmentNative");
+	t_AllocHonorsAlignmentNative();
+	end();
+
+	returns("AllocHonorsAlignmentRuntime", "
+import \"std:mem\" as mem
+
+fn main() : i32 {
+	const alignments : [6]isize = [16, 32, 64, 128, 256, 4096];
+	for a in alignments {
+		for i in 0..8 {
+			const sz : isize = 37 + (i as isize);
+			const raw = mem.alloc(sz, a);
+			if raw.length != sz { return 1; }
+			const addr = (raw as cptr) as u64;
+			if addr == 0 or (addr & ((a as u64) - 1)) != 0 { return 2; }
+			mem.free(raw);
+		}
+	}
+	if mem.alloc(64, 0).length != 0 { return 3; }
+	if mem.alloc(64, -8).length != 0 { return 4; }
+	if mem.alloc(64, 3).length != 0 { return 5; }
+	if mem.alloc(64, 12).length != 0 { return 6; }
+	return 0;
+}
+	", "main", 0);
 }

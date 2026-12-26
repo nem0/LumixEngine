@@ -5,10 +5,20 @@ import "token"
 import "base"
 import "ast"
 
+def MAX_ERRORS = 20;
+
 struct Output {
 	host : *ex_host;
 	module : *Module;
 	has_error : bool;
+	error_count : i32;
+}
+
+fn can_report_error(out : *Output) : bool {
+	out.has_error = true;
+	if out.error_count >= MAX_ERRORS { return false; }
+	out.error_count += 1;
+	return true;
 }
 
 fn print_text(out : *Output, text : []const u8) : void {
@@ -62,10 +72,8 @@ fn report_location(out : *Output, token : *Token) : void {
 	print_text(out, ": ");
 }
 
-// Only the first error is reported, as in OutputFormatter.
 fn error_at(out : *Output, token : Token, message : []const u8) : void {
-	if out.has_error { return; }
-	out.has_error = true;
+	if not can_report_error(out) { return; }
 	var t = token;
 	report_location(out, &t);
 	print_text(out, message);
@@ -73,8 +81,7 @@ fn error_at(out : *Output, token : Token, message : []const u8) : void {
 }
 
 fn error_at_name(out : *Output, token : Token, message : []const u8, name : []const u8) : void {
-	if out.has_error { return; }
-	out.has_error = true;
+	if not can_report_error(out) { return; }
 	var t = token;
 	report_location(out, &t);
 	print_text(out, message);
@@ -83,8 +90,7 @@ fn error_at_name(out : *Output, token : Token, message : []const u8, name : []co
 }
 
 fn output_error(out : *Output, message : []const u8, name : []const u8) : void {
-	if out.has_error { return; }
-	out.has_error = true;
+	if not can_report_error(out) { return; }
 	print_text(out, message);
 	print_text(out, name);
 	print_text(out, "\n");

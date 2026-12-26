@@ -1,4 +1,5 @@
-// The language server behind `evoxc lsp`: diagnostics, go to definition and formatting.
+// The language server behind `evoxc lsp`: diagnostics, go to definition, formatting,
+// autocomplete and signature help.
 //
 // It talks JSON-RPC over stdin and stdout. Every request compiles from scratch, with the text
 // of open documents taking precedence over the files on disk. Paths are kept absolute, with
@@ -13,6 +14,10 @@ import "token"
 import "tokenizer"
 import "driver"
 import "lsp/json"
+import "lsp/completion"
+import "list"
+import "vec"
+import "ast"
 
 extern fn GetStdHandle(which : u32) : cptr;
 extern fn ReadFile(file : cptr, data : cptr, size : u32, read : *u32, overlapped : cptr) : i32;
@@ -51,6 +56,16 @@ struct LoadedFile {
 	next : ?*LoadedFile;
 }
 
+def MAX_LSP_DIAGNOSTICS = 32;
+
+struct LspDiagnostic {
+	source : Line;
+	line : u32; // 1-based, 0: the error has no location
+	column : u32;
+	length : u32;
+	msg_start : isize;
+}
+
 // One compilation of a document.
 struct Session {
 	server : *LspServer;
@@ -61,10 +76,8 @@ struct Session {
 	root_name : Line; // the unit path of the document
 	loaded : ?*LoadedFile;
 	messages : Buffer;
-	error_source : Line;
-	error_line : u32; // 1-based, 0: the error has no location
-	error_column : u32;
-	error_length : u32;
+	diagnostics : [MAX_LSP_DIAGNOSTICS]LspDiagnostic;
+	diagnostic_count : i32;
 }
 
 // A range in a document, in LSP units: lines and UTF-16 code units, all 0-based.
@@ -419,11 +432,15 @@ export fn lsp_print(userdata : cptr, message : ex_string_view) : void {
 
 export fn lsp_diagnostic(userdata : cptr, source_name : ex_string_view, line : u32, column : u32, length : u32) : void {
 	const session = from_cptr(userdata, Session);
-	if session.error_line != 0 { return; }
-	add(&session.error_source, string_from_view(source_name));
-	session.error_line = line;
-	session.error_column = column;
-	session.error_length = length;
+	if session.diagnostic_count >= MAX_LSP_DIAGNOSTICS { return; }
+	const d = &session.diagnostics[session.diagnostic_count];
+	d.* = zero;
+	add(&d.source, string_from_view(source_name));
+	d.line = line;
+	d.column = column;
+	d.length = length;
+	d.msg_start = session.messages.size as isize;
+	session.diagnostic_count += 1;
 }
 
 fn session_begin(session : *Session, server : *LspServer, document : *Document) : void {
@@ -435,10 +452,7 @@ fn session_begin(session : *Session, server : *LspServer, document : *Document) 
 	session.root_name = zero;
 	session.loaded = null;
 	session.messages = zero;
-	session.error_source = zero;
-	session.error_line = 0;
-	session.error_column = 0;
-	session.error_length = 0;
+	session.diagnostic_count = 0;
 	ex_default_arena_create(&session.host.arena);
 	session.host.diagnostics_userdata = session as cptr;
 	session.host.print = (lsp_print as cptr) as extern fn(cptr, ex_string_view) : void;
@@ -514,16 +528,16 @@ fn begin_diagnostics(out : *Buffer, document : *Document) : void {
 	buf_add(out, ",\"diagnostics\":[");
 }
 
-// The message of the compiler without the "file:line:column: " it starts with.
-fn error_message(session : *Session) : []const u8 {
-	var message = buf_text(&session.messages);
+// The message of a diagnostic without the "file:line:column: " it starts with.
+fn strip_error_prefix(raw : []const u8, source : []const u8, line : u32, column : u32) : []const u8 {
+	var message = raw;
 	var prefix : Buffer = zero;
 	defer buf_free(&prefix);
-	buf_add(&prefix, line_text(&session.error_source));
+	buf_add(&prefix, source);
 	buf_add_char(&prefix, ':');
-	buf_add_int(&prefix, session.error_line as i64);
+	buf_add_int(&prefix, line as i64);
 	buf_add_char(&prefix, ':');
-	buf_add_int(&prefix, session.error_column as i64);
+	buf_add_int(&prefix, column as i64);
 	buf_add(&prefix, ": ");
 	if starts_with(message, buf_text(&prefix)) { message = message[prefix.size as isize:message.length]; }
 	while message.length > 0 and (message[message.length - 1] == '\n' or message[message.length - 1] == '\r') {
@@ -561,6 +575,57 @@ fn missing_import(message : []const u8) : []const u8 {
 	return message[prefix.length:end];
 }
 
+fn emit_one_diagnostic(session : *Session, body : *Buffer, text : []const u8, raw_msg : []const u8, source : []const u8, line : u32, column : u32, length : u32) : void {
+	var message = strip_error_prefix(raw_msg, source, line, column);
+	if starts_with(message, ":0:0: ") { message = message[6:message.length]; }
+	if message.length == 0 { message = "Compile error"; }
+
+	const elsewhere = line != 0 and source.length > 0 and not (source == line_text(&session.root_name));
+	var span = import_span(text, missing_import(message));
+	var full : Buffer = zero;
+	defer buf_free(&full);
+	var file_path = "";
+	var shown : Buffer = zero;
+	defer buf_free(&shown);
+	var related : Buffer = zero;
+	defer buf_free(&related);
+	if elsewhere {
+		// reported at the import of that file, with a link to the error
+		span = import_span(text, source);
+		add_unit_file(session, source, &full);
+		file_path = buf_text(&full);
+		var other = "";
+		if const contents = load_file(session, file_path) { other = string_from_view(contents); }
+		const there = make_span(other, (line - 1) as i64, (column - 1) as i64, length as i64);
+		buf_add(&related, ",\"relatedInformation\":[{\"location\":{\"uri\":");
+		var uri : Buffer = zero;
+		defer buf_free(&uri);
+		add_uri(&uri, file_path);
+		buf_add_quoted(&related, buf_text(&uri));
+		buf_add(&related, ",\"range\":");
+		add_range(&related, there);
+		buf_add(&related, "},\"message\":");
+		buf_add_quoted(&related, message);
+		buf_add(&related, "}]");
+		buf_add(&shown, source);
+		buf_add(&shown, ":");
+		buf_add_int(&shown, line as i64);
+		buf_add(&shown, ": ");
+		buf_add(&shown, message);
+	} else {
+		if line != 0 {
+			span = make_span(text, (line - 1) as i64, (column - 1) as i64, length as i64);
+		}
+		buf_add(&shown, message);
+	}
+	buf_add(body, "{\"range\":");
+	add_range(body, span);
+	buf_add(body, ",\"severity\":1,\"source\":\"evox\",\"message\":");
+	buf_add_quoted(body, buf_text(&shown));
+	buf_add(body, buf_text(&related));
+	buf_add(body, "}");
+}
+
 fn publish_diagnostics(server : *LspServer, document : *Document) : void {
 	var session : Session = undefined;
 	session_begin(&session, server, document);
@@ -576,55 +641,18 @@ fn publish_diagnostics(server : *LspServer, document : *Document) : void {
 	begin_diagnostics(&body, document);
 	if not ok {
 		const text = buf_text(&document.text);
-		var message = error_message(&session);
-		if starts_with(message, ":0:0: ") { message = message[6:message.length]; }
-		if message.length == 0 { message = "Compile error"; }
-
-		const source = line_text(&session.error_source);
-		const elsewhere = session.error_line != 0 and source.length > 0 and not (source == line_text(&session.root_name));
-		var span = import_span(text, missing_import(message));
-		var full : Buffer = zero;
-		defer buf_free(&full);
-		var file_path = "";
-		var shown : Buffer = zero;
-		defer buf_free(&shown);
-		var related : Buffer = zero;
-		defer buf_free(&related);
-		if elsewhere {
-			// reported at the import of that file, with a link to the error
-			span = import_span(text, source);
-			add_unit_file(&session, source, &full);
-			file_path = buf_text(&full);
-			var other = "";
-			if const contents = load_file(&session, file_path) { other = string_from_view(contents); }
-			const there = make_span(other, (session.error_line - 1) as i64, (session.error_column - 1) as i64, session.error_length as i64);
-			buf_add(&related, ",\"relatedInformation\":[{\"location\":{\"uri\":");
-			var uri : Buffer = zero;
-			defer buf_free(&uri);
-			add_uri(&uri, file_path);
-			buf_add_quoted(&related, buf_text(&uri));
-			buf_add(&related, ",\"range\":");
-			add_range(&related, there);
-			buf_add(&related, "},\"message\":");
-			buf_add_quoted(&related, message);
-			buf_add(&related, "}]");
-			buf_add(&shown, source);
-			buf_add(&shown, ":");
-			buf_add_int(&shown, session.error_line as i64);
-			buf_add(&shown, ": ");
-			buf_add(&shown, message);
+		const all_messages = buf_text(&session.messages);
+		if session.diagnostic_count == 0 {
+			emit_one_diagnostic(&session, &body, text, all_messages, "", 0, 0, 0);
 		} else {
-			if session.error_line != 0 {
-				span = make_span(text, (session.error_line - 1) as i64, (session.error_column - 1) as i64, session.error_length as i64);
+			for i in 0..session.diagnostic_count {
+				if i > 0 { buf_add_char(&body, ','); }
+				const d = &session.diagnostics[i];
+				const msg_end = (i + 1 < session.diagnostic_count) ? session.diagnostics[i + 1].msg_start : all_messages.length;
+				const raw_msg = d.msg_start <= msg_end ? all_messages[d.msg_start:msg_end] : "";
+				emit_one_diagnostic(&session, &body, text, raw_msg, line_text(&d.source), d.line, d.column, d.length);
 			}
-			buf_add(&shown, message);
 		}
-		buf_add(&body, "{\"range\":");
-		add_range(&body, span);
-		buf_add(&body, ",\"severity\":1,\"source\":\"evox\",\"message\":");
-		buf_add_quoted(&body, buf_text(&shown));
-		buf_add(&body, buf_text(&related));
-		buf_add(&body, "}");
 	}
 	buf_add(&body, "]}}");
 	send(server, buf_text(&body));
@@ -692,6 +720,55 @@ fn definition(server : *LspServer, id : []const u8, params : ?*Json) : void {
 	add_range(&result, span);
 	buf_add(&result, "}");
 	respond(server, id, buf_text(&result));
+}
+
+// Autocomplete, or signature help if `signature` is set.
+fn assist(server : *LspServer, id : []const u8, params : ?*Json, signature : bool) : void {
+	const document = find_document(server, json_string(json_get(json_get(params, "textDocument"), "uri"))) else {
+		respond(server, id, "null");
+		return;
+	};
+	const text = buf_text(&document.text);
+	const position = json_get(params, "position");
+	var line = json_int(json_get(position, "line"));
+	var begin : isize = 0;
+	while line > 0 and begin < text.length {
+		if text[begin] == '\n' { line -= 1; }
+		begin += 1;
+	}
+	var cursor = begin + byte_column(line_of(text[begin:text.length], 0), json_int(json_get(position, "character"))) as isize;
+	if cursor > text.length { cursor = text.length; }
+
+	var arena : ex_arena = undefined;
+	ex_default_arena_create(&arena);
+	defer ex_default_arena_destroy(&arena);
+	const query = query_at(text, cursor, signature, &arena);
+	var probe : Buffer = zero;
+	defer buf_free(&probe);
+	var result : Buffer = zero;
+	defer buf_free(&result);
+	// the first probe that parses is the closest to what is being typed
+	for attempt in 0..query.boundary_count * 2 {
+		build_probe(&probe, text, &query, query.boundaries[attempt / 2], attempt % 2 == 0);
+		var session : Session = undefined;
+		session_begin(&session, server, document);
+		defer session_end(&session);
+		const module = session.module else break;
+		if ex_module_add_root(module, view_of(buf_text(&probe)), view_of(line_text(&session.root_name)),
+			lsp_resolve_import as cptr, (&session) as cptr) != .EX_RESULT_OK { continue; }
+		// the probe itself is an error, what was checked is what matters
+		_ = ex_module_typecheck(module);
+		const root = ex_module_get_unit(module, 0) else break;
+		if signature { _ = signature_help(root, &query, &result); }
+		else {
+			buf_add_char(&result, '[');
+			complete(root, &query, &result);
+			buf_add_char(&result, ']');
+		}
+		break;
+	}
+	if result.size == 0 { respond(server, id, signature ? "null" : "[]"); }
+	else { respond(server, id, buf_text(&result)); }
 }
 
 fn same_tokens(a : []const u8, b : []const u8) : bool {
@@ -793,7 +870,7 @@ fn initialize(server : *LspServer, id : []const u8, params : ?*Json) : void {
 		add(&directory, "../std");
 		add_absolute_path(&server.std_directory, line_text(&directory));
 	}
-	respond(server, id, "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"definitionProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"evoxc\"}}");
+	respond(server, id, "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"definitionProvider\":true,\"documentFormattingProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}},\"serverInfo\":{\"name\":\"evoxc\"}}");
 }
 
 fn mark_all_dirty(server : *LspServer) : void {
@@ -859,6 +936,8 @@ fn lsp_handle(server : *LspServer, message : []const u8) : void {
 	}
 	else if method == "textDocument/definition" { definition(server, id, params); }
 	else if method == "textDocument/formatting" { formatting(server, id, params); }
+	else if method == "textDocument/completion" { assist(server, id, params, false); }
+	else if method == "textDocument/signatureHelp" { assist(server, id, params, true); }
 	else if is_request and method.length > 0 { respond_error(server, id, -32601 as i64, "Method not found"); }
 }
 

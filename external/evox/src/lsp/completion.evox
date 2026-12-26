@@ -1,0 +1,725 @@
+// Autocomplete and signature help.
+//
+// Code rarely parses while it is being typed, so neither compiles the document as it is. The
+// statement at the cursor is replaced with `_ = <receiver>.__evox_probe;` and the open blocks are
+// closed. The checker types the receiver, and the syntax tree around the probe tells which locals
+// are in scope.
+
+import "capi_types"
+import "token"
+import "tokenizer"
+import "list"
+import "vec"
+import "base"
+import "ast"
+import "parser"
+import "types"
+import "lsp/json"
+
+def PROBE = "__evox_probe";
+def MAX_BOUNDARIES = 8;
+
+// A place where the probe statement can start.
+struct Boundary {
+	offset : isize;
+	depth : i32; // open braces
+}
+
+// What is being typed at the cursor.
+struct CursorQuery {
+	valid : bool;
+	member : bool;           // after a '.'
+	receiver : []const u8;   // the expression before the '.', empty if there is none
+	callee : []const u8;     // signature help: the name before the '('
+	active : i32;            // signature help: the number of commas before the cursor
+	boundaries : [MAX_BOUNDARIES]Boundary; // the closest one first
+	boundary_count : i32;
+	suffix : isize;          // the next top-level declaration after the cursor
+}
+
+fn address_of_text(text : []const u8) : u64 { return ((text as []byte) as cptr) as u64; }
+
+fn token_offset(text : []const u8, token : Token) : isize {
+	return (address_of_text(token.value) - address_of_text(text)) as isize;
+}
+
+fn is_word(token : Token) : bool {
+	return token.value.length > 0 and is_ident_start(token.value[0]);
+}
+
+fn in_comment_or_string(text : []const u8, cursor : isize) : bool {
+	var begin = cursor;
+	while begin > 0 and text[begin - 1] != '\n' { begin -= 1; }
+	var quote : u8 = 0;
+	var i = begin;
+	while i < cursor {
+		const c = text[i];
+		if quote != 0 {
+			if c == '\\' { i += 1; }
+			else if c == quote { quote = 0; }
+		}
+		else if c == '"' or c == '\'' or c == '`' { quote = c; }
+		else if c == '/' and i + 1 < cursor and text[i + 1] == '/' { return true; }
+		i += 1;
+	}
+	return quote != 0;
+}
+
+fn starts_declaration(line : []const u8) : bool {
+	for word in ["fn ", "struct ", "enum ", "def ", "var ", "const ", "comptime ", "import ", "extern ", "export ", "operator ", "#"] {
+		if line.length >= word.length and line[0:word.length] == word { return true; }
+	}
+	return false;
+}
+
+// The next line after the cursor's that starts a top-level declaration, the end if there is none.
+fn next_declaration(text : []const u8, cursor : isize) : isize {
+	var i = cursor;
+	while i < text.length {
+		if text[i] == '\n' and starts_declaration(text[i + 1:text.length]) { return i + 1; }
+		i += 1;
+	}
+	return text.length;
+}
+
+// The index of the '(' or '[' that the token at `close` closes, -1 if there is none.
+fn matching_open(tokens : *Vec(Token), close : i32) : i32 {
+	var depth : i32 = 0;
+	var i = close;
+	while i >= 0 {
+		match tokens.get(i).type {
+			case .RIGHT_PAREN, .RIGHT_BRACKET: depth += 1;
+			case .LEFT_PAREN, .LEFT_BRACKET:
+				depth -= 1;
+				if depth == 0 { return i; }
+			case .SEMICOLON: return -1;
+			case: {}
+		}
+		i -= 1;
+	}
+	return -1;
+}
+
+// The first token of the chain `a.b(c)[d]` that ends before the token at `end`, `end` if there is none.
+fn chain_start(tokens : *Vec(Token), end : i32) : i32 {
+	var start = end;
+	while start > 0 {
+		const token = tokens.get(start - 1);
+		if token.type == .RIGHT_PAREN or token.type == .RIGHT_BRACKET {
+			const open = matching_open(tokens, start - 1);
+			if open < 0 { break; }
+			start = open;
+			// a call or an index continues with what is called or indexed
+			if start == 0 { break; }
+			const before = tokens.get(start - 1);
+			if not is_word(before) and before.type != .RIGHT_PAREN and before.type != .RIGHT_BRACKET { break; }
+			continue;
+		}
+		if not is_word(token) { break; }
+		start -= 1;
+		if start == 0 { break; }
+		const separator = tokens.get(start - 1).type;
+		if separator != .DOT and separator != .DOUBLE_COLON { break; }
+		start -= 1;
+	}
+	return start;
+}
+
+// Finds the call whose arguments the cursor is in. Returns the index of its '(', -1 if none.
+fn find_call(tokens : *Vec(Token), active : *i32) : i32 {
+	var depth : i32 = 0;
+	var commas : i32 = 0;
+	var i = tokens.size - 1;
+	while i >= 0 {
+		match tokens.get(i).type {
+			case .RIGHT_PAREN, .RIGHT_BRACKET, .RIGHT_BRACE: depth += 1;
+			case .COMMA: if depth == 0 { commas += 1; }
+			case .SEMICOLON: if depth == 0 { return -1; }
+			case .LEFT_BRACE, .LEFT_BRACKET:
+				// the commas inside an unclosed literal do not separate arguments
+				if depth == 0 { commas = 0; }
+				else { depth -= 1; }
+			case .LEFT_PAREN:
+				if depth > 0 { depth -= 1; }
+				else if i > 0 and is_word(tokens.get(i - 1)) {
+					// not the parameter list of a declaration
+					if i > 1 and tokens.get(i - 2).type == .FN { return -1; }
+					active.* = commas;
+					return i;
+				}
+				else { commas = 0; }
+			case: {}
+		}
+		i -= 1;
+	}
+	return -1;
+}
+
+// Records the places before the token at `end` where a statement can start.
+fn find_boundaries(query : *CursorQuery, text : []const u8, tokens : *Vec(Token), end : i32, arena : *ex_arena) : void {
+	var found : Vec(Boundary) = undefined;
+	found.init(arena);
+	_ = found.push(Boundary { 0, 0 });
+	var depth : i32 = 0;
+	var in_case = false;
+	for i in 0..end {
+		const token = tokens.get(i);
+		var is_boundary = false;
+		match token.type {
+			case .LEFT_BRACE:
+				depth += 1;
+				is_boundary = true;
+			case .RIGHT_BRACE:
+				if depth > 0 { depth -= 1; }
+				is_boundary = true;
+			case .SEMICOLON: is_boundary = true;
+			case .CASE: in_case = true;
+			case .COLON:
+				is_boundary = in_case;
+				in_case = false;
+			case: {}
+		}
+		if is_boundary { _ = found.push(Boundary { token_offset(text, token) + token.value.length, depth }); }
+	}
+	var i = found.size - 1;
+	while i >= 0 and query.boundary_count < MAX_BOUNDARIES {
+		query.boundaries[query.boundary_count] = found.get(i);
+		query.boundary_count += 1;
+		i -= 1;
+	}
+}
+
+fn query_at(text : []const u8, cursor : isize, signature : bool, arena : *ex_arena) : CursorQuery {
+	var query : CursorQuery = zero;
+	query.receiver = "";
+	query.callee = "";
+	if in_comment_or_string(text, cursor) { return query; }
+
+	var tokens : Vec(Token) = undefined;
+	tokens.init(arena);
+	var tokenizer : Tokenizer = zero;
+	ex_tok_init(&tokenizer, text, 0);
+	while tokens.size <= text.length as i32 {
+		const token = next(&tokenizer);
+		if token.type == .END_OF_FILE or token_offset(text, token) >= cursor { break; }
+		_ = tokens.push(token);
+	}
+
+	var statement_end : i32 = 0; // the tokens before this one precede the probed expression
+	var chain_end : i32 = -1;    // the '.' after the receiver
+	if signature {
+		const open = find_call(&tokens, &query.active);
+		if open < 0 { return query; }
+		query.callee = tokens.get(open - 1).value;
+		statement_end = open - 1;
+		if open > 1 and tokens.get(open - 2).type == .DOT {
+			query.member = true;
+			chain_end = open - 2;
+		}
+	} else {
+		// the name being typed is replaced by the client
+		if tokens.size > 0 {
+			const last = tokens.get(tokens.size - 1);
+			if is_word(last) and token_offset(text, last) + last.value.length >= cursor { tokens.size -= 1; }
+		}
+		statement_end = tokens.size;
+		if tokens.size > 0 {
+			const last = tokens.get(tokens.size - 1).type;
+			if last == .DOUBLE_COLON { return query; }
+			if last == .DOT {
+				query.member = true;
+				chain_end = tokens.size - 1;
+			}
+		}
+	}
+
+	if chain_end >= 0 {
+		const start = chain_start(&tokens, chain_end);
+		// `.Member` needs the expected type, which is not known here
+		if start == chain_end { return query; }
+		query.receiver = text[token_offset(text, tokens.get(start)):token_offset(text, tokens.get(chain_end))];
+		statement_end = start;
+	}
+
+	find_boundaries(&query, text, &tokens, statement_end, arena);
+	query.suffix = next_declaration(text, cursor);
+	query.valid = true;
+	return query;
+}
+
+// The document with the statement at the cursor replaced by the probe.
+fn build_probe(out : *Buffer, text : []const u8, query : *const CursorQuery, boundary : Boundary, keep_suffix : bool) : void {
+	out.size = 0;
+	buf_add(out, text[0:boundary.offset]);
+	// statements can only be in a block
+	if boundary.depth > 0 {
+		buf_add(out, "\n_ = ");
+		if query.receiver.length > 0 {
+			buf_add(out, query.receiver);
+			buf_add_char(out, '.');
+		}
+		buf_add(out, PROBE);
+		buf_add(out, ";\n");
+		for i in 0..boundary.depth { buf_add_char(out, '}'); }
+	}
+	buf_add_char(out, '\n');
+	if keep_suffix { buf_add(out, text[query.suffix:text.length]); }
+}
+
+struct LocalName {
+	name : []const u8;
+	value_type : *ResolvedType;
+}
+
+struct Scope {
+	locals : Vec(LocalName);
+	receiver : ?*Expression;
+}
+
+fn known_type(first : *ResolvedType, second : *ResolvedType) : *ResolvedType {
+	return is_resolved(first) ? first : second;
+}
+
+fn add_local_name(scope : *Scope, name : []const u8, value_type : *ResolvedType) : void {
+	if name.length == 0 or name[0] == '$' or name == "_" { return; }
+	_ = scope.locals.push(LocalName { name, value_type });
+}
+
+fn is_probe(scope : *Scope, e : *Expression) : bool {
+	if e.kind == .IDENTIFIER { return e.token.value == PROBE; }
+	if e.kind != .MEMBER { return false; }
+	const member = cast(e, MemberExpression);
+	if not (member.name.value == PROBE) { return false; }
+	scope.receiver = member.expression;
+	return true;
+}
+
+fn declare(scope : *Scope, v : *VarDeclStatement) : void {
+	add_local_name(scope, v.name, known_type(v.resolved_type, v.slot.value_type));
+}
+
+// True when the probe is in `s`, the locals in scope there are then left in `scope`.
+fn find_probe(scope : *Scope, s : *Statement) : bool {
+	const mark = scope.locals.size;
+	match s.kind {
+		case .BLOCK:
+			const x = cast(s, BlockStatement);
+			for i in 0..x.statements.size {
+				if find_probe(scope, x.statements.get(i)) { return true; }
+			}
+		case .VAR_DECL:
+			const v = cast(s, VarDeclStatement);
+			if const guard = v.else_guard {
+				if find_probe(scope, guard) { return true; }
+			}
+			declare(scope, v);
+			return false;
+		case .ASSIGN: return is_probe(scope, cast(s, AssignStatement).rhs);
+		case .IF:
+			const x = cast(s, IfStatement);
+			if const binding = x.nullable_binding { declare(scope, binding); }
+			if find_probe(scope, cast(x.body, Statement)) { return true; }
+			scope.locals.size = mark;
+			if const other = x.else_branch {
+				if find_probe(scope, other) { return true; }
+			}
+		case .MATCH:
+			const x = cast(s, MatchStatement);
+			for i in 0..x.arms.size {
+				if find_probe(scope, cast(x.arms.at(i).body, Statement)) { return true; }
+			}
+		case .WHILE: return find_probe(scope, cast(cast(s, WhileStatement).body, Statement));
+		case .FOR:
+			const x = cast(s, ForStatement);
+			if x.is_key_value { add_local_name(scope, x.key_var, x.index_slot.value_type); }
+			add_local_name(scope, x.value_var, x.slot.value_type);
+			if find_probe(scope, cast(x.body, Statement)) { return true; }
+		case .DEFER: return find_probe(scope, cast(s, DeferStatement).statement);
+		case .LABEL: return find_probe(scope, cast(s, LabelStatement).statement);
+		case: {}
+	}
+	scope.locals.size = mark;
+	return false;
+}
+
+fn find_scope(scope : *Scope, unit : *Unit) : void {
+	scope.locals.init(unit.arena);
+	scope.receiver = null;
+	for i in 0..unit.symbols.size {
+		const expression = expression_of_kind(unit.symbols.at(i), .FUNCTION) else continue;
+		const function = cast(expression, FunctionExpression);
+		var body = function.body else continue;
+		for p in 0..function.params.size {
+			const param = function.params.at(p);
+			add_local_name(scope, param.name.value, param.resolved_type);
+		}
+		if find_probe(scope, body) { return; }
+		scope.locals.size = 0;
+	}
+}
+
+fn type_text(arena : *ex_arena, t : *ResolvedType) : []const u8 {
+	return is_resolved(t) ? reflected_type_name(arena, t) : "";
+}
+
+// The source of a function declaration from its name to its body, on one line.
+fn declaration_text(name : Token, out : *Buffer) : bool {
+	out.size = 0;
+	// parsed functions always end with a body or a ';', so this does not read past the source
+	const source = make_string(address_of_text(name.value) as cptr, 4096);
+	var i = name.value.length;
+	while i < source.length and source[i] == ' ' { i += 1; }
+	if source[i] != '(' { return false; }
+	buf_add(out, name.value);
+	var braces : i32 = 0;
+	var space = false;
+	while i < source.length {
+		const c = source[i];
+		if c == '/' and source[i + 1] == '/' {
+			while i < source.length and source[i] != '\n' { i += 1; }
+			continue;
+		}
+		if braces == 0 {
+			if c == ';' { return true; }
+			if c == '{' {
+				const so_far = buf_text(out);
+				// a brace of the body, not of a `tuple` or `union` return type
+				const in_type = (so_far.length >= 5 and (so_far[so_far.length - 5:so_far.length] == "tuple" or so_far[so_far.length - 5:so_far.length] == "union"));
+				if not in_type { return true; }
+			}
+		}
+		if c == '{' { braces += 1; }
+		if c == '}' { braces -= 1; }
+		if c == ' ' or c == '\t' or c == '\r' or c == '\n' { space = true; }
+		else {
+			const last = buf_text(out)[out.size as isize - 1];
+			if space and last != '(' and c != ')' { buf_add_char(out, ' '); }
+			space = false;
+			buf_add_char(out, c);
+		}
+		i += 1;
+	}
+	return false;
+}
+
+// How a function, or a value of function type, is called.
+fn call_text(arena : *ex_arena, symbol : *Symbol, out : *Buffer) : bool {
+	if expression_of_kind(symbol, .FUNCTION) != null and declaration_text(symbol.token, out) { return true; }
+	out.size = 0;
+	if not is_resolved(symbol.resolved_type) or symbol.resolved_type.kind != .FUNCTION { return false; }
+	const signature = type_text(arena, symbol.resolved_type);
+	buf_add(out, symbol.name);
+	buf_add(out, signature[2:signature.length]); // without "fn"
+	return true;
+}
+
+struct Items {
+	out : *Buffer;
+	names : Vec([]const u8);
+}
+
+def ITEM_METHOD = 2;
+def ITEM_FUNCTION = 3;
+def ITEM_FIELD = 5;
+def ITEM_VARIABLE = 6;
+def ITEM_MODULE = 9;
+def ITEM_ENUM = 13;
+def ITEM_KEYWORD = 14;
+def ITEM_ENUM_MEMBER = 20;
+def ITEM_CONSTANT = 21;
+def ITEM_STRUCT = 22;
+
+fn add_item(items : *Items, name : []const u8, kind : i64, detail : []const u8) : void {
+	if name.length == 0 or name == PROBE { return; }
+	for i in 0..items.names.size {
+		if items.names.get(i) == name { return; }
+	}
+	_ = items.names.push(name);
+	const out = items.out;
+	if items.names.size > 1 { buf_add_char(out, ','); }
+	buf_add(out, "{\"label\":");
+	buf_add_quoted(out, name);
+	buf_add(out, ",\"kind\":");
+	buf_add_int(out, kind);
+	if detail.length > 0 {
+		buf_add(out, ",\"detail\":");
+		buf_add_quoted(out, detail);
+	}
+	buf_add_char(out, '}');
+}
+
+fn add_symbol_item(items : *Items, arena : *ex_arena, symbol : *Symbol, function_kind : i64) : void {
+	if is_operator_symbol(symbol.name) { return; }
+	if symbol.kind == .IMPORT {
+		add_item(items, symbol.name, ITEM_MODULE, "module");
+		return;
+	}
+	var kind : i64 = symbol.kind == .VARIABLE ? ITEM_VARIABLE : ITEM_CONSTANT;
+	var detail = type_text(arena, symbol.resolved_type);
+	var signature : Buffer = zero;
+	defer buf_free(&signature);
+	if const expression = symbol.expression {
+		match expression.kind {
+			case .FUNCTION:
+				kind = function_kind;
+				if call_text(arena, symbol, &signature) { detail = buf_text(&signature); }
+			case .STRUCT:
+				kind = ITEM_STRUCT;
+				detail = "struct";
+			case .ENUM:
+				kind = ITEM_ENUM;
+				detail = "enum";
+			case: {}
+		}
+	}
+	add_item(items, symbol.name, kind, detail);
+}
+
+fn add_unit_items(items : *Items, unit : *Unit, imports : bool) : void {
+	for i in 0..unit.symbols.size {
+		const symbol = unit.symbols.at(i);
+		if symbol.kind == .IMPORT and not imports { continue; }
+		add_symbol_item(items, unit.arena, symbol, ITEM_FUNCTION);
+	}
+}
+
+fn imported_by_alias(unit : *Unit, alias : []const u8) : ?*Unit {
+	for i in 0..unit.imports.size {
+		const entry = unit.imports.at(i);
+		if entry.alias.length > 0 and entry.alias == alias { return entry.unit; }
+	}
+	return null;
+}
+
+// A member access goes through at most one pointer.
+fn receiver_type(scope : *Scope) : ?*ResolvedType {
+	const receiver = scope.receiver else return null;
+	var t = receiver.resolved_type;
+	if not is_resolved(t) { return null; }
+	if t.kind == .POINTER { t = cast(t, PointerResolvedType).inner; }
+	return t;
+}
+
+fn base_name(name : []const u8) : []const u8 {
+	var end : isize = 0;
+	while end < name.length and name[end] != '(' { end += 1; }
+	return name[0:end];
+}
+
+// Whether a template parameter type such as `*List($T)` can bind `receiver`.
+fn template_accepts(expr : *Expression, receiver : *ResolvedType) : bool {
+	match expr.kind {
+		case .POINTER_TYPE: return template_accepts(cast(expr, PointerTypeExpression).inner, receiver);
+		case .SLICE_TYPE: return receiver.kind == .SLICE or receiver.kind == .ARRAY;
+		case .CALL: return template_accepts(cast(expr, CallExpression).callee, receiver);
+		case .BRACKET: return template_accepts(cast(expr, BracketExpression).subject, receiver);
+		case .IDENTIFIER, .MEMBER:
+			if receiver.kind != .STRUCT { return false; }
+			const name = expr.kind == .MEMBER ? cast(expr, MemberExpression).name.value : expr.token.value;
+			return name == base_name(cast(receiver, StructResolvedType).decl.cached_name);
+		case: return false;
+	}
+}
+
+// Whether `receiver.name()` can call `symbol`.
+fn is_method_of(symbol : *Symbol, receiver : *ResolvedType) : bool {
+	if is_operator_symbol(symbol.name) { return false; }
+	const expression = expression_of_kind(symbol, .FUNCTION) else return false;
+	const function = cast(expression, FunctionExpression);
+	if function.params.size == 0 { return false; }
+	const param = function.params.at(0);
+	if function.is_template { return template_accepts(param.type_expr, receiver); }
+	var t = param.resolved_type;
+	if not is_resolved(t) { return false; }
+	if t.kind == .POINTER { t = cast(t, PointerResolvedType).inner; }
+	return types_equal(t, receiver);
+}
+
+fn accepts_methods(t : *ResolvedType) : bool {
+	return t.kind == .STRUCT or t.kind == .ENUM or t.kind == .SLICE or t.kind == .ARRAY or t.kind == .UNION or t.kind == .TUPLE;
+}
+
+// The units method syntax searches: the one declaring the type, this one and the unaliased imports.
+fn method_units(root : *Unit, receiver : *ResolvedType, out : *Vec(*Unit)) : void {
+	out.init(root.arena);
+	var owner : ?*Unit = null;
+	if receiver.kind == .STRUCT { owner = cast(receiver, StructResolvedType).decl.cached_owner; }
+	if receiver.kind == .ENUM { owner = cast(receiver, EnumResolvedType).decl.cached_owner; }
+	if const unit = owner { _ = out.push(unit); }
+	_ = out.push(root);
+	for i in 0..root.imports.size {
+		const entry = root.imports.at(i);
+		if entry.alias.length > 0 { continue; }
+		const unit = entry.unit else continue;
+		_ = out.push(unit);
+	}
+}
+
+fn add_member_items(items : *Items, root : *Unit, scope : *Scope, receiver_text : []const u8) : void {
+	if const unit = imported_by_alias(root, receiver_text) {
+		add_unit_items(items, unit, false);
+		return;
+	}
+	const t = receiver_type(scope) else return;
+	const arena = root.arena;
+	if t.kind == .META {
+		const inner = cast(t, MetaType).inner;
+		if inner.kind != .ENUM { return; }
+		const decl = cast(inner, EnumResolvedType).decl;
+		for i in 0..decl.members.size { add_item(items, decl.members.at(i).name.value, ITEM_ENUM_MEMBER, type_text(arena, inner)); }
+		return;
+	}
+	if t.kind == .STRUCT {
+		const st = cast(t, StructResolvedType);
+		for i in 0..st.fields.size {
+			if i >= st.decl.fields.size { break; }
+			add_item(items, st.decl.fields.at(i).name.value, ITEM_FIELD, type_text(arena, st.fields.at(i).value_type));
+		}
+	}
+	if t.kind == .SLICE or t.kind == .ARRAY { add_item(items, "length", ITEM_FIELD, "isize"); }
+	if not accepts_methods(t) { return; }
+	var units : Vec(*Unit) = undefined;
+	method_units(root, t, &units);
+	for u in 0..units.size {
+		const unit = units.get(u);
+		for i in 0..unit.symbols.size {
+			const symbol = unit.symbols.at(i);
+			if is_method_of(symbol, t) { add_symbol_item(items, unit.arena, symbol, ITEM_METHOD); }
+		}
+	}
+}
+
+fn add_name_items(items : *Items, root : *Unit, scope : *Scope) : void {
+	for i in 0..scope.locals.size {
+		const local = scope.locals.get(i);
+		add_item(items, local.name, ITEM_VARIABLE, type_text(root.arena, local.value_type));
+	}
+	add_unit_items(items, root, true);
+	for i in 0..root.imports.size {
+		const entry = root.imports.at(i);
+		if entry.alias.length > 0 { continue; }
+		const unit = entry.unit else continue;
+		add_unit_items(items, unit, false);
+	}
+	for word in ["fn", "var", "const", "def", "comptime", "struct", "enum", "import", "extern", "export", "operator",
+		"if", "else", "match", "case", "for", "in", "while", "unroll", "break", "continue", "return", "defer", "yield",
+		"and", "or", "not", "as", "is", "true", "false", "null", "undefined", "zero", "sizeof", "alignof", "typeof",
+		"void", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "f32", "f64", "byte", "cptr", "cstr", "any", "type", "union", "tuple"] {
+		add_item(items, word, ITEM_KEYWORD, "");
+	}
+}
+
+// Appends the completion items at the probe of the parsed `root`, without the brackets around them.
+fn complete(root : *Unit, query : *const CursorQuery, out : *Buffer) : void {
+	var scope : Scope = undefined;
+	find_scope(&scope, root);
+	var items : Items = undefined;
+	items.out = out;
+	items.names.init(root.arena);
+	if query.member { add_member_items(&items, root, &scope, query.receiver); }
+	else { add_name_items(&items, root, &scope); }
+}
+
+// Appends a SignatureHelp for `label`, which lists its parameters in parentheses.
+fn add_signature(out : *Buffer, label : []const u8, active : i32) : void {
+	buf_add(out, "{\"signatures\":[{\"label\":");
+	buf_add_quoted(out, label);
+	buf_add(out, ",\"parameters\":[");
+	var depth : i32 = 0;
+	var begin : isize = -1;
+	var count : i32 = 0;
+	for i in 0..label.length {
+		const c = label[i];
+		if c == '(' or c == '[' or c == '{' {
+			depth += 1;
+			if depth == 1 and c == '(' and begin < 0 { begin = i + 1; }
+			continue;
+		}
+		const closes = c == ')' or c == ']' or c == '}';
+		if closes { depth -= 1; }
+		if begin >= 0 and ((c == ',' and depth == 1) or (closes and depth == 0)) {
+			while begin < i and label[begin] == ' ' { begin += 1; }
+			if begin < i {
+				if count > 0 { buf_add_char(out, ','); }
+				buf_add(out, "{\"label\":[");
+				buf_add_int(out, begin as i64);
+				buf_add_char(out, ',');
+				buf_add_int(out, i as i64);
+				buf_add(out, "]}");
+				count += 1;
+			}
+			begin = i + 1;
+			if depth == 0 { break; }
+		}
+	}
+	buf_add(out, "]}],\"activeSignature\":0,\"activeParameter\":");
+	buf_add_int(out, active as i64);
+	buf_add_char(out, '}');
+}
+
+fn symbol_signature(unit : *Unit, name : []const u8, out : *Buffer) : bool {
+	const symbol = find_symbol_in(unit, name) else return false;
+	return call_text(unit.arena, symbol, out);
+}
+
+fn value_signature(arena : *ex_arena, name : []const u8, t : *ResolvedType, out : *Buffer) : bool {
+	if not is_resolved(t) or t.kind != .FUNCTION { return false; }
+	const signature = type_text(arena, t);
+	out.size = 0;
+	buf_add(out, name);
+	buf_add(out, signature[2:signature.length]); // without "fn"
+	return true;
+}
+
+// Appends the signature of the call at the probe. `skipped` is 1 for a method call, whose receiver
+// is the first parameter.
+fn find_signature(root : *Unit, query : *const CursorQuery, label : *Buffer, skipped : *i32) : bool {
+	var scope : Scope = undefined;
+	find_scope(&scope, root);
+	const name = query.callee;
+	if not query.member {
+		for i in 0..scope.locals.size {
+			const local = scope.locals.get(i);
+			if local.name == name { return value_signature(root.arena, name, local.value_type, label); }
+		}
+		if symbol_signature(root, name, label) { return true; }
+		for i in 0..root.imports.size {
+			const entry = root.imports.at(i);
+			if entry.alias.length > 0 { continue; }
+			const unit = entry.unit else continue;
+			if symbol_signature(unit, name, label) { return true; }
+		}
+		return false;
+	}
+
+	if const unit = imported_by_alias(root, query.receiver) { return symbol_signature(unit, name, label); }
+	const t = receiver_type(&scope) else return false;
+	if t.kind == .STRUCT {
+		const st = cast(t, StructResolvedType);
+		for i in 0..st.fields.size {
+			if i >= st.decl.fields.size { break; }
+			if st.decl.fields.at(i).name.value == name { return value_signature(root.arena, name, st.fields.at(i).value_type, label); }
+		}
+	}
+	if not accepts_methods(t) { return false; }
+	var units : Vec(*Unit) = undefined;
+	method_units(root, t, &units);
+	for u in 0..units.size {
+		const unit = units.get(u);
+		const symbol = find_symbol_in(unit, name) else continue;
+		if not is_method_of(symbol, t) { continue; }
+		skipped.* = 1;
+		return call_text(unit.arena, symbol, label);
+	}
+	return false;
+}
+
+// Appends the SignatureHelp of the call at the probe of the parsed `root`.
+fn signature_help(root : *Unit, query : *const CursorQuery, out : *Buffer) : bool {
+	var label : Buffer = zero;
+	defer buf_free(&label);
+	var skipped : i32 = 0;
+	if not find_signature(root, query, &label, &skipped) { return false; }
+	add_signature(out, buf_text(&label), query.active + skipped);
+	return true;
+}

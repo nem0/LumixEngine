@@ -1240,6 +1240,13 @@ fn isel_builtin_call(s : *ISel, inst : *ssa.Inst, id : u32, callee : *ssa.Functi
 			mir_emit(s.mf, { .op = .TEST_RR, .size = 8, .src0 = sz_v, .src1 = sz_v });
 			const lbl_done = mir_new_label(s.mf);
 			mir_emit(s.mf, { .op = .JCC, .aux = CC_LE as u8, .imm = lbl_done as i64 });
+			mir_emit(s.mf, { .op = .TEST_RR, .size = 8, .src0 = al_v, .src1 = al_v });
+			mir_emit(s.mf, { .op = .JCC, .aux = CC_LE as u8, .imm = lbl_done as i64 });
+			const al_m1 = mir_new_vreg(s.mf, false, 8);
+			mir_mov(s.mf, 8, al_m1, al_v);
+			mir_emit(s.mf, { .op = .ALU_RI, .size = 8, .aux = MAlu.SUB as u8, .dst = al_m1, .imm = 1 });
+			mir_emit(s.mf, { .op = .TEST_RR, .size = 8, .src0 = al_v, .src1 = al_m1 });
+			mir_emit(s.mf, { .op = .JCC, .aux = CC_NE as u8, .imm = lbl_done as i64 });
 			mir_emit(s.mf, { .op = .CMP_RI, .size = 8, .src0 = al_v, .imm = 8 });
 			const lbl_al = mir_new_label(s.mf);
 			mir_emit(s.mf, { .op = .JCC, .aux = CC_GE as u8, .imm = lbl_al as i64 });

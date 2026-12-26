@@ -2845,7 +2845,7 @@ fn free(memory : []byte) : void
 ```
 
 - `alloc(size, align)` returns a `[]byte` of `size` `byte` units (see [`sizeof`](#sizeof-and-alignof)). The contents are zero-initialized. `size` and `align` are `isize`; a non-positive `size` yields an empty slice.
-- `align` is accepted for source compatibility but currently has no effect on allocation placement.
+- `align` must be a positive power of two; allocations are aligned to at least `align` bytes (alignments smaller than pointer alignment are rounded up to pointer alignment). A non-positive or non-power-of-two `align` yields an empty slice.
 - `free(memory)` releases an allocation. Pass the exact slice `alloc` returned (same base and length).
 - accessing a slice over freed memory traps at runtime (use-after-free detection): `free` marks the allocation's units dead, and any later `[]byte`/reinterpreted-slice read or write over them aborts execution.
 - the returned `[]byte` can be reinterpreted as a typed slice with `as` (see [Casts](#casts)); the length rescales by the element's `sizeof`.
@@ -3534,7 +3534,7 @@ These apply to `run`, `build` and `check`.
 
 ### Language server
 
-`evoxc lsp` speaks the Language Server Protocol on stdin and stdout. It reports errors as you type, goes to definitions and formats files. [editors/vscode](editors/vscode/README.md) is a VS Code extension for it.
+`evoxc lsp` speaks the Language Server Protocol on stdin and stdout. It reports errors as you type, goes to definitions, completes names and members, shows the parameters of calls and formats files. [editors/vscode](editors/vscode/README.md) is a VS Code extension for it.
 
 It takes `importDir`, `coreDir`, `pluginsDir` and `stdDir` in `initializationOptions`, the counterparts of the options below. Without `importDir`, each file uses the directory above it, up to the workspace, that resolves the most of its imports.
 
@@ -3550,7 +3550,7 @@ It takes `importDir`, `coreDir`, `pluginsDir` and `stdDir` in `initializationOpt
 
 ## Diagnostic
 
-- compilation currently stops after first reported error
+- compilation reports multiple errors per pass (up to 20) instead of stopping after the first
 - parser/checker/runtime diagnostics include source, line, and column when the source name is known
 - imported source files report the import path, for example `core:vec3`
 

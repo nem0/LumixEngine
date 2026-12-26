@@ -180,8 +180,7 @@ fn resolve_symbol(c : *Checker, unit : *Unit, qualifier : []const u8, name : []c
 
 // Reports a bare name matched by several declarations, listing the modules which declare it.
 fn error_ambiguous(c : *Checker, unit : *Unit, token : Token, name : []const u8) : void {
-	if c.suppress_errors != 0 { return; }
-	err_at(c, token);
+	if not err_at(c, token) { return; }
 	err(c, "Ambiguous identifier ");
 	err_view(c, name);
 	var separator : []const u8 = ", declared in ";
@@ -698,14 +697,18 @@ fn unit_has_templates(unit : *Unit) : bool {
 }
 
 fn check_unit_function_bodies(c : *Checker, unit : *Unit) : bool {
+	var ok = true;
 	for i in 0..unit.symbols.size {
 		const sym = unit.symbols.at(i);
 		const expression = expression_of_kind(sym, .FUNCTION) else continue;
 		const function = cast(expression, FunctionExpression);
 		if function.is_template or function.body == null { continue; }
-		if not check_function_body(c, unit, function) { return false; }
+		if not check_function_body(c, unit, function) {
+			ok = false;
+			if c.out.error_count >= MAX_ERRORS { break; }
+		}
 	}
-	return true;
+	return ok;
 }
 
 struct LockedArena {
@@ -748,40 +751,55 @@ export fn ex_self_typecheck_unit_task(ud : cptr, index : u32, worker_idx : u32) 
 
 fn typecheck_units(c : *Checker) : bool {
 	// Phase 1: attach operator signatures to their host structs; bodies may use operators.
+	var phase1_ok = true;
 	for u in 0..c.module.units.size {
 		const unit = c.module.units.get(u);
 		for i in 0..unit.symbols.size {
-			if not attach_operator(c, unit, unit.symbols.at(i)) { return false; }
+			if not attach_operator(c, unit, unit.symbols.at(i)) {
+				phase1_ok = false;
+				if c.out.error_count >= MAX_ERRORS { return false; }
+			}
 		}
 	}
+	if not phase1_ok { return false; }
 
 	const host = c.out.host;
 	const use_parallel = host.parallel_for != null and host.max_workers > 1 and c.module.units.size > 4;
 	if not use_parallel {
 		// Phase 2: check all symbols including operator bodies.
-		for u in 0..c.module.units.size {
-			const unit = c.module.units.get(u);
-			var i : i32 = 0;
-			while i < unit.symbols.size {
-				if not check_symbol(c, unit, unit.symbols.at(i)) { return false; }
-				i += 1;
-			}
-		}
-	} else {
-		// Phase 2a: check all top-level signatures, types, comptime values, and globals serially.
-		c.defer_function_bodies = true;
+		var ok = true;
 		for u in 0..c.module.units.size {
 			const unit = c.module.units.get(u);
 			var i : i32 = 0;
 			while i < unit.symbols.size {
 				if not check_symbol(c, unit, unit.symbols.at(i)) {
-					c.defer_function_bodies = false;
-					return false;
+					ok = false;
+					if c.out.error_count >= MAX_ERRORS { return false; }
+				}
+				i += 1;
+			}
+		}
+		if not ok { return false; }
+	} else {
+		// Phase 2a: check all top-level signatures, types, comptime values, and globals serially.
+		c.defer_function_bodies = true;
+		var phase2a_ok = true;
+		for u in 0..c.module.units.size {
+			const unit = c.module.units.get(u);
+			var i : i32 = 0;
+			while i < unit.symbols.size {
+				if not check_symbol(c, unit, unit.symbols.at(i)) {
+					phase2a_ok = false;
+					if c.out.error_count >= MAX_ERRORS {
+						c.defer_function_bodies = false;
+						return false;
+					}
 				}
 				i += 1;
 			}
 		}
 		c.defer_function_bodies = false;
+		if not phase2a_ok { return false; }
 
 		// Pre-build symbol and lookup tables so Phase 2b lookups are read-only. Give template-defining
 		// units a dedicated locked arena so they can be checked in parallel while other units instantiate

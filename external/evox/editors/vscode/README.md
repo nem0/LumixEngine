@@ -1,6 +1,6 @@
 # Evox for VS Code
 
-Syntax highlighting, errors as you type, go to definition and formatting.
+Syntax highlighting, errors as you type, go to definition, autocomplete, parameter hints and formatting.
 
 ## Setup
 
@@ -38,6 +38,9 @@ The server is `evoxc lsp`. It runs from a copy of `evoxc.exe`, so `build.bat` ca
 
 - Only the first error of a file is reported.
 - A template that is never instantiated is not type-checked.
-- No completion or hover.
+- No hover.
+- Completion and parameter hints need the rest of the file to parse, apart from the statement at the cursor.
+- No completion for `.Member` without the enum name, or after `::`.
+- Inside a template, members of values that depend on its parameters are not completed.
 - After a syntax error or a missing import, go to definition does not work until it is fixed.
 - Formatting is that of `evoxc fmt`.

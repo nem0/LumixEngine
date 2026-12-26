@@ -174,8 +174,11 @@ fn native_alloc(rt_ptr : cptr, frame : ex_call_frame) : void {
 	var size : i64 = rd_i64(frame.args as u64);
 	var align : i64 = rd_i64((frame.args as u64) + 8);
 	var ptr : cptr = null;
-	if size > 0 { ptr = host_alloc(rt.host, size as u64, align as u64); }
-	rt_zero(ptr, size as u64);
+	if size > 0 and align > 0 and (align & (align - 1)) == 0 {
+		const effective_align : u64 = align < 8 ? 8 : (align as u64);
+		ptr = host_alloc(rt.host, size as u64, effective_align);
+		if ptr != null { rt_zero(ptr, size as u64); }
+	}
 	var actual : i64 = 0;
 	if ptr != null { actual = size; }
 	wr_u64(frame.result as u64, ptr as u64);

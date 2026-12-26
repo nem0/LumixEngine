@@ -419,7 +419,7 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 	if u.mem_alloc {
 		ln(w, "static ex_c_slice ex_c_mem_alloc(int64_t size, int64_t align) {");
 		ln(w, "	ex_c_slice r = { NULL, 0 };");
-		ln(w, "	if (size <= 0) return r;");
+		ln(w, "	if (size <= 0 || align <= 0 || (align & (align - 1)) != 0) return r;");
 		ln(w, "	size_t a = align < (int64_t)sizeof(void*) ? sizeof(void*) : (size_t)align;");
 		ln(w, "#ifdef _MSC_VER");
 		ln(w, "	void* p = _aligned_malloc((size_t)size, a);");

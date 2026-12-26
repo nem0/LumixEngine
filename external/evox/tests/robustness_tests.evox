@@ -247,6 +247,53 @@ fn main() : i32 { return a; }
 	", "main", 12);
 }
 
+fn count_diagnostic_lines() : i32 {
+	var count : i32 = 0;
+	for i in 0..diagnostics_length {
+		if diagnostics[i] == '\n' { count += 1; }
+	}
+	return count;
+}
+
+fn multi_error_tests() : void {
+	// Multiple type errors across functions
+	print_diagnostics = false;
+	var c1 : Compiled = undefined;
+	compile(&c1, "MultiErrorAcrossFunctions", "fn a() : i32 { return true; }\nfn b() : bool { return 42; }\n");
+	print_diagnostics = true;
+	report("MultiErrorAcrossFunctions", not c1.checked and count_diagnostic_lines() == 2 and diagnosed(":1:") and diagnosed(":2:"), "expected 2 errors");
+	destroy(&c1);
+
+	// Multiple type errors in one function body; annotated variable still binds so later uses do not cascade
+	print_diagnostics = false;
+	var c2 : Compiled = undefined;
+	compile(&c2, "MultiErrorInFunctionBody", "fn a() : i32 {\n\tconst x : i32 = true;\n\tconst y : bool = x;\n\treturn x;\n}\n");
+	print_diagnostics = true;
+	report("MultiErrorInFunctionBody", not c2.checked and count_diagnostic_lines() == 2 and not diagnosed("Unknown identifier"), "expected 2 non-cascading errors");
+	destroy(&c2);
+
+	// Multiple syntax errors across top-level declarations
+	print_diagnostics = false;
+	var c3 : Compiled = undefined;
+	compile(&c3, "MultiParseErrors", "fn a() : void { return +; }\nfn b() : void { return *; }\n");
+	print_diagnostics = true;
+	report("MultiParseErrors", not c3.checked and count_diagnostic_lines() == 2 and diagnosed(":1:") and diagnosed(":2:"), "expected 2 parse errors");
+	destroy(&c3);
+
+	// Error count is capped at MAX_ERRORS (20)
+	var many : Buffer = zero;
+	defer buf_free(&many);
+	buf_add(&many, "fn main() : void {\n");
+	for i in 0..30 { buf_add(&many, "\tconst x : i32 = true;\n"); }
+	buf_add(&many, "}\n");
+	print_diagnostics = false;
+	var c4 : Compiled = undefined;
+	compile(&c4, "MultiErrorCap", buf_text(&many));
+	print_diagnostics = true;
+	report("MultiErrorCap", not c4.checked and count_diagnostic_lines() == 20, "expected error count capped at 20");
+	destroy(&c4);
+}
+
 fn robustness_tests() : void {
 	byte_order_mark_tests();
 	root_cycle_test();
@@ -255,4 +302,5 @@ fn robustness_tests() : void {
 	slow_error_tests();
 	argument_lookup_tests();
 	comptime_loop_tests();
+	multi_error_tests();
 }
