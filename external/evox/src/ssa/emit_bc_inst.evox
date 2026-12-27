@@ -790,7 +790,7 @@ fn emit_instruction(e : *BcEmitter, id : u32, inst : *ssa.Inst) : void {
 			push_word(e, inst.aux_u32);
 			push_word(e, size);
 		case .PANIC:
-			abc(e, .PANIC, 0, 0, 0);
+			ad(e, .PANIC, 0, inst.aux_u32 as u16);
 			push_word(e, slot_of(e, inst.op0));
 		case .IF: if not emit_conditional_exit(e, inst) { emit_if_inst(e, id, inst); }
 		case .LOOP: emit_loop_inst(e, id, inst);

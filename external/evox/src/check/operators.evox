@@ -131,6 +131,14 @@ fn resolve_numeric(c : *Checker, expr : *Expression, bin : *BinaryExpression, lh
 }
 
 fn check_is_expr(c : *Checker, unit : *Unit, expr : *Expression, bin : *BinaryExpression, lhs : *ResolvedType, rhs : *ResolvedType) : ?*Expression {
+	if lhs.kind == .INTERFACE and rhs.kind == .META {
+		const target = unwrap_meta(rhs);
+		if target.kind != .POINTER or cast(target, PointerResolvedType).inner.kind == .INTERFACE {
+			error_format(c, expr.token, `Interface type test requires a concrete pointer type, got {target}`);
+			return null;
+		}
+		return resolved(expr, primitive(c, .BOOL), value_stage(bin.lhs));
+	}
 	if lhs.kind != .UNION or rhs.kind != .META { return error_expr(c, expr.token, "Union membership test requires a union value and member type"); }
 	const member = unwrap_meta(rhs);
 	const member_index = union_member_index_of(cast(lhs, UnionResolvedType), member);
@@ -414,7 +422,7 @@ fn can_cast_function_to_cptr(src_expr : *Expression, src : *ResolvedType, dst : 
 }
 
 fn is_pointer_nullable(t : *ResolvedType) : bool {
-	return t.kind == .NULLABLE and is_pointer_payload(cast(t, NullableResolvedType).inner);
+	return t.kind == .NULLABLE and cast(t, NullableResolvedType).inner.kind == .POINTER;
 }
 
 fn check_cast_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression) : ?*Expression {
@@ -440,7 +448,8 @@ fn check_cast_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, exp
 		or (src_type.kind == .CPTR and is_extern_function(dst_type))
 		// A cptr may be null, so it only casts to a nullable pointer.
 		or (src_type.kind == .CPTR and is_pointer_nullable(dst_type))
-		or types_equal(src_type, dst_type);
+		or types_equal(src_type, dst_type)
+		or resolve_interface_coercion(c, unit, conversion.expression, src_type, dst_type);
 	if not valid and src_type.kind == .CPTR and dst_type.kind == .POINTER {
 		error_format(c, expr.token, `Cannot cast cptr to {dst_type}, cast to ?{dst_type} and check for null`);
 		return null;

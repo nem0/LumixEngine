@@ -16,18 +16,12 @@ extern fn raycast(module : PhysicsModule, origin : Vec3, dir : Vec3, distance : 
 extern fn setGravity(module : PhysicsModule, gravity : Vec3) : void;
 extern fn getControllerHitsCount(module : PhysicsModule) : i32;
 extern fn getControllerHitsGet(module : PhysicsModule, index : i32) : ControllerHitData;
-struct getControllerHitsIterator { next : fn(iter : *getControllerHitsIterator, out : *ControllerHitData) : bool; module : PhysicsModule; index : i32; }
-fn getControllerHitsNext(iter : *getControllerHitsIterator, out : *ControllerHitData) : bool { iter.index += 1; if iter.index >= getControllerHitsCount(iter.module) { return false; } out.* = getControllerHitsGet(iter.module, iter.index); return true; }
-fn getControllerHits(module : PhysicsModule) : getControllerHitsIterator { return { getControllerHitsNext, module, -1 }; }
+coro getControllerHits(module : PhysicsModule) yields ControllerHitData : void { const count = getControllerHitsCount(module); for i in 0..count { yield getControllerHitsGet(module, i); } }
 extern fn getTriggerHitsCount(module : PhysicsModule) : i32;
 extern fn getTriggerHitsGet(module : PhysicsModule, index : i32) : TriggerHitData;
-struct getTriggerHitsIterator { next : fn(iter : *getTriggerHitsIterator, out : *TriggerHitData) : bool; module : PhysicsModule; index : i32; }
-fn getTriggerHitsNext(iter : *getTriggerHitsIterator, out : *TriggerHitData) : bool { iter.index += 1; if iter.index >= getTriggerHitsCount(iter.module) { return false; } out.* = getTriggerHitsGet(iter.module, iter.index); return true; }
-fn getTriggerHits(module : PhysicsModule) : getTriggerHitsIterator { return { getTriggerHitsNext, module, -1 }; }
+coro getTriggerHits(module : PhysicsModule) yields TriggerHitData : void { const count = getTriggerHitsCount(module); for i in 0..count { yield getTriggerHitsGet(module, i); } }
 extern fn getContactHitsCount(module : PhysicsModule) : i32;
 extern fn getContactHitsGet(module : PhysicsModule, index : i32) : ContactHitData;
-struct getContactHitsIterator { next : fn(iter : *getContactHitsIterator, out : *ContactHitData) : bool; module : PhysicsModule; index : i32; }
-fn getContactHitsNext(iter : *getContactHitsIterator, out : *ContactHitData) : bool { iter.index += 1; if iter.index >= getContactHitsCount(iter.module) { return false; } out.* = getContactHitsGet(iter.module, iter.index); return true; }
-fn getContactHits(module : PhysicsModule) : getContactHitsIterator { return { getContactHitsNext, module, -1 }; }
+coro getContactHits(module : PhysicsModule) yields ContactHitData : void { const count = getContactHitsCount(module); for i in 0..count { yield getContactHitsGet(module, i); } }
 extern fn raycastEx(module : PhysicsModule, origin : Vec3, dir : Vec3, distance : f32, ignored : ?Entity, layer : i32) : RaycastHit;
 

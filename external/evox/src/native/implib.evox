@@ -3,15 +3,13 @@
 // machine and described by a "short import" archive member.
 
 import "std:mem" as mem
+import "std:os" as os
 import "capi_types"
 import "bytecode"
 import "jit_x64"
 import "vec"
 import "base"
 import "native/coff"
-
-extern fn LoadLibraryA(name : cptr) : cptr;
-extern fn GetProcAddress(library : cptr, name : cptr) : cptr;
 
 struct ImportSymbol {
 	name : []const u8;
@@ -28,8 +26,8 @@ fn imp_cstr(arena : *ex_arena, text : []const u8) : cptr {
 }
 
 fn dll_exports(arena : *ex_arena, dll : []const u8, name : []const u8) : bool {
-	const library = LoadLibraryA(imp_cstr(arena, dll));
-	return library != null and GetProcAddress(library, imp_cstr(arena, name)) != null;
+	const library = os.load_library(imp_cstr(arena, dll) as cstr) else return false;
+	return os.get_symbol(library, imp_cstr(arena, name) as cstr, cptr) != null;
 }
 
 // The first of `dlls` exporting `name`, or an empty string.

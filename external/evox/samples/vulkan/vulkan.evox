@@ -243,12 +243,12 @@ fn fail(text : cstr) : i32 {
 }
 
 fn is_quit(event : os.Event) : bool {
-	return event.kind == .CLOSE or (event.kind == .KEY_DOWN and event.key == .ESCAPE);
+	return event.kind == .Close or (event.kind == .KeyDown and event.key == .Escape);
 }
 
 // `defer` releases everything in reverse order of creation, also on early returns.
 export fn main() : i32 {
-	var window = os.open_window("Evox Vulkan", 800, 600, .FIXED) else { return fail("Window creation failed"); };
+	var window = os.open_window("Evox Vulkan", 800, 600, .Fixed) else { return fail("Window creation failed"); };
 	// deferred first, so the window outlives the surface that uses it
 	defer os.close_window(window);
 

@@ -17,6 +17,7 @@ import "check/decl"
 import "check/expr"
 import "check/operators"
 import "check/call"
+import "check/coro"
 
 // A declaration guard must prevent execution from reaching the declaration on every path.
 fn statement_always_terminates(st : *Statement) : bool {
@@ -127,6 +128,7 @@ fn statement_always_exits_loop(st : *Statement) : bool {
 }
 
 fn check_function_body(c : *Checker, unit : *Unit, function : *FunctionExpression) : bool {
+	if function.is_coro and not function.coro_lowered { return check_and_lower_coro(c, unit, function); }
 	var function_body = function.body else return true;
 	const return_type = cast(function.base.resolved_type, FunctionResolvedType).return_type;
 	const ctx = new_context(unit.arena);
@@ -278,14 +280,23 @@ fn check_var_decl_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckCont
 		return false;
 	}
 	if var_decl.is_comptime { return check_comptime_var(c, unit, ctx, var_decl, annotation); }
+	if const wanted = annotation {
+		if not is_runtime_materializable(c, wanted) {
+			error_format(c, token, `Type {wanted} cannot be used as a runtime variable type`);
+			return false;
+		}
+	}
 
+	ctx.coro_yield_allowed = var_decl.expression.kind == .YIELD or var_decl.expression.kind == .AWAIT;
 	var expr_type = check_expr_for_target(c, unit, ctx, var_decl.expression, annotation) else {
+		ctx.coro_yield_allowed = false;
 		if const wanted = annotation {
 			var_decl.resolved_type = wanted;
 			_ = add_local(ctx, var_decl.name, wanted, var_decl.is_immutable, &var_decl.slot, &var_decl.name_token);
 		}
 		return false;
 	};
+	ctx.coro_yield_allowed = false;
 	if not require_materializable(c, var_decl.expression, "a runtime variable initializer") { return false; }
 
 	const has_else_guard = var_decl.else_guard != null;
@@ -306,7 +317,7 @@ fn check_var_decl_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckCont
 		return false;
 	}
 	if const wanted = annotation {
-		if not has_else_guard and not can_implicitly_convert(expr_type, wanted) {
+		if not has_else_guard and not can_convert_expr(c, unit, var_decl.expression, expr_type, wanted) {
 			error_format(c, token, `Cannot convert initializer expression of type {expr_type} to annotated type {wanted}`);
 			var_decl.resolved_type = wanted;
 			_ = add_local(ctx, var_decl.name, wanted, var_decl.is_immutable, &var_decl.slot, &var_decl.name_token);
@@ -348,7 +359,10 @@ fn compound_base_op(op : TokenType) : TokenType {
 fn check_discard(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, assign : *AssignStatement) : bool {
 	const token = assign.base.token;
 	if assign.op != .EQUAL { return stmt_error(c, token, "Discard target _ can only be assigned with ="); }
-	if check_expr(c, unit, ctx, assign.rhs, no_type()) == null { return false; }
+	ctx.coro_yield_allowed = assign.rhs.kind == .YIELD or assign.rhs.kind == .AWAIT;
+	const rhs_ok = check_expr(c, unit, ctx, assign.rhs, no_type()) != null;
+	ctx.coro_yield_allowed = false;
+	if not rhs_ok { return false; }
 	if assign.rhs.resolved_type.kind == .VOID { return stmt_error(c, token, "Cannot discard a void value"); }
 	if not require_materializable(c, assign.rhs, "an assignment value") { return false; }
 	_ = make_concrete(c, assign.rhs, no_type(), true);
@@ -427,7 +441,9 @@ fn check_assign_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContex
 		checked_rhs = expr.resolved_type;
 	}
 	else {
+		ctx.coro_yield_allowed = assign.op == .EQUAL and (assign.rhs.kind == .YIELD or assign.rhs.kind == .AWAIT);
 		checked_rhs = check_expr_for_target(c, unit, ctx, assign.rhs, lhs_type);
+		ctx.coro_yield_allowed = false;
 	}
 	const rhs_type = checked_rhs else return false;
 	if not require_materializable(c, assign.rhs, "an assignment value") { return false; }
@@ -452,7 +468,7 @@ fn check_assign_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContex
 	}
 
 	if assign.op == .EQUAL {
-		if not can_implicitly_convert(rhs_type, assignment_target) {
+		if not can_convert_expr(c, unit, assign.rhs, rhs_type, assignment_target) {
 			return conversion_stmt_error(c, token, "Cannot convert ", rhs_type, " for assignment to ", assignment_target);
 		}
 		return true;
@@ -690,23 +706,14 @@ fn expand_unroll(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, fs : *
 	return true;
 }
 
-fn detect_custom_iterator(fs : *ForStatement, begin_type : *ResolvedType) : void {
+fn detect_coro_iterator(fs : *ForStatement, begin_type : *ResolvedType) : void {
 	const iterator = cast(begin_type, StructResolvedType);
-	const next = find_field(iterator, "next");
-	if next >= 0 { fs.iterator_next_field = next; }
-	if fs.iterator_next_field < 0 { return; }
-	const field = iterator.fields.at(fs.iterator_next_field);
-	if field.value_type.kind != .FUNCTION { return; }
-	const function = cast(field.value_type, FunctionResolvedType);
-	if function.params.size != 2 or function.return_type.kind != .BOOL { return; }
-	const p0 = function.params.at(0);
-	const p1 = function.params.at(1);
-	if p0.value_type.kind != .POINTER or p1.value_type.kind != .POINTER { return; }
-	const self_type = cast(p0.value_type, PointerResolvedType);
-	const out_type = cast(p1.value_type, PointerResolvedType);
-	if self_type.inner == begin_type and not self_type.is_const and not out_type.is_const {
-		fs.is_custom_iterator = true;
-		fs.iterator_element_type = out_type.inner;
+	if not iterator.decl.is_coro_frame { return; }
+	if const cf = iterator.decl.coro_fn {
+		if cf.coro_yield_resolved.kind != .VOID and cf.coro_resume_resolved.kind == .VOID and cf.coro_return_resolved.kind == .VOID {
+			fs.is_coro_iterator = true;
+			fs.iterator_element_type = cf.coro_yield_resolved;
+		}
 	}
 }
 
@@ -743,13 +750,13 @@ fn check_range_bounds(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, f
 
 fn check_sequence_bound(c : *Checker, fs : *ForStatement, begin_type : *ResolvedType) : bool {
 	const token = fs.base.token;
-	if begin_type.kind == .STRUCT { detect_custom_iterator(fs, begin_type); }
+	if begin_type.kind == .STRUCT { detect_coro_iterator(fs, begin_type); }
 	const sequence = begin_type.kind == .ARRAY or begin_type.kind == .SLICE;
-	if not fs.is_custom_iterator and not sequence {
-		_ = error_type(c, token, "For loop over a single bound must be an array, slice, or iterator struct, got ", begin_type);
+	if not fs.is_coro_iterator and not sequence {
+		_ = error_type(c, token, "For loop over a single bound must be an array, slice, or generator coroutine, got ", begin_type);
 		return false;
 	}
-	if not fs.is_unroll and not fs.is_custom_iterator and sequence {
+	if not fs.is_unroll and not fs.is_coro_iterator and sequence {
 		const element = child_type(begin_type) else return true;
 		if not is_runtime_materializable(c, element) and fs.begin.eval_stage != .RUNTIME {
 			return stmt_error(c, token, "Runtime for cannot iterate over a compile-time-only sequence");
@@ -796,7 +803,7 @@ fn check_for_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, 
 	}
 	else if not check_sequence_bound(c, fs, begin_type) { return false; }
 
-	if fs.value_by_reference and (is_range or fs.is_custom_iterator) { return stmt_error(c, token, "Mutable for-in references require an array or slice"); }
+	if fs.value_by_reference and (is_range or fs.is_coro_iterator) { return stmt_error(c, token, "Mutable for-in references require an array or slice"); }
 	if fs.value_by_reference and begin_type.kind == .SLICE and cast(begin_type, SliceResolvedType).is_const {
 		return stmt_error(c, token, "Cannot use a mutable for-in reference with a read-only slice");
 	}
@@ -810,7 +817,7 @@ fn check_for_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, 
 	// value_var carries the user visible name; key_var is a hidden index unless `for i, v`.
 	var element_type = begin_type;
 	if not is_range {
-		if fs.is_custom_iterator { element_type = fs.iterator_element_type; }
+		if fs.is_coro_iterator { element_type = fs.iterator_element_type; }
 		else if const child = child_type(begin_type) { element_type = child; }
 	}
 
@@ -863,6 +870,7 @@ struct MatchState {
 	is_numeric : bool;
 	is_string : bool;
 	is_any : bool;
+	is_interface : bool;
 	enum_type : ?*EnumResolvedType;
 	union_type : ?*UnionResolvedType;
 	covered_enum : List(bool);
@@ -933,6 +941,26 @@ fn check_any_pattern(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, st
 	for i in 0..state.covered_any.size {
 		if types_equal(state.covered_any.get(i), member) {
 			_ = error_type(c, token, "Duplicate match arm for any type ", member);
+			return false;
+		}
+	}
+	_ = state.covered_any.push(member);
+	pattern.begin.resolved_type = make_meta(unit.arena, member);
+	return true;
+}
+
+fn check_interface_pattern(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, state : *MatchState, pattern : *MatchPattern) : bool {
+	const token = pattern.begin.token;
+	if pattern.end != null { return stmt_error(c, token, "Range patterns are not valid for interface matches"); }
+	if check_expr(c, unit, ctx, pattern.begin, no_type()) == null { return false; }
+	var member = eval_type(c, unit, pattern.begin, ctx, no_bindings()) else { return false; };
+	if member.kind != .POINTER or cast(member, PointerResolvedType).inner.kind == .INTERFACE {
+		error_format(c, token, `Interface match pattern must be a concrete pointer type, got {member}`);
+		return false;
+	}
+	for i in 0..state.covered_any.size {
+		if types_equal(state.covered_any.get(i), member) {
+			_ = error_type(c, token, "Duplicate match arm for interface type ", member);
 			return false;
 		}
 	}
@@ -1025,7 +1053,7 @@ fn check_value_pattern(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, 
 
 fn check_match_arm_body(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, ms : *MatchStatement, state : *MatchState, arm : *MatchArm, return_type : *ResolvedType) : bool {
 	var narrowed_type = no_type();
-	if (state.is_any or state.union_type != null) and arm.patterns.size == 1 {
+	if (state.is_any or state.is_interface or state.union_type != null) and arm.patterns.size == 1 {
 		const pattern = arm.patterns.at(0);
 		narrowed_type = unwrap_meta(pattern.begin.resolved_type);
 	}
@@ -1072,6 +1100,7 @@ fn check_match_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 	state.is_numeric = is_numeric_or_untyped(subject);
 	state.is_string = is_string_subject(subject);
 	state.is_any = subject.kind == .ANY;
+	state.is_interface = subject.kind == .INTERFACE;
 	state.enum_type = null;
 	state.union_type = null;
 	if subject.kind == .ENUM { state.enum_type = cast(subject, EnumResolvedType); }
@@ -1082,8 +1111,8 @@ fn check_match_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 	state.covered_union.init(unit.arena);
 	state.covered_any.init(unit.arena);
 	state.covered_strings.init(unit.arena);
-	if not state.is_numeric and state.enum_type == null and not state.is_string and state.union_type == null and not state.is_any {
-		_ = error_type(c, token, "Match statement subject must be a numeric type, enum, string, or union, got ", subject);
+	if not state.is_numeric and state.enum_type == null and not state.is_string and state.union_type == null and not state.is_any and not state.is_interface {
+		_ = error_type(c, token, "Match statement subject must be a numeric type, enum, string, union, or interface pointer, got ", subject);
 		return false;
 	}
 	if not select_comptime_arm(c, unit, ctx, ms, &state) { return false; }
@@ -1106,6 +1135,7 @@ fn check_match_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 			const pattern = arm.patterns.at(k);
 			var ok = false;
 			if state.is_any { ok = check_any_pattern(c, unit, ctx, &state, pattern); }
+			else if state.is_interface { ok = check_interface_pattern(c, unit, ctx, &state, pattern); }
 			else if state.union_type != null { ok = check_union_pattern(c, unit, &state, pattern); }
 			else { ok = check_value_pattern(c, unit, ctx, &state, pattern); }
 			if not ok { return false; }
@@ -1118,6 +1148,7 @@ fn check_match_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext
 		if not has_fallback and state.covered_enum_count != enum_type.decl.members.size { return stmt_error(c, token, "Match statement on enum is not exhaustive"); }
 	}
 	if state.is_any and not has_fallback { return stmt_error(c, token, "Match statement on any requires a fallback case"); }
+	if state.is_interface and not has_fallback { return stmt_error(c, token, "Match statement on interface requires a fallback case"); }
 	if const union_type = state.union_type {
 		if not has_fallback and state.covered_union_count != union_type.members.size { return stmt_error(c, token, "Match statement on union is not exhaustive"); }
 	}
@@ -1139,7 +1170,10 @@ fn check_block(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, block : 
 
 fn check_expression_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, st : *ExpressionStatement) : bool {
 	const expr = st.expression;
-	if check_expr(c, unit, ctx, expr, no_type()) == null { return false; }
+	ctx.coro_yield_allowed = expr.kind == .YIELD or expr.kind == .AWAIT;
+	const ok = check_expr(c, unit, ctx, expr, no_type()) != null;
+	ctx.coro_yield_allowed = false;
+	if not ok { return false; }
 	if expr.kind == .CALL and expr.resolved_type.kind != .VOID {
 		return stmt_error(c, expr.token, "Result of call is ignored; assign it to _ to discard it");
 	}
@@ -1147,6 +1181,55 @@ fn check_expression_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckCo
 	// A discarded expression has no context to pin its width.
 	_ = make_concrete(c, expr, no_type(), true);
 	return true;
+}
+
+fn is_local_identifier(expr : *Expression) : bool {
+	if expr.kind != .IDENTIFIER { return false; }
+	const id = cast(expr, IdentifierExpression);
+	// globals have a slot too, but only they have a symbol; `storage` is not set until lowering
+	return id.slot != null and id.symbol == null;
+}
+
+// Whether `expr`, stored as `target`, is a literal with an `any` referring to a local or parameter.
+fn literal_captures_local(expr : *Expression, target : *ResolvedType) : bool {
+	match target.kind {
+		case .NULLABLE: return literal_captures_local(expr, cast(target, NullableResolvedType).inner);
+		// an `any` copied from another `any` keeps referring to the other's source
+		case .ANY:
+			if expr.resolved_type.kind == .ANY { return false; }
+			return is_local_identifier(expr);
+		case:
+	}
+	match expr.kind {
+		case .STRUCT_LITERAL:
+			if expr.resolved_type.kind != .STRUCT { return false; }
+			const struct_type = cast(expr.resolved_type, StructResolvedType);
+			const literal = cast(expr, StructLiteralExpression);
+			for i in 0..literal.entries.size {
+				const entry = literal.entries.get(i);
+				if entry.resolved_field_index < 0 { continue; }
+				if literal_captures_local(entry.value, struct_type.fields.get(entry.resolved_field_index).value_type) { return true; }
+			}
+		case .TUPLE_LITERAL:
+			if expr.resolved_type.kind != .TUPLE { return false; }
+			const tuple_type = cast(expr.resolved_type, TupleResolvedType);
+			const literal = cast(expr, TupleLiteralExpression);
+			for i in 0..literal.values.size {
+				if literal_captures_local(literal.values.get(i), tuple_type.elements.get(i)) { return true; }
+			}
+		case .ARRAY_LITERAL:
+			if expr.resolved_type.kind != .ARRAY { return false; }
+			const element_type = cast(expr.resolved_type, ArrayResolvedType).element_type;
+			const literal = cast(expr, ArrayLiteralExpression);
+			for i in 0..literal.values.size {
+				if literal_captures_local(literal.values.get(i), element_type) { return true; }
+			}
+		case .TERNARY:
+			const ternary = cast(expr, TernaryExpression);
+			return literal_captures_local(ternary.true_expr, target) or literal_captures_local(ternary.false_expr, target);
+		case:
+	}
+	return false;
 }
 
 fn check_return_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, ret : *ReturnStatement, return_type : *ResolvedType) : bool {
@@ -1161,12 +1244,11 @@ fn check_return_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContex
 		return false;
 	};
 	var expr_type = check_expr_for_target(c, unit, ctx, expression, return_type) else { return false; };
-	if return_type.kind == .ANY and expression.kind == .IDENTIFIER {
-		const id = cast(expression, IdentifierExpression);
-		if const slot = id.slot { if slot.storage == .LOCAL { return stmt_error(c, token, "any return would outlive local storage"); } }
+	if (return_type.kind == .ANY and is_local_identifier(expression)) or literal_captures_local(expression, return_type) {
+		return stmt_error(c, token, "any return would outlive local storage");
 	}
 	if return_type.kind != .META and not require_materializable(c, expression, "a return value") { return false; }
-	if not can_implicitly_convert(expr_type, return_type) {
+	if not can_convert_expr(c, unit, expression, expr_type, return_type) {
 		return conversion_stmt_error(c, token, "Cannot convert return expression of type ", expr_type, " to function return type ", return_type);
 	}
 	return true;
@@ -1215,6 +1297,21 @@ fn check_statement(c : *Checker, unit : *Unit, ctx : *FunctionCheckContext, st :
 			return deferred_ok;
 		case .YIELD:
 			if ctx.in_defer != 0 { return stmt_error(c, st.token, "Yield statement cannot be used in a defer statement"); }
+			const ys = cast(st, YieldStatement);
+			if ctx.in_coro {
+				if ctx.coro_yield_type.kind == .VOID {
+					if ys.value != null { return stmt_error(c, st.token, "Coroutine does not yield values"); }
+				} else {
+					const val_expr = ys.value else return stmt_error(c, st.token, "Coroutine yield requires a value");
+					var vt = check_expr_for_target(c, unit, ctx, val_expr, ctx.coro_yield_type) else return false;
+					if not can_convert_expr(c, unit, val_expr, vt, ctx.coro_yield_type) {
+						error_format(c, val_expr.token, `Cannot convert yield value from {vt} to {ctx.coro_yield_type}`);
+						return false;
+					}
+				}
+			} else if ys.value != null {
+				return stmt_error(c, st.token, "Yield value is only allowed inside a coroutine");
+			}
 			return true;
 		case .FOR: return check_for_statement(c, unit, ctx, cast(st, ForStatement), return_type, pending_label);
 		case .VAR_DECL: return check_var_decl_statement(c, unit, ctx, cast(st, VarDeclStatement), return_type);

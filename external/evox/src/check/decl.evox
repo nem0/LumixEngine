@@ -21,9 +21,11 @@ import "check/expr"
 import "check/stmt"
 import "check/operators"
 import "check/call"
+import "check/coro"
 
 fn build_function_type(c : *Checker, unit : *Unit, function : *FunctionExpression) : ?*FunctionResolvedType {
 	if is_resolved(function.base.resolved_type) { return cast(function.base.resolved_type, FunctionResolvedType); }
+	if function.is_coro { return build_coro_type(c, unit, function); }
 	const fn_type = new_function_resolved_type(unit.arena);
 	fn_type.decl = function;
 	fn_type.is_variadic = function.is_variadic;
@@ -34,9 +36,17 @@ fn build_function_type(c : *Checker, unit : *Unit, function : *FunctionExpressio
 		if not param.is_comptime and param.resolved_type.kind == .META {
 			param.resolved_type = runtime_meta_type(c, unit, cast(param.resolved_type, MetaType).inner);
 		}
+		if not param.is_comptime and not is_runtime_materializable(c, param.resolved_type) {
+			error_format(c, param.type_expr.token, `Type {param.resolved_type} cannot be used as a runtime parameter type`);
+			return null;
+		}
 		_ = fn_type.params.push(FunctionResolvedParam { param.name.value, param.resolved_type, param.is_comptime });
 	}
 	const returned = eval_type(c, unit, function.return_type, no_context(), no_bindings()) else return null;
+	if returned.kind != .VOID and returned.kind != .META and not is_runtime_materializable(c, returned) {
+		error_format(c, function.return_type.token, `Type {returned} cannot be used as a return type`);
+		return null;
+	}
 	fn_type.return_type = returned;
 	function.base.resolved_type = as_type(fn_type);
 	return fn_type;
@@ -124,7 +134,7 @@ fn check_call_candidate(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext
 			error_format(c, arg.token, `Invalid type while checking argument {i + 1} of function call; expected {param_type}`);
 			return null;
 		}
-		if not can_implicitly_convert(arg_type, param_type) {
+		if not can_convert_expr(c, unit, arg, arg_type, param_type) {
 			conversion_error(c, arg.token, arg_type, param_type, i);
 			return null;
 		}
@@ -234,6 +244,56 @@ fn contains_struct_by_value(t : *ResolvedType, target : *ResolvedType, visited :
 	return false;
 }
 
+// Fields can lead through a pointer back to a struct which contains by value a struct that is
+// still being resolved, and so has no size yet. Registers `waiter` to be laid out again after
+// every such struct in `t`.
+fn wait_for_layouts(arena : *ex_arena, t : *ResolvedType, waiter : *StructResolvedType, visited : *Vec(*ResolvedType)) : void {
+	match t.kind {
+		case .ARRAY: wait_for_layouts(arena, cast(t, ArrayResolvedType).element_type, waiter, visited);
+		case .NULLABLE: wait_for_layouts(arena, cast(t, NullableResolvedType).inner, waiter, visited);
+		case .UNION:
+			const un = cast(t, UnionResolvedType);
+			for i in 0..un.members.size { wait_for_layouts(arena, un.members.get(i), waiter, visited); }
+		case .TUPLE:
+			const tup = cast(t, TupleResolvedType);
+			for i in 0..tup.elements.size { wait_for_layouts(arena, tup.elements.get(i), waiter, visited); }
+		case .STRUCT:
+			for i in 0..visited.size {
+				if visited.get(i) == t { return; }
+			}
+			_ = visited.push(t);
+			const st = cast(t, StructResolvedType);
+			if st.laid_out {
+				for i in 0..st.fields.size { wait_for_layouts(arena, st.fields.at(i).value_type, waiter, visited); }
+				return;
+			}
+			// appended, so structs are laid out in the order they were resolved in
+			const entry = alloc_zeroed(arena, LayoutWaiter);
+			entry.dependent = waiter;
+			if const first = st.layout_waiters {
+				var last = first;
+				while true {
+					const next = last.next else break;
+					last = next;
+				}
+				last.next = entry;
+			} else {
+				st.layout_waiters = entry;
+			}
+		case: {}
+	}
+}
+
+fn relayout_waiters(st : *StructResolvedType) : void {
+	var entry = st.layout_waiters;
+	while true {
+		const waiter = entry else break;
+		cache_struct_field_offsets(waiter.dependent);
+		relayout_waiters(waiter.dependent);
+		entry = waiter.next;
+	}
+}
+
 // `sym` may be null for anonymous structs.
 fn resolve_struct_fields(c : *Checker, unit : *Unit, sym : ?*Symbol, st : *StructExpression, st_type : *StructResolvedType) : bool {
 	for i in 0..st.fields.size {
@@ -258,7 +318,10 @@ fn resolve_struct_fields(c : *Checker, unit : *Unit, sym : ?*Symbol, st : *Struc
 			return false;
 		}
 	}
+	const waited = new_type_list(unit.arena);
+	for i in 0..st_type.fields.size { wait_for_layouts(unit.arena, st_type.fields.at(i).value_type, st_type, waited); }
 	cache_struct_field_offsets(st_type);
+	relayout_waiters(st_type);
 	for i in 0..st.fields.size {
 		const field = st.fields.at(i);
 		const default_expr = field.default_expr else continue;
@@ -538,6 +601,9 @@ fn instantiate_and_check_template(c : *Checker, unit : *Unit, ctx : ?*FunctionCh
 				return null;
 			}
 			if wanted.kind == .META { inferred_type = unwrap_meta(arg_type); }
+			// The parameter's type is known and the argument converts to it, there is nothing to infer.
+			// Inference matches exactly, it would reject `*T` or `null` given to a `?*T` parameter.
+			else { continue; }
 		}
 		if not infer_from_type(c, template_unit, bindings, param.type_expr, inferred_type) {
 			error_format(c, arg.token, `Cannot infer template parameter type for argument {i + 1} of {function.base.token.value}`);
@@ -586,7 +652,7 @@ fn check_comptime_function_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : b
 			}
 		}
 	}
-	if c.defer_function_bodies { return true; }
+	if c.defer_function_bodies and not function.is_coro { return true; }
 	return check_function_body(c, unit, function);
 }
 
@@ -725,6 +791,26 @@ fn check_comptime_value_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool
 	var t = eval_comptime(c, unit, expression_of(sym), no_context(), no_bindings(), no_frame(), annotation);
 	if failed(t) { return false; }
 
+	if t.kind == .UNIT {
+		if annotation != null {
+			error_line(c, sym.token, "Import binding cannot have a type annotation");
+			return false;
+		}
+		const loaded = from_cptr(bytes_of(t) as cptr, Unit);
+		for i in 0..unit.imports.size {
+			if unit.imports.at(i).alias == sym.name {
+				error_name(c, sym.token, "Duplicate import alias: ", sym.name);
+				return false;
+			}
+		}
+		_ = unit.imports.push(Import { loaded.path, sym.name, loaded });
+		sym.kind = .IMPORT;
+		sym.expression = null;
+		sym.resolved_type = unresolved_type();
+		sym.comptime_value = t;
+		return true;
+	}
+
 	if const wanted = annotation {
 		if t.kind == .VALUE {
 			if wanted.kind == .NULLABLE or wanted.kind == .UNION or is_untyped_numeric(t.value_type) {
@@ -756,11 +842,176 @@ fn check_comptime_value_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool
 	return true;
 }
 
+fn check_comptime_interface_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
+	const iface_expr = cast(expression_of(sym), InterfaceExpression);
+	iface_expr.cached_name = sym.name;
+	iface_expr.cached_owner = unit;
+	const iface_type = new_interface_type(unit.arena, iface_expr);
+	sym.resolved_type = make_meta(unit.arena, as_type(iface_type));
+
+	for i in 0..iface_expr.methods.size {
+		const m = iface_expr.methods.at(i);
+		const sig = m.signature;
+		const fn_type = new_function_resolved_type(unit.arena);
+		for p in 0..sig.params.size {
+			const param = sig.params.at(p);
+			if param.is_comptime {
+				error_line(c, param.type_expr.token, "Interface function parameters cannot be comptime");
+				return false;
+			}
+			if param.is_variadic {
+				error_line(c, param.type_expr.token, "Interface function parameters cannot be variadic");
+				return false;
+			}
+			const ptype = eval_type(c, unit, param.type_expr, no_context(), no_bindings()) else return false;
+			if not is_runtime_materializable(c, ptype) {
+				error_format(c, param.type_expr.token, `Interface function parameter type cannot be comptime-only: {ptype}`);
+				return false;
+			}
+			_ = fn_type.params.push(FunctionResolvedParam { param.name.value, ptype, false });
+		}
+		const ret = eval_type(c, unit, sig.return_type, no_context(), no_bindings()) else return false;
+		if ret.kind != .VOID and not is_runtime_materializable(c, ret) {
+			error_format(c, sig.return_type.token, `Interface function return type cannot be comptime-only: {ret}`);
+			return false;
+		}
+		fn_type.return_type = ret;
+		_ = iface_type.methods.push(InterfaceResolvedMethod { m.name.value, fn_type });
+	}
+	return true;
+}
+
+fn find_interface_method(iface : *InterfaceResolvedType, name : []const u8) : i32 {
+	for i in 0..iface.methods.size {
+		if iface.methods.at(i).name == name { return i; }
+	}
+	return -1;
+}
+
+fn get_or_create_vtable(c : *Checker, iface : *InterfaceResolvedType, target : *ResolvedType, is_const : bool, fns : *Vec(*FunctionExpression)) : *InterfaceVTable {
+	lock_shared(c);
+	for i in 0..c.module.interface_vtables.size {
+		const existing = c.module.interface_vtables.get(i);
+		if existing.iface == iface and types_equal(existing.target, target) and existing.is_const == is_const {
+			var same = existing.functions.size == fns.size;
+			if same {
+				for k in 0..fns.size {
+					if existing.functions.get(k) != fns.get(k) { same = false; break; }
+				}
+			}
+			if same {
+				unlock_shared(c);
+				return existing;
+			}
+		}
+	}
+	const vt = alloc_zeroed(c.module.arena, InterfaceVTable);
+	vt.iface = iface;
+	vt.target = target;
+	vt.is_const = is_const;
+	vt.functions.init(c.module.arena);
+	for i in 0..fns.size { _ = vt.functions.push(fns.get(i)); }
+	_ = c.module.interface_vtables.push(vt);
+	unlock_shared(c);
+	return vt;
+}
+
+fn record_interface_coercion(c : *Checker, unit : *Unit, expr : *Expression, vtable : *InterfaceVTable) : void {
+	lock_shared(c);
+	for i in 0..unit.interface_coercions.size {
+		const entry = unit.interface_coercions.at(i);
+		if entry.expr == expr {
+			entry.vtable = vtable;
+			unlock_shared(c);
+			return;
+		}
+	}
+	_ = unit.interface_coercions.push(InterfaceCoercion { expr, vtable });
+	unlock_shared(c);
+}
+
+fn resolve_interface_coercion(c : *Checker, unit : *Unit, expr : *Expression, src : *ResolvedType, dst : *ResolvedType) : bool {
+	var src_inner = src;
+	var dst_inner = dst;
+	if dst_inner.kind == .NULLABLE {
+		dst_inner = cast(dst_inner, NullableResolvedType).inner;
+		if src_inner.kind == .NULLABLE {
+			src_inner = cast(src_inner, NullableResolvedType).inner;
+		}
+	}
+	if src_inner.kind != .POINTER or dst_inner.kind != .INTERFACE { return false; }
+	const src_ptr = cast(src_inner, PointerResolvedType);
+	const target = src_ptr.inner;
+	if target.kind == .INTERFACE or not is_runtime_materializable(c, target) { return false; }
+	const src_is_const = src_ptr.is_const;
+	const iface = cast(dst_inner, InterfaceResolvedType);
+
+	var matched : Vec(*FunctionExpression) = undefined;
+	matched.init(unit.arena);
+	const owner_unit = find_type_namespace_unit(target);
+	const mut_ptr = get_pointer_type(c, target, false);
+	const const_ptr = get_pointer_type(c, target, true);
+
+	for i in 0..iface.methods.size {
+		const m = iface.methods.at(i);
+		var coro_func : ?*FunctionExpression = null;
+		if target.kind == .STRUCT {
+			const st_decl = cast(target, StructResolvedType).decl;
+			if st_decl.is_coro_frame {
+				if m.name == "resume" { coro_func = st_decl.coro_resume_fn; }
+				else if m.name == "cancel" { coro_func = st_decl.coro_cancel_fn; }
+				else if m.name == "is_done" { coro_func = st_decl.coro_is_done_fn; }
+			}
+		}
+		var func : *FunctionExpression = undefined;
+		if const cf = coro_func {
+			func = cf;
+		} else {
+			var ref : SymbolRef = zero;
+			if const ns = owner_unit {
+				if const cand = find_symbol(ns, m.name) {
+					ref = SymbolRef { ns, cand, false, false };
+					if not check_symbol(c, ns, cand) { return false; }
+				}
+			}
+			if ref.symbol == null {
+				c.suppress_errors += 1;
+				ref = resolve_symbol(c, unit, "", m.name, .CHECKED, no_type());
+				c.suppress_errors -= 1;
+			}
+			if not symbol_found(ref) { return false; }
+			const found = as_function_expression(ref.symbol) else return false;
+			func = found;
+		}
+		if func.is_template or func.is_extern { return false; }
+		const fn_type = as_function_type(func.base.resolved_type) else return false;
+		if fn_type.params.size != 1 + m.fn_type.params.size { return false; }
+		const p0 = fn_type.params.at(0).value_type;
+		const p0_ok = types_equal(p0, const_ptr) or (not src_is_const and types_equal(p0, mut_ptr));
+		if not p0_ok { return false; }
+		for p in 0..m.fn_type.params.size {
+			if not types_equal(fn_type.params.at(1 + p).value_type, m.fn_type.params.at(p).value_type) { return false; }
+		}
+		if not types_equal(fn_type.return_type, m.fn_type.return_type) { return false; }
+		_ = matched.push(func);
+	}
+
+	const vt = get_or_create_vtable(c, iface, target, src_is_const, &matched);
+	record_interface_coercion(c, unit, expr, vt);
+	return true;
+}
+
+fn can_convert_expr(c : *Checker, unit : *Unit, expr : *Expression, src : *ResolvedType, dst : *ResolvedType) : bool {
+	if can_implicitly_convert(src, dst) { return true; }
+	return resolve_interface_coercion(c, unit, expr, src, dst);
+}
+
 fn check_comptime_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 	match expression_of(sym).kind {
 		case .FUNCTION: return check_comptime_function_symbol(c, unit, sym);
 		case .STRUCT: return check_comptime_struct_symbol(c, unit, sym);
 		case .ENUM: return check_comptime_enum_symbol(c, unit, sym);
+		case .INTERFACE: return check_comptime_interface_symbol(c, unit, sym);
 		case: return check_comptime_value_symbol(c, unit, sym);
 	}
 }
@@ -786,6 +1037,12 @@ fn check_runtime_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 	if const type_expr = sym.type_expr {
 		annotation = eval_type(c, unit, type_expr, no_context(), no_bindings());
 		if annotation == null { return false; }
+	}
+	if const wanted = annotation {
+		if not is_runtime_materializable(c, wanted) {
+			error_format(c, sym.token, `Type {wanted} cannot be used as a runtime global type`);
+			return false;
+		}
 	}
 	const expr = expression_of(sym);
 
@@ -819,7 +1076,7 @@ fn check_runtime_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 		return false;
 	}
 	if const wanted = annotation {
-		if not can_implicitly_convert(expr_type, wanted) {
+		if not can_convert_expr(c, unit, expr, expr_type, wanted) {
 			annotation_error(c, sym, "Cannot convert initializer type ", expr_type, wanted);
 			return false;
 		}

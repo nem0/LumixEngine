@@ -170,7 +170,10 @@ fn visit_expression(q : *DefinitionQuery, optional : ?*Expression) : void {
 			visit_expression(q, x.callee);
 			visit_expressions(q, &x.args);
 		}
-		case .PANIC: visit_expression(q, cast(e, PanicExpression).message);
+		case .PANIC: {
+			const x = cast(e, PanicExpression);
+			visit_expressions(q, &x.messages);
+		}
 		case .UNARY: visit_expression(q, cast(e, UnaryExpression).expression);
 		case .BINARY: {
 			const x = cast(e, BinaryExpression);

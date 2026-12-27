@@ -45,6 +45,8 @@ struct LowerOptions {
 	dedup_types : bool;  // merge structurally equal SSA types (C / release native)
 	debug_info : bool;   // record units, locations, local AllocaMeta, global_debug, named structs
 	copy_strings : bool; // copy names/strings to host.arena so bytecode outlives scratch
+	skip_global_init_fn : cptr = null; // optional extern fn(userdata, unit, name) : bool
+	skip_global_init_userdata : cptr = null;
 }
 
 struct Lowerer {
@@ -53,6 +55,7 @@ struct Lowerer {
 	// Where the current function's growing tables live: `scratch`, or a reusable arena while lowering one.
 	vec_arena : *ex_arena;
 	mod : *ssa.Module;
+	ast_module : ?*Module;
 	type_info : *TypeInfoBuilder;
 	fn_out : *ssa.Function;
 	cur_block : u32;
@@ -253,11 +256,12 @@ fn lower_type_compound(l : *Lowerer, rt : *ResolvedType) : u32 {
 			added.element_count = array.size as u32;
 			return array_id;
 		case .NULLABLE:
-			if is_pointer_payload(cast(rt, NullableResolvedType).inner) { return ssa.TYPE_PTR; }
+			const inner = cast(rt, NullableResolvedType).inner;
+			if is_pointer_payload(inner) { return lower_type(l, inner); }
 			const cached_null = find_cached_type(l, rt);
 			if cached_null != ssa.INVALID_TYPE { return cached_null; }
 			return cache_aggregate(l, rt);
-		case .UNION, .ANY:
+		case .INTERFACE, .UNION, .ANY:
 			const cached_value = find_cached_type(l, rt);
 			if cached_value != ssa.INVALID_TYPE { return cached_value; }
 			return cache_aggregate(l, rt);
@@ -628,6 +632,10 @@ fn pop_region(l : *Lowerer) : void { l.regions.size -= 1; }
 
 // `op` NE tests for a value, EQ for null.
 fn emit_nullable_test(l : *Lowerer, nullable : u32, payload : *ResolvedType, op : ssa.Opcode) : u32 {
+	if payload.kind == .INTERFACE {
+		const data_ptr = emit_extract(l, nullable, ssa.TYPE_PTR, 0);
+		return emit_binary(l, op, ssa.TYPE_BOOL, data_ptr, emit_const_int(l, ssa.TYPE_PTR, 0));
+	}
 	if is_pointer_payload(payload) {
 		return emit_binary(l, op, ssa.TYPE_BOOL, nullable, emit_const_int(l, ssa.TYPE_PTR, 0));
 	}
@@ -659,9 +667,72 @@ fn convert_scalar(l : *Lowerer, value : u32, target_type : *ResolvedType) : u32 
 	return value;
 }
 
+fn find_interface_coercion_in_unit(unit : *Unit, expr : *Expression) : ?*InterfaceVTable {
+	for i in 0..unit.interface_coercions.size {
+		const entry = unit.interface_coercions.at(i);
+		if entry.expr == expr { return entry.vtable; }
+	}
+	return null;
+}
+
+fn find_interface_coercion(l : *Lowerer, expr : *Expression) : ?*InterfaceVTable {
+	const mod = l.ast_module else return null;
+	for u in 0..mod.units.size {
+		if const found = find_interface_coercion_in_unit(mod.units.get(u), expr) { return found; }
+	}
+	return null;
+}
+
+fn emit_interface_vtable_ptr(l : *Lowerer, vt : *InterfaceVTable) : u32 {
+	if l.defer_type_info or not vt.emitted {
+		const count = 2 + vt.functions.size;
+		const byte_size = (count * 4) as u32;
+		const mem_ptr = l.scratch.allocate(l.scratch.user_data, byte_size as u64, 4);
+		const words = mem.bytes_from_ptr(mem_ptr, byte_size as i64) as []u32;
+		words[0] = intern_type(l.type_info, vt.target);
+		words[1] = vt.is_const ? 1 : 0;
+		for i in 0..vt.functions.size {
+			words[2 + i] = vt.functions.get(i).bytecode_index;
+		}
+		const offset = ssa.append_const_data(l.mod, mem_ptr, byte_size, 8);
+		if l.defer_type_info {
+			return emit_op(l, .CONST_PTR, ssa.TYPE_PTR, ssa.INVALID_VAL, ssa.INVALID_VAL, offset);
+		}
+		vt.const_offset = offset;
+		vt.emitted = true;
+	}
+	return emit_op(l, .CONST_PTR, ssa.TYPE_PTR, ssa.INVALID_VAL, ssa.INVALID_VAL, vt.const_offset);
+}
+
+fn emit_interface_type_eq(l : *Lowerer, iface_val : u32, target_ptr_type : *ResolvedType) : u32 {
+	const vtable_ptr = emit_extract(l, iface_val, ssa.TYPE_PTR, 8);
+	const actual_tid = emit_load(l, vtable_ptr, ssa.TYPE_U32, 0);
+	const target_ptr = cast(target_ptr_type, PointerResolvedType);
+	const expected_tid = emit_const_int(l, ssa.TYPE_U32, intern_type(l.type_info, target_ptr.inner) as u64);
+	const same_type = emit_binary(l, .EQ, ssa.TYPE_BOOL, actual_tid, expected_tid);
+	if target_ptr.is_const { return same_type; }
+	const actual_const = emit_load(l, vtable_ptr, ssa.TYPE_U32, 4);
+	const not_const = emit_binary(l, .EQ, ssa.TYPE_BOOL, actual_const, emit_const_int(l, ssa.TYPE_U32, 0));
+	return emit_binary(l, .BIT_AND, ssa.TYPE_BOOL, same_type, not_const);
+}
+
+fn make_interface_value(l : *Lowerer, data_ptr : u32, vtable_ptr : u32, target_type : *ResolvedType) : u32 {
+	const iface_tid = lower_type(l, target_type);
+	const slot = emit_temp(l, iface_tid, target_type);
+	emit_store(l, slot, data_ptr, 0);
+	emit_store(l, slot, vtable_ptr, 8);
+	return emit_load(l, slot, iface_tid, 0);
+}
+
 fn lower_implicit_conversion(l : *Lowerer, expr : *Expression, target_type : *ResolvedType) : u32 {
 	if expr.kind == .ZERO or expr.kind == .UNDEFINED { return emit_const_zero(l, lower_type(l, target_type)); }
 
+	if target_type.kind == .INTERFACE and is_resolved(expr.resolved_type) {
+		if expr.resolved_type.kind == .INTERFACE { return lower_expr(l, expr, true); }
+		const vt = find_interface_coercion(l, expr) else panic("missing vtable for interface coercion");
+		const data_ptr = lower_expr(l, expr, true);
+		return make_interface_value(l, data_ptr, emit_interface_vtable_ptr(l, vt), target_type);
+	}
 	if target_type.kind == .ANY and is_resolved(expr.resolved_type) {
 		if expr.resolved_type.kind == .ANY { return lower_expr(l, expr, true); }
 		const ptr = lower_expr(l, expr, false);
@@ -678,7 +749,29 @@ fn lower_implicit_conversion(l : *Lowerer, expr : *Expression, target_type : *Re
 	}
 	if target_type.kind == .NULLABLE {
 		const inner = cast(target_type, NullableResolvedType).inner;
-		if expr.resolved_type.kind == .NULLABLE or expr.kind == .NULL_LITERAL {
+		if expr.kind == .NULL_LITERAL {
+			return emit_const_zero(l, lower_type(l, target_type));
+		}
+		if inner.kind == .INTERFACE {
+			const src_is_null_iface = expr.resolved_type.kind == .NULLABLE and cast(expr.resolved_type, NullableResolvedType).inner.kind == .INTERFACE;
+			if src_is_null_iface or expr.resolved_type.kind == .INTERFACE {
+				return lower_expr(l, expr, true);
+			}
+			if expr.resolved_type.kind == .NULLABLE {
+				const vt = find_interface_coercion(l, expr) else panic("missing vtable for nullable interface coercion");
+				const data_ptr = lower_expr(l, expr, true);
+				const vtable_ptr = emit_interface_vtable_ptr(l, vt);
+				const is_null = emit_binary(l, .EQ, ssa.TYPE_BOOL, data_ptr, emit_const_int(l, ssa.TYPE_PTR, 0));
+				var sel = ssa.make_inst(.SELECT, ssa.TYPE_PTR);
+				sel.op0 = is_null;
+				sel.op1 = emit_const_int(l, ssa.TYPE_PTR, 0);
+				sel.op2 = vtable_ptr;
+				const chosen_vtable = emit(l, sel);
+				return make_interface_value(l, data_ptr, chosen_vtable, target_type);
+			}
+			return lower_implicit_conversion(l, expr, inner);
+		}
+		if expr.resolved_type.kind == .NULLABLE {
 			return convert_scalar(l, lower_expr(l, expr, true), target_type);
 		}
 		if is_pointer_payload(inner) {

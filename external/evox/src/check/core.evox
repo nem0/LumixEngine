@@ -21,6 +21,7 @@ import "check/expr"
 import "check/operators"
 import "check/call"
 import "check/stmt"
+import "check/coro"
 
 def COMPTIME_STACK_SIZE = 1048576;
 
@@ -34,6 +35,7 @@ struct Checker {
 	type_kind_decl : *EnumExpression;
 	type_kind : *ResolvedType;
 	meta_value_type : *ResolvedType;
+	import_type : *ResolvedType;
 	const_u8_slice : *ResolvedType;
 	slice_of_types : *ResolvedType;
 	field_descriptor_type : *ResolvedType;
@@ -62,6 +64,8 @@ struct Checker {
 	lock_depth : i32;
 	defer_function_bodies : bool;
 	waiting_on : ?*PendingWork;
+	coro_locals : ?*CoroLocalMap;
+	import_resolver : ?*ImportResolver;
 }
 
 // Whether `owner` waits, maybe through others, for `c`: waiting for it would never end.
@@ -112,6 +116,8 @@ fn wait_for_work(c : *Checker, work : *PendingWork) : void {
 		c.lock_depth = held + 1;
 	}
 	c.waiting_on = null;
+	c.coro_locals = null;
+	c.import_resolver = null;
 	unlock_shared(c);
 }
 
@@ -158,6 +164,10 @@ struct FunctionCheckContext {
 	declared_loop_labels : List([]const u8);
 	declared_loop_kinds : List(StatementKind);
 	in_defer : i32;
+	in_coro : bool;
+	coro_yield_allowed : bool;
+	coro_yield_type : *ResolvedType;
+	coro_resume_type : *ResolvedType;
 }
 
 fn expr_list(arena : *ex_arena) : *Vec(*Expression) {
@@ -186,6 +196,8 @@ fn new_context(arena : *ex_arena) : *FunctionCheckContext {
 	ctx.label_names.init(arena);
 	ctx.declared_loop_labels.init(arena);
 	ctx.declared_loop_kinds.init(arena);
+	ctx.coro_yield_type = unresolved_type();
+	ctx.coro_resume_type = unresolved_type();
 	return ctx;
 }
 
@@ -283,6 +295,16 @@ fn err_type(c : *Checker, optional : ?*ResolvedType) : void {
 			}
 			if st.decl.cached_name.length == 0 { err(c, "<anonymous>"); }
 			else { err_view(c, st.decl.cached_name); }
+		case .INTERFACE:
+			const iface = cast(t, InterfaceResolvedType);
+			if const owner = iface.decl.cached_owner {
+				if owner.path.length > 0 {
+					err_view(c, owner.path);
+					err(c, ":");
+				}
+			}
+			if iface.decl.cached_name.length == 0 { err(c, "<anonymous>"); }
+			else { err_view(c, iface.decl.cached_name); }
 		case .FUNCTION:
 			const function = cast(t, FunctionResolvedType);
 			err(c, "fn(");
@@ -361,6 +383,8 @@ fn init_checker(c : *Checker, module : *Module, host : *ex_host) : void {
 	c.lock_depth = 0;
 	c.defer_function_bodies = false;
 	c.waiting_on = null;
+	c.coro_locals = null;
+	c.import_resolver = null;
 	c.comptime_stack = null;
 	c.comptime_stack_used = 0;
 	c.comptime_aborted = false;
@@ -396,6 +420,7 @@ fn init_checker(c : *Checker, module : *Module, host : *ex_host) : void {
 	c.type_kind = as_type(type_kind);
 
 	c.meta_value_type = make_meta(arena, unresolved_type());
+	c.import_type = new_type(arena, ResolvedType, .IMPORT);
 	c.const_u8_slice = get_slice_type(c, primitive(c, .U8), true);
 	c.slice_of_types = get_slice_type(c, c.meta_value_type, false);
 	c.field_descriptor_type = make_struct_type(arena, "name", c.const_u8_slice, "type", c.meta_value_type);
@@ -552,7 +577,18 @@ fn can_implicitly_convert(src : *ResolvedType, dst : *ResolvedType) : bool {
 		const to = cast(dst, PointerResolvedType);
 		return not from.is_const and to.is_const and types_equal(from.inner, to.inner);
 	}
-	if dst.kind == .NULLABLE { return types_equal(src, cast(dst, NullableResolvedType).inner); }
+	if src.kind == .NULLABLE and dst.kind == .NULLABLE {
+		const from = cast(src, NullableResolvedType).inner;
+		const to = cast(dst, NullableResolvedType).inner;
+		if from.kind == .POINTER and to.kind == .POINTER {
+			return can_implicitly_convert(from, to);
+		}
+	}
+	if dst.kind == .NULLABLE {
+		const inner = cast(dst, NullableResolvedType).inner;
+		if types_equal(src, inner) { return true; }
+		if src.kind == .POINTER and inner.kind == .POINTER { return can_implicitly_convert(src, inner); }
+	}
 	return false;
 }
 

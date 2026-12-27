@@ -1,0 +1,294 @@
+import "../tests/harness"
+
+fn interface_tests() : void {
+	returns("InterfaceBasicDispatch", "
+interface Counter {
+	fn add(n : i32) : void;
+	fn get() : i32;
+}
+
+struct Linear {
+	value : i32;
+}
+
+fn add(self : *Linear, n : i32) : void { self.value += n; }
+fn get(self : *const Linear) : i32 { return self.value; }
+
+fn bump(c : Counter, n : i32) : i32 {
+	c.add(n);
+	return c.get();
+}
+
+fn main() : i32 {
+	var a = Linear { 10 };
+	return bump(&a, 5);
+}
+	", "main", 15);
+
+	begin("InterfaceMultiModuleHeterogeneousArray");
+	file("iface", "
+interface Adder {
+	fn apply(x : i32) : i32;
+}
+	");
+	file("plus", "
+struct Plus { k : i32; }
+fn apply(self : *const Plus, x : i32) : i32 { return x + self.k; }
+	");
+	file("times", "
+struct Times { k : i32; }
+fn apply(self : *const Times, x : i32) : i32 { return x * self.k; }
+	");
+	load("
+import \"iface\" as iface
+import \"plus\" as plus
+import \"times\" as times
+
+fn main() : i32 {
+	var p = plus.Plus { 7 };
+	var t = times.Times { 3 };
+	var ops : [2]iface.Adder = [&p, &t];
+	var sum : i32 = 0;
+	for i in 0..2 {
+		sum += ops[i].apply(10);
+	}
+	var cur : iface.Adder = &p;
+	cur = &t;
+	return sum + cur.apply(4);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(59);
+	end();
+
+	returns("InterfaceInStructAndReturnAndCast", "
+interface Greeter {
+	fn score() : i32;
+}
+
+struct A { v : i32; }
+fn score(self : *const A) : i32 { return self.v; }
+
+struct Holder {
+	g : Greeter;
+}
+
+fn wrap(a : *A) : Greeter {
+	return a;
+}
+
+fn main() : i32 {
+	var a = A { 21 };
+	var h = Holder { (&a) as Greeter };
+	const g = wrap(&a);
+	return h.g.score() + g.score();
+}
+	", "main", 42);
+
+	returns("InterfaceConstReceiverAndSafeDowncast", "
+interface Reader {
+	fn read() : i32;
+}
+
+struct Cell { v : i32; }
+fn read(self : *const Cell) : i32 { return self.v; }
+
+fn inspect(r : Reader) : i32 {
+	if r is *Cell {
+		r.v += 1;
+		return r.v;
+	}
+	if r is *const Cell {
+		return r.v * 10;
+	}
+	return -1;
+}
+
+fn main() : i32 {
+	var rw = Cell { 5 };
+	const ro = Cell { 3 };
+	// rw matches *Cell (5+1=6), ro does NOT match *Cell and falls through to *const Cell (3*10=30)
+	return inspect(&rw) + inspect(&ro);
+}
+	", "main", 36);
+
+	returns("InterfaceNullableAndZero", "
+interface Calc {
+	fn get() : i32;
+}
+
+struct Num { v : i32; }
+fn get(self : *const Num) : i32 { return self.v; }
+
+fn eval_maybe(c : ?Calc) : i32 {
+	if c == null { return 100; }
+	if const valid = c { return valid.get(); }
+	return -1;
+}
+
+fn coerce_nullable(p : ?*Num) : ?Calc {
+	return p;
+}
+
+fn main() : i32 {
+	var empty : ?Calc = zero;
+	var n = Num { 7 };
+	var maybe_null : ?*Num = null;
+	var maybe_ok : ?*Num = &n;
+	return eval_maybe(empty) + eval_maybe(coerce_nullable(maybe_null)) + eval_maybe(coerce_nullable(maybe_ok));
+}
+	", "main", 207);
+
+	begin("InterfaceIsAndMatchDowncast");
+	file("shapes_iface", "
+interface Shape {
+	fn tag() : i32;
+}
+	");
+	file("circle", "
+struct Circle { r : i32; }
+fn tag(self : *const Circle) : i32 { return 1; }
+	");
+	file("square", "
+struct Square { w : i32; }
+fn tag(self : *const Square) : i32 { return 2; }
+	");
+	file("triangle", "
+struct Triangle { b : i32; }
+fn tag(self : *const Triangle) : i32 { return 3; }
+	");
+	load("
+import \"shapes_iface\" as si
+import \"circle\" as circle
+import \"square\" as square
+import \"triangle\" as triangle
+
+fn measure(s : si.Shape) : i32 {
+	if s is *circle.Circle {
+		s.r += 1;
+		return s.r * 10;
+	}
+	match s {
+		case *square.Square:
+			return s.w * s.w;
+		case:
+			return s.tag();
+	}
+}
+
+fn main() : i32 {
+	var c = circle.Circle { 3 };
+	var sq = square.Square { 5 };
+	var t = triangle.Triangle { 9 };
+	return measure(&c) + measure(&sq) + measure(&t);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(68);
+	end();
+
+	begin("InterfaceJITDispatchAndMatch");
+	load("
+interface Ops {
+	fn step(x : i32) : i32;
+}
+
+struct Acc { total : i32; }
+fn step(self : *Acc, x : i32) : i32 {
+	self.total += x;
+	return self.total;
+}
+
+fn run(o : Ops) : i32 {
+	var r = o.step(10);
+	r += o.step(20);
+	if o is *Acc { r += o.total; }
+	return r;
+}
+
+fn main() : i32 {
+	var a = Acc { 1 };
+	return run(&a);
+}
+	", true);
+	call("main", .EX_CALL_RESULT_OK);
+	expect_i32(73);
+	end();
+
+	returns("InterfaceSizeofIs16", "
+interface Empty {}
+fn main() : i32 {
+	return sizeof(Empty) as i32 + sizeof(?Empty) as i32;
+}
+	", "main", 32);
+
+	// Negative / safety tests
+	rejects("InterfaceNonNullZeroFails", "
+interface Foo { fn bar() : void; }
+fn main() : void { var f : Foo = zero; }
+	");
+
+	rejects("InterfaceConstPtrToMutFnFails", "
+interface Foo { fn mut_op() : void; }
+struct S {}
+fn mut_op(self : *S) : void {}
+fn main() : void {
+	const s = S {};
+	var f : Foo = &s;
+}
+	");
+
+	rejects("InterfaceMissingFunctionFails", "
+interface Foo {
+	fn a() : void;
+	fn b() : void;
+}
+struct S {}
+fn a(self : *S) : void {}
+fn main() : void {
+	var s = S {};
+	var f : Foo = &s;
+}
+	");
+
+	rejects("InterfaceSignatureMismatchFails", "
+interface Foo { fn a(x : i32) : i32; }
+struct S {}
+fn a(self : *S, x : i64) : i32 { return 0; }
+fn main() : void {
+	var s = S {};
+	var f : Foo = &s;
+}
+	");
+
+	rejects("InterfaceCptrCastFails", "
+interface Foo { fn a() : void; }
+fn bad(p : cptr) : ?Foo { return p as ?Foo; }
+	");
+
+	rejects("InterfaceToCptrCastFails", "
+interface Foo { fn a() : void; }
+fn bad(f : Foo) : cptr { return f as cptr; }
+	");
+
+	rejects("InterfaceMatchRequiresFallbackFails", "
+interface Foo { fn a() : void; }
+struct S {}
+fn a(self : *const S) : void {}
+fn bad(f : Foo) : void {
+	match f {
+		case *S: {}
+	}
+}
+	");
+
+	rejects("InterfaceNullableCallWithoutCheckFails", "
+interface Foo { fn a() : i32; }
+fn bad(f : ?Foo) : i32 { return f.a(); }
+	");
+
+	rejects("InterfaceFunctionAsValueFails", "
+interface Foo { fn a() : i32; }
+fn bad(f : Foo) : void { const g = f.a; }
+	");
+}

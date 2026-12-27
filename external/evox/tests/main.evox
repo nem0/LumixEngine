@@ -30,6 +30,10 @@ import "../tests/loop_tests"
 import "../tests/match_tests"
 import "../tests/memory_tests"
 import "../tests/nullable_tests"
+import "../tests/panic_tests"
+import "../tests/atomic_tests"
+import "../tests/cond_tests"
+import "../tests/tls_tests"
 import "../tests/operator_tests"
 import "../tests/pointer_tests"
 import "../tests/shadowing_tests"
@@ -39,9 +43,11 @@ import "../tests/template_tests"
 import "../tests/temporaries_tests"
 import "../tests/tuple_tests"
 import "../tests/types_tests"
+import "../tests/interface_tests"
 import "../tests/union_tests"
 import "../tests/variadic_tests"
 import "../tests/yield_tests"
+import "../tests/coro_tests"
 import "../tests/native_tests"
 import "../tests/ssa_ir_tests"
 import "../tests/capi_tests"
@@ -50,11 +56,15 @@ import "../tests/bitwise_matrix_tests"
 import "../tests/lsp_tests"
 import "../tests/robustness_tests"
 import "../tests/codegen_tests"
+import "../tests/wasm_tests"
 
 export fn main() : i32 {
 	report_crashes();
 	ex_set_ir_verification(true);
 	array_tests();
+	atomic_tests();
+	cond_tests();
+	tls_tests();
 	compound_assignment_tests();
 	evaluation_order_tests();
 	debugger_tests();
@@ -81,6 +91,7 @@ export fn main() : i32 {
 	match_tests();
 	memory_tests();
 	nullable_tests();
+	panic_tests();
 	operator_tests();
 	pointer_tests();
 	shadowing_tests();
@@ -90,11 +101,14 @@ export fn main() : i32 {
 	temporaries_tests();
 	tuple_tests();
 	types_tests();
+	interface_tests();
 	union_tests();
 	variadic_tests();
 	yield_tests();
+	coro_tests();
 	native_tests();
 	codegen_tests();
+	wasm_tests();
 	ssa_ir_tests();
 	capi_tests();
 	jit_tests();

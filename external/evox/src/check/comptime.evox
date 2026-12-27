@@ -443,7 +443,7 @@ fn eval_type_member(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Func
 		case .LENGTH:
 			if t.kind != .ARRAY { return no_value(); }
 			return comptime_length(c, t, null);
-		case .RET:
+		case .RET, .FRAME:
 			if t.kind != .FUNCTION { return no_value(); }
 			return type_value(cast(t, FunctionResolvedType).return_type);
 		case .MIN, .MAX: return type_bound(c, t.kind, member.member == .MIN);
@@ -1351,7 +1351,10 @@ fn eval_comptime(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Functio
 			var null_bytes = reserve_comptime_bytes(c, null_size as u64) else { return no_value(); };
 			zero_bytes(null_bytes, null_size);
 			return value_of(expr.resolved_type, null_bytes);
-		case .TYPEOF: return type_value(cast(expr, TypeofExpression).operand.resolved_type);
+		case .TYPEOF:
+			// not checked yet if it's used directly as a template type argument
+			if not is_resolved(cast(expr, TypeofExpression).operand.resolved_type) and check_typeof_expr(c, unit, ctx, expr) == null { return no_value(); }
+			return type_value(cast(expr, TypeofExpression).operand.resolved_type);
 		case .UNION_TYPE, .FUNCTION_TYPE, .SLICE_TYPE, .NULLABLE_TYPE,
 			.POINTER_TYPE, .TUPLE_TYPE, .ARRAY_TYPE:
 			return eval_type_syntax(c, unit, expr, ctx, bindings, frame);
@@ -1364,6 +1367,16 @@ fn eval_comptime(c : *Checker, unit : *Unit, expr : *Expression, ctx : ?*Functio
 				return no_value();
 			}
 			return eval_comptime(c, unit, bool_of(condition) ? te.true_expr : te.false_expr, ctx, bindings, frame, no_type());
+		case .IMPORT:
+			const imp = cast(expr, ImportExpression);
+			const pv = eval_comptime(c, unit, imp.path, ctx, bindings, frame, c.const_u8_slice);
+			if pv.kind != .VALUE or not types_equal(pv.value_type, c.const_u8_slice) {
+				error_line(c, imp.path.token, "import() path must be a compile-time string");
+				return no_value();
+			}
+			const path = from_cptr(bytes_of(pv) as cptr, []const u8).*;
+			const loaded = load_dynamic_import(c, unit, path, expr.token) else return no_value();
+			return ComptimeValue { .UNIT, c.import_type, (loaded as cptr) as ?*u8 };
 		case .RESOLVED_TYPE: return type_value(expr.resolved_type);
 		case .IDENTIFIER: return eval_identifier(c, unit, expr, ctx, bindings, frame);
 		case .TYPE_LITERAL:

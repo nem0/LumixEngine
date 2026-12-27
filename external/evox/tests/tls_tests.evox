@@ -1,0 +1,40 @@
+import "../tests/harness"
+import "std:os" as os
+
+struct TlsState {
+	key : os.TlsKey;
+	own : i32;
+	was_empty : bool;
+	read_back : bool;
+}
+
+fn tls_worker(state : *TlsState) : void {
+	state.was_empty = os.tls_get(state.key, i32) == null;
+	os.tls_set(state.key, &state.own);
+	if const value = os.tls_get(state.key, i32) { state.read_back = value == &state.own; }
+}
+
+fn t_TlsIsPerThread() : void {
+	const key = os.create_tls_key() else { check(false, "no free slot"); return; };
+	defer os.delete_tls_key(key);
+	var mine : i32 = 1;
+	check(os.tls_get(key, i32) == null, "new slot is not null");
+	os.tls_set(key, &mine);
+
+	var state = TlsState { key, 2, false, false };
+	const thread = os.create_thread(64 * 1024, &state, tls_worker) else { check(false, "thread"); return; };
+	os.join_thread(thread);
+	check(state.was_empty, "another thread saw this thread's pointer");
+	check(state.read_back, "a thread did not read back its pointer");
+
+	if const value = os.tls_get(key, i32) { check(value == &mine, "another thread changed this thread's pointer"); }
+	else { check(false, "pointer lost"); }
+	os.tls_clear(key);
+	check(os.tls_get(key, i32) == null, "clear");
+}
+
+fn tls_tests() : void {
+	begin("TlsIsPerThread");
+	t_TlsIsPerThread();
+	end();
+}

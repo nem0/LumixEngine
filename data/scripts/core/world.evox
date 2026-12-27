@@ -36,22 +36,12 @@ fn getEvoxData(w : World, T : comptime type) : []T {
     return raw as []T;
 }
 
-struct EntityIterator {
-	next : fn(iter : *EntityIterator, out : *Entity) : bool;
-	world : World;
-	current : ?Entity;
-}
-
-fn entityIteratorNext(iter : *EntityIterator, out : *Entity) : bool {
-	if const entity = iter.current {
-		out.* = entity;
-		iter.current = iter.world.getNextEntity(entity);
-		return true;
-	}
-	return false;
-}
-
 // iterates all valid entities in the world
-fn entities(w : World) : EntityIterator {
-	return {entityIteratorNext, w, w.getFirstEntity()};
+coro entities(w : World) yields Entity : void {
+	var current = w.getFirstEntity();
+	while true {
+		const entity = current else return;
+		yield entity;
+		current = w.getNextEntity(entity);
+	}
 }

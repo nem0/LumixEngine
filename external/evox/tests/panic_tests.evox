@@ -1,0 +1,83 @@
+import "../tests/harness"
+import "capi"
+import "capi_types"
+import "base"
+
+// `main` has to panic with `expected` as the message
+fn panics_with(source : []const u8, expected : []const u8) : void {
+	load(source, false);
+	call("main", .EX_CALL_RESULT_PANIC);
+	pause();
+	expect_reason(.EX_DEBUG_PAUSE_ERROR);
+	check(string_from_view(pause_event.message) == expected, "wrong message");
+}
+
+fn t_PanicSingleArgument() : void {
+	panics_with("fn main() : void { panic(\"boom\"); }", "boom");
+}
+
+fn t_PanicJoinsArguments() : void {
+	panics_with("fn main() : void { panic(\"unknown \", \"\", \"asset\"); }", "unknown asset");
+	panics_with("fn main() : void { panic(\"\", \"\"); }", "");
+}
+
+fn t_PanicInterpolatedString() : void {
+	panics_with("
+fn ext() : []const u8 { return \"png\"; }
+fn main() : void {
+	const path = \"a.tga\";
+	panic(`can not load {path} as {ext()}.`);
+}
+	", "can not load a.tga as png.");
+}
+
+fn t_PanicInElseGuard() : void {
+	panics_with("
+fn find() : ?i32 { return null; }
+fn value(name : []const u8) : i32 {
+	const v = find() else panic(`no {name}`);
+	return v;
+}
+fn main() : void { _ = value(\"entity\"); }
+	", "no entity");
+}
+
+fn t_PanicByteArrays() : void {
+	panics_with("fn main() : void { var part : [3]u8 = zero; for i in 0..3 { part[i] = 'x'; } panic(part); }", "xxx");
+	panics_with("fn main() : void { var part : [3]u8 = zero; for i in 0..3 { part[i] = 'x'; } panic(part, \"!\", part); }", "xxx!xxx");
+}
+
+fn t_PanicLongMessage() : void {
+	load("
+fn main() : void {
+	var part : [1000]u8 = zero;
+	for i in 0..1000 { part[i] = 'x'; }
+	panic(part, \"!\", part);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_PANIC);
+	pause();
+	check(pause_event.message.length == 2001, "wrong length");
+}
+
+fn panic_tests() : void {
+	begin("PanicSingleArgument");
+	t_PanicSingleArgument();
+	end();
+	begin("PanicJoinsArguments");
+	t_PanicJoinsArguments();
+	end();
+	begin("PanicInterpolatedString");
+	t_PanicInterpolatedString();
+	end();
+	begin("PanicInElseGuard");
+	t_PanicInElseGuard();
+	end();
+	begin("PanicByteArrays");
+	t_PanicByteArrays();
+	end();
+	begin("PanicLongMessage");
+	t_PanicLongMessage();
+	end();
+	rejects("PanicRejectsNonString", "fn main() : void { panic(\"value \", 1); }");
+}

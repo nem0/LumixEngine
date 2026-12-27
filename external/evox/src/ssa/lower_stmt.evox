@@ -284,6 +284,9 @@ fn lower_pattern(l : *Lowerer, subj : u32, subj_type : *ResolvedType, pat : *Mat
 		const high = emit_binary(l, .LE, ssa.TYPE_BOOL, subj, lower_expr(l, range_end, true));
 		return emit_binary(l, .BIT_AND, ssa.TYPE_BOOL, low, high);
 	}
+	if subj_type.kind == .INTERFACE {
+		return emit_interface_type_eq(l, subj, unwrap_meta(pat.begin.resolved_type));
+	}
 	if subj_type.kind == .ANY {
 		const type_id = emit_extract(l, subj, ssa.TYPE_I32, 8);
 		var member = pat.begin.resolved_type;
@@ -475,7 +478,7 @@ fn lower_match(l : *Lowerer, ms : *MatchStatement) : void {
 
 enum ForKind : i32 {
 	RANGE,
-	ITERATOR,
+	CORO,
 	SEQUENCE
 }
 
@@ -484,11 +487,15 @@ struct ForState {
 	counter : u32;
 	counter_type : u32;
 	bound : u32;
-	// iterator
+	// coro
 	it_slot : u32;
 	val_slot : u32;
-	next_offset : u32;
 	index_slot : u32;
+	coro_resume_idx : u32;
+	coro_cancel_idx : u32;
+	coro_ret_type : u32;
+	coro_step_val : u32;
+	coro_elem_ast : *ResolvedType;
 	// sequence
 	container_value : u32;
 	container_ptr : u32;
@@ -504,20 +511,23 @@ fn increment(l : *Lowerer, slot : u32, value_type : u32) : void {
 }
 
 fn for_condition(l : *Lowerer, state : *ForState) : u32 {
-	if state.kind == .ITERATOR {
-		const next_fn = emit_load(l, state.it_slot, ssa.TYPE_U32, state.next_offset);
+	if state.kind == .CORO {
 		var args : List(u32) = undefined;
 		args.init(l.scratch);
 		_ = args.push(state.it_slot);
-		_ = args.push(state.val_slot);
-		l.mod.uses_fn_table = true;
-		return emit_call(l, .CALL_INDIRECT, ssa.TYPE_BOOL, 0, next_fn, &args);
+		const res = emit_call(l, .CALL_DIRECT, state.coro_ret_type, state.coro_resume_idx, ssa.INVALID_VAL, &args);
+		state.coro_step_val = res;
+		return emit_nullable_test(l, res, state.coro_elem_ast, .NE);
 	}
 	const current = emit_load(l, state.counter, state.counter_type, 0);
 	return emit_binary(l, .LT, ssa.TYPE_BOOL, current, state.bound);
 }
 
 fn for_pre_body(l : *Lowerer, state : *ForState) : void {
+	if state.kind == .CORO {
+		emit_store(l, state.val_slot, emit_nullable_unwrap(l, state.coro_step_val, state.coro_elem_ast, state.element_type), 0);
+		return;
+	}
 	if state.kind != .SEQUENCE { return; }
 	const index = emit_load(l, state.counter, state.counter_type, 0);
 	var element_ptr : u32 = ssa.INVALID_VAL;
@@ -533,7 +543,7 @@ fn for_pre_body(l : *Lowerer, state : *ForState) : void {
 }
 
 fn for_post_body(l : *Lowerer, state : *ForState) : void {
-	if state.kind == .ITERATOR {
+	if state.kind == .CORO {
 		if state.index_slot != ssa.INVALID_VAL { increment(l, state.index_slot, ssa.TYPE_I64); }
 		return;
 	}
@@ -585,7 +595,7 @@ fn lower_expanded_for(l : *Lowerer, fs : *ForStatement, label : []const u8) : vo
 }
 
 fn new_for_state(kind : ForKind) : ForState {
-	return ForState { kind, ssa.INVALID_VAL, ssa.TYPE_I32, ssa.INVALID_VAL, ssa.INVALID_VAL, ssa.INVALID_VAL, 0, ssa.INVALID_VAL, ssa.INVALID_VAL, ssa.INVALID_VAL, ssa.TYPE_VOID, 0, false, false };
+	return ForState { kind, ssa.INVALID_VAL, ssa.TYPE_I32, ssa.INVALID_VAL, ssa.INVALID_VAL, ssa.INVALID_VAL, ssa.INVALID_VAL, 0, 0, ssa.TYPE_VOID, ssa.INVALID_VAL, unresolved_type(), ssa.INVALID_VAL, ssa.INVALID_VAL, ssa.TYPE_VOID, 0, false, false };
 }
 
 fn lower_range_for(l : *Lowerer, fs : *ForStatement, label : []const u8) : void {
@@ -603,13 +613,14 @@ fn lower_range_for(l : *Lowerer, fs : *ForStatement, label : []const u8) : void 
 	emit_for_loop(l, fs, label, &state);
 }
 
-fn lower_iterator_for(l : *Lowerer, fs : *ForStatement, label : []const u8) : void {
+fn lower_coro_for(l : *Lowerer, fs : *ForStatement, label : []const u8) : void {
 	const iterator_type = fs.begin.resolved_type;
 	const elem_type = fs.iterator_element_type;
 	const it_tid = lower_type(l, iterator_type);
 	const elem_tid = lower_type(l, elem_type);
-	var state = new_for_state(.ITERATOR);
+	var state = new_for_state(.CORO);
 	state.val_slot = emit_alloca(l, elem_tid, fs.value_var, elem_type, false);
+	state.element_type = elem_tid;
 	state.it_slot = emit_temp(l, it_tid, iterator_type);
 	emit_store(l, state.it_slot, lower_expr(l, fs.begin, true), 0);
 	if fs.is_key_value {
@@ -619,9 +630,20 @@ fn lower_iterator_for(l : *Lowerer, fs : *ForStatement, label : []const u8) : vo
 	}
 	add_lower_local(l, fs.value_var, state.val_slot, elem_type, elem_tid, false);
 	const st = cast(iterator_type, StructResolvedType);
-	const next = st.fields.at(fs.iterator_next_field);
-	state.next_offset = next.offset;
+	const rfn = st.decl.coro_resume_fn else panic("coro frame without resume");
+	const cfn = st.decl.coro_cancel_fn else panic("coro frame without cancel");
+	const rtype = cast(rfn.base.resolved_type, FunctionResolvedType).return_type;
+	state.coro_resume_idx = rfn.bytecode_index;
+	state.coro_cancel_idx = cfn.bytecode_index;
+	state.coro_ret_type = lower_type(l, rtype);
+	state.coro_elem_ast = elem_type;
 	emit_for_loop(l, fs, label, &state);
+	if not l.block_terminated {
+		var cancel_args : List(u32) = undefined;
+		cancel_args.init(l.scratch);
+		_ = cancel_args.push(state.it_slot);
+		_ = emit_call(l, .CALL_DIRECT, ssa.TYPE_VOID, state.coro_cancel_idx, ssa.INVALID_VAL, &cancel_args);
+	}
 }
 
 fn lower_sequence_for(l : *Lowerer, fs : *ForStatement, label : []const u8) : void {
@@ -664,7 +686,7 @@ fn lower_for(l : *Lowerer, fs : *ForStatement) : void {
 		return;
 	}
 	if fs.end != null { lower_range_for(l, fs, label); }
-	else if fs.is_custom_iterator { lower_iterator_for(l, fs, label); }
+	else if fs.is_coro_iterator { lower_coro_for(l, fs, label); }
 	else { lower_sequence_for(l, fs, label); }
 	l.locals.size = local_mark;
 }
@@ -897,18 +919,21 @@ fn set_function(mod : *ssa.Module, f : *ssa.Function) : void {
 }
 
 fn is_builtin_unit(path : []const u8) : bool {
-	return path == "std:math" or path == "std:mem" or path == "std:random" or path == "std:io";
+	return path == "std:atomic" or path == "std:math" or path == "std:mem" or path == "std:random" or path == "std:io";
 }
 
 fn lower_global_init(l : *Lowerer, module : *Module, backings : *List(GlobalSliceBacking)) : void {
 	const ginit = ssa.new_function(l.scratch, l.scratch);
 	ginit.func_index = l.mod.functions.size as u32;
 	begin_synthetic_function(l, ginit);
+	const has_filter = l.options.skip_global_init_fn != null;
+	const filter = l.options.skip_global_init_fn as extern fn(cptr, ex_string_view, ex_string_view) : bool;
 	for ui in 0..module.units.size {
 		const u = module.units.get(ui);
 		for i in 0..u.symbols.size {
 			const s = u.symbols.at(i);
 			if not symbol_has_global_storage(s) or expression_of(s).kind == .UNDEFINED { continue; }
+			if has_filter and filter(l.options.skip_global_init_userdata, view_of(u.path), view_of(s.name)) { continue; }
 			var backing : ?*GlobalSliceBacking = null;
 			for k in 0..backings.size {
 				const candidate = backings.at(k);
@@ -1121,6 +1146,7 @@ fn ssa_lower_module_parallel(
 	const str_arena = options.copy_strings ? &host.arena : arena;
 	const type_info = new_type_info_builder(str_arena, arena, mod);
 	const l = new_lowerer(host, arena, mod, type_info);
+	l.ast_module = module;
 	l.options = options;
 	var backings : List(GlobalSliceBacking) = undefined;
 	backings.init(arena);
@@ -1220,7 +1246,8 @@ fn ssa_lower_module_parallel(
 			const wmod = ssa.new_module(wa);
 			const wti = new_type_info_builder(wa, wa, wmod);
 			const wl = new_lowerer(host, wa, wmod, wti);
-			wl.options = LowerOptions { options.dedup_types, options.debug_info, false };
+			wl.ast_module = module;
+			wl.options = LowerOptions { options.dedup_types, options.debug_info, false, null, null };
 			wl.defer_type_info = true;
 			const wk = raw_element_at(workers_mem, wi, LowerWorker);
 			wk.lowerer = wl;

@@ -1015,4 +1015,98 @@ fn main() : i32 {
 	begin("RootFileNameMatchesImportWithoutExtension");
 	t_RootFileNameMatchesImportWithoutExtension();
 	end();
+
+	file("win_impl", "
+struct Handle { id : i32; }
+fn open() : Handle { return Handle { 42 }; }
+	");
+	returns("DefConditionalImportTernarySkipsUnselected", "
+enum Target { Windows, Wasm }
+def TARGET = Target.Windows;
+def platform = TARGET == .Wasm ? import(\"does_not_exist\") : import(\"win_impl\");
+
+struct Holder { h : platform.Handle; }
+
+fn main() : i32 {
+	const holder = Holder { platform.open() };
+	return holder.h.id;
+}
+	", "main", 42);
+
+	file("fast_impl", "
+fn compute(x : i32) : i32 { return x * 2; }
+	");
+	returns("DefConditionalImportPathExpression", "
+def USE_FAST = true;
+def impl = import(USE_FAST ? \"fast_impl\" : \"missing_impl\");
+
+fn main() : i32 {
+	return impl.compute(21);
+}
+	", "main", 42);
+
+	file("dep_leaf", "
+fn leaf() : i32 { return 7; }
+	");
+	file("dep_mid", "
+import \"dep_leaf\" as l
+fn mid() : i32 { return l.leaf() * 6; }
+	");
+	returns("DefImportLoadsTransitiveDependencies", "
+def m = import(\"dep_mid\");
+
+fn main() : i32 {
+	return m.mid();
+}
+	", "main", 42);
+
+	rejects("RuntimeImportExprFails", "
+fn main() : void {
+	const x = import(\"std:math\");
+}
+	");
+
+	returns("StdTargetDefaultIsWindows", "
+import \"std:target\" as target
+
+fn main() : i32 {
+	return target.os == .Windows ? 1 : 0;
+}
+	", "main", 1);
+
+	file("linux_impl", "
+fn answer() : i32 { return 99; }
+	");
+	target_os = 1;
+	returns("TargetLinuxSelectsLinuxBranch", "
+import \"std:target\" as target
+def impl = target.os == .Linux ? import(\"linux_impl\") : import(\"missing_windows_impl\");
+
+fn main() : i32 {
+	return impl.answer();
+}
+	", "main", 99);
+
+	target_os = 1;
+	compiles("TargetLinuxStdOsCompiles", "
+import \"std:target\" as target
+import \"std:os\" as os
+
+fn worker(m : *os.Mutex) : void {
+	os.lock(m);
+	os.unlock(m);
+}
+
+fn main() : i32 {
+	var m : os.Mutex = zero;
+	var c : os.Cond = zero;
+	os.lock(&m);
+	os.cond_broadcast(&c);
+	os.unlock(&m);
+	if const th = os.create_thread(0, &m, worker) { os.join_thread(th); }
+	_ = os.ticks();
+	_ = os.cpu_count();
+	return target.os == .Linux ? 99 : 0;
+}
+	");
 }

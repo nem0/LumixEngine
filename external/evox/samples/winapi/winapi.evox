@@ -34,15 +34,15 @@ fn paint_window(window : cptr) : void {
 }
 
 export fn main() : i32 {
-	var window = os.open_window("Evox WinAPI window", 800, 600, .RESIZABLE) else {
+	var window = os.open_window("Evox WinAPI window", 800, 600, .Resizable) else {
 		_ = MessageBoxA(null, "Window creation failed", "Evox WinAPI", MB_ICONERROR);
 		return 1;
 	};
 
 	var event : os.Event = zero;
 	while os.wait_event(&event) {
-		if event.kind == .PAINT { paint_window(window.handle); }
-		else if event.kind == .CLOSE or (event.kind == .KEY_DOWN and event.key == .ESCAPE) {
+		if event.kind == .Paint { paint_window(window.handle); }
+		else if event.kind == .Close or (event.kind == .KeyDown and event.key == .Escape) {
 			os.close_window(window);
 		}
 	}

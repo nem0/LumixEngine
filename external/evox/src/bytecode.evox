@@ -456,6 +456,7 @@ extern struct ex_task {
 	executing : bool;
 	jit_trap_depth : u32;
 	jit_trap_from_vm : bool;
+	panic_message : cptr; // the joined message of the last panic with several arguments
 }
 
 fn bytecode_relocate_const_data(bc : *ex_bytecode, data : cptr, to_pointers : bool) : void {

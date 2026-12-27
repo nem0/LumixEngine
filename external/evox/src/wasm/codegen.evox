@@ -1,0 +1,1900 @@
+// WebAssembly from the structured SSA.
+//
+// The module is wasm32 and keeps the layout of the SSA types: a pointer takes 8 bytes in memory
+// and is an i64 value, narrowed to 32 bits where memory is accessed. Scalar values are wasm
+// locals. Aggregates and slices live in a stack frame in linear memory and are passed by address;
+// a function returning one takes the address to store it at as its first parameter.
+//
+// Linear memory, from address 0:
+//   reserved | stack, growing down | free lists | globals | constants, strings, messages | heap
+//
+// Every function of the SSA module becomes one wasm function with the same index in the table,
+// builtins and externs included, so direct and indirect calls need no distinction. A module
+// imports `evox.write` and `evox.abort`, a function of module "math" per libm function it calls,
+// and every called extern fn from its library, or "env". Across that boundary and in exported
+// functions pointers are i32.
+
+import "std:mem" as mem
+import "capi_types"
+import "bytecode"
+import "vec"
+import "list"
+import "base"
+import "ssa/ir" as ssa
+import "ssa/cwriter"
+import "ssa/emit_c" as emit_c
+import "ssa/emit_c_body" as c_body
+import "wasm/binary"
+import "wasm/runtime"
+
+def NULL_GUARD = 1024;       // the addresses below the stack are never used
+def STACK_SIZE = 1048576;
+def STACK_TOP = 1049600;     // NULL_GUARD + STACK_SIZE
+def FREE_LISTS_SIZE = 128;
+def MAX_LOCALS = 50000;      // what browsers accept in one function
+// an extern fn of this library stands for something wasm can't do, see std:os/wasm
+def UNSUPPORTED_LIBRARY : []const u8 = "unsupported";
+
+enum WasmPlace : u8 {
+	NONE,
+	LOCAL,   // a scalar in the local `index`
+	FRAME,   // an aggregate at offset `index` of the frame
+	ADDRESS, // an aggregate parameter, the local `index` holds its address
+	ALLOCA,  // the pointer to offset `index` of the frame
+	CONSTANT // made again at every use
+}
+
+struct WasmLoc {
+	place : WasmPlace;
+	index : u32;
+}
+
+struct WasmImport {
+	library : []const u8;
+	name : []const u8;
+	signature : u32;
+}
+
+struct WasmRegion {
+	op : ssa.Opcode; // IF, LOOP or BLOCK
+	region : u32;    // the instruction
+	body : u32;      // block0
+	label : u32;     // number of open labels once its exit label is open
+}
+
+struct WasmEmitter {
+	mod : *ssa.Module;
+	host : *ex_host;
+	arena : *ex_arena;
+	ok : bool;
+
+	signatures : List([]const u8);
+	imports : List(WasmImport);
+	import_of : Vec(i32);  // by function index, -1: not imported
+	referenced : Vec(u8);  // by function index
+	links : WasmLinks;
+
+	data : CWriter;        // the data segment, which starts at `data_base`
+	data_base : u32;
+	globals_base : u32;
+	const_base : u32;
+	string_table : u32;    // a slice per string
+	string_addresses : Vec(u32);
+
+	defined : List(u32);   // the signature of each function that has a body here
+	names : List([]const u8);
+	bodies : CWriter;
+
+	// the function being emitted
+	code : CWriter;
+	locals : CWriter;      // the types of the locals that follow the parameters
+	param_count : u32;
+	locs : Vec(WasmLoc);        // by instruction
+	result_locs : Vec(WasmLoc); // parallel to region_result_types
+	temps : Vec(u32);           // parallel to extra_vals, for the aggregates of `continue`
+	frame_size : u32;
+	spill : u32;                // 16 bytes of the frame for reinterpreting scalars
+	fp : u32;
+	scratch : [3]u32;           // i64 locals
+	labels : u32;
+	regions : Vec(WasmRegion);
+}
+
+fn wasm_fail(e : *WasmEmitter, message : []const u8) : void {
+	if not e.ok { return; }
+	e.ok = false;
+	if e.host.print != null {
+		e.host.print(e.host.diagnostics_userdata, view_of("[wasm] "));
+		e.host.print(e.host.diagnostics_userdata, view_of(message));
+		e.host.print(e.host.diagnostics_userdata, view_of("\n"));
+	}
+}
+
+// types
+
+fn kind_of(e : *WasmEmitter, type_id : u32) : ssa.TypeKind { return ssa.get_type(e.mod, type_id).kind; }
+fn size_of_type(e : *WasmEmitter, type_id : u32) : u32 { return ssa.get_type(e.mod, type_id).byte_size; }
+
+// lives in memory instead of a local
+fn is_memory_kind(k : ssa.TypeKind) : bool { return k == .SLICE or k == .AGGREGATE; }
+fn is_wide_kind(k : ssa.TypeKind) : bool { return k == .I64 or k == .U64 or k == .PTR; }
+
+fn value_type(k : ssa.TypeKind) : u8 {
+	match k {
+		case .I64, .U64, .PTR: return WT_I64;
+		case .F32: return WT_F32;
+		case .F64: return WT_F64;
+		case: return WT_I32;
+	}
+}
+
+// The type of a value crossing to or from the host.
+fn boundary_type(k : ssa.TypeKind) : u8 {
+	if k == .PTR { return WT_I32; }
+	return value_type(k);
+}
+
+fn value_kind(e : *WasmEmitter, f : *ssa.Function, value : u32) : ssa.TypeKind {
+	return kind_of(e, ssa.inst_at(f, value).value_type);
+}
+
+fn intern_signature(e : *WasmEmitter, bytes : []const u8) : u32 {
+	for i in 0..e.signatures.size {
+		if e.signatures.get(i) == bytes { return i as u32; }
+	}
+	const copy = alloc_slice(e.arena, u8, bytes.length as i64);
+	mem.memcpy(copy as []byte, bytes as []const byte);
+	_ = e.signatures.push(copy);
+	return (e.signatures.size - 1) as u32;
+}
+
+fn finish_signature(e : *WasmEmitter, params : *CWriter, result : u8) : u32 {
+	var w : CWriter = undefined;
+	cw_init_cap(&w, e.arena, 64);
+	put_signature(&w, cw_text(params), result);
+	return intern_signature(e, cw_text(&w));
+}
+
+// The signature of a function of the module; at the boundary, pointers are i32.
+fn function_signature(e : *WasmEmitter, f : *ssa.Function, boundary : bool) : u32 {
+	var params : CWriter = undefined;
+	cw_init_cap(&params, e.arena, 32);
+	const result = kind_of(e, f.return_type);
+	if is_memory_kind(result) { put_byte(&params, WT_I32); }
+	for i in 0..f.param_types.size {
+		const k = kind_of(e, f.param_types.get(i));
+		if is_memory_kind(k) { put_byte(&params, WT_I32); }
+		else { put_byte(&params, boundary ? boundary_type(k) : value_type(k)); }
+	}
+	var result_type : u8 = WT_EMPTY;
+	if result != .VOID and not is_memory_kind(result) { result_type = boundary ? boundary_type(result) : value_type(result); }
+	return finish_signature(e, &params, result_type);
+}
+
+// imports
+
+fn add_import(e : *WasmEmitter, library : []const u8, name : []const u8, signature : u32) : u32 {
+	for i in 0..e.imports.size {
+		const existing = e.imports.at(i);
+		if existing.library == library and existing.name == name and existing.signature == signature { return i as u32; }
+	}
+	_ = e.imports.push(WasmImport { library, name, signature });
+	return (e.imports.size - 1) as u32;
+}
+
+fn exported_function(e : *WasmEmitter, name : []const u8) : i32 {
+	for i in 1..e.mod.functions.size {
+		const f = e.mod.functions.at(i).* else continue;
+		if f.is_export and f.has_body and not f.is_extern and f.name == name { return i; }
+	}
+	return -1;
+}
+
+// math functions without an instruction, imported from the host
+fn imported_math_name(name : []const u8) : []const u8 {
+	const c_name = emit_c.builtin_math_c_name(name);
+	match c_name {
+		case "sqrtf", "sqrt", "floorf", "floor", "ceilf", "ceil", "roundf", "round", "fabsf", "fabs": return "";
+		case: return c_name;
+	}
+}
+
+fn collect_imports(e : *WasmEmitter) : void {
+	var none : CWriter = undefined;
+	cw_init_cap(&none, e.arena, 16);
+	const abort_signature = finish_signature(e, &none, WT_EMPTY);
+	var write_params : CWriter = undefined;
+	cw_init_cap(&write_params, e.arena, 16);
+	for i in 0..3 { put_byte(&write_params, WT_I32); }
+	e.links.write_import = add_import(e, "evox", "write", finish_signature(e, &write_params, WT_EMPTY));
+	e.links.abort_import = add_import(e, "evox", "abort", abort_signature);
+
+	for fi in 0..e.mod.functions.size {
+		const f = e.mod.functions.at(fi).* else continue;
+		for i in 0..f.insts.size {
+			const inst = f.insts.at(i);
+			if (inst.op == .CALL_DIRECT or inst.op == .CONST_FUNC) and inst.aux_u32 < e.mod.functions.size as u32 {
+				e.referenced.at(inst.aux_u32 as i32).* = 1;
+			}
+		}
+	}
+
+	for fi in 1..e.mod.functions.size {
+		const f = e.mod.functions.at(fi).* else continue;
+		var import_index : i32 = -1;
+		if f.is_builtin_native {
+			const math_name = imported_math_name(f.name);
+			if math_name.length > 0 {
+				import_index = add_import(e, "math", math_name, function_signature(e, f, false)) as i32;
+			} else {
+				match f.name {
+					case "format_f64":
+						var params : CWriter = undefined;
+						cw_init_cap(&params, e.arena, 16);
+						put_byte(&params, WT_F64);
+						for i in 0..3 { put_byte(&params, WT_I32); }
+						import_index = add_import(e, "evox", "format_f64", finish_signature(e, &params, WT_EMPTY)) as i32;
+					case "seedEntropy": import_index = add_import(e, "evox", "seed", finish_signature(e, &none, WT_I32)) as i32;
+					case: {}
+				}
+			}
+		} else if f.is_extern and f.library != UNSUPPORTED_LIBRARY and e.referenced.get(fi) != 0 and exported_function(e, f.name) < 0 {
+			const library : []const u8 = f.library.length > 0 ? f.library : "env";
+			import_index = add_import(e, library, f.name, function_signature(e, f, true)) as i32;
+		}
+		e.import_of.at(fi).* = import_index;
+	}
+}
+
+fn helper_index(e : *WasmEmitter, helper : u32) : u32 { return e.links.first_helper + helper; }
+fn function_index(e : *WasmEmitter, fi : u32) : u32 { return e.links.first_helper + HELPER_COUNT + fi; }
+
+// unsupported functions
+
+// Queues the function `fi`, reached from `caller`.
+fn reach(e : *WasmEmitter, callers : *Vec(i32), queue : *Vec(i32), fi : i32, caller : i32) : void {
+	if fi <= 0 or fi >= e.mod.functions.size or callers.get(fi) != -1 { return; }
+	callers.at(fi).* = caller;
+	_ = queue.push(fi);
+}
+
+// The first caller of `fi` which is not of the standard library, to name in a message.
+fn script_caller(e : *WasmEmitter, callers : *Vec(i32), fi : i32) : []const u8 {
+	var current = fi;
+	while callers.get(current) != current {
+		current = callers.get(current);
+		const f = e.mod.functions.at(current).* else break;
+		const is_std = f.unit_path.length >= 4 and f.unit_path[0:4] == "std:";
+		if not is_std { return f.name; }
+	}
+	return "";
+}
+
+// Fails if something which can be called from outside leads to an unsupported function. Calls
+// through function values held in constants are not followed, those trap when they run.
+fn reject_unsupported(e : *WasmEmitter) : void {
+	var callers : Vec(i32) = undefined; // -1: not reached, roots call themselves
+	var queue : Vec(i32) = undefined;
+	callers.init(e.arena);
+	queue.init(e.arena);
+	callers.fill(e.mod.functions.size, 0xff);
+	for fi in 1..e.mod.functions.size {
+		const f = e.mod.functions.at(fi).* else continue;
+		const is_global_init = e.mod.has_global_init and fi == e.mod.functions.size - 1;
+		if is_global_init or f.is_export or f.name == "main" { reach(e, &callers, &queue, fi, fi); }
+	}
+
+	var next : i32 = 0;
+	while next < queue.size {
+		const fi = queue.get(next);
+		next += 1;
+		const f = e.mod.functions.at(fi).* else continue;
+		if f.is_extern and f.library == UNSUPPORTED_LIBRARY {
+			// named <what>_unsupported
+			const what = f.name[0:f.name.length - 12];
+			report_unsupported(e, what, script_caller(e, &callers, fi));
+			return;
+		}
+		for i in 0..f.insts.size {
+			const inst = f.insts.at(i);
+			if inst.op == .CALL_DIRECT or inst.op == .CONST_FUNC { reach(e, &callers, &queue, inst.aux_u32 as i32, fi); }
+		}
+	}
+}
+
+fn report_unsupported(e : *WasmEmitter, what : []const u8, caller : []const u8) : void {
+	var message : CWriter = undefined;
+	cw_init_cap(&message, e.arena, 128);
+	put(&message, what);
+	put(&message, " is not supported on wasm");
+	if caller.length > 0 {
+		put(&message, ", it is used by ");
+		put(&message, caller);
+	}
+	wasm_fail(e, cw_text(&message));
+}
+
+// data
+
+fn data_end(e : *WasmEmitter) : u32 { return e.data_base + e.data.size as u32; }
+
+fn align_data(e : *WasmEmitter, alignment : u32) : void {
+	while data_end(e) % alignment != 0 { put_byte(&e.data, 0); }
+}
+
+fn layout_data(e : *WasmEmitter) : void {
+	const mod = e.mod;
+	e.links.free_lists = STACK_TOP;
+	e.globals_base = STACK_TOP + FREE_LISTS_SIZE;
+	e.data_base = (e.globals_base + mod.global_size + 15) / 16 * 16;
+
+	e.const_base = data_end(e);
+	for i in 0..mod.const_data.size { put_byte(&e.data, mod.const_data.get(i)); }
+	// relocated words hold an offset into the constants, they become the address
+	for i in 0..mod.const_relocs.size {
+		const offset = mod.const_relocs.get(i);
+		var value : u64 = 0;
+		for k in 0..8 { value |= (mod.const_data.get((offset + k as u32) as i32) as u64) << ((k * 8) as u64); }
+		value += e.const_base as u64;
+		const at = (e.const_base - e.data_base + offset) as i64;
+		for k in 0..8 { e.data.buf[at + k as i64] = ((value >> ((k * 8) as u64)) & 0xff) as u8; }
+	}
+
+	e.links.newline = data_end(e);
+	put_byte(&e.data, '\n');
+
+	for i in 0..mod.strings.size {
+		_ = e.string_addresses.push(data_end(e));
+		put_view(&e.data, string_from_view(mod.strings.get(i)));
+		put_byte(&e.data, 0);
+	}
+	align_data(e, 8);
+	e.string_table = data_end(e);
+	for i in 0..mod.strings.size {
+		put_le(&e.data, e.string_addresses.get(i) as u64, 8);
+		put_le(&e.data, mod.strings.get(i).length as u64, 8);
+	}
+}
+
+struct WasmText {
+	address : u32;
+	length : u32;
+}
+
+// "file:line: evox <kind>: " of the instruction `id`, followed by `text`; no location if unknown.
+fn add_message(e : *WasmEmitter, f : ?*ssa.Function, id : u32, kind : []const u8, text : []const u8) : WasmText {
+	const start = data_end(e);
+	const w = &e.data;
+	if const function = f {
+		if id < function.locs.size as u32 {
+			const loc = function.locs.get(id as i32);
+			if loc != ssa.INVALID_LOC and loc < e.mod.locations.size as u32 {
+				const location = e.mod.locations.get(loc as i32);
+				if location.line > 0 and location.unit_index < e.mod.units.size as u32 {
+					put_view(w, string_from_view(e.mod.units.at(location.unit_index as i32).source_name));
+					put(w, ":");
+					put_u32(w, location.line);
+					put(w, ": ");
+				}
+			}
+		}
+	}
+	put(w, "evox ");
+	put(w, kind);
+	put(w, ": ");
+	if text.length > 0 {
+		put(w, text);
+		nl(w);
+	}
+	return WasmText { start, data_end(e) - start };
+}
+
+// Aborts with a message if the i32 on the stack is not zero.
+fn trap_if(e : *WasmEmitter, f : ?*ssa.Function, id : u32, text : []const u8) : void {
+	put_if(&e.code);
+	emit_trap(e, f, id, text);
+	put_end(&e.code);
+}
+
+fn emit_trap(e : *WasmEmitter, f : ?*ssa.Function, id : u32, text : []const u8) : void {
+	const message = add_message(e, f, id, "trap", text);
+	put_i32_const(&e.code, message.address as i32);
+	put_i32_const(&e.code, message.length as i32);
+	put_call(&e.code, helper_index(e, HELPER_TRAP));
+	put_byte(&e.code, W_UNREACHABLE);
+}
+
+// locals and frame
+
+fn new_local(e : *WasmEmitter, type_byte : u8) : u32 {
+	put_byte(&e.locals, type_byte);
+	return e.param_count + (e.locals.size - 1) as u32;
+}
+
+fn new_slot(e : *WasmEmitter, size : u32, alignment : u32) : u32 {
+	const a : u32 = alignment > 16 ? 16 : (alignment < 1 ? 1 : alignment);
+	const offset = (e.frame_size + a - 1) / a * a;
+	e.frame_size = offset + size;
+	return offset;
+}
+
+// where a value of the type is kept
+fn new_value(e : *WasmEmitter, type_id : u32) : WasmLoc {
+	const t = ssa.get_type(e.mod, type_id);
+	if t.kind == .VOID { return WasmLoc { .NONE, 0 }; }
+	if is_memory_kind(t.kind) { return WasmLoc { .FRAME, new_slot(e, t.byte_size, t.alignment) }; }
+	return WasmLoc { .LOCAL, new_local(e, value_type(t.kind)) };
+}
+
+// Instructions whose result is emitted at each use.
+fn is_constant_value(e : *WasmEmitter, inst : *ssa.Inst) : bool {
+	const k = kind_of(e, inst.value_type);
+	match inst.op {
+		case .CONST_INT, .CONST_BOOL, .CONST_FLOAT, .CONST_FUNC, .GLOBAL_PTR, .CONST_PTR: return true;
+		case .CONST_STRING: return true;
+		case .CONST_BYTES: return is_memory_kind(k);
+		case .CONST_ZERO: return not is_memory_kind(k);
+		case: return false;
+	}
+}
+
+fn allocate_values(e : *WasmEmitter, f : *ssa.Function) : void {
+	e.locs.fill(f.insts.size, 0);
+	e.result_locs.fill(f.region_result_types.size, 0);
+	e.temps.fill(f.extra_vals.size, 0);
+
+	const sret : u32 = is_memory_kind(kind_of(e, f.return_type)) ? 1 : 0;
+	if f.entry_block != ssa.INVALID_BLOCK {
+		const entry = ssa.block_at(f, f.entry_block);
+		for i in 0..entry.params.size {
+			const id = entry.params.get(i);
+			const inst = ssa.inst_at(f, id);
+			const place : WasmPlace = is_memory_kind(kind_of(e, inst.value_type)) ? .ADDRESS : .LOCAL;
+			e.locs.at(id as i32).* = WasmLoc { place, sret + inst.aux_u32 };
+		}
+	}
+
+	for i in 0..f.insts.size {
+		const inst = f.insts.at(i);
+		if inst.op == .NOP or e.locs.at(i).place != .NONE { continue; }
+		if inst.op == .ALLOCA {
+			const t = ssa.get_type(e.mod, inst.aux_u32);
+			e.locs.at(i).* = WasmLoc { .ALLOCA, new_slot(e, t.byte_size > 0 ? t.byte_size : 1, t.alignment) };
+			continue;
+		}
+		if is_constant_value(e, inst) { e.locs.at(i).* = WasmLoc { .CONSTANT, 0 }; }
+		else { e.locs.at(i).* = new_value(e, inst.value_type); }
+		if ssa.op_is_region(inst.op) {
+			for r in 0..(inst.result_count as u32) {
+				const index = (inst.result_start + r) as i32;
+				e.result_locs.at(index).* = new_value(e, f.region_result_types.get(index));
+			}
+		}
+		if inst.op == .CONTINUE {
+			for p in 0..(inst.extra_count as u32) {
+				const type_id = ssa.inst_at(f, c_body.extra_val(f, inst, p)).value_type;
+				const t = ssa.get_type(e.mod, type_id);
+				if is_memory_kind(t.kind) { e.temps.at((inst.extra_start + p) as i32).* = new_slot(e, t.byte_size, t.alignment); }
+			}
+		}
+		if inst.op == .INSERT or inst.op == .EXTRACT {
+			const source = inst.op == .INSERT ? inst.value_type : ssa.inst_at(f, inst.op0).value_type;
+			if not is_memory_kind(kind_of(e, source)) and e.spill == ssa.INVALID_VAL { e.spill = new_slot(e, 16, 16); }
+		}
+	}
+}
+
+// values
+
+fn push_frame_address(e : *WasmEmitter, offset : u32) : void {
+	put_local_get(&e.code, e.fp);
+	if offset != 0 {
+		put_i32_const(&e.code, offset as i32);
+		put_byte(&e.code, W_I32_ADD);
+	}
+}
+
+fn push_zero(e : *WasmEmitter, k : ssa.TypeKind) : void {
+	const w = &e.code;
+	match value_type(k) {
+		case WT_I64: put_i64_const(w, 0);
+		case WT_F32: put_byte(w, W_F32_CONST); put_le(w, 0, 4);
+		case WT_F64: put_byte(w, W_F64_CONST); put_le(w, 0, 8);
+		case: put_i32_const(w, 0);
+	}
+}
+
+// an integer constant of the type `k`
+fn push_int(e : *WasmEmitter, k : ssa.TypeKind, bits : u64) : void {
+	const value = c_body.canonical_int_bits(k, bits);
+	if is_wide_kind(k) { put_i64_const(&e.code, value as i64); }
+	else { put_i32_const(&e.code, value as i32); }
+}
+
+fn push_constant(e : *WasmEmitter, inst : *ssa.Inst) : void {
+	const w = &e.code;
+	const k = kind_of(e, inst.value_type);
+	match inst.op {
+		case .CONST_INT, .CONST_FUNC: push_int(e, k, inst.op == .CONST_INT ? inst.imm_u64 : inst.aux_u32 as u64);
+		case .CONST_BOOL: put_i32_const(w, inst.imm_u64 != 0 ? 1 : 0);
+		case .CONST_FLOAT:
+			if k == .F32 {
+				put_byte(w, W_F32_CONST);
+				put_le(w, inst.imm_u64, 4);
+			} else {
+				put_byte(w, W_F64_CONST);
+				put_le(w, inst.imm_u64, 8);
+			}
+		case .CONST_ZERO: push_zero(e, k);
+		case .GLOBAL_PTR: put_i64_const(w, (e.globals_base + inst.aux_u32) as i64);
+		case .CONST_PTR: put_i64_const(w, (e.const_base + inst.aux_u32) as i64);
+		case .CONST_BYTES: put_i32_const(w, (e.const_base + inst.aux_u32) as i32);
+		case .CONST_STRING:
+			if is_memory_kind(k) { put_i32_const(w, (e.string_table + inst.aux_u32 * 16) as i32); }
+			else { put_i64_const(w, e.string_addresses.get(inst.aux_u32 as i32) as i64); }
+		case: wasm_fail(e, "unexpected constant");
+	}
+}
+
+// A scalar pushes itself, an aggregate its address.
+fn push_value(e : *WasmEmitter, f : *ssa.Function, value : u32) : void {
+	const loc = e.locs.get(value as i32);
+	match loc.place {
+		case .LOCAL, .ADDRESS: put_local_get(&e.code, loc.index);
+		case .FRAME: push_frame_address(e, loc.index);
+		case .ALLOCA:
+			push_frame_address(e, loc.index);
+			put_byte(&e.code, W_I64_EXTEND_I32_U);
+		case .CONSTANT: push_constant(e, ssa.inst_at(f, value));
+		case .NONE: wasm_fail(e, "a value without a location is used");
+	}
+}
+
+// Pushes the 32 bit address that the pointer or aggregate `value` names. What remains to be
+// added to it is returned, at least `offset`, to be used as the offset of the access.
+fn push_base(e : *WasmEmitter, f : *ssa.Function, value : u32, offset : u32) : u32 {
+	const loc = e.locs.get(value as i32);
+	if loc.place == .ALLOCA or loc.place == .FRAME {
+		put_local_get(&e.code, e.fp);
+		return offset + loc.index;
+	}
+	push_value(e, f, value);
+	if is_wide_kind(value_kind(e, f, value)) { put_byte(&e.code, W_I32_WRAP_I64); }
+	return offset;
+}
+
+// the same as a complete address
+fn push_address(e : *WasmEmitter, f : *ssa.Function, value : u32, offset : u32) : void {
+	const rest = push_base(e, f, value, offset);
+	if rest != 0 {
+		put_i32_const(&e.code, rest as i32);
+		put_byte(&e.code, W_I32_ADD);
+	}
+}
+
+// an integer or pointer widened to i64
+fn push_as_i64(e : *WasmEmitter, f : *ssa.Function, value : u32) : void {
+	const k = value_kind(e, f, value);
+	push_value(e, f, value);
+	if not is_wide_kind(k) { put_byte(&e.code, ssa.type_is_signed_int(k) ? W_I64_EXTEND_I32_S : W_I64_EXTEND_I32_U); }
+}
+
+fn set_local(e : *WasmEmitter, id : u32) : void {
+	const loc = e.locs.get(id as i32);
+	if loc.place == .LOCAL { put_local_set(&e.code, loc.index); }
+	else { put_byte(&e.code, W_DROP); }
+}
+
+// after the destination and source addresses
+fn copy_bytes(e : *WasmEmitter, size : u32) : void {
+	put_i32_const(&e.code, size as i32);
+	put_memory_copy(&e.code);
+}
+
+fn copy_to(e : *WasmEmitter, f : *ssa.Function, target : WasmLoc, value : u32) : void {
+	if target.place == .LOCAL {
+		push_value(e, f, value);
+		put_local_set(&e.code, target.index);
+	} else if target.place == .FRAME {
+		push_frame_address(e, target.index);
+		push_value(e, f, value);
+		copy_bytes(e, size_of_type(e, ssa.inst_at(f, value).value_type));
+	}
+}
+
+fn load_opcode(k : ssa.TypeKind) : u8 {
+	match k {
+		case .BOOL, .U8: return W_I32_LOAD8_U;
+		case .I8: return W_I32_LOAD8_S;
+		case .I16: return W_I32_LOAD16_S;
+		case .U16: return W_I32_LOAD16_U;
+		case .I64, .U64, .PTR: return W_I64_LOAD;
+		case .F32: return W_F32_LOAD;
+		case .F64: return W_F64_LOAD;
+		case: return W_I32_LOAD;
+	}
+}
+
+fn store_opcode(k : ssa.TypeKind) : u8 {
+	match k {
+		case .BOOL, .U8, .I8: return W_I32_STORE8;
+		case .I16, .U16: return W_I32_STORE16;
+		case .I64, .U64, .PTR: return W_I64_STORE;
+		case .F32: return W_F32_STORE;
+		case .F64: return W_F64_STORE;
+		case: return W_I32_STORE;
+	}
+}
+
+// Values narrower than 32 bits are kept sign or zero extended.
+fn normalize(e : *WasmEmitter, k : ssa.TypeKind) : void {
+	const w = &e.code;
+	match k {
+		case .I8: put_byte(w, W_I32_EXTEND8_S);
+		case .I16: put_byte(w, W_I32_EXTEND16_S);
+		case .U8: put_i32_const(w, 0xff); put_byte(w, W_I32_AND);
+		case .U16: put_i32_const(w, 0xffff); put_byte(w, W_I32_AND);
+		case: {}
+	}
+}
+
+// operators
+
+fn arithmetic_opcode(op : ssa.Opcode, k : ssa.TypeKind) : u8 {
+	// for i32, i64, f32 and f64; bit operations are of integers only
+	var opcodes : [4]u8 = zero;
+	match op {
+		case .ADD: opcodes = [W_I32_ADD, W_I64_ADD, W_F32_ADD, W_F64_ADD];
+		case .SUB: opcodes = [W_I32_SUB, W_I64_SUB, W_F32_SUB, W_F64_SUB];
+		case .MUL: opcodes = [W_I32_MUL, W_I64_MUL, W_F32_MUL, W_F64_MUL];
+		case .BIT_AND: opcodes = [W_I32_AND, W_I64_AND, 0, 0];
+		case .BIT_OR: opcodes = [W_I32_OR, W_I64_OR, 0, 0];
+		case: opcodes = [W_I32_XOR, W_I64_XOR, 0, 0];
+	}
+	match value_type(k) {
+		case WT_I64: return opcodes[1];
+		case WT_F32: return opcodes[2];
+		case WT_F64: return opcodes[3];
+		case: return opcodes[0];
+	}
+}
+
+fn compare_opcode(op : ssa.Opcode, k : ssa.TypeKind) : u8 {
+	// EQ, NE, LT, LE, GT, GE
+	const index = (op as u8 - ssa.Opcode.EQ as u8) as i32;
+	const type_byte = value_type(k);
+	if type_byte == WT_F32 {
+		const opcodes : [6]u8 = [W_F32_EQ, W_F32_NE, W_F32_LT, W_F32_LE, W_F32_GT, W_F32_GE];
+		return opcodes[index];
+	}
+	if type_byte == WT_F64 {
+		const opcodes : [6]u8 = [W_F64_EQ, W_F64_NE, W_F64_LT, W_F64_LE, W_F64_GT, W_F64_GE];
+		return opcodes[index];
+	}
+	const is_signed = ssa.type_is_signed_int(k);
+	if type_byte == WT_I64 {
+		const signed_opcodes : [6]u8 = [W_I64_EQ, W_I64_NE, W_I64_LT_S, W_I64_LE_S, W_I64_GT_S, W_I64_GE_S];
+		const unsigned_opcodes : [6]u8 = [W_I64_EQ, W_I64_NE, W_I64_LT_U, W_I64_LE_U, W_I64_GT_U, W_I64_GE_U];
+		return is_signed ? signed_opcodes[index] : unsigned_opcodes[index];
+	}
+	const signed_opcodes : [6]u8 = [W_I32_EQ, W_I32_NE, W_I32_LT_S, W_I32_LE_S, W_I32_GT_S, W_I32_GE_S];
+	const unsigned_opcodes : [6]u8 = [W_I32_EQ, W_I32_NE, W_I32_LT_U, W_I32_LE_U, W_I32_GT_U, W_I32_GE_U];
+	return is_signed ? signed_opcodes[index] : unsigned_opcodes[index];
+}
+
+fn emit_division(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32, k : ssa.TypeKind) : void {
+	const w = &e.code;
+	const is_div = inst.op == .DIV;
+	const text : []const u8 = is_div ? "division by zero" : "modulo by zero";
+	const type_byte = value_type(k);
+	const wide = type_byte == WT_I64;
+	push_value(e, f, inst.op1);
+	if ssa.type_is_float(k) {
+		if not is_div { wasm_fail(e, "modulo of floating-point values"); return; }
+		push_zero(e, k);
+		put_byte(w, type_byte == WT_F32 ? W_F32_EQ : W_F64_EQ);
+		trap_if(e, f, id, text);
+		push_value(e, f, inst.op0);
+		push_value(e, f, inst.op1);
+		put_byte(w, type_byte == WT_F32 ? W_F32_DIV : W_F64_DIV);
+		set_local(e, id);
+		return;
+	}
+	put_byte(w, wide ? W_I64_EQZ : W_I32_EQZ);
+	trap_if(e, f, id, text);
+	const is_signed = ssa.type_is_signed_int(k);
+	if is_signed and is_div {
+		// the minimum divided by -1 traps in wasm, negating it wraps
+		push_value(e, f, inst.op1);
+		push_int(e, k, 0xffffffffffffffff);
+		put_byte(w, wide ? W_I64_EQ : W_I32_EQ);
+		put_byte(w, W_IF);
+		put_byte(w, type_byte);
+		push_zero(e, k);
+		push_value(e, f, inst.op0);
+		put_byte(w, wide ? W_I64_SUB : W_I32_SUB);
+		put_byte(w, W_ELSE);
+		push_value(e, f, inst.op0);
+		push_value(e, f, inst.op1);
+		put_byte(w, wide ? W_I64_DIV_S : W_I32_DIV_S);
+		put_end(w);
+		normalize(e, k);
+		set_local(e, id);
+		return;
+	}
+	push_value(e, f, inst.op0);
+	push_value(e, f, inst.op1);
+	// signed division is above
+	const remainder : u8 = is_signed ? (wide ? W_I64_REM_S : W_I32_REM_S) : (wide ? W_I64_REM_U : W_I32_REM_U);
+	const quotient : u8 = wide ? W_I64_DIV_U : W_I32_DIV_U;
+	put_byte(w, is_div ? quotient : remainder);
+	set_local(e, id);
+}
+
+fn shift_opcode(op : ssa.Opcode, k : ssa.TypeKind) : u8 {
+	const wide = is_wide_kind(k);
+	if op == .SHL { return wide ? W_I64_SHL : W_I32_SHL; }
+	if ssa.type_is_signed_int(k) { return wide ? W_I64_SHR_S : W_I32_SHR_S; }
+	return wide ? W_I64_SHR_U : W_I32_SHR_U;
+}
+
+// Counts of the width or more give 0, or the sign for an arithmetic shift; wasm would wrap them.
+fn emit_shift(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32, k : ssa.TypeKind) : void {
+	const w = &e.code;
+	const width = emit_c.int_bit_width(k);
+	const wide = is_wide_kind(k);
+	const arithmetic = inst.op == .SHR and ssa.type_is_signed_int(k);
+	const count = e.scratch[0];
+	push_as_i64(e, f, inst.op1);
+	put_local_set(w, count);
+
+	push_value(e, f, inst.op0);
+	if arithmetic {
+		put_local_get(w, count);
+		put_i64_const(w, (width - 1) as i64);
+		put_local_get(w, count);
+		put_i64_const(w, width as i64);
+		put_byte(w, W_I64_LT_U);
+		put_byte(w, W_SELECT);
+		if not wide { put_byte(w, W_I32_WRAP_I64); }
+		put_byte(w, shift_opcode(inst.op, k));
+	} else {
+		put_local_get(w, count);
+		if not wide { put_byte(w, W_I32_WRAP_I64); }
+		put_byte(w, shift_opcode(inst.op, k));
+		push_zero(e, k);
+		put_local_get(w, count);
+		put_i64_const(w, width as i64);
+		put_byte(w, W_I64_LT_U);
+		put_byte(w, W_SELECT);
+	}
+	normalize(e, k);
+	set_local(e, id);
+}
+
+fn convert_opcode(source : ssa.TypeKind, target : ssa.TypeKind) : u8 {
+	const wide = is_wide_kind(source);
+	const is_signed = ssa.type_is_signed_int(source);
+	if target == .F32 {
+		if wide { return is_signed ? W_F32_CONVERT_I64_S : W_F32_CONVERT_I64_U; }
+		return is_signed ? W_F32_CONVERT_I32_S : W_F32_CONVERT_I32_U;
+	}
+	if wide { return is_signed ? W_F64_CONVERT_I64_S : W_F64_CONVERT_I64_U; }
+	return is_signed ? W_F64_CONVERT_I32_S : W_F64_CONVERT_I32_U;
+}
+
+fn emit_cast(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32, k : ssa.TypeKind) : void {
+	const w = &e.code;
+	const source = value_kind(e, f, inst.op0);
+	push_value(e, f, inst.op0);
+	if k == .BOOL {
+		if ssa.type_is_float(source) {
+			push_zero(e, source);
+			put_byte(w, source == .F32 ? W_F32_NE : W_F64_NE);
+		} else {
+			push_zero(e, source);
+			put_byte(w, is_wide_kind(source) ? W_I64_NE : W_I32_NE);
+		}
+		set_local(e, id);
+		return;
+	}
+	const from_float = ssa.type_is_float(source);
+	const to_float = ssa.type_is_float(k);
+	if from_float and to_float {
+		if source == .F32 and k == .F64 { put_byte(w, W_F64_PROMOTE_F32); }
+		if source == .F64 and k == .F32 { put_byte(w, W_F32_DEMOTE_F64); }
+	} else if to_float {
+		put_byte(w, convert_opcode(source, k));
+	} else if from_float {
+		// through a wider signed type where needed, so that out of range values wrap
+		const is32 = source == .F32;
+		match k {
+			case .I64: put_prefixed(w, is32 ? W_I64_TRUNC_SAT_F32_S : W_I64_TRUNC_SAT_F64_S);
+			case .U64, .PTR: put_prefixed(w, is32 ? W_I64_TRUNC_SAT_F32_U : W_I64_TRUNC_SAT_F64_U);
+			case .U32:
+				put_prefixed(w, is32 ? W_I64_TRUNC_SAT_F32_S : W_I64_TRUNC_SAT_F64_S);
+				put_byte(w, W_I32_WRAP_I64);
+			case: put_prefixed(w, is32 ? W_I32_TRUNC_SAT_F32_S : W_I32_TRUNC_SAT_F64_S);
+		}
+		normalize(e, k);
+	} else {
+		const from_wide = is_wide_kind(source);
+		const to_wide = is_wide_kind(k);
+		if from_wide and not to_wide { put_byte(w, W_I32_WRAP_I64); }
+		if to_wide and not from_wide { put_byte(w, ssa.type_is_signed_int(source) ? W_I64_EXTEND_I32_S : W_I64_EXTEND_I32_U); }
+		normalize(e, k);
+	}
+	set_local(e, id);
+}
+
+// slices
+
+fn emit_slice_sub(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32) : void {
+	const w = &e.code;
+	const fixed = (inst.flags & (ssa.SLICE_SOURCE_IS_ARRAY | ssa.SLICE_SOURCE_IS_SCALAR)) != 0;
+	const base = e.scratch[0];
+	const begin = e.scratch[1];
+	const end = e.scratch[2];
+	const target = e.locs.get(id as i32).index;
+
+	if fixed {
+		push_value(e, f, inst.op0);
+	} else {
+		const rest = push_base(e, f, inst.op0, 0);
+		put_access(w, W_I64_LOAD, rest);
+	}
+	put_local_set(w, base);
+	if inst.op1 != ssa.INVALID_VAL { push_as_i64(e, f, inst.op1); }
+	else { put_i64_const(w, 0); }
+	put_local_set(w, begin);
+	if inst.op2 != ssa.INVALID_VAL { push_as_i64(e, f, inst.op2); }
+	else { push_slice_length(e, f, inst, fixed); }
+	put_local_set(w, end);
+
+	// begin <= end <= length, negative values compare as huge ones
+	put_local_get(w, end);
+	push_slice_length(e, f, inst, fixed);
+	put_byte(w, W_I64_GT_U);
+	put_local_get(w, begin);
+	put_local_get(w, end);
+	put_byte(w, W_I64_GT_U);
+	put_byte(w, W_I32_OR);
+	trap_if(e, f, id, "slice out of bounds");
+
+	push_frame_address(e, target);
+	put_local_get(w, base);
+	put_local_get(w, begin);
+	put_i64_const(w, inst.aux_u32 as i64);
+	put_byte(w, W_I64_MUL);
+	put_byte(w, W_I64_ADD);
+	put_i64_const(w, 0);
+	put_local_get(w, base);
+	put_i64_const(w, 0);
+	put_byte(w, W_I64_NE);
+	put_byte(w, W_SELECT);
+	put_access(w, W_I64_STORE, 0);
+	push_frame_address(e, target);
+	put_local_get(w, end);
+	put_local_get(w, begin);
+	put_byte(w, W_I64_SUB);
+	put_access(w, W_I64_STORE, 8);
+}
+
+// the length of what a SLICE_SUB slices
+fn push_slice_length(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, fixed : bool) : void {
+	if fixed {
+		put_i64_const(&e.code, inst.imm_u64 as i64);
+		return;
+	}
+	const rest = push_base(e, f, inst.op0, 0);
+	put_access(&e.code, W_I64_LOAD, rest + 8);
+}
+
+fn emit_slice_ptr(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32) : void {
+	const w = &e.code;
+	const index = e.scratch[0];
+	push_as_i64(e, f, inst.op1);
+	put_local_set(w, index);
+
+	var rest = push_base(e, f, inst.op0, 0);
+	put_access(w, W_I64_LOAD, rest);
+	put_byte(w, W_I64_EQZ);
+	put_local_get(w, index);
+	rest = push_base(e, f, inst.op0, 0);
+	put_access(w, W_I64_LOAD, rest + 8);
+	put_byte(w, W_I64_GE_U);
+	put_byte(w, W_I32_OR);
+	trap_if(e, f, id, "index out of bounds");
+
+	rest = push_base(e, f, inst.op0, 0);
+	put_access(w, W_I64_LOAD, rest);
+	put_local_get(w, index);
+	put_i64_const(w, inst.aux_u32 as i64);
+	put_byte(w, W_I64_MUL);
+	put_byte(w, W_I64_ADD);
+	set_local(e, id);
+}
+
+// memory
+
+fn emit_load(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32, k : ssa.TypeKind) : void {
+	const w = &e.code;
+	if k == .VOID { return; }
+	var source = inst.op0;
+	var offset = inst.aux_u32;
+	// EXTRACT of a scalar reads its bytes, which need memory to be read from
+	const spilled = inst.op == .EXTRACT and not is_memory_kind(value_kind(e, f, source));
+	if spilled {
+		push_frame_address(e, e.spill);
+		push_value(e, f, source);
+		put_access(w, store_opcode(value_kind(e, f, source)), 0);
+	}
+	if is_memory_kind(k) {
+		push_frame_address(e, e.locs.get(id as i32).index);
+		if spilled { push_frame_address(e, e.spill + offset); }
+		else { push_address(e, f, source, offset); }
+		copy_bytes(e, size_of_type(e, inst.value_type));
+		return;
+	}
+	if spilled {
+		put_local_get(w, e.fp);
+		offset += e.spill;
+	} else {
+		offset = push_base(e, f, source, offset);
+	}
+	put_access(w, load_opcode(k), offset);
+	set_local(e, id);
+}
+
+// stores `value` at `pointer` + `offset`
+fn emit_store(e : *WasmEmitter, f : *ssa.Function, pointer : u32, offset : u32, value : u32) : void {
+	const type_id = ssa.inst_at(f, value).value_type;
+	const k = kind_of(e, type_id);
+	if k == .VOID { return; }
+	if is_memory_kind(k) {
+		push_address(e, f, pointer, offset);
+		push_value(e, f, value);
+		copy_bytes(e, size_of_type(e, type_id));
+		return;
+	}
+	const rest = push_base(e, f, pointer, offset);
+	push_value(e, f, value);
+	put_access(&e.code, store_opcode(k), rest);
+}
+
+fn emit_insert(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32, k : ssa.TypeKind) : void {
+	const w = &e.code;
+	const memory = is_memory_kind(k);
+	const target : u32 = memory ? e.locs.get(id as i32).index : e.spill;
+	const source_kind = value_kind(e, f, inst.op0);
+	if is_memory_kind(source_kind) {
+		push_frame_address(e, target);
+		push_value(e, f, inst.op0);
+		copy_bytes(e, size_of_type(e, inst.value_type));
+	} else {
+		push_frame_address(e, target);
+		push_value(e, f, inst.op0);
+		put_access(w, store_opcode(source_kind), 0);
+	}
+
+	const type_id = ssa.inst_at(f, inst.op1).value_type;
+	const part = kind_of(e, type_id);
+	if is_memory_kind(part) {
+		push_frame_address(e, target + inst.aux_u32);
+		push_value(e, f, inst.op1);
+		copy_bytes(e, size_of_type(e, type_id));
+	} else {
+		put_local_get(w, e.fp);
+		push_value(e, f, inst.op1);
+		put_access(w, store_opcode(part), target + inst.aux_u32);
+	}
+	if not memory {
+		put_local_get(w, e.fp);
+		put_access(w, load_opcode(k), target);
+		set_local(e, id);
+	}
+}
+
+// calls
+
+fn emit_call_direct(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32, k : ssa.TypeKind) : void {
+	if inst.aux_u32 >= e.mod.functions.size as u32 { wasm_fail(e, "invalid CALL_DIRECT target"); return; }
+	const callee = e.mod.functions.at(inst.aux_u32 as i32).* else { wasm_fail(e, "invalid CALL_DIRECT target"); return; };
+	const result = kind_of(e, callee.return_type);
+	if is_memory_kind(result) { push_frame_address(e, e.locs.get(id as i32).index); }
+	for a in 0..(inst.extra_count as u32) { push_value(e, f, c_body.extra_val(f, inst, a)); }
+	put_call(&e.code, function_index(e, inst.aux_u32));
+	if result != .VOID and not is_memory_kind(result) {
+		if k == .VOID { put_byte(&e.code, W_DROP); }
+		else { set_local(e, id); }
+	}
+}
+
+fn emit_call_indirect(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32, k : ssa.TypeKind) : void {
+	const w = &e.code;
+	var params : CWriter = undefined;
+	cw_init_cap(&params, e.arena, 32);
+	if is_memory_kind(k) {
+		put_byte(&params, WT_I32);
+		push_frame_address(e, e.locs.get(id as i32).index);
+	}
+	for a in 0..(inst.extra_count as u32) {
+		const value = c_body.extra_val(f, inst, a);
+		const arg = value_kind(e, f, value);
+		put_byte(&params, is_memory_kind(arg) ? WT_I32 : value_type(arg));
+		push_value(e, f, value);
+	}
+	var result_type : u8 = WT_EMPTY;
+	if k != .VOID and not is_memory_kind(k) { result_type = value_type(k); }
+	const signature = finish_signature(e, &params, result_type);
+
+	const callee_kind = value_kind(e, f, inst.op0);
+	push_value(e, f, inst.op0);
+	put_byte(w, is_wide_kind(callee_kind) ? W_I64_EQZ : W_I32_EQZ);
+	trap_if(e, f, id, callee_kind == .PTR ? "null C function pointer call" : "called a null function value");
+	push_value(e, f, inst.op0);
+	if is_wide_kind(callee_kind) { put_byte(w, W_I32_WRAP_I64); }
+	// the engine traps if the table has no function of this signature there
+	put_byte(w, W_CALL_INDIRECT);
+	put_uleb(w, signature as u64);
+	put_byte(w, 0);
+	if result_type != WT_EMPTY { set_local(e, id); }
+}
+
+// control flow
+
+fn open_label(e : *WasmEmitter, opcode : u8) : void {
+	put_byte(&e.code, opcode);
+	put_byte(&e.code, WT_EMPTY);
+	e.labels += 1;
+}
+
+fn close_label(e : *WasmEmitter) : void {
+	put_end(&e.code);
+	e.labels -= 1;
+}
+
+fn put_branch(e : *WasmEmitter, label : u32) : void {
+	put_indexed(&e.code, W_BR, e.labels - label);
+}
+
+// `break` leaves the region `depth` loops and blocks out, `continue` counts only loops.
+fn wasm_region(e : *WasmEmitter, depth : u32, loops_only : bool) : ?*WasmRegion {
+	var left = depth;
+	var i = e.regions.size - 1;
+	while i >= 0 {
+		const region = e.regions.at(i);
+		if region.op == .LOOP or (region.op == .BLOCK and not loops_only) {
+			if left == 0 { return region; }
+			left -= 1;
+		}
+		i -= 1;
+	}
+	return null;
+}
+
+// Stores the values that leaving a region carries out of it.
+fn emit_exit(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, target : *WasmRegion, jump : bool) : void {
+	const region = ssa.inst_at(f, target.region);
+	var count = inst.extra_count as u32;
+	if count > region.result_count as u32 { count = region.result_count as u32; }
+	for r in 0..count {
+		copy_to(e, f, e.result_locs.get((region.result_start + r) as i32), c_body.extra_val(f, inst, r));
+	}
+	if jump { put_branch(e, target.label); }
+}
+
+// The new values of the loop's parameters may use the old ones: all are read before any is set.
+fn emit_continue(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst) : void {
+	const target = wasm_region(e, inst.aux_u32, true) else { wasm_fail(e, "CONTINUE target not found"); return; };
+	const body = ssa.block_at(f, target.body);
+	var count = inst.extra_count as u32;
+	if count > body.params.size as u32 { count = body.params.size as u32; }
+	const w = &e.code;
+	for p in 0..count {
+		const value = c_body.extra_val(f, inst, p);
+		if is_memory_kind(value_kind(e, f, value)) {
+			copy_to(e, f, WasmLoc { .FRAME, e.temps.get((inst.extra_start + p) as i32) }, value);
+		} else {
+			push_value(e, f, value);
+		}
+	}
+	for i in 0..count {
+		const p = count - 1 - i;
+		const param = body.params.get(p as i32);
+		const loc = e.locs.get(param as i32);
+		if loc.place == .LOCAL {
+			put_local_set(w, loc.index);
+		} else {
+			push_frame_address(e, loc.index);
+			push_frame_address(e, e.temps.get((inst.extra_start + p) as i32));
+			copy_bytes(e, size_of_type(e, ssa.inst_at(f, param).value_type));
+		}
+	}
+	// the continue label follows the exit label
+	put_branch(e, target.label + 1);
+}
+
+fn emit_block(e : *WasmEmitter, f : *ssa.Function, block_id : u32) : void {
+	const block = ssa.block_at(f, block_id);
+	var last = block.insts.size - 1;
+	while last >= 0 and ssa.inst_at(f, block.insts.get(last)).op == .NOP { last -= 1; }
+	var k : i32 = 0;
+	while k <= last and e.ok {
+		const id = block.insts.get(k);
+		const inst = ssa.inst_at(f, id);
+		if k == last and inst.op == .YIELD_BLOCK and e.regions.size > 0 {
+			// the end of an `if` or a block is its exit, the end of a loop body jumps back
+			const top = e.regions.back();
+			emit_exit(e, f, inst, top, top.op == .LOOP);
+		} else {
+			emit_instruction(e, f, id);
+		}
+		k += 1;
+	}
+}
+
+fn epilogue(e : *WasmEmitter) : void {
+	if e.frame_size == 0 { return; }
+	push_frame_address(e, e.frame_size);
+	put_indexed(&e.code, W_GLOBAL_SET, GLOBAL_STACK_POINTER);
+}
+
+fn emit_return(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst) : void {
+	const k = kind_of(e, f.return_type);
+	if is_memory_kind(k) {
+		if inst.op0 != ssa.INVALID_VAL {
+			put_local_get(&e.code, 0);
+			push_value(e, f, inst.op0);
+			copy_bytes(e, size_of_type(e, f.return_type));
+		}
+	} else if k != .VOID {
+		if inst.op0 != ssa.INVALID_VAL { push_value(e, f, inst.op0); }
+		else { push_zero(e, k); }
+	}
+	epilogue(e);
+	put_byte(&e.code, W_RETURN);
+}
+
+fn emit_panic(e : *WasmEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32) : void {
+	const w = &e.code;
+	const prefix = add_message(e, f, id, "panic", "");
+	put_i32_const(w, prefix.address as i32);
+	put_i32_const(w, prefix.length as i32);
+	// one slice, or a pointer to `aux` of them
+	if inst.aux_u32 == 0 { push_value(e, f, inst.op0); }
+	else { push_address(e, f, inst.op0, 0); }
+	put_i32_const(w, inst.aux_u32 == 0 ? 1 : inst.aux_u32 as i32);
+	put_call(w, helper_index(e, HELPER_PANIC));
+	put_byte(w, W_UNREACHABLE);
+}
+
+fn emit_instruction(e : *WasmEmitter, f : *ssa.Function, id : u32) : void {
+	const w = &e.code;
+	const inst = ssa.inst_at(f, id);
+	const k = kind_of(e, inst.value_type);
+	const loc = e.locs.get(id as i32);
+	match inst.op {
+		case .NOP, .PARAM, .ALLOCA: {}
+		case .CONST_INT, .CONST_BOOL, .CONST_FLOAT, .CONST_FUNC, .CONST_STRING, .GLOBAL_PTR, .CONST_PTR: {}
+		case .CONST_ZERO:
+			if loc.place == .FRAME {
+				push_frame_address(e, loc.index);
+				put_i32_const(w, 0);
+				put_i32_const(w, size_of_type(e, inst.value_type) as i32);
+				put_memory_fill(w);
+			}
+		case .CONST_BYTES:
+			if loc.place == .LOCAL {
+				put_i32_const(w, (e.const_base + inst.aux_u32) as i32);
+				put_access(w, load_opcode(k), 0);
+				put_local_set(w, loc.index);
+			}
+		case .PTR_OFFSET:
+			push_value(e, f, inst.op0);
+			put_i64_const(w, inst.aux_u32 as i64);
+			put_byte(w, W_I64_ADD);
+			set_local(e, id);
+		case .INDEX_PTR:
+			push_value(e, f, inst.op0);
+			push_as_i64(e, f, inst.op1);
+			put_i64_const(w, inst.aux_u32 as i64);
+			put_byte(w, W_I64_MUL);
+			put_byte(w, W_I64_ADD);
+			set_local(e, id);
+		case .LOAD, .EXTRACT: emit_load(e, f, inst, id, k);
+		case .STORE: emit_store(e, f, inst.op0, inst.aux_u32, inst.op1);
+		case .MEMCPY:
+			push_address(e, f, inst.op0, 0);
+			push_address(e, f, inst.op1, 0);
+			copy_bytes(e, inst.aux_u32);
+		case .MEMZERO:
+			push_address(e, f, inst.op0, 0);
+			put_i32_const(w, 0);
+			put_i32_const(w, inst.aux_u32 as i32);
+			put_memory_fill(w);
+		case .INSERT: emit_insert(e, f, inst, id, k);
+		case .ADD, .SUB, .MUL, .BIT_AND, .BIT_OR, .BIT_XOR:
+			push_value(e, f, inst.op0);
+			push_value(e, f, inst.op1);
+			put_byte(w, arithmetic_opcode(inst.op, k));
+			normalize(e, k);
+			set_local(e, id);
+		case .DIV, .MOD: emit_division(e, f, inst, id, k);
+		case .NEG:
+			if ssa.type_is_float(k) {
+				push_value(e, f, inst.op0);
+				put_byte(w, k == .F32 ? W_F32_NEG : W_F64_NEG);
+			} else {
+				push_zero(e, k);
+				push_value(e, f, inst.op0);
+				put_byte(w, is_wide_kind(k) ? W_I64_SUB : W_I32_SUB);
+				normalize(e, k);
+			}
+			set_local(e, id);
+		case .SQRT:
+			push_value(e, f, inst.op0);
+			put_byte(w, k == .F32 ? W_F32_SQRT : W_F64_SQRT);
+			set_local(e, id);
+		case .NOT:
+			push_value(e, f, inst.op0);
+			put_byte(w, W_I32_EQZ);
+			set_local(e, id);
+		case .BIT_NOT:
+			push_value(e, f, inst.op0);
+			push_int(e, k, 0xffffffffffffffff);
+			put_byte(w, is_wide_kind(k) ? W_I64_XOR : W_I32_XOR);
+			normalize(e, k);
+			set_local(e, id);
+		case .SHL, .SHR: emit_shift(e, f, inst, id, k);
+		case .EQ, .NE, .LT, .LE, .GT, .GE:
+			push_value(e, f, inst.op0);
+			push_value(e, f, inst.op1);
+			put_byte(w, compare_opcode(inst.op, value_kind(e, f, inst.op0)));
+			set_local(e, id);
+		case .CAST: emit_cast(e, f, inst, id, k);
+		case .SELECT:
+			if is_memory_kind(k) { push_frame_address(e, loc.index); }
+			push_value(e, f, inst.op1);
+			push_value(e, f, inst.op2);
+			push_value(e, f, inst.op0);
+			put_byte(w, W_SELECT);
+			if is_memory_kind(k) { copy_bytes(e, size_of_type(e, inst.value_type)); }
+			else { set_local(e, id); }
+		case .BOUNDS_CHECK:
+			push_as_i64(e, f, inst.op0);
+			put_i64_const(w, inst.imm_u64 as i64);
+			put_byte(w, W_I64_GE_U);
+			trap_if(e, f, id, "index out of bounds");
+		case .SLICE_MAKE:
+			push_frame_address(e, loc.index);
+			push_value(e, f, inst.op0);
+			put_access(w, W_I64_STORE, 0);
+			push_frame_address(e, loc.index);
+			push_as_i64(e, f, inst.op1);
+			put_access(w, W_I64_STORE, 8);
+		case .SLICE_SUB: emit_slice_sub(e, f, inst, id);
+		case .SLICE_PTR: emit_slice_ptr(e, f, inst, id);
+		case .SLICE_LEN:
+			const rest = push_base(e, f, inst.op0, 0);
+			put_access(w, W_I64_LOAD, rest + 8);
+			if not is_wide_kind(k) { put_byte(w, W_I32_WRAP_I64); }
+			set_local(e, id);
+		case .SLICE_EQ:
+			push_value(e, f, inst.op0);
+			push_value(e, f, inst.op1);
+			put_i32_const(w, inst.aux_u32 as i32);
+			const element = inst.flags as i32 as ex_type_kind;
+			put_i32_const(w, element == .EX_TYPE_F32 ? 4 : (element == .EX_TYPE_F64 ? 8 : 0));
+			put_call(w, helper_index(e, HELPER_SLICE_EQ));
+			set_local(e, id);
+		case .CALL_DIRECT: emit_call_direct(e, f, inst, id, k);
+		case .CALL_INDIRECT: emit_call_indirect(e, f, inst, id, k);
+		case .YIELD: wasm_fail(e, "yield is not supported by the wasm backend");
+		case .PANIC: emit_panic(e, f, inst, id);
+		case .UNREACHABLE: emit_trap(e, f, id, "unreachable");
+		case .RETURN: emit_return(e, f, inst);
+		case .REGION_RESULT:
+			const region = ssa.inst_at(f, inst.op0);
+			const source = e.result_locs.get((region.result_start + inst.aux_u32) as i32);
+			if loc.place == .LOCAL {
+				put_local_get(w, source.index);
+				put_local_set(w, loc.index);
+			} else if loc.place == .FRAME {
+				push_frame_address(e, loc.index);
+				push_frame_address(e, source.index);
+				copy_bytes(e, size_of_type(e, inst.value_type));
+			}
+		case .IF:
+			push_value(e, f, inst.op0);
+			open_label(e, W_IF);
+			_ = e.regions.push(WasmRegion { .IF, id, ssa.INVALID_BLOCK, e.labels });
+			emit_block(e, f, inst.block0);
+			if inst.block1 != ssa.INVALID_BLOCK and not c_body.block_is_empty_yield(f, inst.block1) {
+				put_byte(w, W_ELSE);
+				emit_block(e, f, inst.block1);
+			}
+			e.regions.size -= 1;
+			close_label(e);
+		case .LOOP:
+			const body = ssa.block_at(f, inst.block0);
+			var count = inst.extra_count as u32;
+			if count > body.params.size as u32 { count = body.params.size as u32; }
+			for p in 0..count {
+				copy_to(e, f, e.locs.get(body.params.get(p as i32) as i32), c_body.extra_val(f, inst, p));
+			}
+			open_label(e, W_BLOCK);
+			_ = e.regions.push(WasmRegion { .LOOP, id, inst.block0, e.labels });
+			open_label(e, W_LOOP);
+			emit_block(e, f, inst.block0);
+			// a body that reaches its end runs again
+			put_indexed(w, W_BR, 0);
+			close_label(e);
+			e.regions.size -= 1;
+			close_label(e);
+		case .BLOCK:
+			open_label(e, W_BLOCK);
+			_ = e.regions.push(WasmRegion { .BLOCK, id, inst.block0, e.labels });
+			emit_block(e, f, inst.block0);
+			e.regions.size -= 1;
+			close_label(e);
+		case .YIELD_BLOCK:
+			if e.regions.size == 0 { wasm_fail(e, "YIELD_BLOCK outside region"); return; }
+			emit_exit(e, f, inst, e.regions.back(), true);
+		case .BREAK:
+			const target = wasm_region(e, inst.aux_u32, false) else { wasm_fail(e, "BREAK target not found"); return; };
+			emit_exit(e, f, inst, target, true);
+		case .CONTINUE: emit_continue(e, f, inst);
+	}
+}
+
+// functions
+
+fn begin_body(e : *WasmEmitter, param_count : u32) : void {
+	e.code.size = 0;
+	e.locals.size = 0;
+	e.param_count = param_count;
+	e.frame_size = 0;
+	e.labels = 0;
+	e.regions.size = 0;
+}
+
+// Adds the locals and the code emitted since begin_body as the next function.
+fn end_body(e : *WasmEmitter, signature : u32, name : []const u8) : void {
+	_ = e.defined.push(signature);
+	_ = e.names.push(name);
+	put_end(&e.code);
+
+	var runs : u32 = 0;
+	var declarations : CWriter = undefined;
+	cw_init_cap(&declarations, e.arena, 64);
+	var i : i64 = 0;
+	while i < e.locals.size {
+		var next = i + 1;
+		while next < e.locals.size and e.locals.buf[next] == e.locals.buf[i] { next += 1; }
+		put_uleb(&declarations, (next - i) as u64);
+		put_byte(&declarations, e.locals.buf[i]);
+		runs += 1;
+		i = next;
+	}
+	var head : CWriter = undefined;
+	cw_init_cap(&head, e.arena, 16);
+	put_uleb(&head, runs as u64);
+
+	put_uleb(&e.bodies, (head.size + declarations.size + e.code.size) as u64);
+	put_view(&e.bodies, cw_text(&head));
+	put_view(&e.bodies, cw_text(&declarations));
+	put_view(&e.bodies, cw_text(&e.code));
+}
+
+fn emit_function(e : *WasmEmitter, f : *ssa.Function) : void {
+	const signature = function_signature(e, f, false);
+	const sret : u32 = is_memory_kind(kind_of(e, f.return_type)) ? 1 : 0;
+	begin_body(e, sret + f.param_types.size as u32);
+	const w = &e.code;
+	e.fp = new_local(e, WT_I32);
+	for i in 0..3 { e.scratch[i] = new_local(e, WT_I64); }
+	e.spill = ssa.INVALID_VAL;
+	allocate_values(e, f);
+	e.frame_size = (e.frame_size + 15) / 16 * 16;
+	if e.param_count + e.locals.size as u32 > MAX_LOCALS { wasm_fail(e, "a function has too many values for wasm"); }
+	if e.frame_size >= STACK_SIZE { wasm_fail(e, "a stack frame is larger than the stack"); }
+
+	if e.frame_size > 0 {
+		put_indexed(w, W_GLOBAL_GET, GLOBAL_STACK_POINTER);
+		put_i32_const(w, e.frame_size as i32);
+		put_byte(w, W_I32_SUB);
+		put_local_tee(w, e.fp);
+		put_indexed(w, W_GLOBAL_SET, GLOBAL_STACK_POINTER);
+		put_local_get(w, e.fp);
+		put_i32_const(w, NULL_GUARD);
+		put_byte(w, W_I32_LT_S);
+		trap_if(e, null, 0, "stack overflow");
+	}
+
+	if f.entry_block != ssa.INVALID_BLOCK { emit_block(e, f, f.entry_block); }
+	if kind_of(e, f.return_type) == .VOID or sret != 0 { epilogue(e); }
+	else { put_byte(w, W_UNREACHABLE); }
+	end_body(e, signature, f.name.length > 0 ? f.name : "<anonymous>");
+}
+
+fn push_params(e : *WasmEmitter, count : u32) : void {
+	for i in 0..count { put_local_get(&e.code, i); }
+}
+
+// std:mem, std:math, std:io, std:atomic and std:random. Parameter i is in local `sret` + i.
+fn emit_builtin(e : *WasmEmitter, f : *ssa.Function, fi : i32) : void {
+	const result = kind_of(e, f.return_type);
+	const sret : u32 = is_memory_kind(result) ? 1 : 0;
+	const signature = function_signature(e, f, false);
+	begin_body(e, sret + f.param_types.size as u32);
+	const w = &e.code;
+	const import_index = e.import_of.get(fi);
+	const name = f.name;
+
+	const math_name = emit_c.builtin_math_c_name(name);
+	if math_name.length > 0 {
+		push_params(e, f.param_types.size as u32);
+		const is32 = result == .F32;
+		match math_name {
+			case "sqrtf", "sqrt": put_byte(w, is32 ? W_F32_SQRT : W_F64_SQRT);
+			case "floorf", "floor": put_byte(w, is32 ? W_F32_FLOOR : W_F64_FLOOR);
+			case "ceilf", "ceil": put_byte(w, is32 ? W_F32_CEIL : W_F64_CEIL);
+			case "fabsf", "fabs": put_byte(w, is32 ? W_F32_ABS : W_F64_ABS);
+			case "roundf", "round":
+				// halves round away from zero: add the largest value below a half, then truncate
+				put_byte(w, is32 ? W_F32_CONST : W_F64_CONST);
+				if is32 { put_le(w, 0x3effffff, 4); }
+				else { put_le(w, 0x3fdfffffffffffff, 8); }
+				put_local_get(w, 0);
+				put_byte(w, is32 ? W_F32_COPYSIGN : W_F64_COPYSIGN);
+				put_byte(w, is32 ? W_F32_ADD : W_F64_ADD);
+				put_byte(w, is32 ? W_F32_TRUNC : W_F64_TRUNC);
+			case: put_call(w, import_index as u32);
+		}
+		end_body(e, signature, name);
+		return;
+	}
+
+	match name {
+		case "leading_zeros":
+			put_local_get(w, 0);
+			put_byte(w, W_I32_CLZ);
+		case "seedEntropy": put_call(w, import_index as u32);
+		case "alloc":
+			// size and alignment are isize, widened if that is narrower
+			put_local_get(w, 0);
+			for i in 0..2 {
+				put_local_get(w, 1 + i as u32);
+				if not is_wide_kind(kind_of(e, f.param_types.get(i))) { put_byte(w, W_I64_EXTEND_I32_S); }
+			}
+			put_call(w, helper_index(e, HELPER_ALLOC));
+		case "free":
+			put_local_get(w, 0);
+			put_call(w, helper_index(e, HELPER_FREE));
+		case "bytes_from_ptr": // (result, pointer, length)
+			put_local_get(w, 2);
+			put_i64_const(w, 0);
+			put_byte(w, W_I64_LT_S);
+			put_local_get(w, 1);
+			put_byte(w, W_I64_EQZ);
+			put_local_get(w, 2);
+			put_i64_const(w, 0);
+			put_byte(w, W_I64_GT_S);
+			put_byte(w, W_I32_AND);
+			put_byte(w, W_I32_OR);
+			trap_if(e, null, 0, "bytes_from_ptr: invalid pointer or length");
+			put_local_get(w, 0);
+			put_local_get(w, 1);
+			put_access(w, W_I64_STORE, 0);
+			put_local_get(w, 0);
+			put_local_get(w, 2);
+			put_access(w, W_I64_STORE, 8);
+		case "memcpy", "memmove": // (destination, source)
+			put_local_get(w, 1);
+			put_access(w, W_I64_LOAD, 8);
+			put_local_get(w, 0);
+			put_access(w, W_I64_LOAD, 8);
+			put_byte(w, W_I64_GT_U);
+			trap_if(e, null, 0, name == "memcpy" ? "memcpy: source slice exceeds destination" : "memmove: source slice exceeds destination");
+			put_local_get(w, 0);
+			put_access(w, W_I32_LOAD, 0);
+			put_local_get(w, 1);
+			put_access(w, W_I32_LOAD, 0);
+			put_local_get(w, 1);
+			put_access(w, W_I32_LOAD, 8);
+			put_memory_copy(w);
+		case "memset": // (destination, value)
+			put_local_get(w, 0);
+			put_access(w, W_I64_LOAD, 0);
+			put_i64_const(w, 0);
+			put_byte(w, W_I64_NE);
+			put_if(w);
+			put_local_get(w, 0);
+			put_access(w, W_I32_LOAD, 0);
+			put_local_get(w, 1);
+			put_local_get(w, 0);
+			put_access(w, W_I32_LOAD, 8);
+			put_memory_fill(w);
+			put_end(w);
+		case "cstr_bytes": // (result, string)
+			put_local_get(w, 0);
+			put_local_get(w, 1);
+			put_access(w, W_I64_STORE, 0);
+			put_local_get(w, 0);
+			put_local_get(w, 1);
+			put_byte(w, W_I32_WRAP_I64);
+			put_call(w, helper_index(e, HELPER_STRLEN));
+			put_access(w, W_I64_STORE, 8);
+		case "write_bytes":
+			put_local_get(w, 0);
+			put_access(w, W_I64_LOAD, 0);
+			put_i64_const(w, 0);
+			put_byte(w, W_I64_NE);
+			put_local_get(w, 0);
+			put_access(w, W_I64_LOAD, 8);
+			put_i64_const(w, 0);
+			put_byte(w, W_I64_GT_S);
+			put_byte(w, W_I32_AND);
+			put_if(w);
+			put_i32_const(w, 1);
+			put_local_get(w, 0);
+			put_access(w, W_I32_LOAD, 0);
+			put_local_get(w, 0);
+			put_access(w, W_I32_LOAD, 8);
+			put_call(w, e.links.write_import);
+			put_end(w);
+		case "format_f64": // (value, buffer, digits)
+			put_local_get(w, 0);
+			put_local_get(w, 1);
+			put_access(w, W_I32_LOAD, 0);
+			put_local_get(w, 1);
+			put_access(w, W_I32_LOAD, 8);
+			put_local_get(w, 2);
+			put_call(w, import_index as u32);
+		// one thread: atomics are plain accesses, a fence and a pause do nothing
+		case "atomic_load_i32", "atomic_load_i64": emit_atomic_load(e, name);
+		case "atomic_store_i32", "atomic_store_i64":
+			put_local_get(w, 0);
+			put_byte(w, W_I32_WRAP_I64);
+			put_local_get(w, 1);
+			put_access(w, is_wide_atomic(name) ? W_I64_STORE : W_I32_STORE, 0);
+		case "atomic_exchange_i32", "atomic_exchange_i64", "atomic_add_i32", "atomic_add_i64":
+			const wide = is_wide_atomic(name);
+			emit_atomic_load(e, name); // the result
+			put_local_get(w, 0);
+			put_byte(w, W_I32_WRAP_I64);
+			if name == "atomic_add_i32" or name == "atomic_add_i64" {
+				emit_atomic_load(e, name);
+				put_local_get(w, 1);
+				put_byte(w, wide ? W_I64_ADD : W_I32_ADD);
+			} else {
+				put_local_get(w, 1);
+			}
+			put_access(w, wide ? W_I64_STORE : W_I32_STORE, 0);
+		case "atomic_cas_i32", "atomic_cas_i64": // (pointer, expected, desired)
+			const wide = is_wide_atomic(name);
+			emit_atomic_load(e, name); // the result
+			emit_atomic_load(e, name);
+			put_local_get(w, 1);
+			put_byte(w, wide ? W_I64_EQ : W_I32_EQ);
+			put_if(w);
+			put_local_get(w, 0);
+			put_byte(w, W_I32_WRAP_I64);
+			put_local_get(w, 2);
+			put_access(w, wide ? W_I64_STORE : W_I32_STORE, 0);
+			put_end(w);
+		case "atomic_fence", "atomic_pause": {}
+		case:
+			wasm_fail(e, "unsupported builtin");
+	}
+	end_body(e, signature, name);
+}
+
+fn is_wide_atomic(name : []const u8) : bool { return name[name.length - 3:name.length] == "i64"; }
+
+// pushes what the pointer in local 0 points to
+fn emit_atomic_load(e : *WasmEmitter, name : []const u8) : void {
+	put_local_get(&e.code, 0);
+	put_byte(&e.code, W_I32_WRAP_I64);
+	put_access(&e.code, is_wide_atomic(name) ? W_I64_LOAD : W_I32_LOAD, 0);
+}
+
+// The function of an extern fn calls the import, converting pointers.
+fn emit_extern(e : *WasmEmitter, f : *ssa.Function, fi : i32) : void {
+	const result = kind_of(e, f.return_type);
+	const sret : u32 = is_memory_kind(result) ? 1 : 0;
+	const signature = function_signature(e, f, false);
+	begin_body(e, sret + f.param_types.size as u32);
+	const w = &e.code;
+	const target = exported_function(e, f.name);
+	const import_index = e.import_of.get(fi);
+	if target >= 0 {
+		push_params(e, e.param_count);
+		put_call(w, function_index(e, target as u32));
+	} else if import_index >= 0 {
+		if sret != 0 { put_local_get(w, 0); }
+		for i in 0..f.param_types.size {
+			put_local_get(w, sret + i as u32);
+			if kind_of(e, f.param_types.get(i)) == .PTR { put_byte(w, W_I32_WRAP_I64); }
+		}
+		put_call(w, import_index as u32);
+		if result == .PTR { put_byte(w, W_I64_EXTEND_I32_U); }
+	} else {
+		put_byte(w, W_UNREACHABLE); // nothing refers to it
+	}
+	end_body(e, signature, f.name);
+}
+
+fn emit_missing(e : *WasmEmitter) : void {
+	var none : CWriter = undefined;
+	cw_init_cap(&none, e.arena, 16);
+	const signature = finish_signature(e, &none, WT_EMPTY);
+	begin_body(e, 0);
+	put_byte(&e.code, W_UNREACHABLE);
+	end_body(e, signature, "<null>");
+}
+
+fn needs_thunk(e : *WasmEmitter, f : *ssa.Function) : bool {
+	return function_signature(e, f, false) != function_signature(e, f, true);
+}
+
+// An exported function with pointers in its signature takes and returns them as i32.
+fn emit_export_thunk(e : *WasmEmitter, f : *ssa.Function, fi : u32) : void {
+	const result = kind_of(e, f.return_type);
+	const sret : u32 = is_memory_kind(result) ? 1 : 0;
+	const signature = function_signature(e, f, true);
+	begin_body(e, sret + f.param_types.size as u32);
+	const w = &e.code;
+	if sret != 0 { put_local_get(w, 0); }
+	for i in 0..f.param_types.size {
+		put_local_get(w, sret + i as u32);
+		if kind_of(e, f.param_types.get(i)) == .PTR { put_byte(w, W_I64_EXTEND_I32_U); }
+	}
+	put_call(w, function_index(e, fi));
+	if result == .PTR { put_byte(w, W_I32_WRAP_I64); }
+	end_body(e, signature, f.name);
+}
+
+// `_start` runs the global initializers and main, and returns the exit code.
+fn emit_start(e : *WasmEmitter, main_function : *ssa.Function, main_index : u32) : void {
+	const parameters = main_function.param_types.size;
+	var bad = parameters != 0 and parameters != 2;
+	if parameters == 2 {
+		bad = not ssa.type_is_int(kind_of(e, main_function.param_types.get(0))) or kind_of(e, main_function.param_types.get(1)) != .PTR;
+	}
+	if bad { wasm_fail(e, "main takes either nothing or (argc : i32, argv : cptr)"); return; }
+	const result = kind_of(e, main_function.return_type);
+	if result != .VOID and result != .BOOL and not ssa.type_is_int(result) {
+		wasm_fail(e, "main must return void or an integer");
+		return;
+	}
+
+	var params : CWriter = undefined;
+	cw_init_cap(&params, e.arena, 16);
+	for i in 0..parameters { put_byte(&params, WT_I32); }
+	const signature = finish_signature(e, &params, WT_I32);
+	begin_body(e, parameters as u32);
+	const w = &e.code;
+	if e.mod.has_global_init { put_call(w, function_index(e, (e.mod.functions.size - 1) as u32)); }
+	if parameters == 2 {
+		put_local_get(w, 0);
+		if is_wide_kind(kind_of(e, main_function.param_types.get(0))) { put_byte(w, W_I64_EXTEND_I32_S); }
+		put_local_get(w, 1);
+		put_byte(w, W_I64_EXTEND_I32_U);
+	}
+	put_call(w, function_index(e, main_index));
+	if result == .VOID { put_i32_const(w, 0); }
+	else if is_wide_kind(result) { put_byte(w, W_I32_WRAP_I64); }
+	end_body(e, signature, "_start");
+}
+
+// module
+
+struct WasmExports {
+	body : CWriter;
+	names : List([]const u8);
+	count : u32;
+}
+
+def EXPORT_FUNCTION = 0;
+def EXPORT_TABLE = 1;
+def EXPORT_MEMORY = 2;
+
+fn add_export(e : *WasmEmitter, exports : *WasmExports, name : []const u8, kind : u8, index : u32) : void {
+	for i in 0..exports.names.size {
+		if exports.names.get(i) == name { wasm_fail(e, "two exports have the same name"); return; }
+	}
+	_ = exports.names.push(name);
+	exports.count += 1;
+	put_sized(&exports.body, name);
+	put_byte(&exports.body, kind);
+	put_uleb(&exports.body, index as u64);
+}
+
+// a section made of a count and that many entries
+fn put_vector_section(e : *WasmEmitter, out : *CWriter, id : u8, count : u32, entries : []const u8) : void {
+	var body : CWriter = undefined;
+	cw_init_cap(&body, e.arena, entries.length as i64 + 16);
+	put_uleb(&body, count as u64);
+	put_view(&body, entries);
+	put_section(out, id, &body);
+}
+
+fn write_module(e : *WasmEmitter, exports : *WasmExports, out : *CWriter) : void {
+	var w : CWriter = undefined;
+	cw_init_cap(&w, e.arena, 4096);
+
+	put(out, "\0asm");
+	put_le(out, 1, 4);
+
+	for i in 0..e.signatures.size { put_view(&w, e.signatures.get(i)); }
+	put_vector_section(e, out, SECTION_TYPE, e.signatures.size as u32, cw_text(&w));
+
+	w.size = 0;
+	for i in 0..e.imports.size {
+		const item = e.imports.at(i);
+		put_sized(&w, item.library);
+		put_sized(&w, item.name);
+		put_byte(&w, 0); // a function
+		put_uleb(&w, item.signature as u64);
+	}
+	put_vector_section(e, out, SECTION_IMPORT, e.imports.size as u32, cw_text(&w));
+
+	w.size = 0;
+	for i in 0..e.defined.size { put_uleb(&w, e.defined.get(i) as u64); }
+	put_vector_section(e, out, SECTION_FUNCTION, e.defined.size as u32, cw_text(&w));
+
+	const table_size = e.mod.functions.size as u32;
+	w.size = 0;
+	put_byte(&w, WT_FUNCREF);
+	put_byte(&w, 0); // no maximum
+	put_uleb(&w, table_size as u64);
+	put_vector_section(e, out, SECTION_TABLE, 1, cw_text(&w));
+
+	const heap_base = (data_end(e) + 15) / 16 * 16;
+	w.size = 0;
+	put_byte(&w, 0);
+	put_uleb(&w, (heap_base / 65536 + 1) as u64);
+	put_vector_section(e, out, SECTION_MEMORY, 1, cw_text(&w));
+
+	w.size = 0;
+	for value in [STACK_TOP as u32, heap_base] {
+		put_byte(&w, WT_I32);
+		put_byte(&w, 1); // mutable
+		put_i32_const(&w, value as i32);
+		put_end(&w);
+	}
+	put_vector_section(e, out, SECTION_GLOBAL, 2, cw_text(&w));
+
+	put_vector_section(e, out, SECTION_EXPORT, exports.count, cw_text(&exports.body));
+
+	w.size = 0;
+	put_byte(&w, 0); // an active segment of table 0
+	put_i32_const(&w, 0);
+	put_end(&w);
+	put_uleb(&w, table_size as u64);
+	for i in 0..table_size { put_uleb(&w, function_index(e, i) as u64); }
+	put_vector_section(e, out, SECTION_ELEMENT, 1, cw_text(&w));
+
+	put_vector_section(e, out, SECTION_CODE, e.defined.size as u32, cw_text(&e.bodies));
+
+	w.size = 0;
+	put_byte(&w, 0); // an active segment of memory 0
+	put_i32_const(&w, e.data_base as i32);
+	put_end(&w);
+	put_sized(&w, cw_text(&e.data));
+	put_vector_section(e, out, SECTION_DATA, 1, cw_text(&w));
+
+	// function names, for stack traces
+	var names : CWriter = undefined;
+	cw_init_cap(&names, e.arena, 4096);
+	put_uleb(&names, (e.imports.size + e.names.size) as u64);
+	for i in 0..e.imports.size {
+		put_uleb(&names, i as u64);
+		put_sized(&names, e.imports.at(i).name);
+	}
+	for i in 0..e.names.size {
+		put_uleb(&names, (e.imports.size + i) as u64);
+		put_sized(&names, e.names.get(i));
+	}
+	w.size = 0;
+	put_sized(&w, "name");
+	put_byte(&w, 1); // the function names
+	put_sized(&w, cw_text(&names));
+	put_section(out, SECTION_CUSTOM, &w);
+}
+
+// The module needs its locations collected. Returns false if it uses something wasm lacks here.
+fn ssa_emit_wasm(mod : *ssa.Module, host : *ex_host, arena : *ex_arena, write_fn : cptr, userdata : cptr) : bool {
+	var e : WasmEmitter = undefined;
+	e.mod = mod;
+	e.host = host;
+	e.arena = arena;
+	e.ok = true;
+	e.signatures.init(arena);
+	e.imports.init(arena);
+	e.import_of.init(arena);
+	e.referenced.init(arena);
+	e.string_addresses.init(arena);
+	e.defined.init(arena);
+	e.names.init(arena);
+	e.locs.init(arena);
+	e.result_locs.init(arena);
+	e.temps.init(arena);
+	e.regions.init_cap(arena, 16);
+	cw_init_cap(&e.data, arena, 4096);
+	cw_init_cap(&e.bodies, arena, (mod.functions.size as i64) * 256);
+	cw_init_cap(&e.code, arena, 4096);
+	cw_init_cap(&e.locals, arena, 256);
+	e.data_base = 0;
+	e.import_of.fill(mod.functions.size, 0xff);
+	e.referenced.fill(mod.functions.size, 0);
+
+	reject_unsupported(&e);
+	if not e.ok { return false; }
+	collect_imports(&e);
+	e.links.first_helper = e.imports.size as u32;
+	layout_data(&e);
+
+	for helper in 0..HELPER_COUNT as u32 {
+		var signature : CWriter = undefined;
+		cw_init_cap(&signature, arena, 32);
+		helper_signature(&signature, helper);
+		begin_body(&e, 0);
+		helper_body(&e.links, helper, &e.code, &e.locals);
+		end_body(&e, intern_signature(&e, cw_text(&signature)), helper_name(helper));
+	}
+
+	var main_index : i32 = -1;
+	for fi in 0..mod.functions.size {
+		if not e.ok { break; }
+		const f = mod.functions.at(fi).* else {
+			emit_missing(&e);
+			continue;
+		};
+		if f.is_builtin_native { emit_builtin(&e, f, fi); }
+		else if f.is_extern { emit_extern(&e, f, fi); }
+		else if f.has_body {
+			emit_function(&e, f);
+			if f.name == "main" { main_index = fi; }
+		}
+		else { emit_missing(&e); }
+	}
+	if not e.ok { return false; }
+
+	var exports : WasmExports = undefined;
+	cw_init_cap(&exports.body, arena, 256);
+	exports.names.init(arena);
+	exports.count = 0;
+	add_export(&e, &exports, "memory", EXPORT_MEMORY, 0);
+	add_export(&e, &exports, "__indirect_function_table", EXPORT_TABLE, 0);
+	add_export(&e, &exports, "__alloc", EXPORT_FUNCTION, helper_index(&e, HELPER_HOST_ALLOC));
+	if main_index >= 0 {
+		const main_function = mod.functions.at(main_index).* else return false;
+		add_export(&e, &exports, "_start", EXPORT_FUNCTION, e.imports.size as u32 + e.defined.size as u32);
+		emit_start(&e, main_function, main_index as u32);
+	}
+	if mod.has_global_init {
+		add_export(&e, &exports, "_initialize", EXPORT_FUNCTION, function_index(&e, (mod.functions.size - 1) as u32));
+	}
+	for fi in 1..mod.functions.size {
+		const f = mod.functions.at(fi).* else continue;
+		if not f.is_export or f.is_extern or not f.has_body { continue; }
+		var index = function_index(&e, fi as u32);
+		if needs_thunk(&e, f) {
+			index = e.imports.size as u32 + e.defined.size as u32;
+			emit_export_thunk(&e, f, fi as u32);
+		}
+		add_export(&e, &exports, f.name, EXPORT_FUNCTION, index);
+	}
+	if not e.ok { return false; }
+
+	var out : CWriter = undefined;
+	cw_init_cap(&out, arena, e.bodies.size + e.data.size + 65536);
+	write_module(&e, &exports, &out);
+
+	const write_out = write_fn as extern fn(cptr, cptr, u64) : void;
+	write_out(userdata, (out.buf as []byte) as cptr, out.size as u64);
+	return true;
+}

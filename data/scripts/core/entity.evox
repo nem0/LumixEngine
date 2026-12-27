@@ -25,20 +25,11 @@ extern fn setParent(e : Entity, parent : ?Entity) : void;
 extern fn setTransform(e : Entity, position : DVec3, rotation : Quat) : void;
 extern fn setLocalTransform(e : Entity, position : DVec3, rotation : Quat) : void;
 
-struct ChildrenIterator {
-	next : fn(iter : *ChildrenIterator, out : *Entity) : bool;
-	current : ?Entity;
-}
-
-fn childrenNext(iter : *ChildrenIterator, out : *Entity) : bool {
-	if const child = iter.current {
-		out.* = child;
-		iter.current = child.getNextSibling();
-		return true;
+coro children(entity : Entity) yields Entity : void {
+	var current = entity.getFirstChild();
+	while true {
+		const child = current else return;
+		yield child;
+		current = child.getNextSibling();
 	}
-	return false;
-}
-
-fn children(entity : Entity) : ChildrenIterator {
-	return {childrenNext, entity.getFirstChild()};
 }

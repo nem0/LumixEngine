@@ -1,0 +1,101 @@
+import "../tests/harness"
+import "std:atomic" as atomic
+import "std:os" as os
+
+struct AtomicState {
+	counter : i32;
+	wide : i64;
+	locked : i32;
+	guarded : i32;
+}
+
+def ATOMIC_ITERATIONS = 20000;
+
+fn atomic_worker(state : *AtomicState) : void {
+	for i in 0..ATOMIC_ITERATIONS {
+		_ = atomic.add(&state.counter, 1);
+		_ = atomic.add(&state.wide, 0x100000000 as i64);
+		while not atomic.compare_exchange(&state.locked, 0, 1) { atomic.pause(); }
+		state.guarded += 1;
+		atomic.store(&state.locked, 0);
+	}
+}
+
+fn t_AtomicOperationsNative() : void {
+	var a : i32 = 5;
+	check(atomic.load(&a) == 5, "load");
+	atomic.store(&a, -7);
+	check(a == -7, "store");
+	check(atomic.exchange(&a, 3) == -7 and a == 3, "exchange");
+	check(not atomic.compare_exchange(&a, 4, 9) and a == 3, "failed compare_exchange");
+	check(atomic.compare_exchange(&a, 3, 9) and a == 9, "compare_exchange");
+	check(atomic.add(&a, 2) == 9 and a == 11, "add");
+	check(atomic.sub(&a, 1) == 11 and a == 10, "sub");
+	check(atomic.bit_or(&a, 5) == 10 and a == 15, "bit_or");
+	check(atomic.bit_and(&a, 6) == 15 and a == 6, "bit_and");
+	check(atomic.test_and_set(&a, 0) and not atomic.test_and_set(&a, 0) and a == 7, "test_and_set");
+	atomic.fence();
+
+	var b : i64 = 0x100000001;
+	check(atomic.load(&b) == 0x100000001, "load i64");
+	atomic.store(&b, 0x200000002);
+	check(atomic.exchange(&b, 0x300000003) == 0x200000002, "exchange i64");
+	check(not atomic.compare_exchange(&b, 3, 4) and b == 0x300000003, "failed compare_exchange i64");
+	check(atomic.compare_exchange(&b, 0x300000003, 0x400000004), "compare_exchange i64");
+	check(atomic.add(&b, 0x100000000) == 0x400000004 and b == 0x500000004, "add i64");
+	check(atomic.test_and_set(&b, 40) and b == 0x10500000004, "test_and_set i64");
+}
+
+fn t_AtomicOperationsAcrossThreads() : void {
+	var state = AtomicState { 0, 0, 0, 0 };
+	const first = os.create_thread(64 * 1024, &state, atomic_worker) else { check(false, "thread"); return; };
+	const second = os.create_thread(64 * 1024, &state, atomic_worker) else { check(false, "thread"); return; };
+	atomic_worker(&state);
+	os.join_thread(first);
+	os.join_thread(second);
+	check(state.counter == 3 * ATOMIC_ITERATIONS, "lost i32 increments");
+	check(state.wide == (3 * ATOMIC_ITERATIONS) as i64 * 0x100000000, "lost i64 increments");
+	check(state.guarded == 3 * ATOMIC_ITERATIONS, "spin lock did not exclude");
+}
+
+fn t_AtomicOperationsVm() : void {
+	load("
+import \"std:atomic\" as atomic
+
+fn main() : i32 {
+	var a : i32 = 5;
+	var b : i64 = 1;
+	atomic.store(&a, 6);
+	_ = atomic.add(&a, 1);
+	if not atomic.compare_exchange(&a, 7, 20) { return 1; }
+	if atomic.compare_exchange(&a, 7, 30) { return 2; }
+	if atomic.exchange(&a, 40) != 20 { return 3; }
+	if not atomic.compare_exchange(&b, 1, 0x100000000) { return 4; }
+	if atomic.add(&b, 2) != 0x100000000 { return 5; }
+	if atomic.load(&b) != 0x100000002 { return 6; }
+	if atomic.exchange(&b, 9) != 0x100000002 { return 7; }
+	atomic.store(&b, 10);
+	if b != 10 { return 8; }
+	atomic.fence();
+	atomic.pause();
+	return atomic.load(&a);
+}
+	", false);
+	call("main", .EX_CALL_RESULT_OK);
+	const result = result_of_size(4);
+	if result.length == 4 { check(result[0] == 40 and result[1] == 0, "wrong atomic result in the VM"); }
+}
+
+fn atomic_tests() : void {
+	begin("AtomicOperationsNative");
+	t_AtomicOperationsNative();
+	end();
+
+	begin("AtomicOperationsAcrossThreads");
+	t_AtomicOperationsAcrossThreads();
+	end();
+
+	begin("AtomicOperationsVm");
+	t_AtomicOperationsVm();
+	end();
+}

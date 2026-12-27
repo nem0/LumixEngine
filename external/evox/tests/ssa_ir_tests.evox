@@ -26,7 +26,7 @@ fn lower_source(source : []const u8) : ?*ssa.Module {
 		check(false, "did not compile");
 		return null;
 	}
-	return ssa_lower_module(&module.ast, &ir_host, &ir_scratch, LowerOptions { false, true, true });
+	return ssa_lower_module(&module.ast, &ir_host, &ir_scratch, LowerOptions { false, true, true, null, null });
 }
 
 fn release_ssa() : void {

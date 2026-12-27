@@ -159,6 +159,61 @@ fn invalid() : any {
 }
 	");
 
+	rejects("AnyRejectsDanglingEscapeInStruct", "
+struct Holder {
+	data : any;
+}
+fn invalid() : Holder {
+	var value : i32 = 42;
+	return Holder { value };
+}
+	");
+
+	rejects("AnyRejectsDanglingParameterInStruct", "
+struct Holder {
+	data : any;
+}
+fn invalid(value : i32) : ?Holder {
+	return Holder { data = value };
+}
+	");
+
+	rejects("AnyRejectsDanglingEscapeInNestedLiteral", "
+struct Holder {
+	data : any;
+}
+fn invalid() : (i32, [1]Holder) {
+	var value : i32 = 42;
+	return (1, [Holder { value }]);
+}
+	");
+
+	compiles("AnyInStructCopiesAnyParameter", "
+struct Holder {
+	data : any;
+}
+fn wrap(value : any) : Holder {
+	return Holder { value };
+}
+	");
+
+	compiles("AnyInStructReferencesGlobal", "
+struct Holder {
+	data : any;
+}
+var global : i32 = 42;
+fn valid() : Holder {
+	return Holder { global };
+}
+	");
+
+	compiles("AnyReturnsGlobal", "
+var global : i32 = 42;
+fn valid() : any {
+	return global;
+}
+	");
+
 	rejects("AnyRejectsDanglingTemporaryGlobal", "
 var global : any = 42;
 	");

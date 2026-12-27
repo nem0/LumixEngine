@@ -1,0 +1,275 @@
+// Encoding of the WebAssembly binary format: numbers, names, sections and the instructions
+// the backend uses.
+
+import "ssa/cwriter"
+
+def WT_I32 = 0x7f;
+def WT_I64 = 0x7e;
+def WT_F32 = 0x7d;
+def WT_F64 = 0x7c;
+def WT_EMPTY = 0x40; // a block without a result
+def WT_FUNC = 0x60;
+def WT_FUNCREF = 0x70;
+
+def W_UNREACHABLE = 0x00;
+def W_BLOCK = 0x02;
+def W_LOOP = 0x03;
+def W_IF = 0x04;
+def W_ELSE = 0x05;
+def W_END = 0x0b;
+def W_BR = 0x0c;
+def W_BR_IF = 0x0d;
+def W_RETURN = 0x0f;
+def W_CALL = 0x10;
+def W_CALL_INDIRECT = 0x11;
+def W_DROP = 0x1a;
+def W_SELECT = 0x1b;
+def W_LOCAL_GET = 0x20;
+def W_LOCAL_SET = 0x21;
+def W_LOCAL_TEE = 0x22;
+def W_GLOBAL_GET = 0x23;
+def W_GLOBAL_SET = 0x24;
+
+def W_I32_LOAD = 0x28;
+def W_I64_LOAD = 0x29;
+def W_F32_LOAD = 0x2a;
+def W_F64_LOAD = 0x2b;
+def W_I32_LOAD8_S = 0x2c;
+def W_I32_LOAD8_U = 0x2d;
+def W_I32_LOAD16_S = 0x2e;
+def W_I32_LOAD16_U = 0x2f;
+def W_I32_STORE = 0x36;
+def W_I64_STORE = 0x37;
+def W_F32_STORE = 0x38;
+def W_F64_STORE = 0x39;
+def W_I32_STORE8 = 0x3a;
+def W_I32_STORE16 = 0x3b;
+def W_MEMORY_SIZE = 0x3f;
+def W_MEMORY_GROW = 0x40;
+
+def W_I32_CONST = 0x41;
+def W_I64_CONST = 0x42;
+def W_F32_CONST = 0x43;
+def W_F64_CONST = 0x44;
+
+def W_I32_EQZ = 0x45;
+def W_I32_EQ = 0x46;
+def W_I32_NE = 0x47;
+def W_I32_LT_S = 0x48;
+def W_I32_LT_U = 0x49;
+def W_I32_GT_S = 0x4a;
+def W_I32_GT_U = 0x4b;
+def W_I32_LE_S = 0x4c;
+def W_I32_LE_U = 0x4d;
+def W_I32_GE_S = 0x4e;
+def W_I32_GE_U = 0x4f;
+def W_I64_EQZ = 0x50;
+def W_I64_EQ = 0x51;
+def W_I64_NE = 0x52;
+def W_I64_LT_S = 0x53;
+def W_I64_LT_U = 0x54;
+def W_I64_GT_S = 0x55;
+def W_I64_GT_U = 0x56;
+def W_I64_LE_S = 0x57;
+def W_I64_LE_U = 0x58;
+def W_I64_GE_S = 0x59;
+def W_I64_GE_U = 0x5a;
+def W_F32_EQ = 0x5b;
+def W_F32_NE = 0x5c;
+def W_F32_LT = 0x5d;
+def W_F32_GT = 0x5e;
+def W_F32_LE = 0x5f;
+def W_F32_GE = 0x60;
+def W_F64_EQ = 0x61;
+def W_F64_NE = 0x62;
+def W_F64_LT = 0x63;
+def W_F64_GT = 0x64;
+def W_F64_LE = 0x65;
+def W_F64_GE = 0x66;
+
+def W_I32_CLZ = 0x67;
+def W_I32_ADD = 0x6a;
+def W_I32_SUB = 0x6b;
+def W_I32_MUL = 0x6c;
+def W_I32_DIV_S = 0x6d;
+def W_I32_DIV_U = 0x6e;
+def W_I32_REM_S = 0x6f;
+def W_I32_REM_U = 0x70;
+def W_I32_AND = 0x71;
+def W_I32_OR = 0x72;
+def W_I32_XOR = 0x73;
+def W_I32_SHL = 0x74;
+def W_I32_SHR_S = 0x75;
+def W_I32_SHR_U = 0x76;
+def W_I64_ADD = 0x7c;
+def W_I64_SUB = 0x7d;
+def W_I64_MUL = 0x7e;
+def W_I64_DIV_S = 0x7f;
+def W_I64_DIV_U = 0x80;
+def W_I64_REM_S = 0x81;
+def W_I64_REM_U = 0x82;
+def W_I64_AND = 0x83;
+def W_I64_OR = 0x84;
+def W_I64_XOR = 0x85;
+def W_I64_SHL = 0x86;
+def W_I64_SHR_S = 0x87;
+def W_I64_SHR_U = 0x88;
+
+def W_F32_ABS = 0x8b;
+def W_F32_NEG = 0x8c;
+def W_F32_CEIL = 0x8d;
+def W_F32_FLOOR = 0x8e;
+def W_F32_TRUNC = 0x8f;
+def W_F32_SQRT = 0x91;
+def W_F32_ADD = 0x92;
+def W_F32_SUB = 0x93;
+def W_F32_MUL = 0x94;
+def W_F32_DIV = 0x95;
+def W_F32_COPYSIGN = 0x98;
+def W_F64_ABS = 0x99;
+def W_F64_NEG = 0x9a;
+def W_F64_CEIL = 0x9b;
+def W_F64_FLOOR = 0x9c;
+def W_F64_TRUNC = 0x9d;
+def W_F64_SQRT = 0x9f;
+def W_F64_ADD = 0xa0;
+def W_F64_SUB = 0xa1;
+def W_F64_MUL = 0xa2;
+def W_F64_DIV = 0xa3;
+def W_F64_COPYSIGN = 0xa6;
+
+def W_I32_WRAP_I64 = 0xa7;
+def W_I64_EXTEND_I32_S = 0xac;
+def W_I64_EXTEND_I32_U = 0xad;
+def W_F32_CONVERT_I32_S = 0xb2;
+def W_F32_CONVERT_I32_U = 0xb3;
+def W_F32_CONVERT_I64_S = 0xb4;
+def W_F32_CONVERT_I64_U = 0xb5;
+def W_F32_DEMOTE_F64 = 0xb6;
+def W_F64_CONVERT_I32_S = 0xb7;
+def W_F64_CONVERT_I32_U = 0xb8;
+def W_F64_CONVERT_I64_S = 0xb9;
+def W_F64_CONVERT_I64_U = 0xba;
+def W_F64_PROMOTE_F32 = 0xbb;
+def W_I32_EXTEND8_S = 0xc0;
+def W_I32_EXTEND16_S = 0xc1;
+
+// after the 0xfc prefix
+def W_PREFIX = 0xfc;
+def W_I32_TRUNC_SAT_F32_S = 0;
+def W_I32_TRUNC_SAT_F32_U = 1;
+def W_I32_TRUNC_SAT_F64_S = 2;
+def W_I32_TRUNC_SAT_F64_U = 3;
+def W_I64_TRUNC_SAT_F32_S = 4;
+def W_I64_TRUNC_SAT_F32_U = 5;
+def W_I64_TRUNC_SAT_F64_S = 6;
+def W_I64_TRUNC_SAT_F64_U = 7;
+def W_MEMORY_COPY = 10;
+def W_MEMORY_FILL = 11;
+
+def SECTION_CUSTOM = 0;
+def SECTION_TYPE = 1;
+def SECTION_IMPORT = 2;
+def SECTION_FUNCTION = 3;
+def SECTION_TABLE = 4;
+def SECTION_MEMORY = 5;
+def SECTION_GLOBAL = 6;
+def SECTION_EXPORT = 7;
+def SECTION_ELEMENT = 9;
+def SECTION_CODE = 10;
+def SECTION_DATA = 11;
+
+fn put_uleb(w : *CWriter, value : u64) : void {
+	var rest = value;
+	while rest >= 0x80 {
+		put_byte(w, ((rest & 0x7f) | 0x80) as u8);
+		rest >>= 7;
+	}
+	put_byte(w, rest as u8);
+}
+
+fn put_sleb(w : *CWriter, value : i64) : void {
+	var rest = value;
+	while true {
+		const low = (rest & 0x7f) as u8;
+		rest >>= 7;
+		// done once the remaining bits only repeat the sign bit of this byte
+		if (rest == 0 and (low & 0x40) == 0) or (rest == -1 and (low & 0x40) != 0) {
+			put_byte(w, low);
+			return;
+		}
+		put_byte(w, low | 0x80);
+	}
+}
+
+fn put_le(w : *CWriter, value : u64, bytes : i32) : void {
+	var rest = value;
+	for i in 0..bytes {
+		put_byte(w, (rest & 0xff) as u8);
+		rest >>= 8;
+	}
+}
+
+// A length followed by the bytes: names and the contents of sections.
+fn put_sized(w : *CWriter, bytes : []const u8) : void {
+	put_uleb(w, bytes.length as u64);
+	put_view(w, bytes);
+}
+
+fn put_section(w : *CWriter, id : u8, body : *CWriter) : void {
+	put_byte(w, id);
+	put_sized(w, cw_text(body));
+}
+
+fn put_i32_const(w : *CWriter, value : i32) : void {
+	put_byte(w, W_I32_CONST);
+	put_sleb(w, value as i64);
+}
+
+fn put_i64_const(w : *CWriter, value : i64) : void {
+	put_byte(w, W_I64_CONST);
+	put_sleb(w, value);
+}
+
+// an instruction with one index: locals, globals, calls and branches
+fn put_indexed(w : *CWriter, opcode : u8, index : u32) : void {
+	put_byte(w, opcode);
+	put_uleb(w, index as u64);
+}
+
+fn put_local_get(w : *CWriter, index : u32) : void { put_indexed(w, W_LOCAL_GET, index); }
+fn put_local_set(w : *CWriter, index : u32) : void { put_indexed(w, W_LOCAL_SET, index); }
+fn put_local_tee(w : *CWriter, index : u32) : void { put_indexed(w, W_LOCAL_TEE, index); }
+fn put_call(w : *CWriter, index : u32) : void { put_indexed(w, W_CALL, index); }
+
+// A load or store. The alignment is only a hint, so none is promised.
+fn put_access(w : *CWriter, opcode : u8, offset : u32) : void {
+	put_byte(w, opcode);
+	put_byte(w, 0);
+	put_uleb(w, offset as u64);
+}
+
+fn put_prefixed(w : *CWriter, opcode : u8) : void {
+	put_byte(w, W_PREFIX);
+	put_byte(w, opcode);
+}
+
+// takes the destination, the source and the size from the stack
+fn put_memory_copy(w : *CWriter) : void {
+	put_prefixed(w, W_MEMORY_COPY);
+	put_byte(w, 0);
+	put_byte(w, 0);
+}
+
+// takes the destination, the byte and the size from the stack
+fn put_memory_fill(w : *CWriter) : void {
+	put_prefixed(w, W_MEMORY_FILL);
+	put_byte(w, 0);
+}
+
+fn put_if(w : *CWriter) : void {
+	put_byte(w, W_IF);
+	put_byte(w, WT_EMPTY);
+}
+
+fn put_end(w : *CWriter) : void { put_byte(w, W_END); }

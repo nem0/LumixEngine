@@ -16,16 +16,20 @@ import "ssa/lower_stmt"
 import "ssa/opt"
 import "ssa/emit_bc"
 import "ssa/emit_c"
+import "wasm/codegen"
 import "ssa/verify"
 import "formatter"
 import "std:mem" as mem
 import "native/codegen"
 import "native/codeview"
+import "native/hotpatch"
 
 struct CModule {
 	host : *ex_host;
 	ast : Module;
 	checker : Checker;
+	import_context : CImportResolver;
+	import_resolver : ImportResolver;
 }
 
 struct CImportResolver {
@@ -139,17 +143,23 @@ export fn evoxc_set_root_import_name(optional : ?*CModule, name : ex_string_view
 	m.ast.root_import_name = copy_string(m.ast.arena, string_from_view(name));
 }
 
+export fn evoxc_set_target_os(optional : ?*CModule, os : i32) : void {
+	const m = optional else return;
+	m.ast.target_os = os == 2 ? TargetOS.WASM : (os == 1 ? TargetOS.LINUX : TargetOS.WINDOWS);
+}
+
 export fn ex_module_add_root(optional : ?*CModule, source : ex_string_view, source_name : ex_string_view, import_resolver : cptr, userdata : cptr) : ex_result {
 	const m = optional else return .EX_RESULT_FAILURE;
 	if ex_module_parse(m, source, source_name) != .EX_RESULT_OK { return .EX_RESULT_FAILURE; }
-	var context : CImportResolver = undefined;
-	context.callback = import_resolver as extern fn(cptr, ex_string_view, ex_string_view, *ex_string_view) : i32;
-	context.userdata = userdata;
-	var resolver : ImportResolver = undefined;
-	resolver.resolve = (ex_self_capi_resolve_import as cptr) as extern fn(cptr, ex_string_view, ex_string_view, *ex_string_view) : bool;
-	resolver.user_data = (&context) as cptr;
 	var active : ?*ImportResolver = null;
-	if import_resolver != null { active = &resolver; }
+	if import_resolver != null {
+		m.import_context.callback = import_resolver as extern fn(cptr, ex_string_view, ex_string_view, *ex_string_view) : i32;
+		m.import_context.userdata = userdata;
+		m.import_resolver.resolve = (ex_self_capi_resolve_import as cptr) as extern fn(cptr, ex_string_view, ex_string_view, *ex_string_view) : bool;
+		m.import_resolver.user_data = (&m.import_context) as cptr;
+		active = &m.import_resolver;
+	}
+	m.checker.import_resolver = active;
 	if not resolve_imports_parallel(&m.checker, active) { return .EX_RESULT_FAILURE; }
 	return .EX_RESULT_OK;
 }
@@ -252,7 +262,7 @@ export fn evoxc_emit_c(module : ?*CModule, target : ?*ex_host, optimize : bool, 
 	defer ex_default_arena_destroy(&scratch);
 	var workers = worker_arenas_create(host, &scratch);
 	defer worker_arenas_destroy(&workers);
-	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, workers.out, workers.scratch, workers.count, LowerOptions { true, false, false });
+	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, workers.out, workers.scratch, workers.count, LowerOptions { true, false, false, null, null });
 	var result = ex_result.EX_RESULT_FAILURE;
 	var verified = verify_or_dump(mod, host);
 	if verified and optimize {
@@ -267,10 +277,28 @@ export fn evoxc_emit_c(module : ?*CModule, target : ?*ex_host, optimize : bool, 
 	return result;
 }
 
+// A WebAssembly module, see wasm/codegen.evox.
+export fn evoxc_emit_wasm(module : ?*CModule, target : ?*ex_host, write_fn : cptr, userdata : cptr) : ex_result {
+	const m = module else return .EX_RESULT_FAILURE;
+	const host = target else return .EX_RESULT_FAILURE;
+	if write_fn == null { return .EX_RESULT_FAILURE; }
+	var scratch : ex_arena = undefined;
+	ex_default_arena_create(&scratch);
+	defer ex_default_arena_destroy(&scratch);
+	var workers = worker_arenas_create(host, &scratch);
+	defer worker_arenas_destroy(&workers);
+	// traps and panics report file and line
+	const mod = lower_native(&m.ast, host, &scratch, &workers, false);
+	if optimize_native(mod, host, &workers, true) and ssa_emit_wasm(mod, host, &scratch, write_fn, userdata) {
+		return .EX_RESULT_OK;
+	}
+	return .EX_RESULT_FAILURE;
+}
+
 // With debug info the types keep their names and the variables their own memory: the lowering
 // records both, and the module is not optimized.
 fn lower_native(module : *Module, host : *ex_host, arena : *ex_arena, workers : *WorkerArenas, debug : bool) : *ssa.Module {
-	const options = LowerOptions { not debug, debug, false };
+	const options = LowerOptions { not debug, debug, false, null, null };
 	const mod = ssa_lower_module_parallel(module, host, arena, workers.out, workers.scratch, workers.count, options);
 	// lowering with debug_info collects units and locations itself
 	if not debug { collect_debug_locations(module, host, arena, mod); }
@@ -299,17 +327,18 @@ export fn evoxc_emit_obj(module : ?*CModule, target : ?*ex_host, write_fn : cptr
 	var debug = NativeDebug { source_path, source_userdata };
 	var debug_info : ?*NativeDebug = null;
 	if source_path != null { debug_info = &debug; }
-	if optimize_native(mod, host, &workers, source_path == null) and ssa_emit_native_parallel(mod, host, &scratch, workers.out, workers.scratch, workers.count, write_fn, userdata, null, debug_info) {
+	if optimize_native(mod, host, &workers, source_path == null) and ssa_emit_native_parallel(mod, host, &scratch, workers.out, workers.scratch, workers.count, write_fn, userdata, null, debug_info, null) {
 		result = .EX_RESULT_OK;
 	}
 	return result;
 }
 
-// Writes the object and the import library that link into an executable on their own.
-export fn evoxc_emit_exe(module : ?*CModule, target : ?*ex_host, dlls : *const [16]ex_string_view, dll_count : i32, write_fn : cptr, userdata : cptr, lib_write_fn : cptr, lib_userdata : cptr, source_path : cptr, source_userdata : cptr) : ex_result {
+// Writes the object and the import library that link into an executable. `static_lib_fn` is called
+// with every static library named by `extern`, which the linker needs too.
+export fn evoxc_emit_exe(module : ?*CModule, target : ?*ex_host, dlls : *const [16]ex_string_view, dll_count : i32, write_fn : cptr, userdata : cptr, lib_write_fn : cptr, lib_userdata : cptr, static_lib_fn : cptr, static_lib_userdata : cptr, source_path : cptr, source_userdata : cptr) : ex_result {
 	const m = module else return .EX_RESULT_FAILURE;
 	const host = target else return .EX_RESULT_FAILURE;
-	if write_fn == null or lib_write_fn == null { return .EX_RESULT_FAILURE; }
+	if write_fn == null or lib_write_fn == null or static_lib_fn == null { return .EX_RESULT_FAILURE; }
 	if dll_count < 0 or dll_count > 16 { return .EX_RESULT_INVALID_ARGUMENT; }
 	var scratch : ex_arena = undefined;
 	ex_default_arena_create(&scratch);
@@ -319,6 +348,7 @@ export fn evoxc_emit_exe(module : ?*CModule, target : ?*ex_host, dlls : *const [
 	var exe : NativeExe = undefined;
 	exe.dlls.init_cap(&scratch, 16);
 	for i in 0..dll_count { _ = exe.dlls.push(string_from_view(dlls.*[i])); }
+	exe.static_libs.init_cap(&scratch, 8);
 	exe.lib_write = lib_write_fn;
 	exe.lib_userdata = lib_userdata;
 	const mod = lower_native(&m.ast, host, &scratch, &workers, source_path != null);
@@ -326,10 +356,112 @@ export fn evoxc_emit_exe(module : ?*CModule, target : ?*ex_host, dlls : *const [
 	var debug = NativeDebug { source_path, source_userdata };
 	var debug_info : ?*NativeDebug = null;
 	if source_path != null { debug_info = &debug; }
-	if optimize_native(mod, host, &workers, source_path == null) and ssa_emit_native_parallel(mod, host, &scratch, workers.out, workers.scratch, workers.count, write_fn, userdata, &exe, debug_info) {
+	if optimize_native(mod, host, &workers, source_path == null) and ssa_emit_native_parallel(mod, host, &scratch, workers.out, workers.scratch, workers.count, write_fn, userdata, &exe, debug_info, null) {
 		result = .EX_RESULT_OK;
+		const report = static_lib_fn as extern fn(cptr, cptr, u64) : void;
+		for i in 0..exe.static_libs.size {
+			const name = exe.static_libs.get(i);
+			report(static_lib_userdata, (name as []byte) as cptr, name.length as u64);
+		}
 	}
 	return result;
+}
+
+export fn hp_skip_existing_global_init(userdata : cptr, unit : ex_string_view, name : ex_string_view) : bool {
+	const manifest = from_cptr(userdata, HpManifest);
+	return hp_manifest_find_global(manifest, string_from_view(unit), string_from_view(name)) >= 0;
+}
+
+fn optimize_hotpatch(mod : *ssa.Module, host : *ex_host, workers : *WorkerArenas, optimize : bool) : bool {
+	if not verify_or_dump(mod, host) { return false; }
+	if not optimize { return true; }
+	// Disable inlining in hotpatch builds so every function remains independently patchable.
+	ssa_optimize_module_parallel(mod, host, workers.out, workers.scratch, workers.count, false);
+	return verify_or_dump(mod, host);
+}
+
+// Writes a hot-patchable executable object, import library, and baseline .evoxhp manifest.
+export fn evoxc_emit_hotpatch_exe(module : ?*CModule, target : ?*ex_host, dlls : *const [16]ex_string_view, dll_count : i32, write_fn : cptr, userdata : cptr, lib_write_fn : cptr, lib_userdata : cptr, static_lib_fn : cptr, static_lib_userdata : cptr, manifest_write_fn : cptr, manifest_userdata : cptr, source_path : cptr, source_userdata : cptr) : ex_result {
+	const m = module else return .EX_RESULT_FAILURE;
+	const host = target else return .EX_RESULT_FAILURE;
+	if write_fn == null or lib_write_fn == null or static_lib_fn == null or manifest_write_fn == null { return .EX_RESULT_FAILURE; }
+	if dll_count < 0 or dll_count > 16 { return .EX_RESULT_INVALID_ARGUMENT; }
+	var scratch : ex_arena = undefined;
+	ex_default_arena_create(&scratch);
+	defer ex_default_arena_destroy(&scratch);
+	var workers = worker_arenas_create(host, &scratch);
+	defer worker_arenas_destroy(&workers);
+	var exe : NativeExe = undefined;
+	exe.dlls.init_cap(&scratch, 16);
+	for i in 0..dll_count { _ = exe.dlls.push(string_from_view(dlls.*[i])); }
+	exe.static_libs.init_cap(&scratch, 8);
+	exe.lib_write = lib_write_fn;
+	exe.lib_userdata = lib_userdata;
+	// Always lower with debug_info = true so global_debug and type_info are available for diffing.
+	const mod = lower_native(&m.ast, host, &scratch, &workers, true);
+	if not optimize_hotpatch(mod, host, &workers, source_path == null) { return .EX_RESULT_FAILURE; }
+	var hp : NativeHotpatch = undefined;
+	var manifest : HpManifest = undefined;
+	hp_build_host_plan(mod, &scratch, &hp, &manifest);
+	var debug = NativeDebug { source_path, source_userdata };
+	var debug_info : ?*NativeDebug = null;
+	if source_path != null { debug_info = &debug; }
+	if not ssa_emit_native_parallel(mod, host, &scratch, workers.out, workers.scratch, workers.count, write_fn, userdata, &exe, debug_info, &hp) {
+		return .EX_RESULT_FAILURE;
+	}
+	if not hp_manifest_write(&manifest, manifest_write_fn, manifest_userdata) { return .EX_RESULT_FAILURE; }
+	const report = static_lib_fn as extern fn(cptr, cptr, u64) : void;
+	for i in 0..exe.static_libs.size {
+		const name = exe.static_libs.get(i);
+		report(static_lib_userdata, (name as []byte) as cptr, name.length as u64);
+	}
+	return .EX_RESULT_OK;
+}
+
+// Diffs against `base_manifest` and writes a hotpatch DLL object, import library, and updated manifest.
+export fn evoxc_emit_hotpatch_dll(module : ?*CModule, target : ?*ex_host, dlls : *const [16]ex_string_view, dll_count : i32, base_manifest_data : cptr, base_manifest_size : u64, write_fn : cptr, userdata : cptr, lib_write_fn : cptr, lib_userdata : cptr, static_lib_fn : cptr, static_lib_userdata : cptr, manifest_write_fn : cptr, manifest_userdata : cptr, source_path : cptr, source_userdata : cptr, out_gen : *u32, out_patched_count : *u32) : ex_result {
+	const m = module else return .EX_RESULT_FAILURE;
+	const host = target else return .EX_RESULT_FAILURE;
+	if write_fn == null or lib_write_fn == null or static_lib_fn == null or manifest_write_fn == null or base_manifest_data == null { return .EX_RESULT_FAILURE; }
+	if dll_count < 0 or dll_count > 16 { return .EX_RESULT_INVALID_ARGUMENT; }
+	var scratch : ex_arena = undefined;
+	ex_default_arena_create(&scratch);
+	defer ex_default_arena_destroy(&scratch);
+	var base_manifest : HpManifest = undefined;
+	if not hp_manifest_read(base_manifest_data, base_manifest_size, &scratch, &base_manifest) {
+		hp_report(host, "invalid or incompatible .evoxhp manifest", "", "");
+		return .EX_RESULT_FAILURE;
+	}
+	var workers = worker_arenas_create(host, &scratch);
+	defer worker_arenas_destroy(&workers);
+	var exe : NativeExe = undefined;
+	exe.dlls.init_cap(&scratch, 16);
+	for i in 0..dll_count { _ = exe.dlls.push(string_from_view(dlls.*[i])); }
+	exe.static_libs.init_cap(&scratch, 8);
+	exe.lib_write = lib_write_fn;
+	exe.lib_userdata = lib_userdata;
+	const lower_opts = LowerOptions { false, true, false, hp_skip_existing_global_init as cptr, (&base_manifest) as cptr };
+	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, workers.out, workers.scratch, workers.count, lower_opts);
+	if not optimize_hotpatch(mod, host, &workers, source_path == null) { return .EX_RESULT_FAILURE; }
+	var hp : NativeHotpatch = undefined;
+	var next_manifest : HpManifest = undefined;
+	if not hp_build_patch_plan(mod, host, &scratch, &base_manifest, &hp, &next_manifest) { return .EX_RESULT_FAILURE; }
+	out_gen.* = hp.generation;
+	out_patched_count.* = hp.patched_count + (hp.has_new_globals ? 1 as u32 : 0 as u32);
+	if hp.patched_count == 0 and not hp.has_new_globals { return .EX_RESULT_OK; }
+	var debug = NativeDebug { source_path, source_userdata };
+	var debug_info : ?*NativeDebug = null;
+	if source_path != null { debug_info = &debug; }
+	if not ssa_emit_native_parallel(mod, host, &scratch, workers.out, workers.scratch, workers.count, write_fn, userdata, &exe, debug_info, &hp) {
+		return .EX_RESULT_FAILURE;
+	}
+	if not hp_manifest_write(&next_manifest, manifest_write_fn, manifest_userdata) { return .EX_RESULT_FAILURE; }
+	const report = static_lib_fn as extern fn(cptr, cptr, u64) : void;
+	for i in 0..exe.static_libs.size {
+		const name = exe.static_libs.get(i);
+		report(static_lib_userdata, (name as []byte) as cptr, name.length as u64);
+	}
+	return .EX_RESULT_OK;
 }
 
 export fn evoxc_format_source(source : ex_string_view, scratch : ?*ex_arena, output : ?*ex_string_view) : ex_result {
@@ -353,7 +485,7 @@ export fn ex_bytecode_compile(module : ?*CModule, target : ?*ex_host, options : 
 	defer ex_default_arena_destroy(&scratch);
 	var workers = worker_arenas_create(host, &scratch);
 	defer worker_arenas_destroy(&workers);
-	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, workers.out, workers.scratch, workers.count, LowerOptions { false, true, true });
+	const mod = ssa_lower_module_parallel(&m.ast, host, &scratch, workers.out, workers.scratch, workers.count, LowerOptions { false, true, true, null, null });
 	var bc : ?*ex_bytecode = null;
 	var optimize = false;
 	if const requested = options { optimize = requested.optimize; }

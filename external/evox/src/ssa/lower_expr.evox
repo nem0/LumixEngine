@@ -224,6 +224,10 @@ fn lower_identifier(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 			const ptr = emit_load(l, base_ptr, ssa.TYPE_PTR, 0);
 			return load_or_addr(l, ptr, expr.resolved_type, as_rvalue);
 		}
+		if local.ast_type.kind == .INTERFACE and expr.resolved_type.kind != .INTERFACE {
+			const data_ptr = emit_load(l, base_ptr, ssa.TYPE_PTR, 0);
+			return as_result(l, data_ptr, ssa.TYPE_PTR, as_rvalue);
+		}
 		const offset = payload_offset(local.ast_type, expr.resolved_type);
 		return load_or_addr(l, emit_ptr_offset(l, base_ptr, offset), expr.resolved_type, as_rvalue);
 	}
@@ -278,6 +282,30 @@ fn lower_direct_call(l : *Lowerer, expr : *Expression, call : *CallExpression, t
 
 fn lower_call(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	const call = cast(expr, CallExpression);
+	if call.callee.kind == .MEMBER {
+		const member = cast(call.callee, MemberExpression);
+		if member.interface_method_index >= 0 {
+			const recv_expr = member.expression else panic("interface call without receiver");
+			const recv_val = lower_expr(l, recv_expr, true);
+			const data_ptr = emit_extract(l, recv_val, ssa.TYPE_PTR, 0);
+			const vtable_ptr = emit_extract(l, recv_val, ssa.TYPE_PTR, 8);
+			const fn_idx = emit_load(l, vtable_ptr, ssa.TYPE_U32, (8 + member.interface_method_index * 4) as u32);
+			const fn_type = cast(call.callee.resolved_type, FunctionResolvedType);
+			var args : List(u32) = undefined;
+			args.init(l.scratch);
+			_ = args.push(data_ptr);
+			for i in 0..call.args.size {
+				const param = fn_type.params.at(i);
+				if param.is_comptime { continue; }
+				_ = args.push(lower_implicit_conversion(l, call.args.get(i), param.value_type));
+			}
+			l.mod.uses_fn_table = true;
+			const result_type = lower_type(l, expr.resolved_type);
+			const result = emit_call(l, .CALL_INDIRECT, result_type, 0, fn_idx, &args);
+			if as_rvalue or result_type == ssa.TYPE_VOID { return result; }
+			return materialize_to_ptr(l, result, result_type);
+		}
+	}
 	var target = call.resolved_fn;
 	if target == null and call.callee.kind == .IDENTIFIER {
 		const id = cast(call.callee, IdentifierExpression);
@@ -401,10 +429,16 @@ fn lower_sequence_literal(l : *Lowerer, expr : *Expression, as_rvalue : bool) : 
 
 fn lower_cast(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	const ce = cast(expr, CastExpression);
-	const inner = lower_expr(l, ce.expression, true);
 	const to = expr.resolved_type;
-	const dst = lower_type(l, to);
 	const from = ce.expression.resolved_type;
+	const to_is_iface = to.kind == .INTERFACE or (to.kind == .NULLABLE and cast(to, NullableResolvedType).inner.kind == .INTERFACE);
+	const from_is_iface = from.kind == .INTERFACE or (from.kind == .NULLABLE and cast(from, NullableResolvedType).inner.kind == .INTERFACE);
+	if to_is_iface and not from_is_iface {
+		const coerced = lower_implicit_conversion(l, ce.expression, to);
+		return as_result(l, coerced, lower_type(l, to), as_rvalue);
+	}
+	const inner = lower_expr(l, ce.expression, true);
+	const dst = lower_type(l, to);
 	if is_kind(from, .CPTR) and is_kind(to, .NULLABLE) {
 		if is_pointer_payload(cast(to, NullableResolvedType).inner) {
 			return as_result(l, inner, ssa.TYPE_PTR, as_rvalue);
@@ -537,6 +571,10 @@ fn lower_binary(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 
 	const lhs = lower_expr(l, be.lhs, true);
 	if be.op == .IS {
+		if be.lhs.resolved_type.kind == .INTERFACE {
+			const test = emit_interface_type_eq(l, lhs, unwrap_meta(be.rhs.resolved_type));
+			return as_result(l, test, ssa.TYPE_BOOL, as_rvalue);
+		}
 		const tag = emit_extract(l, lhs, ssa.TYPE_I32, 0);
 		const expected = emit_const_int(l, ssa.TYPE_I32, be.union_member_index as u64);
 		return as_result(l, emit_binary(l, .EQ, ssa.TYPE_BOOL, tag, expected), ssa.TYPE_BOOL, as_rvalue);
@@ -599,6 +637,32 @@ fn lower_expr(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	return result;
 }
 
+// the checker leaves an array argument as an array
+fn lower_panic_part(l : *Lowerer, message : *Expression) : u32 {
+	if message.resolved_type.kind != .ARRAY { return lower_implicit_conversion(l, message, message.resolved_type); }
+	const array = cast(message.resolved_type, ArrayResolvedType);
+	const pointer = lower_expr(l, message, false);
+	const length = emit_const_int(l, ssa.TYPE_I64, array.size as u64);
+	return emit_binary(l, .SLICE_MAKE, ssa.add_slice_type(l.mod, ssa.TYPE_U8), pointer, length);
+}
+
+// PANIC takes a single argument as a slice value. Several are stored next to each other in the
+// frame: PANIC then takes their address, with their number in `aux`.
+fn lower_panic(l : *Lowerer, expr : *PanicExpression) : void {
+	const count = expr.messages.size as u32;
+	if count == 1 {
+		_ = emit_unary(l, .PANIC, ssa.TYPE_VOID, lower_panic_part(l, expr.messages.get(0)));
+		return;
+	}
+	var parts : List(u32) = undefined;
+	parts.init(l.scratch);
+	for i in 0..expr.messages.size { _ = parts.push(lower_panic_part(l, expr.messages.get(i))); }
+
+	const slot = emit_temp(l, ssa.add_aggregate_type(l.mod, count * 16, 8), no_type());
+	for i in 0..parts.size { emit_store(l, slot, parts.get(i), i as u32 * 16); }
+	_ = emit_op(l, .PANIC, ssa.TYPE_VOID, slot, ssa.INVALID_VAL, count);
+}
+
 fn lower_expr_inner(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 	if l.block_terminated { return ssa.INVALID_VAL; }
 
@@ -641,9 +705,7 @@ fn lower_expr_inner(l : *Lowerer, expr : *Expression, as_rvalue : bool) : u32 {
 			return as_result(l, emit_const_func(l, index, ssa.TYPE_U32), ssa.TYPE_U32, as_rvalue);
 		case .IDENTIFIER: return lower_identifier(l, expr, as_rvalue);
 		case .PANIC:
-			const message = cast(expr, PanicExpression).message;
-			const text = lower_implicit_conversion(l, message, message.resolved_type);
-			_ = emit_unary(l, .PANIC, ssa.TYPE_VOID, text);
+			lower_panic(l, cast(expr, PanicExpression));
 			emit_unreachable(l);
 			return ssa.INVALID_VAL;
 		case .CALL: return lower_call(l, expr, as_rvalue);

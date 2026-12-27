@@ -50,6 +50,21 @@ fn resolve_ufcs_call_target(c : *Checker, unit : *Unit, call : *CallExpression) 
 	var receiver_type = object.resolved_type;
 	if receiver_type.kind == .POINTER { receiver_type = cast(receiver_type, PointerResolvedType).inner; }
 
+	// Built-in methods on coroutine frame structs (`resume`, `cancel`, `is_done`).
+	if receiver_type.kind == .STRUCT {
+		const st_decl = cast(receiver_type, StructResolvedType).decl;
+		if st_decl.is_coro_frame {
+			var coro_fn : ?*FunctionExpression = null;
+			if member.name.value == "resume" { coro_fn = st_decl.coro_resume_fn; }
+			else if member.name.value == "cancel" { coro_fn = st_decl.coro_cancel_fn; }
+			else if member.name.value == "is_done" { coro_fn = st_decl.coro_is_done_fn; }
+			if const cf = coro_fn {
+				const cf_type = as_function_type(cf.base.resolved_type) else return zero;
+				return CallTarget { cf_type, cf, st_decl.cached_owner, 1 };
+			}
+		}
+	}
+
 	// The receiver's namespace wins; lexical lookup is only a fallback.
 	var ref : SymbolRef = zero;
 	if const namespace_unit = find_type_namespace_unit(receiver_type) {
@@ -125,6 +140,27 @@ fn resolve_call_target(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext,
 		}
 	}
 	else if call.callee.kind == .MEMBER {
+		const member = cast(call.callee, MemberExpression);
+		if const obj = member.expression {
+			// Check for interface method call on `*Interface` / `*const Interface` before member lookup.
+			c.suppress_errors += 1;
+			const probed = check_expr(c, unit, ctx, obj, no_type());
+			c.suppress_errors -= 1;
+			if const recv = probed {
+				if recv.resolved_type.kind == .INTERFACE {
+					const iface = cast(recv.resolved_type, InterfaceResolvedType);
+					const m_idx = find_interface_method(iface, member.name.value);
+					if m_idx < 0 {
+						error_format(c, call.base.token, `Interface {recv.resolved_type} has no function '{member.name.value}'`);
+						return zero;
+					}
+					const method = iface.methods.at(m_idx);
+					member.interface_method_index = m_idx;
+					member.base.resolved_type = as_type(method.fn_type);
+					return CallTarget { method.fn_type, null, null, 0 };
+				}
+			}
+		}
 		var lookup : MemberLookupResult = undefined;
 		lookup.missing = false;
 		lookup.symbol = zero;

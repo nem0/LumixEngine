@@ -46,6 +46,7 @@ struct UsageFlags {
 	fn_table : bool;
 	math_hdr : bool;
 	leading_zeros : bool;
+	atomics : bool;
 }
 
 struct CEmitter {
@@ -159,6 +160,25 @@ fn builtin_mem_c_name(name : []const u8) : []const u8 {
 	return "";
 }
 
+fn builtin_atomic_c_name(name : []const u8) : []const u8 {
+	match name {
+		case "atomic_load_i32": return "ex_c_atomic_load_i32";
+		case "atomic_load_i64": return "ex_c_atomic_load_i64";
+		case "atomic_store_i32": return "ex_c_atomic_store_i32";
+		case "atomic_store_i64": return "ex_c_atomic_store_i64";
+		case "atomic_exchange_i32": return "ex_c_atomic_exchange_i32";
+		case "atomic_exchange_i64": return "ex_c_atomic_exchange_i64";
+		case "atomic_cas_i32": return "ex_c_atomic_cas_i32";
+		case "atomic_cas_i64": return "ex_c_atomic_cas_i64";
+		case "atomic_add_i32": return "ex_c_atomic_add_i32";
+		case "atomic_add_i64": return "ex_c_atomic_add_i64";
+		case "atomic_fence": return "ex_c_atomic_fence";
+		case "atomic_pause": return "ex_c_atomic_pause";
+		case: return "";
+	}
+	return "";
+}
+
 fn emit_type_of(e : *CEmitter, id : u32) : *ssa.Type { return ssa.get_type(e.mod, id); }
 fn function_at(e : *CEmitter, index : i32) : ?*ssa.Function { return e.mod.functions.at(index).*; }
 
@@ -166,6 +186,7 @@ fn scan_builtin_call(e : *CEmitter, callee : *ssa.Function) : void {
 	const name = callee.name;
 	if name == "leading_zeros" { e.use_flags.leading_zeros = true; return; }
 	if builtin_math_c_name(name).length > 0 { e.use_flags.math_hdr = true; return; }
+	if builtin_atomic_c_name(name).length > 0 { e.use_flags.atomics = true; return; }
 	if builtin_mem_c_name(name).length == 0 { return; }
 	e.use_flags.slice_type = true;
 	match name {
@@ -375,6 +396,15 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 		ln(w, "	abort();");
 		ln(w, "}");
 		nl(w);
+		ln(w, "EX_C_NORETURN static void ex_c_panic_parts(const ex_c_slice* parts, int count) {");
+		ln(w, "	fputs(\"evox panic: \", stderr);");
+		ln(w, "	for (int i = 0; i < count; ++i) {");
+		ln(w, "		if (parts[i].length > 0) fwrite(parts[i].data, 1, (size_t)parts[i].length, stderr);");
+		ln(w, "	}");
+		ln(w, "	fputc('\\n', stderr);");
+		ln(w, "	abort();");
+		ln(w, "}");
+		nl(w);
 	}
 	if u.slice_sub {
 		ln(w, "static ex_c_slice ex_c_slice_sub(uint8_t* base, int64_t src_len, int64_t begin, int64_t end, uint32_t elem_size) {");
@@ -483,6 +513,36 @@ fn emit_runtime_helpers(e : *CEmitter) : void {
 		ln(w, "}");
 		nl(w);
 	}
+	if u.atomics {
+		ln(w, "#ifdef _MSC_VER");
+		ln(w, "static __forceinline int32_t ex_c_atomic_load_i32(const int32_t* p) { int32_t v = *(const volatile int32_t*)p; _ReadWriteBarrier(); return v; }");
+		ln(w, "static __forceinline int64_t ex_c_atomic_load_i64(const int64_t* p) { int64_t v = *(const volatile int64_t*)p; _ReadWriteBarrier(); return v; }");
+		ln(w, "static __forceinline void ex_c_atomic_store_i32(int32_t* p, int32_t v) { _InterlockedExchange((volatile long*)p, v); }");
+		ln(w, "static __forceinline void ex_c_atomic_store_i64(int64_t* p, int64_t v) { _InterlockedExchange64((volatile long long*)p, v); }");
+		ln(w, "static __forceinline int32_t ex_c_atomic_exchange_i32(int32_t* p, int32_t v) { return _InterlockedExchange((volatile long*)p, v); }");
+		ln(w, "static __forceinline int64_t ex_c_atomic_exchange_i64(int64_t* p, int64_t v) { return _InterlockedExchange64((volatile long long*)p, v); }");
+		ln(w, "static __forceinline int32_t ex_c_atomic_cas_i32(int32_t* p, int32_t e, int32_t d) { return _InterlockedCompareExchange((volatile long*)p, d, e); }");
+		ln(w, "static __forceinline int64_t ex_c_atomic_cas_i64(int64_t* p, int64_t e, int64_t d) { return _InterlockedCompareExchange64((volatile long long*)p, d, e); }");
+		ln(w, "static __forceinline int32_t ex_c_atomic_add_i32(int32_t* p, int32_t v) { return _InterlockedExchangeAdd((volatile long*)p, v); }");
+		ln(w, "static __forceinline int64_t ex_c_atomic_add_i64(int64_t* p, int64_t v) { return _InterlockedExchangeAdd64((volatile long long*)p, v); }");
+		ln(w, "static __forceinline void ex_c_atomic_fence(void) { _mm_mfence(); }");
+		ln(w, "static __forceinline void ex_c_atomic_pause(void) { _mm_pause(); }");
+		ln(w, "#else");
+		ln(w, "static inline int32_t ex_c_atomic_load_i32(const int32_t* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }");
+		ln(w, "static inline void ex_c_atomic_store_i32(int32_t* p, int32_t v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }");
+		ln(w, "static inline int32_t ex_c_atomic_exchange_i32(int32_t* p, int32_t v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }");
+		ln(w, "static inline int32_t ex_c_atomic_cas_i32(int32_t* p, int32_t e, int32_t d) { __atomic_compare_exchange_n(p, &e, d, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return e; }");
+		ln(w, "static inline int32_t ex_c_atomic_add_i32(int32_t* p, int32_t v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }");
+		ln(w, "static inline int64_t ex_c_atomic_load_i64(const int64_t* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }");
+		ln(w, "static inline void ex_c_atomic_store_i64(int64_t* p, int64_t v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }");
+		ln(w, "static inline int64_t ex_c_atomic_exchange_i64(int64_t* p, int64_t v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }");
+		ln(w, "static inline int64_t ex_c_atomic_cas_i64(int64_t* p, int64_t e, int64_t d) { __atomic_compare_exchange_n(p, &e, d, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return e; }");
+		ln(w, "static inline int64_t ex_c_atomic_add_i64(int64_t* p, int64_t v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }");
+		ln(w, "static inline void ex_c_atomic_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }");
+		ln(w, "static inline void ex_c_atomic_pause(void) { __builtin_ia32_pause(); }");
+		ln(w, "#endif");
+		nl(w);
+	}
 	if u.cstr_bytes {
 		ln(w, "static ex_c_slice ex_c_cstr_bytes(const char* s) {");
 		ln(w, "	ex_c_slice r = { (uint8_t*)s, s ? (int64_t)strlen(s) : 0 };");
@@ -496,6 +556,11 @@ fn emit_preamble(e : *CEmitter) : void {
 	const w = &e.w;
 	const u = &e.use_flags;
 	ln(w, "/* Generated by Evox SSA -> C99 emitter. Do not edit manually. */");
+	ln(w, "#ifndef _MSC_VER");
+	ln(w, "#ifndef _XOPEN_SOURCE");
+	ln(w, "#define _XOPEN_SOURCE 700");
+	ln(w, "#endif");
+	ln(w, "#endif");
 	ln(w, "#include <stdint.h>");
 	ln(w, "#include <stddef.h>");
 	ln(w, "#include <stdbool.h>");
@@ -504,6 +569,11 @@ fn emit_preamble(e : *CEmitter) : void {
 	if u.trap or u.panic_fn or u.mem_alloc or u.mem_free { ln(w, "#include <stdlib.h>"); }
 	if u.math_hdr { ln(w, "#include <math.h>"); }
 	if u.leading_zeros {
+		ln(w, "#ifdef _MSC_VER");
+		ln(w, "#include <intrin.h>");
+		ln(w, "#endif");
+	}
+	if u.atomics {
 		ln(w, "#ifdef _MSC_VER");
 		ln(w, "#include <intrin.h>");
 		ln(w, "#endif");
@@ -851,7 +921,7 @@ fn emit_func_signature(e : *CEmitter, f : *ssa.Function, is_proto : bool) : void
 }
 
 fn is_standard_header_func(name : []const u8) : bool {
-	const words : []const u8 = " puts putchar fopen fclose fread fwrite fseek ftell fflush fputs remove malloc calloc realloc free abort exit memcpy memmove memset memcmp strlen strcmp memchr strtod _fcvt_s ";
+	const words : []const u8 = " puts putchar fopen fclose fread fwrite fseek ftell fflush fputs remove malloc calloc realloc free abort exit system realpath memcpy memmove memset memcmp strlen strcmp memchr strtod _fcvt_s ";
 	return word_in_list(words, name);
 }
 
@@ -949,7 +1019,7 @@ fn ssa_emit_c_stream(
 		cw_init_cap(&e.prim_writers[pt], arena, 256);
 		e.prim_on_line[pt] = 0;
 	}
-	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
+	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
 	for i in 0..mod.types.size { _ = e.type_emitted.push(false); }
 
 	scan_usage(&e);
@@ -1034,7 +1104,7 @@ fn ssa_emit_c(mod : *ssa.Module, host : *ex_host, arena : *ex_arena, export_macr
 		cw_init_cap(&e.prim_writers[pt], arena, 256);
 		e.prim_on_line[pt] = 0;
 	}
-	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
+	e.use_flags = UsageFlags { false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false };
 	for i in 0..mod.types.size { _ = e.type_emitted.push(false); }
 
 	scan_usage(&e);

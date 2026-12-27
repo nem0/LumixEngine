@@ -15,6 +15,7 @@
 		}
 	},
 	"contributes": {
+		"breakpoints": [{ "language": "evox" }],
 		"languages": [
 			{
 				"id": "evox",

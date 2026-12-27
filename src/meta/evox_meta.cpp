@@ -1656,22 +1656,13 @@ void emitEvoxReferenceEnum(OutputStream& out, Enum& e) {
 	out.add("};" OUT_ENDL OUT_ENDL);
 }
 
-// Span-returning functions become an iterator: Count and Get externs, an iterator struct and an entry function.
+// Span-returning functions become a generator coroutine: Count and Get externs and a `coro` entry function.
 // A module function takes the module as its first parameter. A component function takes its component as its first argument.
 void appendSpanParams(OutputStream& out, Function& f, StringView owner_type, bool owner_is_arg) {
 	if (!owner_is_arg) out.add("module : ", owner_type);
 	forEachArg(f.args, [&](const Arg& arg, bool is_first) {
 		if (!owner_is_arg || !is_first) out.add(", ");
 		out.add(arg.name, " : ");
-		if (owner_is_arg && is_first) out.add(owner_type);
-		else appendEvoxDeclArgType(out, arg);
-	});
-}
-
-void appendSpanFields(OutputStream& out, Function& f, StringView owner_type, bool owner_is_arg) {
-	if (!owner_is_arg) out.add("; module : ", owner_type);
-	forEachArg(f.args, [&](const Arg& arg, bool is_first) {
-		out.add("; ", arg.name, " : ");
 		if (owner_is_arg && is_first) out.add(owner_type);
 		else appendEvoxDeclArgType(out, arg);
 	});
@@ -1694,21 +1685,14 @@ void emitSpanIterator(OutputStream& out, Function& f, StringView owner_type, boo
 	out.add("extern fn ", name, "Get(");
 	appendSpanParams(out, f, owner_type, owner_is_arg);
 	out.add(", index : i32) : "); appendEvoxDeclType(out, element); out.add(";" OUT_ENDL);
-	out.add("struct ", name, "Iterator { next : fn(iter : *", name, "Iterator, out : *");
-	appendEvoxDeclType(out, element); out.add(") : bool");
-	appendSpanFields(out, f, owner_type, owner_is_arg);
-	out.add("; index : i32; }" OUT_ENDL);
-	out.add("fn ", name, "Next(iter : *", name, "Iterator, out : *");
-	appendEvoxDeclType(out, element); out.add(") : bool { iter.index += 1; if iter.index >= ", name, "Count(");
-	appendSpanArgNames(out, f, "iter.", owner_is_arg);
-	out.add(") { return false; } out.* = ", name, "Get(");
-	appendSpanArgNames(out, f, "iter.", owner_is_arg);
-	out.add(", iter.index); return true; }" OUT_ENDL);
-	out.add("fn ", name, "(");
+	out.add("coro ", name, "(");
 	appendSpanParams(out, f, owner_type, owner_is_arg);
-	out.add(") : ", name, "Iterator { return { ", name, "Next, ");
+	out.add(") yields "); appendEvoxDeclType(out, element);
+	out.add(" : void { const count = ", name, "Count(");
 	appendSpanArgNames(out, f, "", owner_is_arg);
-	out.add(", -1 }; }" OUT_ENDL);
+	out.add("); for i in 0..count { yield ", name, "Get(");
+	appendSpanArgNames(out, f, "", owner_is_arg);
+	out.add(", i); } }" OUT_ENDL);
 }
 
 void serializeCoreImports(MetaData& data) {

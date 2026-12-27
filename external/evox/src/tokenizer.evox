@@ -270,6 +270,7 @@ fn keyword_or_ident(t : *Tokenizer) : TokenType {
 						if t.src[s + 2] == 'y' { return .ANY; }
 					}
 				case 's': if len == 2 { return .AS; }
+				case 'w': return check_kw(t, 2, "ait", .AWAIT);
 				case:
 			}
 		case 'b':
@@ -283,6 +284,7 @@ fn keyword_or_ident(t : *Tokenizer) : TokenType {
 			match c1 {
 				case 'a': return check_kw(t, 2, "se", .CASE);
 				case 'o':
+					if len == 4 { return check_kw(t, 2, "ro", .CORO); }
 					if len >= 5 {
 						match t.src[s + 2] {
 							case 'm': return check_kw(t, 3, "ptime", .COMPTIME);
@@ -329,7 +331,9 @@ fn keyword_or_ident(t : *Tokenizer) : TokenType {
 				case '8': if len == 2 { return .I8; }
 				case 'f': if len == 2 { return .IF; }
 				case 'm': return check_kw(t, 2, "port", .IMPORT);
-				case 'n': if len == 2 { return .IN_KW; }
+				case 'n':
+					if len == 2 { return .IN_KW; }
+					if len == 9 { return check_kw(t, 2, "terface", .INTERFACE); }
 				case 's':
 					if len == 2 { return .IS; }
 					if len == 5 { return check_kw(t, 2, "ize", .ISIZE); }

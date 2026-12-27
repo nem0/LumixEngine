@@ -298,11 +298,11 @@ fn transition(list : *ID3D12GraphicsCommandList, resource : *ID3D12Resource, bef
 
 // `defer` releases everything in reverse order of creation, also on early returns.
 fn is_quit(event : os.Event) : bool {
-	return event.kind == .CLOSE or (event.kind == .KEY_DOWN and event.key == .ESCAPE);
+	return event.kind == .Close or (event.kind == .KeyDown and event.key == .Escape);
 }
 
 export fn main() : i32 {
-	var window = os.open_window("Evox DX12", 800, 600, .FIXED) else {
+	var window = os.open_window("Evox DX12", 800, 600, .Fixed) else {
 		report("Window creation failed");
 		return 1;
 	};

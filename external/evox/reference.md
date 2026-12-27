@@ -18,8 +18,10 @@ See the [benchmark results](benchmarks/results.md) for current performance compa
 	- [Structs](#structs)
 		- [Extern structs](#extern-structs)
 		- [Attributes](#attributes)
+	- [Interfaces](#interfaces)
 	- [Enums](#enums)
 	- [Functions](#functions)
+	- [Coroutines](#coroutines)
 	- [Comptime](#comptime)
 	- [Templates](#templates)
 	- [Operators](#operators)
@@ -48,7 +50,6 @@ See the [benchmark results](benchmarks/results.md) for current performance compa
 	- [Compile-time branches](#compile-time-branches)
 	- [While](#while)
 	- [For](#for)
-	- [Custom iterators](#custom-iterators)
 	- [Break / continue / labels](#break--continue--labels)
 	- [Defer](#defer)
 	- [Yield](#yield)
@@ -70,7 +71,10 @@ See the [benchmark results](benchmarks/results.md) for current performance compa
 	- [Argument-dependent lookup](#argument-dependent-lookup)
 	- [UFCS](#ufcs)
 - [Memory](#memory)
+- [Atomics](#atomics)
 - [Printing](#printing)
+- [Thread-local storage](#thread-local-storage)
+- [Mutexes and condition variables](#mutexes-and-condition-variables)
 - [Windows and events](#windows-and-events)
 - [Compile-time introspection](#compile-time-introspection)
 	- [typeof](#typeof)
@@ -91,6 +95,7 @@ See the [benchmark results](benchmarks/results.md) for current performance compa
 - [Command line](#command-line)
 	- [Running in memory](#running-in-memory)
 	- [Building executables](#building-executables)
+	- [WebAssembly](#webassembly)
 - [Diagnostic](#diagnostic)
 - [Known underspecified areas](#known-underspecified-areas)
 - [Design decisions](#design-decisions)
@@ -126,7 +131,7 @@ fn main() : void {
 }
 ```
 
-- A unit contains top-level `import`, `comptime` (or its alias `def`), `struct`, `extern struct`, `enum`, `fn`, `extern fn`, and variable declarations.
+- A unit contains top-level `import`, `comptime` (or its alias `def`), `struct`, `extern struct`, `interface`, `enum`, `fn`, `extern fn`, and variable declarations.
 - Whitespace is not significant.
 - A UTF-8 byte order mark at the start of a unit is ignored.
 - Line comments start with `//`.
@@ -142,9 +147,11 @@ import "player"                // project-local file
 import "weapon" as w           // import with alias
 import "std:math"              // built-in langauge import
 import "core:collections/list" // only std: is reserved
+def platform = USE_WIN ? import("os_win") : import("os_linux"); // conditional comptime import
 ```
 
 * The `.evox` filename suffix is omitted.
+* `import(path)` is also a compile-time expression for `def` / `comptime` bindings, allowing conditional imports via `?:` or computed compile-time paths; unselected branches are not loaded.
 * Imports map source names to declarations in imported units. They are lookup sources, not scope injection.
 * Imported units also contribute operator declarations to overload resolution.
 * Import aliases qualify ordinary names such as functions and types; operators are selected automatically from the imported declarations when resolving expressions such as `a + b`.
@@ -385,6 +392,74 @@ Evox does not provide runtime reflection over attributes yet. Runtime
 script code cannot enumerate attributes or read their values; native C++ code
 is the current runtime consumer.
 
+### Interfaces
+
+`interface` declares a structural dynamic-dispatch handle listing function
+signatures. Any concrete type whose declaring module (or current scope, via the
+same lookup order as [UFCS](#ufcs)) provides matching functions satisfies the
+interface automatically:
+
+```cpp
+interface Counter {
+	fn add(n : i32) : void;
+	fn get() : i32;
+}
+
+struct Linear {
+	value : i32;
+}
+
+fn add(self : *Linear, n : i32) : void { self.value += n; }
+fn get(self : *const Linear) : i32 { return self.value; }
+
+fn bump(c : Counter, n : i32) : i32 {
+	c.add(n);
+	return c.get();
+}
+
+fn main() : i32 {
+	var counter = Linear { 10 };
+	return bump(&counter, 5); // 15
+}
+```
+
+#### Declaration and satisfaction rules
+
+- an `interface` binds a compile-time type name, like `struct`
+- the receiver pointer (`*T` or `*const T`) is implicit in `interface` signatures; each implementing function takes `*T` or `*const T` as its first parameter followed by the exact declared parameters and return type
+- interface function parameters cannot be `comptime` or variadic, and non-`void` parameter/return types must be runtime-materializable
+- function names must be unique within the interface; an empty interface `interface Empty {}` is valid
+- `*T` implicitly coerces to `Interface` (and `?Interface`) when every function in `Interface` is satisfied by a `*T` or `*const T` function; `*const T` requires every function to accept `*const T`
+- `?*T` and `?*const T` coerce to `?Interface` (preserving null)
+- explicit `as` casts such as `(&x) as Interface` are also supported; casting between `cptr` and `Interface` / `?Interface` is a compile-time error
+- `zero` is rejected for non-null `Interface` and allowed for `?Interface`; `?Interface` must be narrowed with `if const` or an `else` guard before calling functions
+- interface functions must be called directly (`c.add(5)`) and cannot be read as standalone function values
+- runtime layout of `Interface` and `?Interface` is a 16-byte, 8-byte-aligned non-owning handle (`data` pointer + pointer to a static immutable vtable containing the concrete type's runtime ID, const flag, and function indices)
+
+#### Downcasting with `is` and `match`
+
+Interface values support runtime type testing with `is` and `match`:
+
+```cpp
+fn inspect(c : Counter) : i32 {
+	if c is *Linear {
+		c.value += 1;
+		return c.value;
+	}
+	match c {
+		case *const Linear:
+			return c.value;
+		case:
+			return c.get();
+	}
+}
+```
+
+- patterns and `is` targets must be concrete pointer types (`*T` or `*const T`)
+- constness is preserved at runtime: an interface created from `*const T` matches `*const T` and never matches mutable `*T`
+- because the set of implementations is open, `match` on an interface requires an empty `case:` fallback and rejects duplicate cases
+- inside `if c is *T` or a single-pattern `case *T:` arm, `c` is promoted to `*T`
+
 ### Enums
 
 Enums define a named set of strongly typed integer constants. An optional
@@ -547,6 +622,63 @@ fn main() : void {
 	bump(&p.stats.hp);
 }
 ```
+
+### Coroutines
+
+`coro` declares a stackless coroutine that lowers to a value-typed state-machine
+frame (no heap allocation by default, supported on all backends):
+
+```cpp
+coro range_step(start : i32, end : i32, step : i32) yields i32 : void {
+	var i = start;
+	while i < end {
+		yield i;
+		i += step;
+	}
+}
+
+coro accumulate(count : i32) resumes i32 : i32 {
+	var sum : i32 = 0;
+	for i in 0..count {
+		const v = yield;
+		sum += v;
+	}
+	return sum;
+}
+```
+
+Syntax: `coro name(params...) [yields YieldType] [resumes ResumeType] : ReturnType { ... }`.
+Omitted `yields` / `resumes` default to `void`. Calling `name(...)` returns an
+unstarted concrete frame value; its type is `name::frame` (usable in struct
+fields, `?name::frame`, or `union`s).
+
+Operations on a coroutine value `c`:
+
+- `c.resume([arg])` advances to the next `yield` or `return` (pass `arg : ResumeType`
+  when `ResumeType != void`; ignored on the initial entry before the first `yield`):
+  - `YieldType == void, ReturnType == void` → `bool` (`true` = yielded, `false` = done)
+  - `YieldType != void` → `?YieldType` (`null` = done; if `ReturnType != void`, the return value is stored for `await`)
+  - `YieldType == void, ReturnType != void` → `?ReturnType` (`null` = suspended)
+- `await child` (inside a `coro`) embeds `child`'s frame in the parent, forwards
+  every `yield`/`resume`/`cancel()` until `child` finishes, and evaluates to
+  `child`'s `ReturnType`.
+- `c.cancel()` runs active `defer`s (and any active `await`ed child's `cancel()`)
+  in LIFO order and marks `c` done (no-op if unstarted or already done).
+- `c.is_done()` returns `bool`.
+- Resuming a finished coroutine panics.
+
+Integration & limits:
+
+- Generators (`yields Y`, `resumes void`, `: void`) can be iterated directly
+  with `for v in gen()` or `for idx, v in gen()`, and automatically call
+  `cancel()` on loop exit (including `break`).
+- Coroutines satisfy [interfaces](#interfaces) declaring matching `resume`,
+  `cancel`, and `is_done` signatures for heterogeneous storage.
+- `yield` and `await` must be a statement or direct initializer/assignment
+  (`const v = yield;`, `const x = await child;`), and are disallowed inside `defer`.
+- Storing a pointer or slice referencing a coroutine local is a compile-time
+  error (frames may move between resumes), as is recursive `await` / recursive
+  frame containment by value.
 
 ### Comptime
 
@@ -1371,7 +1503,15 @@ An `extern fn` can name the DLL that exports it:
 extern "user32.dll" fn MessageBoxA(window : cptr, text : cstr, caption : cstr, flags : u32) : i32;
 ```
 
-`evoxc build` imports the function from that DLL, and fails if the DLL does not export it. Without a name it searches `kernel32.dll`, `ucrtbase.dll`, `ntdll.dll` and the DLLs given with `--lib`. The name has no effect elsewhere: scripts that run inside a host get their native functions from the host, and the output of `--kind c` and `--kind obj` is linked by your own linker, with the libraries you give it. Only functions can name a library.
+`evoxc build` imports the function from that DLL, and fails if the DLL does not export it. Without a name it searches `kernel32.dll`, `ucrtbase.dll`, `ntdll.dll` and the DLLs given with `--lib`. A name ending in `.lib` is a static library, which `evoxc build` links into the executable. A relative path starts at the root of imports, by default the directory of the script:
+
+```cpp
+extern "lib/shokado.lib" fn skd_context_fini(context : *u8) : bool;
+```
+
+A static library pulls in every library it depends on only if a function is declared with each of them. The C runtime and `kernel32.lib` of MSVC are linked along with them, and the linker finds those through the `LIB` environment variable, which a Visual Studio command prompt sets.
+
+The name has no effect elsewhere: scripts that run inside a host get their native functions from the host, and the output of `--kind c` and `--kind obj` is linked by your own linker, with the libraries you give it. Only functions can name a library.
 
 ### Function types
 
@@ -1877,6 +2017,7 @@ Supported patterns:
 - ranges (`a..=b`, inclusive on both bounds)
 - member types, when matching a tagged union value (see [Tagged unions](#tagged-unions))
 - concrete types, when matching an `any` value (see [Any values](#any-values))
+- concrete pointer types, when matching an interface pointer (see [Interfaces](#interfaces))
 - comma-separated alternatives
 - empty `case:` fallback
 
@@ -2077,83 +2218,6 @@ the viewed storage. The index binding is always immutable.
 - `i` has type `isize`; `v` has the element type of `arr`. This holds for static arrays too: `.length` on a `[N]T` is an untyped compile-time constant, and the desugared range concretizes it to `isize`
 - without `&`, both `i` and `v` are immutable inside the loop body, like the single-variable `for` loop variable
 - `&v` requires writable, addressable storage; it is invalid for a read-only `[]const T` slice
-
-### Custom iterators
-
-A `for` loop can also consume a stateful iterator struct. An iterator is any
-struct with a field named `next` whose function type has this shape:
-
-```cpp
-next : fn(iter : *IteratorType, out : *ElementType) : bool
-```
-
-The iterator type and element type are concrete types. The iterator may contain
-any additional fields needed to hold traversal state:
-
-```cpp
-struct ListIter {
-	next : fn(iter : *ListIter, out : *Node) : bool;
-
-	current : ?*Node;
-	reverse : bool;
-}
-
-fn list_next(iter : *ListIter, out : *Node) : bool {
-	var node = iter.current else return false;
-	out.* = node;
-	iter.current = iter.reverse ? node.previous : node.next;
-	return true;
-}
-```
-
-A constructor can select any function with the required signature and initialize
-any other iterator state:
-
-```cpp
-fn values(list : *List) : ListIter {
-	return { list_next, list.head, false };
-}
-
-for node in values(list) {
-	process(node);
-}
-```
-
-The iterable expression is evaluated once. The loop stores the resulting
-iterator in mutable storage and repeatedly invokes `next`, approximately as:
-
-```cpp
-var iter = values(list);
-var value : *Node = undefined;
-while iter.next(&iter, &value) {
-	process(value);
-}
-```
-
-`next` returns `true` when it has written a value to `out`, and `false` when the
-iteration is complete. The iterator can therefore contain nullable elements
-without using null as the end marker. `break` stops calling `next`; `continue`
-starts the next call. The iterator itself must remain valid for the duration of
-the loop, and `next` may mutate its state through the mutable iterator pointer.
-
-With an index binding, the index is the zero-based number of values produced by
-the iterator, not necessarily an index into the underlying collection:
-
-```cpp
-for index, node in values(list) {
-	process(index, node);
-}
-```
-
-This protocol is structural: no interface, trait, or special base type is
-required. The compiler only inspects the `next` field and its function type;
-all other fields are iterator-specific. Arrays and slices continue to use their
-direct indexed `for` lowering, while custom iterators are useful for linked
-lists, trees, filtered collections, and engine APIs whose count/get functions
-have different names.
-
-A `next` function must assign `out` before returning `true`. The compiler does
-not verify that the function actually writes through the output pointer.
 
 ### Break / continue / labels
 
@@ -2707,10 +2771,14 @@ If callee expression is a function value, call is indirect.
 
 #### Panic
 
-`panic(msg)` is a built-in, non-returning call. `msg` must be a string or a
-`[]const u8` slice. It reports the message with the source location and stops
-execution; no caller frames are unwound. The compiler lowers it to the
-`PANIC` bytecode opcode rather than a native function call.
+`panic(msg, ...)` is a built-in, non-returning call. It takes one or more
+arguments, each a string or a `[]const u8` slice. It reports them, joined without
+separators, with the source location and stops execution; no caller frames are
+unwound. The compiler lowers it to the `PANIC` bytecode opcode rather than a
+native function call. Several arguments are not limited in total length.
+
+An [interpolated string](#strings) is several arguments, so it works as long as
+every interpolated expression is a string: ``panic(`unknown asset {path}`)``.
 
 ### Argument-dependent lookup
 
@@ -2864,6 +2932,38 @@ fn seedEntropy() : u32
 - `seedEntropy()` returns a non-zero `u32` that differs from run to run (clock, CPU time, a counter and an address, mixed; not for cryptography). Successive calls in one run return different values.
 - It is bound by `ex_runtime_create` itself, like the `std:math` and `std:mem` functions, so it can be called from a global initializer, which runs inside `ex_runtime_create` before the host can do anything. Native functions that come from the host's resolver cannot be called there unless the resolver is set in `ex_host` before the runtime is created.
 - The generator itself is plain Evox code. `core:random` in the Lumix scripts seeds its Marsaglia generator from this function.
+## Atomics
+
+`std:atomic` is a builtin module for memory shared between threads.
+
+```cpp
+import "std:atomic" as atomic
+
+var g_ready : i32 = 0;
+
+fn wait_until_ready() : void {
+	while atomic.load(&g_ready) == 0 { atomic.pause(); }
+}
+```
+
+| Function | |
+|---|---|
+| `load(p) : T` | reads the value |
+| `store(p, value)` | writes the value |
+| `exchange(p, value) : T` | writes, returns the previous value |
+| `compare_exchange(p, expected, desired) : bool` | writes `desired` if the value is `expected`, returns whether it did |
+| `add(p, value) : T`, `sub(p, value) : T` | returns the previous value |
+| `bit_or(p, mask) : T`, `bit_and(p, mask) : T` | returns the previous value |
+| `test_and_set(p, bit : u32) : bool` | sets a bit, returns whether this call set it |
+| `fence()` | full memory barrier |
+| `pause()` | tells the processor that this is a spin loop |
+
+- `p` is `*T`, where `T` is `i32` or `i64`
+- every operation is sequentially consistent; there are no weaker orderings
+- ordinary reads and writes of shared memory are not synchronized, and the optimizer may move them. A loop that waits for another thread must read with `atomic.load`
+- `p` must be naturally aligned, which variables and fields of non-`extern` structs are
+- the C output (`--kind c`) is for x86 with MSVC, clang or GCC
+
 ## Printing
 
 `std:io` writes to standard output. It works under `evoxc run`, in built executables and in C source output. Like the other `std:` modules it is built into the compiler, so neither `evoxc` nor a host needs any file for it. The sources are in `std/`.
@@ -2887,6 +2987,59 @@ fn main() : i32 {
 - `f32` is printed with up to 7 significant digits and `f64` with up to 15.
 - Output is not buffered. It goes to the standard output of the process, not through `ex_host`.
 
+## Thread-local storage
+
+`std:os` keeps one pointer per thread in each slot. Like the rest of `std:os`, it works only in programs made by `evoxc build`.
+
+```cpp
+import "std:os" as os
+
+struct Worker { index : u32; }
+
+var g_worker_key : os.TlsKey = undefined;
+
+fn current_worker() : ?*Worker {
+	return os.tls_get(g_worker_key, Worker);
+}
+```
+
+- `create_tls_key() : ?TlsKey` allocates a slot, null if there is none left. Create it before starting the threads that use it.
+- `tls_set(key, value : *T)` stores the calling thread's pointer, `tls_clear(key)` sets it back to null.
+- `tls_get(key, T) : ?*T` returns the calling thread's pointer, null if it has not stored one. The type is not checked.
+- `delete_tls_key(key)` releases the slot. It does not free what was pointed to.
+- A slot belongs to a thread, not to a fiber. A fiber can resume on another thread, so read the slot again after `switch_to_fiber`.
+
+## Mutexes and condition variables
+
+`os.Mutex` and `os.Cond` from `std:os` work zero-initialized and need no cleanup. They work only in programs made by `evoxc build`, see [WebAssembly](#webassembly) for what works there.
+
+```cpp
+import "std:os" as os
+
+var g_mutex : os.Mutex = zero;
+var g_cond : os.Cond = zero;
+var g_ready : bool = false;
+
+fn wait_until_ready() : void {
+	os.lock(&g_mutex);
+	defer os.unlock(&g_mutex);
+	while not g_ready { os.cond_wait(&g_cond, &g_mutex); }
+}
+
+fn set_ready() : void {
+	os.lock(&g_mutex);
+	g_ready = true;
+	os.unlock(&g_mutex);
+	os.cond_broadcast(&g_cond);
+}
+```
+
+- `lock(m)` and `unlock(m)`. The mutex is not recursive.
+- `cond_wait(c, m)` unlocks `m`, sleeps until woken, then locks `m` again. It can wake without a signal, so check the condition in a loop.
+- `cond_wait_timeout(c, m, milliseconds) : bool` also gives up after the time, returning false.
+- `cond_signal(c)` wakes one waiting thread, `cond_broadcast(c)` all of them.
+- A mutex is owned by a thread. Unlock it before `switch_to_fiber`.
+
 ## Windows and events
 
 `std:os` opens windows and reports their events. It is written in Evox on top of the Win32 functions in `std:os/windows`, so it works only in programs made by `evoxc build`: `evoxc run` cannot call DLL functions, and a script inside a host gets its `extern` functions from the host.
@@ -2895,10 +3048,10 @@ fn main() : i32 {
 import "std:os" as os
 
 export fn main() : i32 {
-	var window = os.open_window("Hello", 800, 600, .RESIZABLE) else { return 1; };
+	var window = os.open_window("Hello", 800, 600, .Resizable) else { return 1; };
 	var event : os.Event = zero;
 	while os.wait_event(&event) {
-		if event.kind == .CLOSE or (event.kind == .KEY_DOWN and event.key == .ESCAPE) {
+		if event.kind == .Close or (event.kind == .KeyDown and event.key == .Escape) {
 			os.close_window(window);
 		}
 	}
@@ -2906,11 +3059,13 @@ export fn main() : i32 {
 }
 ```
 
-- `open_window(title : cstr, width : i32, height : i32, style : WindowStyle) : ?Window` gives a visible window whose client area has that size. `window.handle` is the `HWND`, to render into. `style` is `.RESIZABLE`, or `.FIXED` for a window that the user can't resize or maximize.
-- `wait_event(event : *Event) : bool` waits for an event, and returns false once no window is open. `poll_event` returns false as soon as nothing is pending, for a loop that renders every frame.
-- `Event.kind` is `CLOSE`, `RESIZE`, `PAINT`, `KEY_DOWN`, `KEY_UP`, `MOUSE_MOVE`, `MOUSE_DOWN` or `MOUSE_UP`. A window stays open after `CLOSE` until `close_window` is called.
-- `Event.key` is an `os.Key` (`.ESCAPE`, `.A`, `.NUM_1`, `.F5`), `.NONE` for a key it does not list. `Event.button` is an `os.MouseButton`.
+- `open_window(title : cstr, width : i32, height : i32, style : WindowStyle) : ?Window` gives a visible window whose client area has that size. `window.handle` is the `HWND`, to render into. `style` is `.Resizable`, or `.Fixed` for a window that the user can't resize or maximize.
+- `wait_event(event : *Event) : bool` waits for an event, and returns false once no window is open. `poll_event` returns false as soon as nothing is pending, for a loop that renders every frame. `for event in events()` iterates over the pending events the same way.
+- `Event.kind` is `Close`, `Resize`, `Paint`, `KeyDown`, `KeyUp`, `MouseMove`, `MouseDown` or `MouseUp`. A window stays open after `Close` until `close_window` is called.
+- `Event.key` is an `os.Key` (`.Escape`, `.A`, `.Num1`, `.F5`), `.None` for a key it does not list. `Event.button` is an `os.MouseButton`.
 - While the user drags or resizes a window, Windows does not return from the event call, and the events arrive afterwards.
+- `Fiber` is a stack the program switches to itself. `convert_thread_to_fiber()` makes the calling thread one, `create_fiber(stack_size, data, entry)` makes another that calls `entry(data)`, `switch_to_fiber(fiber)` runs it until something switches back, and `delete_fiber` frees it. `entry` must switch away instead of returning, returning panics.
+- `create_thread(stack_size, data, entry)` runs `entry(data)` on a new thread. `join_thread` waits for it and releases it, `detach_thread` releases it without waiting. `sleep(milliseconds)` suspends the calling thread. `Mutex`, `lock` and `unlock` protect what threads share.
 - `ticks() : u64` returns a high-resolution monotonic counter value, and `ticks_per_second() : u64` returns its frequency.
 - `page_size() : u64` returns the virtual memory page size in bytes; `cpu_count() : u32` returns the logical processor count; `stack_limits(left : *u64, size : *u64)` reports remaining and total stack size for the calling thread.
 - `reserve(size : u64) : cptr`, `commit(address : cptr, size : u64) : bool`, and `release(address : cptr, size : u64)` manage virtual memory regions. `alloc_exec`, `protect_exec`, and `free_exec` allocate, mark executable, and release JIT code pages.
@@ -3007,6 +3162,7 @@ comptime C = typeof(make_vec3()); // the return type of the call, Vec3
 
 Rules:
 
+- it can be written wherever a type is, including inside other types: `?typeof(f)`, `[4]typeof(x)`, or directly as a type argument, `make(typeof(x))`
 - the operand is an expression, not a type - the mirror of [`sizeof` and `alignof`](#sizeof-and-alignof), which take a type. `sizeof(typeof(e))` is the size of `e`'s type. Reflection that starts from a *type* rather than an expression uses [type members](#type-members) instead
 - `typeof` does not default untyped numeric expressions. `typeof(1)`, `typeof(1.0)`, and `typeof(value)` when `value` is an untyped numeric `comptime` binding are compile-time errors. Cast the expression (`typeof(1 as i32)`) or annotate the binding first. Consequently, `sizeof(typeof(1))` and `alignof(typeof(1.0))` are also errors
 - like `sizeof` and `alignof`, `typeof` is an operator resolved by the compiler, not a function: it cannot be bound to a name, passed as an argument, used as a function value, or reached through [UFCS](#ufcs); only its result is a value
@@ -3472,7 +3628,7 @@ A null `begin` means no panic. For an empty panic message, use `{"", 0}`.
 
 ```
 evoxc run   [options] <script.evox> [args...]   compile and run in memory
-evoxc build [options] <script.evox>             build an executable
+evoxc build [options] <script.evox>             build an executable or a wasm module
 evoxc check [options] <script.evox>             report compile errors
 evoxc fmt   <script.evox>                       print the formatted source
 evoxc lsp                                       language server on stdin and stdout
@@ -3504,10 +3660,10 @@ In an executable:
 | Option | Effect |
 | --- | --- |
 | `-o FILE` | The file to write. |
-| `--kind exe\|obj\|c` | An executable (the default), an x64 COFF object to link with your own linker and the C runtime libraries, or C99 source. C source does not support `yield`. |
+| `--kind exe\|obj\|c\|wasm` | An executable (the default), an x64 COFF object to link with your own linker and the C runtime libraries, C99 source, or [WebAssembly](#webassembly). C source and WebAssembly do not support `yield`. |
 | `--subsystem console\|windows` | The subsystem of an executable, `console` by default. With `windows` no console window opens, so trap and panic messages are not visible unless stderr is redirected. |
 | `--lib DLL` | Also search `DLL` for extern functions that do not name their library. Repeatable. `kernel32.dll`, `ucrtbase.dll` and `ntdll.dll` are always searched. |
-| `-g` | Debug info. An executable gets a `.pdb` next to it; an object carries CodeView line tables, so link it with `/DEBUG`. Not for `--kind c`. |
+| `-g` | Debug info. An executable gets a `.pdb` next to it; an object carries CodeView line tables, so link it with `/DEBUG`. Not for `--kind c` or `wasm`. |
 
 With `-g` a native debugger can set breakpoints, step through the source, name the functions on the call stack and show parameters, local and global variables. The code is not optimized, so it is slower and uses more stack. The `.pdb` and the object contain the absolute paths of the source files.
 
@@ -3521,6 +3677,35 @@ core:vec3:28: evox trap: index out of bounds
 ```
 
 The path of the script is stored in the binary as it was given to `evoxc`, so build with a relative path to keep your directory layout out of it. C source output carries no locations.
+
+### WebAssembly
+
+`evoxc build --kind wasm app.evox` writes `app.wasm`. The compiler emits it directly, without a C compiler or other tools. The module is wasm32 and needs bulk memory operations and sign extension, which current browsers and Node have.
+
+[wasm/evox_host.mjs](wasm/evox_host.mjs) is the host side, for Node and browsers:
+
+```sh
+node evox_host.mjs app.wasm [args...]
+```
+
+```js
+import { instantiate } from "./evox_host.mjs";
+
+const program = await instantiate(bytes, { imports: { env: { log_value: (v) => console.log(v) } } });
+program.run(); // global initializers and main
+program.exports.update(16);
+```
+
+* `main` takes either nothing or `(argc : i32, argv : cptr)`. It is run by the export `_start`, after the global initializers. A module without `main` exports `_initialize` if it has global initializers, call it before anything else.
+* `export fn` are exports of the module. `extern fn` are imports, from the library they name, or `env`. Calling one the host did not provide throws.
+* Across that boundary pointers, `cstr` and function values of `extern fn` types are `i32` addresses in `memory`. `i64`, `u64` and `isize` are `BigInt` in JavaScript. Structs, slices and other aggregates are passed by address, and a function returning one takes the address to store it at as its first argument. The export `__alloc(size)` allocates memory for them.
+* The module also imports `evox.write` and `evox.abort`, and the `math` functions it uses.
+* `target.os` of `std:target` is `.Wasm`.
+* There is one thread, atomic operations are plain memory accesses.
+* In `std:os`, mutexes, thread-local storage, `ticks`, `stack_limits`, `page_size` and `cpu_count` work. Windows, threads, fibers, libraries and virtual memory fail the way their signatures allow: they return `null` or `false`. Locking a locked mutex panics. `sleep`, `cond_wait` and `cond_wait_timeout` are compile errors if `main` or an export can reach them.
+* The stack is 1 MB and a single allocation is at most 1 GB.
+* Traps and panics report file and line like executables do. The instance must not be used afterwards.
+* Reading through a null pointer does not trap, address 0 is ordinary memory in WebAssembly.
 
 ### Imports
 
@@ -3803,7 +3988,6 @@ core:vec3: line 28, column 14: Arithmetic operands must have the same type
 * jit/llvm/AOT?
 * AST API in evox?
 * getter/setter?
-* traits/interfaces?
 * with/when/where/using?
 * context object?
 * multiple returns?

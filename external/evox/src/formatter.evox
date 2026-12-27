@@ -134,7 +134,7 @@ fn fmt_token(f : *EvoxFormatter, t : Token, src : []const u8, beg : i64, end_pos
 		}
 		f.after_function = false;
 	}
-	if t.type == .FN {
+	if t.type == .FN and f.indent == 0 {
 		if f.out.len >= 1 and fmt_last(&f.out) == '\n' and (f.out.len < 2 or fmt_at(&f.out, f.out.len - 2) != '\n') {
 			_ = fmt_putc(&f.out, '\n');
 		}

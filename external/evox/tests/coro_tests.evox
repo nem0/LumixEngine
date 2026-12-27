@@ -1,0 +1,486 @@
+import "../tests/harness"
+
+fn coro_tests() : void {
+	returns("CoroBasicSuspendAndDone", "
+var steps : i32 = 0;
+
+coro countdown(n : i32) : void {
+	var i = n;
+	while i > 0 {
+		steps += 1;
+		yield;
+		i -= 1;
+	}
+}
+
+fn main() : i32 {
+	var c = countdown(3);
+	if c.is_done() { return -1; }
+	var count : i32 = 0;
+	while c.resume() {
+		count += 1;
+	}
+	if not c.is_done() { return -2; }
+	return count * 10 + steps;
+}
+	", "main", 33);
+
+	returns("CoroGeneratorResumeAndForLoop", "
+coro range_step(start : i32, end : i32, step : i32) yields i32 : void {
+	var i = start;
+	while i < end {
+		yield i;
+		i += step;
+	}
+}
+
+fn main() : i32 {
+	var sum : i32 = 0;
+	var g = range_step(1, 10, 3);
+	while true {
+		const v = g.resume() else break;
+		sum += v;
+	}
+	for v in range_step(2, 8, 2) {
+		sum += v;
+	}
+	// (1 + 4 + 7) + (2 + 4 + 6) = 12 + 12 = 24
+	return sum;
+}
+	", "main", 24);
+
+	returns("CoroResumesAndReturnsValue", "
+coro accumulate(count : i32) resumes i32 : i32 {
+	var sum : i32 = 0;
+	var i : i32 = 0;
+	while i < count {
+		const v = yield;
+		sum += v;
+		i += 1;
+	}
+	return sum;
+}
+
+fn main() : i32 {
+	var c = accumulate(3);
+	if c.resume(0) != null { return -1; }
+	if c.resume(10) != null { return -2; }
+	if c.resume(20) != null { return -3; }
+	const res = c.resume(12) else return -4;
+	if not c.is_done() { return -5; }
+	return res;
+}
+	", "main", 42);
+
+	returns("CoroBidirectionalYieldsAndResumes", "
+coro adder(init : i32) yields i32 resumes i32 : void {
+	var acc = init;
+	var i : i32 = 0;
+	while i < 3 {
+		const delta = yield acc;
+		acc += delta;
+		i += 1;
+	}
+}
+
+fn main() : i32 {
+	var c = adder(10);
+	const a = c.resume(0) else return -1;   // 10
+	const b = c.resume(5) else return -2;   // 15
+	const d = c.resume(20) else return -3;  // 35
+	if c.resume(1) != null { return -4; }
+	return a + b + d;
+}
+	", "main", 60);
+
+	returns("CoroMultipleInSameUnitAndInterleaving", "
+coro seq_a(start : i32) yields i32 : void {
+	yield start;
+	yield start + 1;
+}
+
+coro seq_b(start : i32) yields i32 : void {
+	yield start * 10;
+	yield start * 10 + 5;
+}
+
+fn main() : i32 {
+	var a = seq_a(3);
+	var b = seq_b(2);
+	const a0 = a.resume() else return -1;
+	const b0 = b.resume() else return -2;
+	const a1 = a.resume() else return -3;
+	const b1 = b.resume() else return -4;
+	if a.resume() != null { return -5; }
+	if b.resume() != null { return -6; }
+	return a0 + b0 + a1 + b1;
+}
+	", "main", 52);
+
+	returns("CoroStoredInStructMemberViaFrame", "
+coro counter(n : i32) yields i32 : void {
+	for i in 0..n {
+		yield i;
+	}
+}
+
+struct Holder {
+	task : counter::frame;
+	opt_task : ?counter::frame = null;
+}
+
+fn main() : i32 {
+	var h = Holder { .task = counter(4) };
+	var sum : i32 = 0;
+	while true {
+		const v = h.task.resume() else break;
+		sum += v;
+	}
+	h.opt_task = counter(3);
+	if const v = h.opt_task {
+		var copy = v;
+		while true {
+			const x = copy.resume() else break;
+			sum += x;
+		}
+	}
+	// (0+1+2+3) + (0+1+2) = 6 + 3 = 9
+	return sum;
+}
+	", "main", 9);
+
+	returns("CoroInterfaceTypeErasure", "
+interface TickTask {
+	fn resume(dt : i32) : bool;
+	fn cancel() : void;
+	fn is_done() : bool;
+}
+
+var total : i32 = 0;
+
+coro task_a() resumes i32 : void {
+	const d1 = yield;
+	total += d1;
+	const d2 = yield;
+	total += d2;
+}
+
+coro task_b(mult : i32) resumes i32 : void {
+	const d = yield;
+	total += d * mult;
+}
+
+fn step_all(tasks : []TickTask, dt : i32) : i32 {
+	var alive : i32 = 0;
+	for t in tasks {
+		if not t.is_done() {
+			if t.resume(dt) { alive += 1; }
+		}
+	}
+	return alive;
+}
+
+fn main() : i32 {
+	var a = task_a();
+	var b = task_b(3);
+	var list : [2]TickTask = [ &a, &b ];
+	_ = step_all(list[:], 0); // start both
+	_ = step_all(list[:], 5); // a += 5, b += 15 (b finishes)
+	_ = step_all(list[:], 7); // a += 7 (a finishes)
+	return total;
+}
+	", "main", 27);
+
+	returns("CoroDeferAndCancel", "
+var log : i32 = 0;
+
+fn push_digit(d : i32) : void {
+	log = log * 10 + d;
+}
+
+coro resource_job() : void {
+	defer push_digit(1);
+	yield;
+	{
+		defer push_digit(2);
+		yield;
+		defer push_digit(3);
+		yield;
+	}
+	yield;
+}
+
+fn main() : i32 {
+	// Cancel before start: no defers run
+	var c0 = resource_job();
+	c0.cancel();
+	if log != 0 or not c0.is_done() { return -1; }
+
+	// Cancel at 3rd yield: defers 3, 2, 1 run in LIFO order -> 321
+	var c1 = resource_job();
+	_ = c1.resume(); // at yield 1
+	_ = c1.resume(); // at yield 2
+	_ = c1.resume(); // at yield 3
+	if log != 0 { return -2; }
+	c1.cancel();
+	c1.cancel(); // second cancel is a no-op
+	if not c1.is_done() { return -3; }
+	return log;
+}
+	", "main", 321);
+
+	returns("CoroControlFlowIfMatchForSliceBreakContinue", "
+coro filter_sum(nums : []const i32) yields i32 : void {
+	for v in nums {
+		if v < 0 { continue; }
+		if v == 99 { break; }
+		match v {
+			case 1:
+				yield 10;
+			case 2:
+				yield 20;
+				yield 200;
+			case:
+				yield v;
+		}
+	}
+}
+
+fn main() : i32 {
+	var data : [6]i32 = [ -5, 1, 2, 7, 99, 1000 ];
+	var sum : i32 = 0;
+	for v in filter_sum(data[:]) {
+		sum += v;
+	}
+	// 10 + 20 + 200 + 7 = 237
+	return sum;
+}
+	", "main", 237);
+
+	returns("CoroEarlyReturnInYieldFreeForRunsDeferAndMarksDone", "
+var cleaned : i32 = 0;
+fn cleanup() : void { cleaned += 1; }
+
+coro find_even(nums : []const i32) : i32 {
+	defer cleanup();
+	for v in nums {
+		if v % 2 == 0 { return v; }
+	}
+	yield;
+	return -1;
+}
+
+fn main() : i32 {
+	var data : [3]i32 = [ 1, 4, 7 ];
+	var c = find_even(data[:]);
+	const found = c.resume() else return -10;
+	if not c.is_done() { return -20; }
+	return found * 10 + cleaned;
+}
+	", "main", 41);
+
+	returns("CoroSyncIfConstBindingDoesNotDangle", "
+fn maybe_val(x : i32) : ?i32 {
+	if x > 0 { return x * 2; }
+	return null;
+}
+
+coro read_opt(x : i32) : i32 {
+	var out : i32 = 0;
+	yield;
+	if const v = maybe_val(x) {
+		out = v;
+	}
+	return out;
+}
+
+fn main() : i32 {
+	var c = read_opt(21);
+	if c.resume() != null { return -1; }
+	const res = c.resume() else return -2;
+	return res;
+}
+	", "main", 42);
+
+	returns("CoroForBreakCallsCancelAndRunsDefer", "
+var cleaned : i32 = 0;
+fn cleanup() : void { cleaned += 1; }
+
+coro nums(n : i32) yields i32 : void {
+	defer cleanup();
+	for i in 0..n {
+		yield i;
+	}
+}
+
+fn main() : i32 {
+	var sum : i32 = 0;
+	for idx, v in nums(10) {
+		sum += (idx as i32) * 10 + v;
+		if v == 2 { break; }
+	}
+	// (0+0) + (10+1) + (20+2) = 33, cleaned = 1 -> 331
+	return sum * 10 + cleaned;
+}
+	", "main", 331);
+
+	returns("CoroAwaitYieldsAndReturnsValue", "
+coro read_chunk(tag : i32, val : i32) yields i32 : i32 {
+	yield tag;
+	yield tag + 1;
+	return val;
+}
+
+coro load_model() yields i32 : i32 {
+	const a = await read_chunk(10, 100);
+	const b = await read_chunk(20, 200);
+	return a + b;
+}
+
+fn main() : i32 {
+	var c = load_model();
+	var ysum : i32 = 0;
+	while true {
+		const y = c.resume() else break;
+		ysum += y;
+	}
+	// yielded: 10 + 11 + 20 + 21 = 62; result: 300 -> 362
+	return ysum + c.__result;
+}
+	", "main", 362);
+
+	returns("CoroAwaitResumesAndReturnsValue", "
+coro read_two() resumes i32 : i32 {
+	const a = yield;
+	const b = yield;
+	return a + b;
+}
+
+coro pipeline() resumes i32 : i32 {
+	const first = await read_two();
+	const second = await read_two();
+	return first * 10 + second;
+}
+
+fn main() : i32 {
+	var c = pipeline();
+	if c.resume(0) != null { return -1; }
+	if c.resume(1) != null { return -2; }
+	if c.resume(2) != null { return -3; } // first = 3, enters second read_two
+	if c.resume(4) != null { return -4; }
+	const res = c.resume(5) else return -5; // second = 9 -> 39
+	return res;
+}
+	", "main", 39);
+
+	returns("CoroAwaitCancelForwardsToChildAndParentDefers", "
+var trace : i32 = 0;
+fn push(d : i32) : void { trace = trace * 10 + d; }
+
+coro child() yields i32 : void {
+	defer push(2);
+	yield 1;
+	yield 2;
+}
+
+coro parent() yields i32 : void {
+	defer push(1);
+	await child();
+}
+
+fn main() : i32 {
+	var c = parent();
+	const y = c.resume() else return -1;
+	if y != 1 or trace != 0 { return -2; }
+	c.cancel();
+	if not c.is_done() { return -3; }
+	// child defer (2) runs before parent defer (1) -> 21
+	return trace;
+}
+	", "main", 21);
+
+	begin("CoroResumeAfterDonePanics");
+	load("
+coro once() : void {
+	yield;
+}
+fn main() : i32 {
+	var c = once();
+	_ = c.resume();
+	_ = c.resume();
+	_ = c.resume();
+	return 0;
+}
+	", false);
+	call("main", .EX_CALL_RESULT_PANIC);
+	end();
+
+	rejects("CoroAwaitOutsideCoroFails", "
+coro sub() : void { yield; }
+fn main() : void {
+	await sub();
+}
+	");
+
+	rejects("CoroAwaitMismatchedYieldTypeFails", "
+coro sub() yields i32 : void { yield 1; }
+coro parent() yields f32 : void {
+	await sub();
+}
+	");
+
+	rejects("CoroAwaitInDeferFails", "
+coro sub() : void { yield; }
+coro parent() : void {
+	defer await sub();
+	yield;
+}
+	");
+
+	rejects("CoroAwaitRecursiveFails", "
+coro rec() : void {
+	await rec();
+}
+	");
+
+	rejects("CoroYieldInDeferFails", "
+coro bad() : void {
+	defer yield;
+}
+	");
+
+	rejects("CoroNestedYieldInExprFails", "
+coro bad() resumes i32 : i32 {
+	const x = (yield) + 1;
+	return x;
+}
+	");
+
+	rejects("CoroYieldValueWithoutYieldsClauseFails", "
+coro bad() : void {
+	yield 42;
+}
+	");
+
+	rejects("CoroYieldExprWithoutResumesClauseFails", "
+coro bad() : void {
+	const x = yield;
+}
+	");
+
+	rejects("CoroStoreLocalAddressFails", "
+coro bad() : void {
+	var x : i32 = 10;
+	const p = &x;
+	yield;
+	p.* = 20;
+}
+	");
+
+	rejects("CoroRecursiveFrameByValueFails", "
+coro self_rec() : void {
+	var inner : self_rec::frame = undefined;
+	yield;
+}
+	");
+}

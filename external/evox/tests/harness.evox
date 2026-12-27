@@ -15,6 +15,7 @@ var failed : i32 = 0;
 var print_diagnostics : bool = true;
 // optimize the bytecode of the next compiled source
 var optimize : bool = false;
+var target_os : i32 = 0;
 var current_test : []const u8 = "";
 
 extern fn AddVectoredExceptionHandler(first : u32, handler : cptr) : cptr;
@@ -107,6 +108,7 @@ fn compile(c : *Compiled, name : []const u8, source : []const u8) : void {
 	c.bytecode = null;
 	c.checked = false;
 	if const module = c.module {
+		if target_os != 0 { evoxc_set_target_os(module, target_os); }
 		var resolver : cptr = null;
 		if file_count > 0 { resolver = test_resolve as cptr; }
 		c.checked = ex_module_compile(module, view(source), view(name), resolver, null) == ex_result.EX_RESULT_OK;
@@ -122,6 +124,7 @@ fn destroy(c : *Compiled) : void {
 	if const module = c.module { ex_module_destroy(module); }
 	ex_default_arena_destroy(&c.host.arena);
 	file_count = 0;
+	target_os = 0;
 }
 
 // `source` has to compile

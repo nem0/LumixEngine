@@ -17,6 +17,7 @@ import "check/expr"
 import "check/operators"
 import "check/call"
 import "check/stmt"
+import "check/coro"
 
 fn make_comptime_value_expression(c : *Checker, unit : *Unit, arg : ComptimeValue) : *Expression {
 	match arg.kind {
@@ -119,6 +120,12 @@ fn clone_function(c : *Checker, unit : *Unit, source : *FunctionExpression, bind
 fn clone_name(c : *Checker, unit : *Unit, src : *Expression, bindings : ?*TemplateBindings) : *Expression {
 	if src.kind == .IDENTIFIER {
 		const id = cast(src, IdentifierExpression);
+		if const map = c.coro_locals {
+			if const slot = id.slot {
+				const fname = map_find_slot(map, slot);
+				if fname.length > 0 { return self_field(unit.arena, src.token, fname); }
+			}
+		}
 		if const binding = find_template_binding(bindings, id.base.token.value) { return make_comptime_value_expression(c, unit, binding.arg); }
 		const copy = new_expr_in(unit.arena, IdentifierExpression, .IDENTIFIER);
 		copy.base.token = src.token;
@@ -195,6 +202,14 @@ fn clone_expression(c : *Checker, unit : *Unit, src : *Expression, bindings : ?*
 			const address_copy = new_expr_in(arena, AddressOfExpression, src.kind);
 			address_copy.subject = clone_expression(c, unit, cast(src, AddressOfExpression).subject, bindings);
 			out = cast(address_copy, Expression);
+		case .AWAIT:
+			const await_copy = new_expr_in(arena, AwaitExpression, src.kind);
+			await_copy.subject = clone_expression(c, unit, cast(src, AwaitExpression).subject, bindings);
+			out = cast(await_copy, Expression);
+		case .IMPORT:
+			const imp_copy = new_expr_in(arena, ImportExpression, src.kind);
+			imp_copy.path = clone_expression(c, unit, cast(src, ImportExpression).path, bindings);
+			out = cast(imp_copy, Expression);
 		case .SLICE_TYPE:
 			const slice_type_source = cast(src, SliceTypeExpression);
 			const slice_type_copy = new_expr_in(arena, SliceTypeExpression, src.kind);
@@ -223,7 +238,8 @@ fn clone_expression(c : *Checker, unit : *Unit, src : *Expression, bindings : ?*
 			out = cast(size_copy, Expression);
 		case .PANIC:
 			const panic_copy = new_expr_in(arena, PanicExpression, src.kind);
-			panic_copy.message = clone_expression(c, unit, cast(src, PanicExpression).message, bindings);
+			const panic_source = cast(src, PanicExpression);
+			clone_list(c, unit, &panic_copy.messages, &panic_source.messages, bindings);
 			out = cast(panic_copy, Expression);
 		case .CALL:
 			const call_source = cast(src, CallExpression);
@@ -353,6 +369,7 @@ fn clone_member(c : *Checker, unit : *Unit, source : *MemberExpression, bindings
 	copy.enum_member_index = source.enum_member_index;
 	copy.enum_member_value = source.enum_member_value;
 	copy.struct_field_index = -1;
+	copy.interface_method_index = -1;
 	return cast(copy, Expression);
 }
 
@@ -401,6 +418,12 @@ fn clone_statement(c : *Checker, unit : *Unit, src : *Statement, bindings : ?*Te
 			out = cast(return_copy, Statement);
 		case .VAR_DECL:
 			const var_source = cast(src, VarDeclStatement);
+			if const map = c.coro_locals {
+				const fname = map_find_slot(map, &var_source.slot);
+				if fname.length > 0 {
+					return assign(arena, src.token, self_field(arena, src.token, fname), clone_expression(c, unit, var_source.expression, bindings));
+				}
+			}
 			const var_copy = new_statement_in(arena, VarDeclStatement, src.kind);
 			init_var_decl_types(var_copy);
 			var_copy.name_token = var_source.name_token;
@@ -452,8 +475,7 @@ fn clone_statement(c : *Checker, unit : *Unit, src : *Statement, bindings : ?*Te
 			for_copy.value_token = for_source.value_token;
 			for_copy.is_key_value = for_source.is_key_value;
 			for_copy.value_by_reference = for_source.value_by_reference;
-			for_copy.is_custom_iterator = for_source.is_custom_iterator;
-			for_copy.iterator_next_field = for_source.iterator_next_field;
+			for_copy.is_coro_iterator = for_source.is_coro_iterator;
 			for_copy.iterator_element_type = for_source.iterator_element_type;
 			for_copy.is_unroll = for_source.is_unroll;
 			for_copy.unroll_begin = for_source.unroll_begin;

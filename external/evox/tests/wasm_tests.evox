@@ -1,0 +1,102 @@
+// The wasm backend. Running the modules takes a wasm engine, so these check what is emitted.
+
+import "../tests/harness"
+import "capi"
+import "arena"
+import "capi_types"
+import "base"
+import "bytecode"
+import "std:mem" as mem
+
+var wasm_size : i64 = 0;
+var wasm_magic : bool = false;
+
+export fn test_write_wasm(userdata : cptr, data : cptr, size : u64) : void {
+	const bytes = mem.bytes_from_ptr(data, size as i64) as []u8;
+	wasm_magic = wasm_size == 0 and size > 8 and bytes[0] == 0 and bytes[1] == 'a' and bytes[2] == 's' and bytes[3] == 'm' and bytes[4] == 1;
+	wasm_size += size as i64;
+}
+
+// emits `source`, which has to type check, and returns whether that succeeded
+fn emits(source : []const u8) : bool {
+	wasm_size = 0;
+	wasm_magic = false;
+	var c : Compiled = undefined;
+	c.host = zero;
+	ex_default_arena_create(&c.host.arena);
+	c.host.print = (test_print as cptr) as extern fn(cptr, ex_string_view) : void;
+	diagnostics_length = 0;
+	var ok = false;
+	if const module = ex_module_create(&c.host) {
+		defer ex_module_destroy(module);
+		evoxc_set_target_os(module, 2);
+		if ex_module_compile(module, view(source), view("test"), null, null) == ex_result.EX_RESULT_OK {
+			print_diagnostics = false;
+			ok = evoxc_emit_wasm(module, &c.host, test_write_wasm as cptr, null) == ex_result.EX_RESULT_OK;
+			print_diagnostics = true;
+		}
+	}
+	ex_default_arena_destroy(&c.host.arena);
+	return ok;
+}
+
+fn wasm_tests() : void {
+	current_test = "wasm_module";
+	report("wasm_module", emits("
+		import \"std:io\" as io
+		import \"std:math\" as math
+		import \"std:mem\" as mem
+		import \"std:target\" as target
+
+		struct V { x : f32; name : []const u8; }
+		var g_values : [4]i32 = [1, 2, 3, 4];
+		extern fn host(value : *i32) : void;
+
+		fn make(x : f32) : V { return V { x, \"v\" }; }
+		export fn scale(v : *V) : V { return make(v.x * 2); }
+		fn main() : i32 {
+			if target.os != .Wasm { return 1; }
+			var memory = mem.alloc(16, 8);
+			defer mem.free(memory);
+			host(&g_values[0]);
+			var sum = 0;
+			for value in g_values { sum += value; }
+			io.print(make(math.sin(1.0 as f32)).name, sum);
+			return 0;
+		}
+	") and wasm_magic, "not emitted");
+
+	current_test = "wasm_rejects_yield";
+	report("wasm_rejects_yield", not emits("export fn run() : void { yield; }") and wasm_size == 0, "emitted a yield");
+
+	current_test = "wasm_std_os";
+	report("wasm_std_os", emits("
+		import \"std:os\" as os
+		var g_mutex : os.Mutex = zero;
+		fn main() : i32 {
+			os.lock(&g_mutex);
+			os.unlock(&g_mutex);
+			var data : i32 = 0;
+			if const thread = os.create_thread(0, &data, work) { os.join_thread(thread); }
+			return os.cpu_count() as i32 + (os.ticks() > 0 ? 1 : 0);
+		}
+		fn work(data : *i32) : void {}
+	"), "not emitted");
+
+	current_test = "wasm_rejects_sleep";
+	report("wasm_rejects_sleep", not emits("
+		import \"std:os\" as os
+		fn nap() : void { os.sleep(1); }
+		export fn run() : void { nap(); }
+	"), "emitted a sleep");
+
+	current_test = "wasm_unused_sleep";
+	report("wasm_unused_sleep", emits("
+		import \"std:os\" as os
+		fn nap() : void { os.sleep(1); }
+		fn main() : void {}
+	"), "rejected a sleep which nothing calls");
+
+	current_test = "wasm_rejects_main";
+	report("wasm_rejects_main", not emits("fn main(a : f32) : void {}"), "emitted an unsupported main");
+}

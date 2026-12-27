@@ -1,0 +1,71 @@
+import "../tests/harness"
+import "std:os" as os
+
+struct CondState {
+	mutex : os.Mutex;
+	work : os.Cond;
+	done : os.Cond;
+	pending : i32;
+	processed : i32;
+	quit : bool;
+}
+
+def COND_ITEMS = 2000;
+
+fn cond_worker(state : *CondState) : void {
+	os.lock(&state.mutex);
+	defer os.unlock(&state.mutex);
+	while true {
+		while state.pending == 0 and not state.quit { os.cond_wait(&state.work, &state.mutex); }
+		if state.pending == 0 { break; }
+		state.pending -= 1;
+		state.processed += 1;
+		if state.processed == COND_ITEMS { os.cond_signal(&state.done); }
+	}
+}
+
+fn t_CondWakesWorkers() : void {
+	var state : CondState = zero;
+	const first = os.create_thread(64 * 1024, &state, cond_worker) else { check(false, "thread"); return; };
+	const second = os.create_thread(64 * 1024, &state, cond_worker) else { check(false, "thread"); return; };
+
+	for i in 0..COND_ITEMS {
+		os.lock(&state.mutex);
+		state.pending += 1;
+		os.unlock(&state.mutex);
+		os.cond_signal(&state.work);
+	}
+
+	os.lock(&state.mutex);
+	while state.processed != COND_ITEMS { os.cond_wait(&state.done, &state.mutex); }
+	state.quit = true;
+	os.unlock(&state.mutex);
+	os.cond_broadcast(&state.work);
+
+	os.join_thread(first);
+	os.join_thread(second);
+	check(state.pending == 0 and state.processed == COND_ITEMS, "lost work");
+}
+
+fn t_CondWaitTimesOut() : void {
+	var mutex : os.Mutex = zero;
+	var cond : os.Cond = zero;
+	os.lock(&mutex);
+	defer os.unlock(&mutex);
+	// it may wake without a signal, but not forever
+	var timed_out = false;
+	for i in 0..100 {
+		if not os.cond_wait_timeout(&cond, &mutex, 1) { timed_out = true; break; }
+	}
+	check(timed_out, "no timeout");
+}
+
+fn cond_tests() : void {
+	begin("CondWakesWorkers");
+	t_CondWakesWorkers();
+	end();
+
+	begin("CondWaitTimesOut");
+	t_CondWaitTimesOut();
+	end();
+}

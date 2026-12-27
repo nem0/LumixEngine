@@ -130,6 +130,7 @@ fn new_member(p : *Parser, token : Token, object : ?*Expression, name : Token) :
 	member.name = name;
 	member.enum_member_index = -1;
 	member.struct_field_index = -1;
+	member.interface_method_index = -1;
 	return member;
 }
 
@@ -634,7 +635,29 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 		case .NULL_KW: return upcast(new_node(p, NullLiteralExpression, .NULL_LITERAL, token));
 		case .UNDEFINED: return upcast(new_node(p, UndefinedExpression, .UNDEFINED, token));
 		case .ZERO: return upcast(new_node(p, ZeroExpression, .ZERO, token));
-		case .YIELD: return upcast(new_node(p, YieldExpression, .YIELD, token));
+		case .YIELD:
+			const y = new_node(p, YieldExpression, .YIELD, token);
+			match peek_type(p) {
+				case .IDENTIFIER, .NUMBER, .STRING, .INTERPOLATED_STRING_SEGMENT, .RUNE,
+					.TRUE, .FALSE, .NULL_KW, .UNDEFINED, .ZERO, .LEFT_BRACE, .LEFT_PAREN,
+					.LEFT_BRACKET, .DOT, .NOT, .TILDE, .SIZEOF, .ALIGNOF:
+					var val = expression(p, .FULL) else return null;
+					y.value = val;
+				case:
+			}
+			return upcast(y);
+		case .AWAIT:
+			const aw = new_node(p, AwaitExpression, .AWAIT, token);
+			var subj = expression(p, .FULL) else return null;
+			aw.subject = subj;
+			return upcast(aw);
+		case .IMPORT:
+			if not expect(p, .LEFT_PAREN) { return null; }
+			var path_expr = expression(p, .FULL) else return null;
+			if not expect(p, .RIGHT_PAREN) { return null; }
+			const imp = new_node(p, ImportExpression, .IMPORT, token);
+			imp.path = path_expr;
+			return upcast(imp);
 		case .STAR: return pointer_type(p, token);
 		case .QUESTION:
 			const nullable = new_node(p, NullableTypeExpression, .NULLABLE_TYPE, token);
@@ -670,13 +693,7 @@ fn primary_expression(p : *Parser, mode : ExprMode) : ?*Expression {
 			}
 			return struct_literal_body(p, null, token);
 		case .LEFT_BRACKET: return bracket_primary(p, token);
-		case .TYPEOF:
-			const type_of = new_node(p, TypeofExpression, .TYPEOF, token);
-			if not expect(p, .LEFT_PAREN) { return null; }
-			var operand_node = expression(p, .FULL) else return null;
-			type_of.operand = operand_node;
-			if not expect(p, .RIGHT_PAREN) { return null; }
-			return upcast(type_of);
+		case .TYPEOF: return typeof_expression(p, token);
 		case .LEFT_PAREN:
 			var inner = expression(p, .FULL) else return null;
 			if not expect(p, .RIGHT_PAREN) { return null; }
@@ -714,6 +731,7 @@ fn type_member_kind(name : []const u8, kind : *TypeMemberKind) : bool {
 		case "child": kind.* = .CHILD;
 		case "length": kind.* = .LENGTH;
 		case "attribute": kind.* = .ATTRIBUTE;
+		case "frame": kind.* = .FRAME;
 		case: return false;
 	}
 	return true;
@@ -792,9 +810,9 @@ fn postfix_suffixes(p : *Parser, start : *Expression, mode : ExprMode) : ?*Expre
 				if not call_arguments(p, call) { return null; }
 				if call.callee.kind == .IDENTIFIER
 					and cast(call.callee, IdentifierExpression).base.token.value == "panic"
-					and call.args.size == 1 {
+					and call.args.size >= 1 {
 					const panic_expr = new_node(p, PanicExpression, .PANIC, paren);
-					panic_expr.message = call.args.at(0).*;
+					panic_expr.messages = call.args;
 					expr = upcast(panic_expr);
 				}
 				else if call.callee.kind == .IDENTIFIER
@@ -1108,6 +1126,15 @@ fn union_type(p : *Parser, token : Token) : ?*Expression {
 	return upcast(result);
 }
 
+fn typeof_expression(p : *Parser, token : Token) : ?*Expression {
+	const type_of = new_node(p, TypeofExpression, .TYPEOF, token);
+	if not expect(p, .LEFT_PAREN) { return null; }
+	var operand = expression(p, .FULL) else return null;
+	type_of.operand = operand;
+	if not expect(p, .RIGHT_PAREN) { return null; }
+	return upcast(type_of);
+}
+
 fn parse_type(p : *Parser) : ?*Expression {
 	defer p.depth -= 1;
 	if not deepen(p) { return null; }
@@ -1136,6 +1163,7 @@ fn parse_type(p : *Parser) : ?*Expression {
 			result = pointer_type(p, token);
 			if result == null { return null; }
 		case .UNION: return union_type(p, token);
+		case .TYPEOF: return typeof_expression(p, token);
 		case .QUESTION:
 			var inner = parse_type(p) else return null;
 			const nullable = new_node(p, NullableTypeExpression, .NULLABLE_TYPE, token);
@@ -1193,6 +1221,26 @@ fn parse_type(p : *Parser) : ?*Expression {
 		const call = new_call(p, consume_token(p), named);
 		if not call_arguments(p, call) { return null; }
 		result = upcast(call);
+	}
+
+	// Type member access in type positions, e.g. `counter::frame`.
+	if (named.kind == .IDENTIFIER or named.kind == .MEMBER) and peek_type(p) == .DOUBLE_COLON {
+		var base_expr = result else return null;
+		const colon = consume_token(p);
+		const member_name = consume_token(p);
+		if member_name.type != .IDENTIFIER {
+			error_at(&p.out, member_name, "Expected identifier");
+			return null;
+		}
+		var member_kind : TypeMemberKind = .NAME;
+		if not type_member_kind(member_name.value, &member_kind) {
+			error_at_name(&p.out, member_name, "Unknown type member: ", member_name.value);
+			return null;
+		}
+		const tm = new_node(p, TypeMemberExpression, .TYPE_MEMBER, colon);
+		tm.expression = base_expr;
+		tm.member = member_kind;
+		result = upcast(tm);
 	}
 
 	// Brackets index a compile-time sequence, e.g. `Types[1]`. Array and slice syntax is prefix.
@@ -1256,7 +1304,6 @@ fn for_statement(p : *Parser) : ?*ForStatement {
 	const for_token = consume_token(p);
 	if for_token.type != .FOR { return null; }
 	const result = new_stmt(p, ForStatement, .FOR, for_token);
-	result.iterator_next_field = -1;
 	init_for_types(result);
 	const first_by_reference = peek_type(p) == .AMPERSAND;
 	if first_by_reference { _ = consume_token(p); }
@@ -1536,6 +1583,10 @@ fn statement(p : *Parser) : ?*Statement {
 			return upcast_stmt(ret);
 		case .YIELD:
 			const pause = new_stmt(p, YieldStatement, .YIELD, consume_token(p));
+			if peek_type(p) != .SEMICOLON {
+				var val = expression(p, .FULL) else return null;
+				pause.value = val;
+			}
 			if not expect(p, .SEMICOLON) { return null; }
 			return upcast_stmt(pause);
 		case .IF: return if_statement(p);
@@ -1598,7 +1649,9 @@ fn is_generic(expr : *Expression) : bool {
 		case .BRACKET:
 			const br = cast(expr, BracketExpression);
 			return is_generic(br.subject) or any_generic(&br.args);
-		case .PANIC: return is_generic(cast(expr, PanicExpression).message);
+		case .PANIC:
+			const panic_expr = cast(expr, PanicExpression);
+			return any_generic(&panic_expr.messages);
 		case .CALL:
 			const call = cast(expr, CallExpression);
 			return is_generic(call.callee) or any_generic(&call.args);
@@ -1861,6 +1914,47 @@ fn struct_decl(p : *Parser, attributes : ?*List(Attribute), is_extern : bool) : 
 	return named_comptime_decl(p, name_token, upcast(st));
 }
 
+fn interface_expression(p : *Parser) : ?*InterfaceExpression {
+	const iface = new_node(p, InterfaceExpression, .INTERFACE, no_token());
+	iface.methods.init(p.unit.arena);
+	iface.cached_name = "";
+	if not expect(p, .LEFT_BRACE) { return null; }
+	while peek_type(p) != .RIGHT_BRACE {
+		if peek_type(p) == .END_OF_FILE {
+			output_error(&p.out, "Unexpected end of file", "");
+			return null;
+		}
+		if not expect(p, .FN) { return null; }
+		const method_name = consume_token(p);
+		if method_name.type != .IDENTIFIER {
+			error_at(&p.out, method_name, "Expected interface method name");
+			return null;
+		}
+		for i in 0..iface.methods.size {
+			if not iface.methods.at(i).name.value == method_name.value { continue; }
+			output_error(&p.out, "Duplicate interface method: ", method_name.value);
+			return null;
+		}
+		const sig = new_function_type(p, method_name);
+		if not function_type_signature(p, sig) { return null; }
+		if not expect(p, .SEMICOLON) { return null; }
+		_ = iface.methods.push(InterfaceMethodDecl { method_name, sig });
+	}
+	if not expect(p, .RIGHT_BRACE) { return null; }
+	return iface;
+}
+
+fn interface_decl(p : *Parser) : bool {
+	const name_token = consume_token(p);
+	if name_token.type != .IDENTIFIER {
+		error_at(&p.out, name_token, "Expected interface name");
+		return false;
+	}
+	var iface = interface_expression(p) else return false;
+	iface.base.token = name_token;
+	return named_comptime_decl(p, name_token, upcast(iface));
+}
+
 // Parse an import declaration, e.g. `import "core:vec3" as vec`.
 fn import_decl(p : *Parser) : bool {
 	const path = consume_token(p);
@@ -1984,6 +2078,64 @@ fn function_decl(p : *Parser, is_export : bool) : bool {
 	return named_comptime_decl(p, name_token, upcast(function));
 }
 
+// Parse `coro name(params...) [yields Y] [resumes R] : Ret { body }`.
+fn coro_decl(p : *Parser) : bool {
+	const name_token = consume_token(p);
+	if name_token.type != .IDENTIFIER {
+		error_at(&p.out, name_token, "Expected coroutine name");
+		return false;
+	}
+	const function = new_function(p);
+	function.is_coro = true;
+	function.coro_yield_resolved = unresolved_type();
+	function.coro_resume_resolved = unresolved_type();
+	function.coro_return_resolved = unresolved_type();
+
+	const signature = new_function_type(p, name_token);
+	if not expect(p, .LEFT_PAREN) { return false; }
+	while peek_type(p) != .RIGHT_PAREN {
+		var parsed : FunctionTypeParam = undefined;
+		parsed.name = no_token();
+		parsed.is_comptime = false;
+		parsed.is_variadic = false;
+		if not function_type_param(p, &parsed) { return false; }
+		const param = signature.params.push(parsed);
+		if peek_type(p) != .COMMA { break; }
+		_ = consume_token(p);
+		if param.is_variadic and peek_type(p) != .RIGHT_PAREN {
+			error_at(&p.out, param.type_expr.token, "Variadic parameter must be last");
+			return false;
+		}
+	}
+	if not expect(p, .RIGHT_PAREN) { return false; }
+	if not function_params(p, function, signature) { return false; }
+
+	if peek_type(p) == .IDENTIFIER and p.current.value == "yields" {
+		_ = consume_token(p);
+		var yt = parse_type(p) else return false;
+		function.coro_yield_type = yt;
+	}
+	if peek_type(p) == .IDENTIFIER and p.current.value == "resumes" {
+		_ = consume_token(p);
+		var rt = parse_type(p) else return false;
+		function.coro_resume_type = rt;
+	}
+	if not expect(p, .COLON) { return false; }
+	var parsed_return = parse_type(p) else return false;
+	function.return_type = parsed_return;
+	function.coro_return_type = parsed_return;
+
+	if not template_params(p, function) { return false; }
+	if function.is_template {
+		error_at(&p.out, name_token, "Templated coroutines are not supported yet");
+		return false;
+	}
+	var block = block_statement(p) else return false;
+	function.body = upcast_stmt(block);
+	function.base.token = name_token;
+	return named_comptime_decl(p, name_token, upcast(function));
+}
+
 fn attributed_decl(p : *Parser) : bool {
 	var attributes = parse_attribute_list(p) else return false;
 	const declaration = consume_token(p);
@@ -2002,7 +2154,7 @@ fn attributed_decl(p : *Parser) : bool {
 
 fn is_top_level_start(kind : TokenType) : bool {
 	match kind {
-		case .END_OF_FILE, .FN, .STRUCT, .ENUM, .IMPORT, .CONST, .VAR, .COMPTIME, .DEF, .EXTERN, .EXPORT, .OPERATOR, .HASH:
+		case .END_OF_FILE, .FN, .CORO, .STRUCT, .INTERFACE, .ENUM, .IMPORT, .CONST, .VAR, .COMPTIME, .DEF, .EXTERN, .EXPORT, .OPERATOR, .HASH:
 			return true;
 		case: return false;
 	}
@@ -2036,7 +2188,9 @@ fn parse_source(p : *Parser, source : []const u8, unit_index : u32) : bool {
 			case .VAR: ok = symbol_decl(p, .VARIABLE);
 			case .COMPTIME, .DEF: ok = symbol_decl(p, .COMPTIME);
 			case .FN: ok = function_decl(p, false);
+			case .CORO: ok = coro_decl(p);
 			case .STRUCT: ok = struct_decl(p, null, false);
+			case .INTERFACE: ok = interface_decl(p);
 			case .HASH: ok = attributed_decl(p);
 			case .ENUM: ok = enum_decl(p);
 			case .IMPORT: ok = import_decl(p);
@@ -2060,9 +2214,11 @@ fn module_init(module : *Module, arena : *ex_arena) : void {
 	module.src_locs.init_cap(arena, 4096);
 	module.units.init(arena);
 	module.union_types.init(arena);
+	module.interface_vtables.init(arena);
 	module.worker_arenas.init(arena);
 	module.function_count = 1;
 	module.root_import_name = "";
+	module.target_os = .WINDOWS;
 }
 
 fn copy_string(arena : *ex_arena, text : []const u8) : []const u8 {
@@ -2082,6 +2238,7 @@ fn new_unit_in(module : *Module, arena : *ex_arena, path : []const u8) : *Unit {
 	unit.embeds.init(arena);
 	unit.native_symbols.init(arena);
 	unit.anonymous_functions.init(arena);
+	unit.interface_coercions.init(arena);
 	unit.src_locs.init(arena);
 	return unit;
 }

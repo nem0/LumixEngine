@@ -31,7 +31,7 @@ enum WorldType {
 }
 
 var world_type : WorldType = .Main;
-fn await(r : LoadRequest) : void {
+fn waitLoad(r : LoadRequest) : void {
 	while r.getStatus() == .PENDING {
 		const dt : f32 = yield;
 	}
@@ -73,7 +73,7 @@ fn loadSelectedWorld(world : World, path : []const u8, kind : WorldType) : void 
 
 	var request = world.load(path);
 	defer request.destroy();
-	await(request);
+	waitLoad(request);
 
 	if request.getStatus() != .SUCCESS {
 		logError(`Failed to load {path}: {request.getError()}`);

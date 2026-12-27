@@ -1,0 +1,112 @@
+// WebAssembly implementation of std:os.
+//
+// There is one thread and no operating system. What can fail on other platforms fails here:
+// no windows, threads, fibers, libraries or virtual memory. Calls which can neither work nor
+// report failure are declared as `extern "unsupported"`, which the wasm backend rejects.
+
+import "std:os" as os
+
+// the clock of the host, in nanoseconds
+extern "evox" fn ticks_ns() : u64;
+
+extern "unsupported" fn sleep_unsupported() : void;
+extern "unsupported" fn cond_wait_unsupported() : void;
+extern "unsupported" fn cond_wait_timeout_unsupported() : void;
+
+def PAGE_SIZE = 65536;
+def TLS_SLOTS = 64;
+def STACK_BOTTOM = 1024; // the stack of the wasm backend, see wasm/codegen.evox
+def STACK_SIZE = 1048576;
+
+var tls_used : [64]bool = zero;
+var tls_values : [64]cptr = zero;
+
+struct Library {
+	handle : cptr;
+}
+
+fn load_library(path : cstr) : ?Library { return null; }
+fn free_library(library : Library) : void {}
+fn get_symbol(library : Library, name : cstr) : cptr { return null; }
+
+fn open_window(title : cstr, width : i32, height : i32, window_style : os.WindowStyle) : cptr { return null; }
+fn close_window(window : cptr) : void {}
+fn poll_event(event : *os.Event) : bool { return false; }
+fn wait_event(event : *os.Event) : bool { return false; }
+
+fn ticks() : u64 { return ticks_ns(); }
+fn ticks_per_second() : u64 { return 1000000000; }
+
+fn page_size() : u64 { return PAGE_SIZE; }
+fn cpu_count() : u32 { return 1; }
+
+fn stack_limits(left : *u64, size : *u64) : void {
+	var here : u8 = 0;
+	left.* = ((&here) as cptr) as u64 - STACK_BOTTOM;
+	size.* = STACK_SIZE;
+}
+
+fn reserve(size : u64) : cptr { return null; }
+fn commit(address : cptr, size : u64) : bool { return false; }
+fn release(address : cptr, size : u64) : void {}
+fn alloc_exec(size : u64) : cptr { return null; }
+fn protect_exec(address : cptr, size : u64) : bool { return false; }
+fn free_exec(address : cptr, size : u64) : void {}
+
+// Nothing else can hold the lock, so locking it again would never return.
+fn lock(handle : *cptr) : void {
+	if handle.* != null { panic("mutex is already locked"); }
+	handle.* = handle as cptr;
+}
+
+fn unlock(handle : *cptr) : void { handle.* = null; }
+
+// With one thread there is nobody to wake, and nobody to be woken by.
+fn cond_wait(condition : *cptr, handle : *cptr) : void { cond_wait_unsupported(); }
+
+fn cond_wait_timeout(condition : *cptr, handle : *cptr, milliseconds : u32) : bool {
+	cond_wait_timeout_unsupported();
+	return false;
+}
+
+fn cond_signal(condition : *cptr) : void {}
+fn cond_broadcast(condition : *cptr) : void {}
+
+struct Fiber {
+	handle : cptr;
+}
+
+fn convert_thread_to_fiber() : ?Fiber { return null; }
+fn convert_fiber_to_thread() : void {}
+fn create_fiber(stack_size : u64, data : *$T, entry : fn(data : *T) : void) : ?Fiber { return null; }
+fn switch_to_fiber(fiber : Fiber) : void {}
+fn delete_fiber(fiber : Fiber) : void {}
+
+struct Thread {
+	handle : u64;
+}
+
+fn create_thread(stack_size : u64, data : *$T, entry : fn(data : *T) : void) : ?Thread { return null; }
+fn join_thread(thread : Thread) : void {}
+fn close_thread(thread : Thread) : void {}
+fn set_thread_affinity(thread : Thread, mask : u64) : bool { return false; }
+
+fn sleep(milliseconds : u32) : void { sleep_unsupported(); }
+
+fn tls_alloc() : ?u32 {
+	for i in 0..TLS_SLOTS as u32 {
+		if not tls_used[i] {
+			tls_used[i] = true;
+			return i;
+		}
+	}
+	return null;
+}
+
+fn tls_free(index : u32) : void {
+	tls_used[index] = false;
+	tls_values[index] = null;
+}
+
+fn tls_get(index : u32) : cptr { return tls_values[index]; }
+fn tls_set(index : u32, value : cptr) : void { tls_values[index] = value; }

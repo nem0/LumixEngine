@@ -1,0 +1,1137 @@
+// Stackless coroutine type building, validation, and AST state-machine lowering.
+
+import "std:mem" as mem
+import "capi_types"
+import "token"
+import "list"
+import "vec"
+import "base"
+import "ast"
+import "types"
+import "output"
+import "check/core"
+import "check/resolve"
+import "check/decl"
+import "check/expr"
+import "check/stmt"
+import "check/comptime"
+import "check/clone"
+
+// --- Small AST helpers ---
+
+fn make_tok(src : Token, kind : TokenType, val : []const u8) : Token { return Token { val, kind, src.src_loc }; }
+
+fn field_name(arena : *ex_arena, prefix : []const u8, index : i32) : []const u8 {
+	var buf : [32]u8 = undefined;
+	var pos : isize = 0;
+	for i in 0..prefix.length { buf[pos] = prefix[i]; pos += 1; }
+	var digits : [12]u8 = undefined;
+	var d : isize = 0;
+	var v = index;
+	while true {
+		digits[d] = ('0' as i32 + (v % 10)) as u8;
+		d += 1;
+		v /= 10;
+		if v == 0 { break; }
+	}
+	while d > 0 { d -= 1; buf[pos] = digits[d]; pos += 1; }
+	const mem_ptr = arena.allocate(arena.user_data, pos as u64, 1);
+	mem.memcpy(mem.bytes_from_ptr(mem_ptr, pos as i64), buf[0:pos] as []const byte);
+	return make_string(mem_ptr, pos);
+}
+
+fn type_expr(arena : *ex_arena, tok : Token, t : *ResolvedType) : *Expression {
+	const e = new_expr_in(arena, ResolvedTypeExpression, .RESOLVED_TYPE);
+	e.base.token = tok;
+	e.base.resolved_type = t;
+	return cast(e, Expression);
+}
+
+fn ident(arena : *ex_arena, tok : Token, name : []const u8) : *Expression {
+	const id = new_expr_in(arena, IdentifierExpression, .IDENTIFIER);
+	id.base.token = make_tok(tok, .IDENTIFIER, name);
+	return cast(id, Expression);
+}
+
+fn fn_ref(arena : *ex_arena, tok : Token, target : *FunctionExpression) : *Expression {
+	const id = new_expr_in(arena, IdentifierExpression, .IDENTIFIER);
+	id.base.token = make_tok(tok, .IDENTIFIER, target.base.token.value);
+	id.resolved_fn = target;
+	return cast(id, Expression);
+}
+
+fn member(arena : *ex_arena, tok : Token, object : *Expression, field : []const u8) : *Expression {
+	const m = new_expr_in(arena, MemberExpression, .MEMBER);
+	m.base.token = make_tok(tok, .DOT, ".");
+	m.expression = object;
+	m.name = make_tok(tok, .IDENTIFIER, field);
+	m.enum_member_index = -1;
+	m.struct_field_index = -1;
+	m.interface_method_index = -1;
+	return cast(m, Expression);
+}
+
+fn self_field(arena : *ex_arena, tok : Token, field : []const u8) : *Expression {
+	return member(arena, tok, ident(arena, tok, "__self"), field);
+}
+
+fn int_lit(arena : *ex_arena, tok : Token, value : i64) : *Expression {
+	const lit = new_expr_in(arena, IntLiteralExpression, .INT_LITERAL);
+	lit.base.token = make_tok(tok, .NUMBER, "");
+	lit.value = (value < 0 ? -value : value) as u64;
+	if value >= 0 { return cast(lit, Expression); }
+	const neg = new_expr_in(arena, UnaryExpression, .UNARY);
+	neg.base.token = make_tok(tok, .MINUS, "-");
+	neg.op = .MINUS;
+	neg.expression = cast(lit, Expression);
+	return cast(neg, Expression);
+}
+
+fn bool_lit(arena : *ex_arena, tok : Token, value : bool) : *Expression {
+	const lit = new_expr_in(arena, BoolLiteralExpression, .BOOL_LITERAL);
+	lit.base.token = make_tok(tok, value ? .TRUE : .FALSE, value ? "true" : "false");
+	lit.value = value;
+	return cast(lit, Expression);
+}
+
+fn null_lit(arena : *ex_arena, tok : Token) : *Expression {
+	const lit = new_expr_in(arena, NullLiteralExpression, .NULL_LITERAL);
+	lit.base.token = make_tok(tok, .NULL_KW, "null");
+	return cast(lit, Expression);
+}
+
+fn binary(arena : *ex_arena, tok : Token, op : TokenType, lhs : *Expression, rhs : *Expression) : *Expression {
+	const b = new_expr_in(arena, BinaryExpression, .BINARY);
+	b.base.token = make_tok(tok, op, "");
+	b.op = op;
+	b.lhs = lhs;
+	b.rhs = rhs;
+	b.union_member_index = -1;
+	return cast(b, Expression);
+}
+
+fn block(arena : *ex_arena, tok : Token) : *BlockStatement {
+	const b = new_statement_in(arena, BlockStatement, .BLOCK);
+	b.base.token = tok;
+	b.statements.init(arena);
+	return b;
+}
+
+fn assign(arena : *ex_arena, tok : Token, lhs : *Expression, rhs : *Expression) : *Statement {
+	const a = new_statement_in(arena, AssignStatement, .ASSIGN);
+	a.base.token = make_tok(tok, .EQUAL, "=");
+	a.op = .EQUAL;
+	a.lhs = lhs;
+	a.rhs = rhs;
+	return cast(a, Statement);
+}
+
+fn set_state(arena : *ex_arena, tok : Token, state_id : i32) : *Statement {
+	return assign(arena, tok, self_field(arena, tok, "__state"), int_lit(arena, tok, state_id as i64));
+}
+
+fn return_stmt(arena : *ex_arena, tok : Token, value : ?*Expression) : *Statement {
+	const ret = new_statement_in(arena, ReturnStatement, .RETURN);
+	ret.base.token = make_tok(tok, .RETURN, "return");
+	ret.expression = value;
+	return cast(ret, Statement);
+}
+
+fn panic_stmt(arena : *ex_arena, tok : Token, message : []const u8) : *Statement {
+	const str = new_expr_in(arena, StringLiteralExpression, .STRING_LITERAL);
+	str.base.token = make_tok(tok, .STRING, message);
+	str.value = message;
+	const p = new_expr_in(arena, PanicExpression, .PANIC);
+	p.base.token = make_tok(tok, .IDENTIFIER, "panic");
+	p.messages.init(arena);
+	_ = p.messages.push(cast(str, Expression));
+	const es = new_statement_in(arena, ExpressionStatement, .EXPRESSION);
+	es.base.token = tok;
+	es.expression = cast(p, Expression);
+	return cast(es, Statement);
+}
+
+fn add_field(arena : *ex_arena, tok : Token, st : *StructExpression, st_type : *StructResolvedType, name : []const u8, t : *ResolvedType) : void {
+	_ = st.fields.push(StructFieldDecl { .name = make_tok(tok, .IDENTIFIER, name), .type_expr = type_expr(arena, tok, t) });
+	_ = st_type.fields.push(ResolvedStructField { t, 0 });
+}
+
+fn add_param(arena : *ex_arena, tok : Token, f : *FunctionExpression, ft : *FunctionResolvedType, name : []const u8, t : *ResolvedType) : void {
+	var p = FunctionParam { .name = make_tok(tok, .IDENTIFIER, name), .type_expr = type_expr(arena, tok, t), .resolved_type = t };
+	p.slot.value_type = t;
+	_ = f.params.push(p);
+	_ = ft.params.push(FunctionResolvedParam { name, t, false });
+}
+
+fn make_fn(unit : *Unit, tok : Token, name : []const u8, self_ptr : *ResolvedType, extra_name : []const u8, extra_type : ?*ResolvedType, ret_type : *ResolvedType) : *FunctionExpression {
+	const arena = unit.arena;
+	const f = new_expr_in(arena, FunctionExpression, .FUNCTION);
+	f.base.token = make_tok(tok, .IDENTIFIER, name);
+	f.bytecode_index = NO_INDEX;
+	f.params.init(arena);
+	f.template_function_instances.init(arena);
+	f.coro_yield_resolved = unresolved_type();
+	f.coro_resume_resolved = unresolved_type();
+	f.coro_return_resolved = unresolved_type();
+
+	const ft = new_function_resolved_type(arena);
+	ft.decl = f;
+	add_param(arena, tok, f, ft, "__self", self_ptr);
+	if const et = extra_type { add_param(arena, tok, f, ft, extra_name, et); }
+	ft.return_type = ret_type;
+	f.return_type = type_expr(arena, tok, ret_type);
+	f.base.resolved_type = as_type(ft);
+	_ = unit.anonymous_functions.push(f);
+	return f;
+}
+
+fn push_arm(arena : *ex_arena, arms : *List(MatchArm), is_fallback : bool, pat : ?*Expression, body : *BlockStatement) : void {
+	const arm = arms.push(MatchArm { is_fallback, undefined, body });
+	arm.patterns.init(arena);
+	if const p = pat { _ = arm.patterns.push(MatchPattern { p, null, -1 }); }
+}
+
+// --- Phase A: Coroutine signature & frame struct stub ---
+
+fn eval_clause(c : *Checker, unit : *Unit, expr_opt : ?*Expression, label : []const u8) : ?*ResolvedType {
+	const e = expr_opt else return primitive(c, .VOID);
+	const t = eval_type(c, unit, e, no_context(), no_bindings()) else return null;
+	if t.kind != .VOID and not is_runtime_materializable(c, t) {
+		error_format(c, e.token, `Type {t} cannot be used as a coroutine {label} type`);
+		return null;
+	}
+	return t;
+}
+
+fn build_coro_type(c : *Checker, unit : *Unit, function : *FunctionExpression) : ?*FunctionResolvedType {
+	const arena = unit.arena;
+	const tok = function.base.token;
+	const fn_type = new_function_resolved_type(arena);
+	fn_type.decl = function;
+	fn_type.is_variadic = function.is_variadic;
+
+	for i in 0..function.params.size {
+		const param = function.params.at(i);
+		param.resolved_type = or_unresolved(eval_type(c, unit, param.type_expr, no_context(), no_bindings()));
+		if not is_resolved(param.resolved_type) { return null; }
+		if param.is_comptime or not is_runtime_materializable(c, param.resolved_type) {
+			error_format(c, param.type_expr.token, `Type {param.resolved_type} cannot be used as a coroutine parameter type`);
+			return null;
+		}
+		_ = fn_type.params.push(FunctionResolvedParam { param.name.value, param.resolved_type, false });
+	}
+
+	const yield_type = eval_clause(c, unit, function.coro_yield_type, "yield") else return null;
+	const resume_type = eval_clause(c, unit, function.coro_resume_type, "resume") else return null;
+	var ret_expr = function.return_type;
+	if const orig = function.coro_return_type { ret_expr = orig; }
+	const ret_type = eval_clause(c, unit, ret_expr, "return") else return null;
+	function.coro_yield_resolved = yield_type;
+	function.coro_resume_resolved = resume_type;
+	function.coro_return_resolved = ret_type;
+
+	const st = new_expr_in(arena, StructExpression, .STRUCT);
+	st.base.token = tok;
+	st.fields.init(arena);
+	st.operators.init(arena);
+	st.is_coro_frame = true;
+	st.coro_fn = function;
+	st.cached_owner = unit;
+	st.cached_name = tok.value;
+
+	const st_type = new_struct_type(arena);
+	st_type.decl = st;
+	const frame_type = as_type(st_type);
+	const frame_ptr = get_pointer_type(c, frame_type, false);
+	const frame_const_ptr = get_pointer_type(c, frame_type, true);
+
+	add_field(arena, tok, st, st_type, "__state", primitive(c, .I32));
+	if yield_type.kind != .VOID and ret_type.kind != .VOID {
+		add_field(arena, tok, st, st_type, "__result", ret_type);
+	}
+
+	var step_ret = primitive(c, .BOOL);
+	if yield_type.kind != .VOID { step_ret = get_nullable_type(c, yield_type); }
+	else if ret_type.kind != .VOID { step_ret = get_nullable_type(c, ret_type); }
+
+	for i in 0..function.params.size {
+		const p = function.params.at(i);
+		add_field(arena, p.name, st, st_type, p.name.value, p.resolved_type);
+	}
+
+	var input_opt : ?*ResolvedType = null;
+	if resume_type.kind != .VOID { input_opt = resume_type; }
+	const resume_fn = make_fn(unit, tok, "__coro_resume", frame_ptr, "__input", input_opt, step_ret);
+	const cancel_fn = make_fn(unit, tok, "__coro_cancel", frame_ptr, "", null, primitive(c, .VOID));
+	const done_fn = make_fn(unit, tok, "__coro_is_done", frame_const_ptr, "", null, primitive(c, .BOOL));
+
+	st.coro_resume_fn = resume_fn;
+	st.coro_cancel_fn = cancel_fn;
+	st.coro_is_done_fn = done_fn;
+	function.coro_frame_struct = st;
+	function.coro_frame_type = st_type;
+	function.coro_resume_fn = resume_fn;
+	function.coro_cancel_fn = cancel_fn;
+	function.coro_is_done_fn = done_fn;
+
+	fn_type.return_type = frame_type;
+	function.return_type = type_expr(arena, tok, frame_type);
+	function.base.resolved_type = as_type(fn_type);
+	return fn_type;
+}
+
+// --- Local slot map, split check, and local collection ---
+
+struct CoroLocalMap {
+	slots : Vec(*StorageSlot);
+	names : Vec([]const u8);
+	for_stmts : Vec(*ForStatement);
+	for_aux0 : Vec([]const u8);
+	for_aux1 : Vec([]const u8);
+	await_exprs : Vec(*AwaitExpression);
+	await_names : Vec([]const u8);
+}
+
+fn map_find_slot(m : *CoroLocalMap, slot : *StorageSlot) : []const u8 {
+	for i in 0..m.slots.size { if m.slots.get(i) == slot { return m.names.get(i); } }
+	return "";
+}
+
+fn map_find_for(m : *CoroLocalMap, fs : *ForStatement) : i32 {
+	for i in 0..m.for_stmts.size { if m.for_stmts.get(i) == fs { return i; } }
+	return -1;
+}
+
+fn map_find_await(m : *CoroLocalMap, ae : *AwaitExpression) : []const u8 {
+	for i in 0..m.await_exprs.size { if m.await_exprs.get(i) == ae { return m.await_names.get(i); } }
+	return "";
+}
+
+// `check_expr` guarantees Yield/Await only appear at top-level of expression/var/assign statements.
+fn stmt_needs_split(st : *Statement, include_jumps : bool) : bool {
+	match st.kind {
+		case .YIELD: return true;
+		case .RETURN, .BREAK, .CONTINUE: return include_jumps;
+		case .EXPRESSION:
+			const k = cast(st, ExpressionStatement).expression.kind;
+			return k == .YIELD or k == .AWAIT;
+		case .VAR_DECL:
+			const vd = cast(st, VarDeclStatement);
+			if vd.expression.kind == .YIELD or vd.expression.kind == .AWAIT { return true; }
+			if const g = vd.else_guard { return stmt_needs_split(g, include_jumps); }
+			return false;
+		case .ASSIGN:
+			const k = cast(st, AssignStatement).rhs.kind;
+			return k == .YIELD or k == .AWAIT;
+		case .BLOCK:
+			const b = cast(st, BlockStatement);
+			for i in 0..b.statements.size { if stmt_needs_split(b.statements.get(i), include_jumps) { return true; } }
+			return false;
+		case .IF:
+			const ifs = cast(st, IfStatement);
+			if stmt_needs_split(cast(ifs.body, Statement), include_jumps) { return true; }
+			if const eb = ifs.else_branch { return stmt_needs_split(eb, include_jumps); }
+			return false;
+		case .WHILE: return stmt_needs_split(cast(cast(st, WhileStatement).body, Statement), include_jumps);
+		case .FOR: return stmt_needs_split(cast(cast(st, ForStatement).body, Statement), include_jumps);
+		case .MATCH:
+			const ms = cast(st, MatchStatement);
+			for i in 0..ms.arms.size { if stmt_needs_split(cast(ms.arms.at(i).body, Statement), include_jumps) { return true; } }
+			return false;
+		case .LABEL: return stmt_needs_split(cast(st, LabelStatement).statement, include_jumps);
+		case: return false;
+	}
+}
+
+fn expr_roots_in_local(expr : *Expression, m : *CoroLocalMap) : bool {
+	match expr.kind {
+		case .IDENTIFIER:
+			if const s = cast(expr, IdentifierExpression).slot { return map_find_slot(m, s).length > 0; }
+			return false;
+		case .MEMBER:
+			if const o = cast(expr, MemberExpression).expression {
+				return o.resolved_type.kind != .POINTER and expr_roots_in_local(o, m);
+			}
+			return false;
+		case .BRACKET:
+			const br = cast(expr, BracketExpression);
+			return br.subject.resolved_type.kind != .POINTER and br.subject.resolved_type.kind != .SLICE and expr_roots_in_local(br.subject, m);
+		case: return false;
+	}
+}
+
+fn expr_takes_local_ref(expr : *Expression, m : *CoroLocalMap) : bool {
+	match expr.kind {
+		case .ADDRESSOF: return expr_roots_in_local(cast(expr, AddressOfExpression).subject, m);
+		case .SLICE:
+			const sl = cast(expr, SliceExpression);
+			return (sl.subject.resolved_type.kind == .ARRAY and expr_roots_in_local(sl.subject, m)) or expr_takes_local_ref(sl.subject, m);
+		case .CAST: return expr_takes_local_ref(cast(expr, CastExpression).expression, m);
+		case .TERNARY:
+			const t = cast(expr, TernaryExpression);
+			return expr_takes_local_ref(t.true_expr, m) or expr_takes_local_ref(t.false_expr, m);
+		case: return false;
+	}
+}
+
+fn add_promoted_local(arena : *ex_arena, tok : Token, frame : *StructExpression, frame_type : *StructResolvedType, m : *CoroLocalMap, next_id : *i32, slot : *StorageSlot, t : *ResolvedType) : void {
+	const name = field_name(arena, "__v", next_id.*);
+	next_id.* += 1;
+	add_field(arena, tok, frame, frame_type, name, t);
+	_ = m.slots.push(slot);
+	_ = m.names.push(name);
+}
+
+fn add_await_slot(arena : *ex_arena, ae : *AwaitExpression, frame : *StructExpression, frame_type : *StructResolvedType, m : *CoroLocalMap, next_id : *i32) : void {
+	const name = field_name(arena, "__aw", next_id.*);
+	next_id.* += 1;
+	add_field(arena, ae.base.token, frame, frame_type, name, ae.subject.resolved_type);
+	_ = m.await_exprs.push(ae);
+	_ = m.await_names.push(name);
+}
+
+// Promotes locals and await child frames into the frame struct and checks v1 safety rules in one pass.
+fn collect_and_validate_locals(c : *Checker, arena : *ex_arena, st : *Statement, frame : *StructExpression, frame_type : *StructResolvedType, m : *CoroLocalMap, next_id : *i32) : bool {
+	match st.kind {
+		case .EXPRESSION:
+			const e = cast(st, ExpressionStatement).expression;
+			if e.kind == .AWAIT { add_await_slot(arena, cast(e, AwaitExpression), frame, frame_type, m, next_id); }
+		case .VAR_DECL:
+			const vd = cast(st, VarDeclStatement);
+			if vd.is_comptime { return true; }
+			if vd.expression.kind == .AWAIT {
+				add_await_slot(arena, cast(vd.expression, AwaitExpression), frame, frame_type, m, next_id);
+			} else if vd.expression.kind != .YIELD and expr_takes_local_ref(vd.expression, m) {
+				error_line(c, vd.expression.token, "Cannot store pointer or slice referencing coroutine local");
+				return false;
+			}
+			add_promoted_local(arena, vd.name_token, frame, frame_type, m, next_id, &vd.slot, vd.resolved_type);
+			if const g = vd.else_guard { return collect_and_validate_locals(c, arena, g, frame, frame_type, m, next_id); }
+		case .ASSIGN:
+			const a = cast(st, AssignStatement);
+			if a.rhs.kind == .AWAIT {
+				add_await_slot(arena, cast(a.rhs, AwaitExpression), frame, frame_type, m, next_id);
+			} else if not a.discard and a.rhs.kind != .YIELD and expr_roots_in_local(a.lhs, m) and expr_takes_local_ref(a.rhs, m) {
+				error_line(c, a.rhs.token, "Cannot store pointer or slice referencing coroutine local");
+				return false;
+			}
+		case .BLOCK:
+			const b = cast(st, BlockStatement);
+			for i in 0..b.statements.size {
+				if not collect_and_validate_locals(c, arena, b.statements.get(i), frame, frame_type, m, next_id) { return false; }
+			}
+		case .IF:
+			const ifs = cast(st, IfStatement);
+			if ifs.comptime_known {
+				if ifs.comptime_value { return collect_and_validate_locals(c, arena, cast(ifs.body, Statement), frame, frame_type, m, next_id); }
+				if const eb = ifs.else_branch { return collect_and_validate_locals(c, arena, eb, frame, frame_type, m, next_id); }
+				return true;
+			}
+			if const nb = ifs.nullable_binding {
+				if stmt_needs_split(st, true) { add_promoted_local(arena, nb.name_token, frame, frame_type, m, next_id, &nb.slot, nb.resolved_type); }
+			}
+			if not collect_and_validate_locals(c, arena, cast(ifs.body, Statement), frame, frame_type, m, next_id) { return false; }
+			if const eb = ifs.else_branch { return collect_and_validate_locals(c, arena, eb, frame, frame_type, m, next_id); }
+		case .WHILE:
+			return collect_and_validate_locals(c, arena, cast(cast(st, WhileStatement).body, Statement), frame, frame_type, m, next_id);
+		case .FOR:
+			const fs = cast(st, ForStatement);
+			if not stmt_needs_split(st, true) { return true; }
+			if fs.is_coro_iterator { error_line(c, st.token, "For loop over coroutine cannot contain 'yield' or 'return' in a coroutine"); return false; }
+			if fs.value_by_reference { error_line(c, st.token, "By-reference 'for &v' loop cannot contain 'yield' or 'return' in a coroutine"); return false; }
+			var elem_type = fs.begin.resolved_type;
+			if fs.end == null {
+				if elem_type.kind == .SLICE { elem_type = cast(elem_type, SliceResolvedType).element_type; }
+				else if elem_type.kind == .ARRAY { elem_type = cast(elem_type, ArrayResolvedType).element_type; }
+			} else if is_untyped_numeric(elem_type) { elem_type = primitive(c, .I32); }
+			add_promoted_local(arena, fs.value_token, frame, frame_type, m, next_id, &fs.slot, elem_type);
+			if fs.end != null {
+				const ename = field_name(arena, "__fe", next_id.*);
+				next_id.* += 1;
+				add_field(arena, fs.base.token, frame, frame_type, ename, elem_type);
+				_ = m.for_stmts.push(fs);
+				_ = m.for_aux0.push(ename);
+				_ = m.for_aux1.push("");
+			} else {
+				const sname = field_name(arena, "__fs", next_id.*);
+				const iname = field_name(arena, "__fi", next_id.* + 1);
+				next_id.* += 2;
+				add_field(arena, fs.base.token, frame, frame_type, sname, fs.begin.resolved_type);
+				add_field(arena, fs.base.token, frame, frame_type, iname, primitive(c, .ISIZE));
+				if fs.is_key_value { add_promoted_local(arena, fs.key_token, frame, frame_type, m, next_id, &fs.index_slot, primitive(c, .ISIZE)); }
+				_ = m.for_stmts.push(fs);
+				_ = m.for_aux0.push(sname);
+				_ = m.for_aux1.push(iname);
+			}
+			return collect_and_validate_locals(c, arena, cast(fs.body, Statement), frame, frame_type, m, next_id);
+		case .MATCH:
+			const ms = cast(st, MatchStatement);
+			if ms.comptime_known {
+				if ms.comptime_arm >= 0 { return collect_and_validate_locals(c, arena, cast(ms.arms.at(ms.comptime_arm).body, Statement), frame, frame_type, m, next_id); }
+				return true;
+			}
+			for i in 0..ms.arms.size {
+				if not collect_and_validate_locals(c, arena, cast(ms.arms.at(i).body, Statement), frame, frame_type, m, next_id) { return false; }
+			}
+		case .LABEL:
+			return collect_and_validate_locals(c, arena, cast(st, LabelStatement).statement, frame, frame_type, m, next_id);
+		case:
+	}
+	return true;
+}
+
+// --- State-machine flattener ---
+
+struct LoopTarget { label : []const u8; break_state : i32; continue_state : i32; defer_mark : i32; }
+struct DeferSnapshot { state_id : i32; defers : Vec(*Statement); }
+
+struct Builder {
+	c : *Checker;
+	unit : *Unit;
+	arena : *ex_arena;
+	tok : Token;
+	yield_type : *ResolvedType;
+	resume_type : *ResolvedType;
+	return_type : *ResolvedType;
+	locals : *CoroLocalMap;
+	states : Vec(*BlockStatement);
+	cur_state : i32;
+	cur_terminated : bool;
+	defers : Vec(*Statement);
+	loops : Vec(LoopTarget);
+	snapshots : Vec(DeferSnapshot);
+	pending_label : []const u8;
+}
+
+fn b_new_state(b : *Builder) : i32 {
+	const id = b.states.size;
+	_ = b.states.push(block(b.arena, b.tok));
+	return id;
+}
+
+fn b_emit(b : *Builder, st : *Statement) : void {
+	if b.cur_terminated { return; }
+	const blk = b.states.get(b.cur_state);
+	_ = blk.statements.push(st);
+}
+
+fn b_continue(b : *Builder, tok : Token) : void {
+	const cont = new_statement_in(b.arena, ContinueStatement, .CONTINUE);
+	cont.base.token = make_tok(tok, .CONTINUE, "continue");
+	cont.label = "";
+	b_emit(b, cast(cont, Statement));
+	b.cur_terminated = true;
+}
+
+fn b_goto(b : *Builder, tok : Token, target : i32) : void {
+	if b.cur_terminated { return; }
+	b_emit(b, set_state(b.arena, tok, target));
+	b_continue(b, tok);
+}
+
+fn b_switch(b : *Builder, id : i32) : void { b.cur_state = id; b.cur_terminated = false; }
+fn b_clone_expr(b : *Builder, e : *Expression) : *Expression { return clone_expression(b.c, b.unit, e, no_bindings()); }
+fn b_clone_stmt(b : *Builder, s : *Statement) : *Statement { return clone_statement(b.c, b.unit, s, no_bindings()); }
+
+fn b_branch(b : *Builder, tok : Token, cond : *Expression, then_s : i32, else_s : i32, extra_then : ?*Statement) : void {
+	const ifs = new_statement_in(b.arena, IfStatement, .IF);
+	ifs.base.token = tok;
+	ifs.condition = cond;
+	const tb = block(b.arena, tok);
+	if const st = extra_then { _ = tb.statements.push(st); }
+	_ = tb.statements.push(set_state(b.arena, tok, then_s));
+	const eb = block(b.arena, tok);
+	_ = eb.statements.push(set_state(b.arena, tok, else_s));
+	ifs.body = tb;
+	ifs.else_branch = cast(eb, Statement);
+	b_emit(b, cast(ifs, Statement));
+	b_continue(b, tok);
+}
+
+fn b_branch_nullable(b : *Builder, tok : Token, expr : *Expression, fname : []const u8, then_s : i32, else_s : i32) : void {
+	const ifs = new_statement_in(b.arena, IfStatement, .IF);
+	ifs.base.token = tok;
+	const nb = new_statement_in(b.arena, VarDeclStatement, .VAR_DECL);
+	init_var_decl_types(nb);
+	nb.base.token = tok;
+	nb.name = "__coro_nb";
+	nb.name_token = make_tok(tok, .IDENTIFIER, "__coro_nb");
+	nb.expression = b_clone_expr(b, expr);
+	nb.is_immutable = true;
+	ifs.nullable_binding = nb;
+	ifs.condition = nb.expression;
+	const tb = block(b.arena, tok);
+	_ = tb.statements.push(assign(b.arena, tok, self_field(b.arena, tok, fname), ident(b.arena, tok, "__coro_nb")));
+	_ = tb.statements.push(set_state(b.arena, tok, then_s));
+	const eb = block(b.arena, tok);
+	_ = eb.statements.push(set_state(b.arena, tok, else_s));
+	ifs.body = tb;
+	ifs.else_branch = cast(eb, Statement);
+	b_emit(b, cast(ifs, Statement));
+	b_continue(b, tok);
+}
+
+fn b_emit_defers(b : *Builder, watermark : i32) : void {
+	var i = b.defers.size - 1;
+	while i >= watermark {
+		b_emit(b, b_clone_stmt(b, b.defers.get(i)));
+		i -= 1;
+	}
+}
+
+fn b_suspend(b : *Builder, tok : Token, yield_val : ?*Expression) : void {
+	const next_state = b_new_state(b);
+	if b.defers.size > 0 {
+		var snap = DeferSnapshot { next_state, undefined };
+		snap.defers.init(b.arena);
+		for i in 0..b.defers.size { _ = snap.defers.push(b.defers.get(i)); }
+		_ = b.snapshots.push(snap);
+	}
+	b_emit(b, set_state(b.arena, tok, next_state));
+	if b.yield_type.kind != .VOID {
+		var yv = null_lit(b.arena, tok);
+		if const v = yield_val { yv = b_clone_expr(b, v); }
+		b_emit(b, return_stmt(b.arena, tok, yv));
+	} else if b.return_type.kind != .VOID {
+		b_emit(b, return_stmt(b.arena, tok, null_lit(b.arena, tok)));
+	} else {
+		b_emit(b, return_stmt(b.arena, tok, bool_lit(b.arena, tok, true)));
+	}
+	b.cur_terminated = true;
+	b_switch(b, next_state);
+}
+
+fn b_finish(b : *Builder, tok : Token, ret_expr : ?*Expression) : void {
+	if b.cur_terminated { return; }
+	if b.return_type.kind != .VOID {
+		var rv : *Expression = cast(new_expr_in(b.arena, UndefinedExpression, .UNDEFINED), Expression);
+		if const re = ret_expr { rv = b_clone_expr(b, re); }
+		if b.yield_type.kind != .VOID {
+			// Coroutine with both `yields Y` and `: Ret`: store result in `__self.__result`, return null.
+			b_emit(b, assign(b.arena, tok, self_field(b.arena, tok, "__result"), rv));
+			b_emit_defers(b, 0);
+			b_emit(b, set_state(b.arena, tok, -1));
+			b_emit(b, return_stmt(b.arena, tok, null_lit(b.arena, tok)));
+		} else if b.defers.size > 0 {
+			const tmp = new_statement_in(b.arena, VarDeclStatement, .VAR_DECL);
+			init_var_decl_types(tmp);
+			tmp.base.token = tok;
+			tmp.name = "__coro_ret";
+			tmp.name_token = make_tok(tok, .IDENTIFIER, "__coro_ret");
+			tmp.type_expr = type_expr(b.arena, tok, b.return_type);
+			tmp.expression = rv;
+			tmp.is_immutable = true;
+			b_emit(b, cast(tmp, Statement));
+			b_emit_defers(b, 0);
+			b_emit(b, set_state(b.arena, tok, -1));
+			b_emit(b, return_stmt(b.arena, tok, ident(b.arena, tok, "__coro_ret")));
+		} else {
+			b_emit(b, set_state(b.arena, tok, -1));
+			b_emit(b, return_stmt(b.arena, tok, rv));
+		}
+	} else {
+		b_emit_defers(b, 0);
+		b_emit(b, set_state(b.arena, tok, -1));
+		b_emit(b, return_stmt(b.arena, tok, b.yield_type.kind != .VOID ? null_lit(b.arena, tok) : bool_lit(b.arena, tok, false)));
+	}
+	b.cur_terminated = true;
+}
+
+fn b_await(b : *Builder, tok : Token, ae : *AwaitExpression, dest : ?*Expression) : void {
+	const arena = b.arena;
+	const aw_name = map_find_await(b.locals, ae);
+	const child_st = cast(ae.subject.resolved_type, StructResolvedType);
+	const child_fn = child_st.decl.coro_fn else return;
+	const child_ret = child_fn.coro_return_resolved;
+
+	// Initialize embedded child frame and enter poll state.
+	b_emit(b, assign(arena, tok, self_field(arena, tok, aw_name), b_clone_expr(b, ae.subject)));
+	const poll_s = b_new_state(b);
+	const after_s = b_new_state(b);
+
+	// Cancel snapshot for poll_s: cancel child first, then active parent defers in LIFO order.
+	const cancel_call = new_expr_in(arena, CallExpression, .CALL);
+	cancel_call.base.token = tok;
+	cancel_call.callee = member(arena, tok, self_field(arena, tok, aw_name), "cancel");
+	cancel_call.args.init(arena);
+	const cancel_stmt = new_statement_in(arena, ExpressionStatement, .EXPRESSION);
+	cancel_stmt.base.token = tok;
+	cancel_stmt.expression = cast(cancel_call, Expression);
+	var snap = DeferSnapshot { poll_s, undefined };
+	snap.defers.init(arena);
+	for i in 0..b.defers.size { _ = snap.defers.push(b.defers.get(i)); }
+	_ = snap.defers.push(cast(cancel_stmt, Statement));
+	_ = b.snapshots.push(snap);
+
+	b_goto(b, tok, poll_s);
+	b_switch(b, poll_s);
+
+	// Call `__self.<aw_name>.resume([__input])`.
+	const rcall = new_expr_in(arena, CallExpression, .CALL);
+	rcall.base.token = tok;
+	rcall.callee = member(arena, tok, self_field(arena, tok, aw_name), "resume");
+	rcall.args.init(arena);
+	if b.resume_type.kind != .VOID { _ = rcall.args.push(ident(arena, tok, "__input")); }
+
+	const suspend_ret = b.return_type.kind != .VOID ? null_lit(arena, tok) : bool_lit(arena, tok, true);
+	if b.yield_type.kind != .VOID {
+		// Child returns `?Y`: if non-null, forward yielded value; if null, child finished.
+		const ifs = new_statement_in(arena, IfStatement, .IF);
+		ifs.base.token = tok;
+		const nb = new_statement_in(arena, VarDeclStatement, .VAR_DECL);
+		init_var_decl_types(nb);
+		nb.base.token = tok;
+		nb.name = "__aw_v";
+		nb.name_token = make_tok(tok, .IDENTIFIER, "__aw_v");
+		nb.expression = cast(rcall, Expression);
+		nb.is_immutable = true;
+		ifs.nullable_binding = nb;
+		ifs.condition = nb.expression;
+		const tb = block(arena, tok);
+		_ = tb.statements.push(return_stmt(arena, tok, ident(arena, tok, "__aw_v")));
+		ifs.body = tb;
+		b_emit(b, cast(ifs, Statement));
+		if child_ret.kind != .VOID {
+			if const d = dest { b_emit(b, assign(arena, tok, d, member(arena, tok, self_field(arena, tok, aw_name), "__result"))); }
+		}
+		b_goto(b, tok, after_s);
+	} else if child_ret.kind != .VOID {
+		// Child returns `?Ret`: if non-null, child finished with result; else suspend parent.
+		const ifs = new_statement_in(arena, IfStatement, .IF);
+		ifs.base.token = tok;
+		const nb = new_statement_in(arena, VarDeclStatement, .VAR_DECL);
+		init_var_decl_types(nb);
+		nb.base.token = tok;
+		nb.name = "__aw_v";
+		nb.name_token = make_tok(tok, .IDENTIFIER, "__aw_v");
+		nb.expression = cast(rcall, Expression);
+		nb.is_immutable = true;
+		ifs.nullable_binding = nb;
+		ifs.condition = nb.expression;
+		const tb = block(arena, tok);
+		if const d = dest { _ = tb.statements.push(assign(arena, tok, d, ident(arena, tok, "__aw_v"))); }
+		_ = tb.statements.push(set_state(arena, tok, after_s));
+		const cont = new_statement_in(arena, ContinueStatement, .CONTINUE);
+		cont.base.token = make_tok(tok, .CONTINUE, "continue");
+		cont.label = "";
+		_ = tb.statements.push(cast(cont, Statement));
+		ifs.body = tb;
+		b_emit(b, cast(ifs, Statement));
+		b_emit(b, return_stmt(arena, tok, suspend_ret));
+		b.cur_terminated = true;
+	} else {
+		// Child returns `bool`: true = suspended, false = done.
+		const ifs = new_statement_in(arena, IfStatement, .IF);
+		ifs.base.token = tok;
+		ifs.condition = cast(rcall, Expression);
+		const tb = block(arena, tok);
+		_ = tb.statements.push(return_stmt(arena, tok, suspend_ret));
+		ifs.body = tb;
+		b_emit(b, cast(ifs, Statement));
+		b_goto(b, tok, after_s);
+	}
+	b_switch(b, after_s);
+}
+
+fn flatten_if(b : *Builder, st : *Statement, ifs : *IfStatement) : void {
+	const tok = st.token;
+	if ifs.comptime_known {
+		if ifs.comptime_value { flatten_stmt(b, cast(ifs.body, Statement)); }
+		else if const eb = ifs.else_branch { flatten_stmt(b, eb); }
+		return;
+	}
+	if not stmt_needs_split(st, true) { b_emit(b, b_clone_stmt(b, st)); return; }
+	const then_s = b_new_state(b);
+	const join_s = b_new_state(b);
+	const else_s = ifs.else_branch != null ? b_new_state(b) : join_s;
+	if const nb = ifs.nullable_binding {
+		b_branch_nullable(b, tok, nb.expression, map_find_slot(b.locals, &nb.slot), then_s, else_s);
+	} else {
+		b_branch(b, tok, b_clone_expr(b, ifs.condition), then_s, else_s, null);
+	}
+	b_switch(b, then_s);
+	flatten_stmt(b, cast(ifs.body, Statement));
+	if not b.cur_terminated { b_goto(b, tok, join_s); }
+	if const eb = ifs.else_branch {
+		b_switch(b, else_s);
+		flatten_stmt(b, eb);
+		if not b.cur_terminated { b_goto(b, tok, join_s); }
+	}
+	b_switch(b, join_s);
+}
+
+fn flatten_for(b : *Builder, st : *Statement, fs : *ForStatement) : void {
+	const arena = b.arena;
+	const tok = st.token;
+	const label = b.pending_label;
+	b.pending_label = "";
+	if not stmt_needs_split(st, true) { b_emit(b, b_clone_stmt(b, st)); return; }
+	const fidx = map_find_for(b.locals, fs);
+	const vname = map_find_slot(b.locals, &fs.slot);
+	const aux0 = b.locals.for_aux0.get(fidx);
+	const aux1 = b.locals.for_aux1.get(fidx);
+	const head_s = b_new_state(b);
+	const body_s = b_new_state(b);
+	const step_s = b_new_state(b);
+	const exit_s = b_new_state(b);
+
+	if const end_expr = fs.end {
+		b_emit(b, assign(arena, tok, self_field(arena, tok, vname), b_clone_expr(b, fs.begin)));
+		b_emit(b, assign(arena, tok, self_field(arena, tok, aux0), b_clone_expr(b, end_expr)));
+		b_goto(b, tok, head_s);
+		b_switch(b, head_s);
+		b_branch(b, tok, binary(arena, tok, .LT, self_field(arena, tok, vname), self_field(arena, tok, aux0)), body_s, exit_s, null);
+	} else {
+		b_emit(b, assign(arena, tok, self_field(arena, tok, aux0), b_clone_expr(b, fs.begin)));
+		b_emit(b, assign(arena, tok, self_field(arena, tok, aux1), int_lit(arena, tok, 0)));
+		b_goto(b, tok, head_s);
+		b_switch(b, head_s);
+		const br = new_expr_in(arena, BracketExpression, .BRACKET);
+		br.base.token = tok;
+		br.subject = self_field(arena, tok, aux0);
+		br.args.init(arena);
+		_ = br.args.push(self_field(arena, tok, aux1));
+		const load_blk = block(arena, tok);
+		_ = load_blk.statements.push(assign(arena, tok, self_field(arena, tok, vname), cast(br, Expression)));
+		if fs.is_key_value {
+			_ = load_blk.statements.push(assign(arena, tok, self_field(arena, tok, map_find_slot(b.locals, &fs.index_slot)), self_field(arena, tok, aux1)));
+		}
+		const cond = binary(arena, tok, .LT, self_field(arena, tok, aux1), member(arena, tok, self_field(arena, tok, aux0), "length"));
+		b_branch(b, tok, cond, body_s, exit_s, cast(load_blk, Statement));
+	}
+	_ = b.loops.push(LoopTarget { label, exit_s, step_s, b.defers.size });
+	b_switch(b, body_s);
+	flatten_stmt(b, cast(fs.body, Statement));
+	if not b.cur_terminated { b_goto(b, tok, step_s); }
+	b.loops.size -= 1;
+
+	b_switch(b, step_s);
+	const inc_field = fs.end != null ? vname : aux1;
+	b_emit(b, assign(arena, tok, self_field(arena, tok, inc_field), binary(arena, tok, .PLUS, self_field(arena, tok, inc_field), int_lit(arena, tok, 1))));
+	b_goto(b, tok, head_s);
+	b_switch(b, exit_s);
+}
+
+fn flatten_match(b : *Builder, st : *Statement, ms : *MatchStatement) : void {
+	const arena = b.arena;
+	const tok = st.token;
+	if ms.comptime_known {
+		if ms.comptime_arm >= 0 { flatten_stmt(b, cast(ms.arms.at(ms.comptime_arm).body, Statement)); }
+		return;
+	}
+	if not stmt_needs_split(st, true) { b_emit(b, b_clone_stmt(b, st)); return; }
+	const join_s = b_new_state(b);
+	var arm_states : Vec(i32) = undefined;
+	arm_states.init(arena);
+	for i in 0..ms.arms.size { _ = arm_states.push(b_new_state(b)); }
+
+	const disp = new_statement_in(arena, MatchStatement, .MATCH);
+	disp.base.token = tok;
+	disp.subject = b_clone_expr(b, ms.subject);
+	disp.arms.init(arena);
+	var has_fallback = false;
+	for i in 0..ms.arms.size {
+		const arm = ms.arms.at(i);
+		if arm.is_fallback { has_fallback = true; }
+		const ab = block(arena, tok);
+		_ = ab.statements.push(set_state(arena, tok, arm_states.get(i)));
+		const dst = disp.arms.push(MatchArm { arm.is_fallback, undefined, ab });
+		dst.patterns.init(arena);
+		for p in 0..arm.patterns.size {
+			const pat = arm.patterns.at(p);
+			var end_copy : ?*Expression = null;
+			if const pe = pat.end { end_copy = b_clone_expr(b, pe); }
+			_ = dst.patterns.push(MatchPattern { b_clone_expr(b, pat.begin), end_copy, -1 });
+		}
+	}
+	if not has_fallback {
+		const fb = block(arena, tok);
+		_ = fb.statements.push(set_state(arena, tok, join_s));
+		push_arm(arena, &disp.arms, true, null, fb);
+	}
+	b_emit(b, cast(disp, Statement));
+	b_continue(b, tok);
+
+	for i in 0..ms.arms.size {
+		b_switch(b, arm_states.get(i));
+		flatten_stmt(b, cast(ms.arms.at(i).body, Statement));
+		if not b.cur_terminated { b_goto(b, tok, join_s); }
+	}
+	b_switch(b, join_s);
+}
+
+fn flatten_stmt(b : *Builder, st : *Statement) : void {
+	if b.cur_terminated { return; }
+	const arena = b.arena;
+	const tok = st.token;
+	match st.kind {
+		case .BLOCK:
+			const blk = cast(st, BlockStatement);
+			const mark = b.defers.size;
+			for i in 0..blk.statements.size {
+				if b.cur_terminated { break; }
+				flatten_stmt(b, blk.statements.get(i));
+			}
+			if not b.cur_terminated { b_emit_defers(b, mark); }
+			b.defers.truncate(mark);
+
+		case .DEFER: _ = b.defers.push(cast(st, DeferStatement).statement);
+		case .YIELD: b_suspend(b, tok, cast(st, YieldStatement).value);
+		case .RETURN: b_finish(b, tok, cast(st, ReturnStatement).expression);
+
+		case .EXPRESSION:
+			const e = cast(st, ExpressionStatement).expression;
+			if e.kind == .YIELD { b_suspend(b, tok, cast(e, YieldExpression).value); }
+			else if e.kind == .AWAIT { b_await(b, tok, cast(e, AwaitExpression), null); }
+			else { b_emit(b, b_clone_stmt(b, st)); }
+
+		case .VAR_DECL:
+			const vd = cast(st, VarDeclStatement);
+			if vd.is_comptime { return; }
+			const fname = map_find_slot(b.locals, &vd.slot);
+			if vd.expression.kind == .YIELD {
+				b_suspend(b, tok, cast(vd.expression, YieldExpression).value);
+				b_emit(b, assign(arena, tok, self_field(arena, tok, fname), ident(arena, tok, "__input")));
+			} else if vd.expression.kind == .AWAIT {
+				b_await(b, tok, cast(vd.expression, AwaitExpression), self_field(arena, tok, fname));
+			} else if vd.expression.kind != .UNDEFINED {
+				if const guard = vd.else_guard {
+					const then_s = b_new_state(b);
+					const else_s = b_new_state(b);
+					b_branch_nullable(b, tok, vd.expression, fname, then_s, else_s);
+					b_switch(b, else_s);
+					flatten_stmt(b, guard);
+					if not b.cur_terminated { b_goto(b, tok, then_s); }
+					b_switch(b, then_s);
+				} else {
+					b_emit(b, assign(arena, tok, self_field(arena, tok, fname), b_clone_expr(b, vd.expression)));
+				}
+			}
+
+		case .ASSIGN:
+			const a = cast(st, AssignStatement);
+			if a.rhs.kind == .YIELD {
+				b_suspend(b, tok, cast(a.rhs, YieldExpression).value);
+				if not a.discard { b_emit(b, assign(arena, tok, b_clone_expr(b, a.lhs), ident(arena, tok, "__input"))); }
+			} else if a.rhs.kind == .AWAIT {
+				var dest : ?*Expression = null;
+				if not a.discard { dest = b_clone_expr(b, a.lhs); }
+				b_await(b, tok, cast(a.rhs, AwaitExpression), dest);
+			} else {
+				b_emit(b, b_clone_stmt(b, st));
+			}
+
+		case .LABEL:
+			const ls = cast(st, LabelStatement);
+			const prev = b.pending_label;
+			b.pending_label = ls.name;
+			flatten_stmt(b, ls.statement);
+			b.pending_label = prev;
+
+		case .BREAK, .CONTINUE:
+			const is_break = st.kind == .BREAK;
+			const label = is_break ? cast(st, BreakStatement).label : cast(st, ContinueStatement).label;
+			var idx = b.loops.size - 1;
+			while idx >= 0 and label.length > 0 and b.loops.at(idx).label != label { idx -= 1; }
+			if idx >= 0 {
+				const target = b.loops.at(idx);
+				b_emit_defers(b, target.defer_mark);
+				b_goto(b, tok, is_break ? target.break_state : target.continue_state);
+			}
+
+		case .IF: flatten_if(b, st, cast(st, IfStatement));
+		case .FOR: flatten_for(b, st, cast(st, ForStatement));
+		case .MATCH: flatten_match(b, st, cast(st, MatchStatement));
+
+		case .WHILE:
+			const ws = cast(st, WhileStatement);
+			const label = b.pending_label;
+			b.pending_label = "";
+			if not stmt_needs_split(st, true) { b_emit(b, b_clone_stmt(b, st)); return; }
+			const head_s = b_new_state(b);
+			const body_s = b_new_state(b);
+			const exit_s = b_new_state(b);
+			b_goto(b, tok, head_s);
+			b_switch(b, head_s);
+			b_branch(b, tok, b_clone_expr(b, ws.condition), body_s, exit_s, null);
+			_ = b.loops.push(LoopTarget { label, exit_s, head_s, b.defers.size });
+			b_switch(b, body_s);
+			flatten_stmt(b, cast(ws.body, Statement));
+			if not b.cur_terminated { b_goto(b, tok, head_s); }
+			b.loops.size -= 1;
+			b_switch(b, exit_s);
+
+		case:
+	}
+}
+
+// --- Phase B: Check body, finalize frame layout, synthesize lowered ASTs ---
+
+fn check_and_lower_coro(c : *Checker, unit : *Unit, function : *FunctionExpression) : bool {
+	if function.coro_lowered { return true; }
+	function.coro_lowered = true;
+	var raw_body = function.body else return true;
+	const arena = unit.arena;
+	const tok = function.base.token;
+
+	const frame_struct = function.coro_frame_struct else return false;
+	const frame_type = function.coro_frame_type else return false;
+	const resume_fn = function.coro_resume_fn else return false;
+	const cancel_fn = function.coro_cancel_fn else return false;
+	const done_fn = function.coro_is_done_fn else return false;
+	const yield_type = function.coro_yield_resolved;
+	const ret_type = function.coro_return_resolved;
+
+	// 1. Typecheck original coroutine body.
+	const ctx = new_context(arena);
+	ctx.in_coro = true;
+	ctx.coro_yield_type = yield_type;
+	ctx.coro_resume_type = function.coro_resume_resolved;
+	push_scope(ctx);
+	for i in 0..function.params.size {
+		const p = function.params.at(i);
+		if find_symbol(unit, p.name.value) != null {
+			error_format(c, tok, `Parameter {p.name.value} shadows a global symbol`);
+			return false;
+		}
+		_ = add_local(ctx, p.name.value, p.resolved_type, true, &p.slot, &p.name);
+	}
+	const body = cast(raw_body, BlockStatement);
+	var ok = true;
+	for i in 0..body.statements.size {
+		if not check_statement(c, unit, ctx, body.statements.get(i), ret_type, "") {
+			ok = false;
+			if c.out.error_count >= MAX_ERRORS { break; }
+		}
+	}
+	if not ok { return false; }
+	if ret_type.kind != .VOID and not block_always_returns(body) {
+		error_line(c, tok, "Coroutine must return a value on all code paths");
+		return false;
+	}
+
+	// 2. Collect locals into frame struct & validate safety rules.
+	var local_map : CoroLocalMap = undefined;
+	local_map.slots.init(arena);
+	local_map.names.init(arena);
+	local_map.for_stmts.init(arena);
+	local_map.for_aux0.init(arena);
+	local_map.for_aux1.init(arena);
+	local_map.await_exprs.init(arena);
+	local_map.await_names.init(arena);
+	for i in 0..function.params.size {
+		const p = function.params.at(i);
+		_ = local_map.slots.push(&p.slot);
+		_ = local_map.names.push(p.name.value);
+	}
+	var next_id : i32 = 0;
+	if not collect_and_validate_locals(c, arena, raw_body, frame_struct, frame_type, &local_map, &next_id) { return false; }
+
+	// 3. Finalize frame struct layout.
+	const visited = new_type_list(arena);
+	for i in 0..frame_type.fields.size {
+		if contains_struct_by_value(frame_type.fields.at(i).value_type, as_type(frame_type), visited) {
+			error_name(c, tok, "Recursive coroutine frame by value in ", tok.value);
+			return false;
+		}
+	}
+	const waited = new_type_list(arena);
+	for i in 0..frame_type.fields.size { wait_for_layouts(arena, frame_type.fields.at(i).value_type, frame_type, waited); }
+	cache_struct_field_offsets(frame_type);
+	relayout_waiters(frame_type);
+
+	// 4. Flatten body into state-machine states (clone.evox rewrites locals via c.coro_locals).
+	const prev_locals = c.coro_locals;
+	c.coro_locals = &local_map;
+	defer c.coro_locals = prev_locals;
+
+	var b = Builder { c, unit, arena, tok, yield_type, function.coro_resume_resolved, ret_type, &local_map, undefined, 0, false, undefined, undefined, undefined, "" };
+	b.states.init(arena);
+	b.defers.init(arena);
+	b.loops.init(arena);
+	b.snapshots.init(arena);
+	_ = b_new_state(&b);
+	flatten_stmt(&b, raw_body);
+	if not b.cur_terminated { b_finish(&b, tok, null); }
+
+	// 5. Build resume() body.
+	const dispatch = new_statement_in(arena, MatchStatement, .MATCH);
+	dispatch.base.token = tok;
+	dispatch.subject = self_field(arena, tok, "__state");
+	dispatch.arms.init(arena);
+	for s in 0..b.states.size { push_arm(arena, &dispatch.arms, false, int_lit(arena, tok, s as i64), b.states.get(s)); }
+	const fb = block(arena, tok);
+	_ = fb.statements.push(panic_stmt(arena, tok, "Resumed completed coroutine"));
+	push_arm(arena, &dispatch.arms, true, null, fb);
+
+	const loop_body = block(arena, tok);
+	_ = loop_body.statements.push(cast(dispatch, Statement));
+	const outer_while = new_statement_in(arena, WhileStatement, .WHILE);
+	outer_while.base.token = tok;
+	outer_while.condition = bool_lit(arena, tok, true);
+	outer_while.body = loop_body;
+	const resume_body = block(arena, tok);
+	_ = resume_body.statements.push(cast(outer_while, Statement));
+	_ = resume_body.statements.push(panic_stmt(arena, tok, "Unreachable"));
+	resume_fn.body = cast(resume_body, Statement);
+
+	// 6. Build cancel() & is_done() bodies.
+	const cancel_body = block(arena, tok);
+	if b.snapshots.size > 0 {
+		const cm = new_statement_in(arena, MatchStatement, .MATCH);
+		cm.base.token = tok;
+		cm.subject = self_field(arena, tok, "__state");
+		cm.arms.init(arena);
+		for si in 0..b.snapshots.size {
+			const snap = b.snapshots.at(si);
+			const ab = block(arena, tok);
+			var di = snap.defers.size - 1;
+			while di >= 0 { _ = ab.statements.push(clone_statement(c, unit, snap.defers.get(di), no_bindings())); di -= 1; }
+			push_arm(arena, &cm.arms, false, int_lit(arena, tok, snap.state_id as i64), ab);
+		}
+		push_arm(arena, &cm.arms, true, null, block(arena, tok));
+		_ = cancel_body.statements.push(cast(cm, Statement));
+	}
+	_ = cancel_body.statements.push(set_state(arena, tok, -1));
+	cancel_fn.body = cast(cancel_body, Statement);
+
+	const done_body = block(arena, tok);
+	_ = done_body.statements.push(return_stmt(arena, tok, binary(arena, tok, .LT, self_field(arena, tok, "__state"), int_lit(arena, tok, 0))));
+	done_fn.body = cast(done_body, Statement);
+
+	// 7. Replace constructor body.
+	const lit = new_expr_in(arena, StructLiteralExpression, .STRUCT_LITERAL);
+	lit.base.token = tok;
+	lit.type_expr = type_expr(arena, tok, as_type(frame_type));
+	lit.is_designated = true;
+	lit.entries.init(arena);
+	_ = lit.entries.push(StructLiteralEntry { make_tok(tok, .IDENTIFIER, "__state"), int_lit(arena, tok, 0), -1 });
+	var fstart : i32 = 1;
+	if yield_type.kind != .VOID and ret_type.kind != .VOID {
+		const u = new_expr_in(arena, UndefinedExpression, .UNDEFINED);
+		u.base.token = make_tok(tok, .UNDEFINED, "undefined");
+		_ = lit.entries.push(StructLiteralEntry { make_tok(tok, .IDENTIFIER, "__result"), cast(u, Expression), -1 });
+		fstart = 2;
+	}
+	for i in 0..function.params.size {
+		const p = function.params.at(i);
+		_ = lit.entries.push(StructLiteralEntry { p.name, ident(arena, p.name, p.name.value), -1 });
+	}
+	for fi in (fstart + function.params.size)..frame_struct.fields.size {
+		const u = new_expr_in(arena, UndefinedExpression, .UNDEFINED);
+		u.base.token = make_tok(tok, .UNDEFINED, "undefined");
+		_ = lit.entries.push(StructLiteralEntry { frame_struct.fields.at(fi).name, cast(u, Expression), -1 });
+	}
+	const ctor_body = block(arena, tok);
+	_ = ctor_body.statements.push(return_stmt(arena, tok, cast(lit, Expression)));
+	function.body = cast(ctor_body, Statement);
+
+	c.coro_locals = prev_locals;
+
+	// 8. Typecheck synthesized bodies.
+	if not check_function_body(c, unit, function) { return false; }
+	if not check_function_body(c, unit, resume_fn) { return false; }
+	if not check_function_body(c, unit, cancel_fn) { return false; }
+	if not check_function_body(c, unit, done_fn) { return false; }
+	return true;
+}

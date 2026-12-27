@@ -586,6 +586,7 @@ fn emit_call_direct(e : *CEmitter, f : *ssa.Function, inst : *ssa.Inst, id : u32
 		var name = builtin_math_c_name(callee.name);
 		if callee.name == "leading_zeros" { name = "ex_c_leading_zeros"; }
 		if name.length == 0 { name = builtin_mem_c_name(callee.name); }
+		if name.length == 0 { name = builtin_atomic_c_name(callee.name); }
 		if name.length == 0 { fail(e, "unsupported builtin native in --emit-c"); return; }
 		put_view(w, name);
 	}
@@ -1089,9 +1090,17 @@ fn emit_instruction(e : *CEmitter, f : *ssa.Function, id : u32) : void {
 		case .CALL_INDIRECT: emit_call_indirect(e, f, inst, id, kind);
 		case .YIELD: fail(e, "yield is not supported in freestanding --emit-c mode");
 		case .PANIC:
-			put(w, "ex_c_panic(");
-			write_val(e, f, inst.op0);
-			ln(w, ");");
+			if inst.aux_u32 == 0 {
+				put(w, "ex_c_panic(");
+				write_val(e, f, inst.op0);
+				ln(w, ");");
+			} else {
+				put(w, "ex_c_panic_parts((const ex_c_slice*)");
+				write_val(e, f, inst.op0);
+				put(w, ", ");
+				put_u32(w, inst.aux_u32);
+				ln(w, ");");
+			}
 		case .UNREACHABLE:
 			ln(w, "ex_c_trap(\"unreachable\");");
 		case .RETURN:

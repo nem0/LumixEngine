@@ -21,6 +21,7 @@ import "jit_x64"
 import "ssa/ir" as ssa
 import "native/codeview"
 import "native/coff"
+import "native/hotpatch"
 
 def M_NO_REG : u32 = 0xFFFFFFFF;
 def M_XMM_BASE : u32 = 16;
@@ -76,8 +77,12 @@ enum MOp : u8 {
 	SWITCH,     // jump table: src0 = index reg, imm = switch idx in MirFunc.switches
 	MEMCPY_INL, // inline copy: dst_base=dst, src_base=src0, src1=size, imm = (dst_disp<<32)|src_disp
 	MEMZERO_INL,// inline zero: base=dst, src1=size, imm = disp
+	ATOMIC,     // aux = MAtomic, size 4 or 8; pointer in RCX, values in RDX and R8, result in RAX
 	LINE        // debug line marker (unused in release)
 }
+
+// What ATOMIC does, kept in MInst.aux.
+enum MAtomic : u8 { LOAD, STORE, EXCHANGE, CAS, ADD, FENCE, PAUSE, }
 
 // Binary operation of ALU_RR, ALU_RI, ALU_RM and ALU_MI.
 enum MAlu : u8 { ADD, SUB, AND, OR, XOR, IMUL, }
@@ -666,14 +671,74 @@ fn isel_scale_shift(sz : u32) : i32 {
 	}
 }
 
+fn isel_load_hp_host(s : *ISel, hp : *NativeHotpatch) : u32 {
+	const slot_addr = mir_new_vreg(s.mf, false, 8);
+	mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.DATA as u8, .dst = slot_addr, .imm = hp.host_ptr_data_off as i64 });
+	const host_ptr = mir_new_vreg(s.mf, false, 8);
+	mir_emit(s.mf, { .op = .LOAD, .size = 8, .dst = host_ptr, .src0 = slot_addr });
+	return host_ptr;
+}
+
 fn isel_emit_sym_ptr(s : *ISel, dst_reg : u32, it : *ISelItem) : void {
 	match it.sym_op {
 		case .CONST_PTR:
 			mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.DATA as u8, .dst = dst_reg, .src0 = 0, .imm = it.sym_aux as i64 });
 		case .GLOBAL_PTR:
+			if const hp = s.ctx.hp {
+				if hp.is_patch {
+					if const gm = hp_lookup_global(hp, it.sym_aux) {
+						const delta = it.sym_aux - gm.ssa_offset;
+						if gm.is_new {
+							mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.BSS as u8, .dst = dst_reg, .src0 = 0, .imm = (gm.target_offset + delta) as i64 });
+						} else {
+							const host_ptr = isel_load_hp_host(s, hp);
+							const field_off : i64 = gm.gen == 0 ? HP_HOST_OFF_BSS as i64 : (HP_HOST_OFF_PATCH_BSS + (gm.gen as i32) * 8) as i64;
+							const bss_base = mir_new_vreg(s.mf, false, 8);
+							mir_emit(s.mf, { .op = .LOAD, .size = 8, .dst = bss_base, .src0 = host_ptr, .imm = field_off });
+							const live_off = gm.target_offset + delta;
+							if live_off != 0 {
+								mir_emit(s.mf, { .op = .LEA, .size = 8, .dst = dst_reg, .src0 = bss_base, .imm = live_off as i64 });
+							} else {
+								mir_mov(s.mf, 8, dst_reg, bss_base);
+							}
+						}
+						return;
+					}
+				}
+			}
 			mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.BSS as u8, .dst = dst_reg, .src0 = 0, .imm = it.sym_aux as i64 });
 		case .CONST_FUNC:
 			const known = it.sym_aux < s.mod.functions.size as u32;
+			if const hp = s.ctx.hp {
+				if hp.is_patch {
+					if it.kind != .PTR {
+						const slot = known ? hp.fn_slots.get(it.sym_aux as i32) : 0 as u32;
+						mir_emit(s.mf, { .op = .MOV_IMM, .size = 4, .dst = dst_reg, .imm = slot as i64 });
+						return;
+					} else if known {
+						var is_ext = false;
+						if const cf = s.mod.functions.at(it.sym_aux as i32).* { is_ext = cf.is_extern; }
+						if is_ext {
+							mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.FN as u8, .dst = dst_reg, .src0 = it.sym_aux });
+						} else {
+							const slot = hp.fn_slots.get(it.sym_aux as i32);
+							const host_ptr = isel_load_hp_host(s, hp);
+							const thunks = mir_new_vreg(s.mf, false, 8);
+							mir_emit(s.mf, { .op = .LOAD, .size = 8, .dst = thunks, .src0 = host_ptr, .imm = HP_HOST_OFF_THUNKS as i64 });
+							const off = (slot * HP_THUNK_STRIDE) as i64;
+							if off != 0 {
+								mir_emit(s.mf, { .op = .LEA, .size = 8, .dst = dst_reg, .src0 = thunks, .imm = off });
+							} else {
+								mir_mov(s.mf, 8, dst_reg, thunks);
+							}
+						}
+						return;
+					} else {
+						mir_emit(s.mf, { .op = .MOV_IMM, .size = 4, .dst = dst_reg });
+						return;
+					}
+				}
+			}
 			if it.kind != .PTR { mir_emit(s.mf, { .op = .MOV_IMM, .size = 4, .dst = dst_reg, .imm = it.sym_aux as i64 }); }
 			else if known { mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.FN as u8, .dst = dst_reg, .src0 = it.sym_aux }); }
 			else { mir_emit(s.mf, { .op = .MOV_IMM, .size = 4, .dst = dst_reg }); }
@@ -1199,6 +1264,36 @@ fn isel_call_common(s : *ISel, inst : *ssa.Inst, id : u32, sym : u32, is_extern_
 	}
 }
 
+// Emits a std:atomic builtin, returns false for other names.
+fn isel_atomic(s : *ISel, inst : *ssa.Inst, id : u32, name : []const u8) : bool {
+	var op : MAtomic = .LOAD;
+	var size : u8 = 4;
+	match name {
+		case "atomic_load_i32": op = .LOAD;
+		case "atomic_load_i64": op = .LOAD; size = 8;
+		case "atomic_store_i32": op = .STORE;
+		case "atomic_store_i64": op = .STORE; size = 8;
+		case "atomic_exchange_i32": op = .EXCHANGE;
+		case "atomic_exchange_i64": op = .EXCHANGE; size = 8;
+		case "atomic_cas_i32": op = .CAS;
+		case "atomic_cas_i64": op = .CAS; size = 8;
+		case "atomic_add_i32": op = .ADD;
+		case "atomic_add_i64": op = .ADD; size = 8;
+		case "atomic_fence": op = .FENCE;
+		case "atomic_pause": op = .PAUSE;
+		case: return false;
+	}
+	// the pointer and the values go where the first call arguments would
+	for a in 0..inst.extra_count as u32 {
+		isel_load_into_gpr(s, m_phys_gpr(isel_arg_gpr(a)), isel_extra(s, inst, a));
+	}
+	mir_emit(s.mf, { .op = .ATOMIC, .size = size, .aux = op as u8 });
+	if op != .STORE and op != .FENCE and op != .PAUSE {
+		isel_def_gpr(s, id, m_phys_gpr(R_RAX), true);
+	}
+	return true;
+}
+
 fn isel_builtin_call(s : *ISel, inst : *ssa.Inst, id : u32, callee : *ssa.Function) : void {
 	const name = callee.name;
 	const math = isel_math_name(name);
@@ -1206,6 +1301,7 @@ fn isel_builtin_call(s : *ISel, inst : *ssa.Inst, id : u32, callee : *ssa.Functi
 		isel_call_common(s, inst, id, me_extern_sym(s.ctx, math), true, M_NO_REG, true, false);
 		return;
 	}
+	if isel_atomic(s, inst, id, name) { return; }
 	const a0 = inst.extra_count > 0 ? isel_extra(s, inst, 0) : ssa.INVALID_VAL;
 	const a1 = inst.extra_count > 1 ? isel_extra(s, inst, 1) : ssa.INVALID_VAL;
 
@@ -2038,25 +2134,46 @@ fn isel_inst(s : *ISel, id : u32, next_id : u32, skip_next : *bool) : void {
 				mir_emit(s.mf, { .op = .TRAP_JCC, .aux = CC_E as u8, .src0 = 5, .imm = s.cur_loc as i64 });
 				mir_mov(s.mf, 8, target, raw);
 			} else {
-				mir_emit(s.mf, { .op = .CMP_RI, .size = 8, .src0 = raw, .imm = s.mod.functions.size as i64 });
+				var limit : i64 = s.mod.functions.size as i64;
+				var is_hp_patch = false;
+				if const hp = s.ctx.hp {
+					if hp.is_host or hp.is_patch { limit = hp.slot_cap as i64; }
+					is_hp_patch = hp.is_patch;
+				}
+				mir_emit(s.mf, { .op = .CMP_RI, .size = 8, .src0 = raw, .imm = limit });
 				mir_emit(s.mf, { .op = .TRAP_JCC, .aux = CC_AE as u8, .src0 = 4, .imm = s.cur_loc as i64 });
-				const tbl = mir_new_vreg(s.mf, false, 8);
-				mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.RDATA as u8, .dst = tbl, .src0 = 0, .imm = s.ctx.table_offset as i64 });
-				mir_emit(s.mf, { .op = .LOAD, .size = 8, .aux = 3, .dst = target, .src0 = tbl, .src1 = raw });
+				if is_hp_patch {
+					const hp = s.ctx.hp else return;
+					const host_ptr = isel_load_hp_host(s, hp);
+					const slots = mir_new_vreg(s.mf, false, 8);
+					mir_emit(s.mf, { .op = .LOAD, .size = 8, .dst = slots, .src0 = host_ptr, .imm = HP_HOST_OFF_SLOTS as i64 });
+					mir_emit(s.mf, { .op = .LOAD, .size = 8, .aux = 3, .dst = target, .src0 = slots, .src1 = raw });
+				} else {
+					const tbl = mir_new_vreg(s.mf, false, 8);
+					mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.RDATA as u8, .dst = tbl, .src0 = 0, .imm = s.ctx.table_offset as i64 });
+					mir_emit(s.mf, { .op = .LOAD, .size = 8, .aux = 3, .dst = target, .src0 = tbl, .src1 = raw });
+				}
 			}
 			isel_call_common(s, inst, id, 0, false, target, true, false);
 		case .YIELD:
 			s.ok = false;
 		case .PANIC:
-			if inst.op0 < s.f.insts.size as u32 and ssa.inst_at(s.f, inst.op0).op == .CONST_STRING {
+			if inst.aux_u32 == 0 and inst.op0 < s.f.insts.size as u32 and ssa.inst_at(s.f, inst.op0).op == .CONST_STRING {
 				const sid = ssa.inst_at(s.f, inst.op0).aux_u32;
 				mir_emit(s.mf, { .op = .PANIC_JMP, .src0 = sid, .imm = s.cur_loc as i64 });
 			} else {
 				s.mf.has_calls = true;
-				const pit = s.items.at(inst.op0 as i32);
-				mir_emit(s.mf, { .op = .STORE, .size = 8, .dst = pit.vreg, .src0 = m_phys_gpr(R_RSP), .imm = s.mf.temp_offset as i64 });
-				mir_emit(s.mf, { .op = .STORE, .size = 8, .dst = pit.vreg2, .src0 = m_phys_gpr(R_RSP), .imm = (s.mf.temp_offset + 8) as i64 });
-				mir_emit(s.mf, { .op = .LEA, .size = 8, .dst = m_phys_gpr(ARG0_REG), .src0 = m_phys_gpr(R_RSP), .imm = s.mf.temp_offset as i64 });
+				if inst.aux_u32 == 0 {
+					const pit = s.items.at(inst.op0 as i32);
+					mir_emit(s.mf, { .op = .STORE, .size = 8, .dst = pit.vreg, .src0 = m_phys_gpr(R_RSP), .imm = s.mf.temp_offset as i64 });
+					mir_emit(s.mf, { .op = .STORE, .size = 8, .dst = pit.vreg2, .src0 = m_phys_gpr(R_RSP), .imm = (s.mf.temp_offset + 8) as i64 });
+					mir_emit(s.mf, { .op = .LEA, .size = 8, .dst = m_phys_gpr(ARG0_REG), .src0 = m_phys_gpr(R_RSP), .imm = s.mf.temp_offset as i64 });
+				} else {
+					const parts = mir_new_vreg(s.mf, false, 8);
+					isel_load_into_gpr(s, parts, inst.op0);
+					mir_mov(s.mf, 8, m_phys_gpr(ARG0_REG), parts);
+				}
+				mir_emit(s.mf, { .op = .MOV_IMM, .size = 4, .dst = m_phys_gpr(ARG3_REG), .imm = inst.aux_u32 == 0 ? 1 : inst.aux_u32 as i64 });
 				mir_emit(s.mf, { .op = .LEA_SYM, .size = 8, .aux = MSymKind.RDATA as u8, .dst = m_phys_gpr(ARG1_REG), .src0 = 0, .imm = s.ctx.newline_offset as i64 });
 				mir_emit(s.mf, { .op = .MOV_IMM, .size = 4, .dst = m_phys_gpr(ARG2_REG) });
 				mir_emit(s.mf, { .op = .CALL_SYM, .flags = M_FLG_EXTERN, .src0 = s.ctx.panic_helper });
@@ -4340,6 +4457,11 @@ fn mir_regalloc(mf : *MirFunc, scratch : *MirRegScratch) : void {
 		} else if ins.op == .IDIV or (ins.op == .UNARY and ins.aux == MUnary.RDTSC as u8) {
 			_ = fixed_uses.push(MFixedUse { i, R_RAX as u8, false, true });
 			_ = fixed_uses.push(MFixedUse { i, R_RDX as u8, false, true });
+		} else if ins.op == .ATOMIC {
+			_ = fixed_uses.push(MFixedUse { i, R_RAX as u8, false, true });
+			_ = fixed_uses.push(MFixedUse { i, R_RCX as u8, false, true });
+			_ = fixed_uses.push(MFixedUse { i, R_RDX as u8, false, true });
+			_ = fixed_uses.push(MFixedUse { i, R_R8 as u8, false, true });
 		}
 
 		// Hints and copy coalescing.
@@ -4856,7 +4978,7 @@ fn mir_post_peephole(mf : *MirFunc) : void {
 	for i in 0..ni {
 		const ins = mf.insts.at(i);
 		if ins.op == .NOP or ins.op == .LINE { continue; }
-		if ins.op == .LABEL or ins.op == .CALL_SYM or ins.op == .CALL_REG or ins.op == .SWITCH {
+		if ins.op == .LABEL or ins.op == .CALL_SYM or ins.op == .CALL_REG or ins.op == .SWITCH or ins.op == .ATOMIC {
 			r11_slot = -1;
 			zext32_mask = 0;
 			prev_idx = -1;
@@ -5003,6 +5125,37 @@ struct MirEmitCtx {
 	// Optional CodeView debug info collectors (non-null for debug builds)
 	debug_lines : ?*Vec(DebugLine);
 	debug_locals : ?*Vec(DebugLocal);
+	hp : ?*NativeHotpatch;
+}
+
+// The pointer is in rcx, the values are in rdx and r8, the result goes to rax.
+fn me_atomic(b : *JitCodeBuf, op : MAtomic, is64 : bool) : void {
+	match op {
+		case .LOAD: // mov rax, [rcx]
+			if is64 { jb_u8(b, 0x48); }
+			me_u8x2(b, 0x8B, 0x01);
+		case .STORE: // xchg [rcx], rdx
+			if is64 { jb_u8(b, 0x48); }
+			me_u8x2(b, 0x87, 0x11);
+		case .EXCHANGE: // mov rax, rdx; xchg [rcx], rax
+			if is64 { jb_u8(b, 0x48); }
+			me_u8x2(b, 0x89, 0xD0);
+			if is64 { jb_u8(b, 0x48); }
+			me_u8x2(b, 0x87, 0x01);
+		case .CAS: // mov rax, rdx; lock cmpxchg [rcx], r8
+			if is64 { jb_u8(b, 0x48); }
+			me_u8x2(b, 0x89, 0xD0);
+			me_u8x2(b, 0xF0, is64 ? 0x4C as u8 : 0x44 as u8);
+			me_u8x3(b, 0x0F, 0xB1, 0x01);
+		case .ADD: // mov rax, rdx; lock xadd [rcx], rax
+			if is64 { jb_u8(b, 0x48); }
+			me_u8x2(b, 0x89, 0xD0);
+			jb_u8(b, 0xF0);
+			if is64 { jb_u8(b, 0x48); }
+			me_u8x3(b, 0x0F, 0xC1, 0x01);
+		case .FENCE: me_u8x3(b, 0x0F, 0xAE, 0xF0); // mfence
+		case .PAUSE: me_u8x2(b, 0xF3, 0x90);
+	}
 }
 
 fn me_u8x2(b : *JitCodeBuf, a : u8, c : u8) : void { jb_u8(b, a); jb_u8(b, c); }
@@ -5672,6 +5825,8 @@ fn mir_emit_function(ctx : *MirEmitCtx, mf : *MirFunc, fn_index : i32) : MirEmit
 				jb_rex(b, ins.size == 8, 0, 0, dst);
 				jb_u8(b, 0xD3);
 				jb_modrm_rr(b, ins.aux as i32, dst);
+			case .ATOMIC:
+				me_atomic(b, ins.aux as MAtomic, ins.size == 8);
 			case .UNARY:
 				const dst = ins.dst as i32;
 				match ins.aux as MUnary {
@@ -5799,6 +5954,27 @@ fn mir_emit_function(ctx : *MirEmitCtx, mf : *MirFunc, fn_index : i32) : MirEmit
 				if tgt >= 0 { patch_rel32(b, jpos, tgt as u32); }
 				else { _ = label_patches.push(MLabelPatch { jpos, lbl }); }
 			case .CALL_SYM:
+				if (ins.flags & M_FLG_EXTERN) == 0 {
+					if const hp = ctx.hp {
+						if hp.is_patch {
+							// mov r11, [rip + .data + hp.host_ptr_data_off]
+							jb_rex(b, true, R_R11, 0, 0);
+							jb_u8(b, 0x8B);
+							jb_u8(b, (((R_R11 & 7) << 3) | 5) as u8);
+							me_add_reloc(ctx, b.size, obj_section_symbol(.DATA), OBJ_REL_REL32);
+							jb_u32(b, hp.host_ptr_data_off);
+							// mov r11, [r11 + HP_HOST_OFF_SLOTS]
+							emit_mov_rm(b, true, R_R11, R_R11, HP_HOST_OFF_SLOTS);
+							// call qword ptr [r11 + slot * 8]
+							const slot = hp.fn_slots.get(ins.src0 as i32);
+							jb_rex(b, false, 0, 0, R_R11);
+							jb_u8(b, 0xFF);
+							jb_u8(b, 0x93);
+							jb_u32(b, slot * 8);
+							continue;
+						}
+					}
+				}
 				var sym = ins.src0;
 				if (ins.flags & M_FLG_EXTERN) == 0 {
 					sym = ctx.fn_symbols.get(ins.src0 as i32);

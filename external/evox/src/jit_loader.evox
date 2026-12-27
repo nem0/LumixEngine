@@ -101,13 +101,38 @@ export fn ex_jit_on_trap(task : *ex_task, func_idx : u32, bc_off : u32, frame : 
 	}
 }
 
+// The message of PANIC `insn`, whose operand is at `operand`. Several parts are joined into
+// memory which the task owns until its next such panic.
+fn rt_panic_message(task : *ex_task, insn : u32, operand : cptr) : ex_string_view {
+	const count = dec_u16(insn) as u32;
+	if count == 0 {
+		const slice = from_cptr(operand, ex_slice);
+		return ex_string_view { slice.data as cstr, slice.length };
+	}
+	const parts = from_cptr(operand, cptr).*;
+	var total : i64 = 0;
+	for i in 0..count { total += raw_element_at(parts, i, ex_slice).length; }
+	const buffer = host_alloc(task.host, total as u64 + 1, 1);
+	if buffer == null { return ex_string_view { "out of memory", 13 }; }
+	var at : u64 = buffer as u64;
+	for i in 0..count {
+		const part = raw_element_at(parts, i, ex_slice);
+		if part.length > 0 { mem.memcpy(mem.bytes_from_ptr(at as cptr, part.length), mem.bytes_from_ptr(part.data, part.length)); }
+		at += part.length as u64;
+	}
+	// freed last, as a part may point into the previous message
+	host_free(task.host, task.panic_message);
+	task.panic_message = buffer;
+	return ex_string_view { buffer as cstr, total };
+}
+
 export fn ex_jit_on_panic(task : *ex_task, func_idx : u32, bc_off : u32, frame : cptr, msg_off : u32) : void {
 	ex_jit_on_trap(task, func_idx, bc_off, frame);
-	var base : u64 = (frame as u64) + (msg_off as u64);
-	var p0 : *u64 = from_cptr(base as cptr, u64);
-	var p1 : *i64 = from_cptr((base + 8) as cptr, i64);
-	task.pause_event.message.begin = (p0.* as cptr) as cstr;
-	if p1.* > 0 { task.pause_event.message.length = p1.*; } else { task.pause_event.message.length = 0; }
+	var bc : *ex_bytecode = from_cptr(task.bytecode, ex_bytecode);
+	var f : *ex_function_bc = element_at(bc.functions, func_idx);
+	// `bc_off` is past PANIC and its operand
+	const insn = from_cptr(offset_ptr(f.code, bc_off - 8), u32).*;
+	task.pause_event.message = rt_panic_message(task, insn, offset_ptr(frame, msg_off));
 }
 
 export fn jit_cb_memmove(dst : cptr, src : cptr, n : u64) : cptr {

@@ -103,6 +103,12 @@ fn check_type_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckConte
 			if t.kind != .FUNCTION { return error_expr(c, expr.token, "::ret requires a function type"); }
 			expr.resolved_type = make_meta(unit.arena, cast(t, FunctionResolvedType).return_type);
 			return expr;
+		case .FRAME:
+			if t.kind != .FUNCTION or not cast(t, FunctionResolvedType).decl.is_coro {
+				return error_expr(c, expr.token, "::frame requires a coroutine");
+			}
+			expr.resolved_type = make_meta(unit.arena, cast(t, FunctionResolvedType).return_type);
+			return expr;
 		case: return null;
 	}
 }
@@ -201,6 +207,8 @@ fn check_member_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, e
 				}
 			}
 			return expr;
+		case .INTERFACE:
+			return error_expr_name(c, expr.token, "Interface function must be called: ", member.name.value);
 		case .META:
 			// TypeName.member - only enums support member access through a type name
 			const inner = cast(base_type, MetaType).inner;
@@ -446,7 +454,7 @@ fn check_struct_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCo
 		const field = st.fields.at(field_index);
 		const field_type = field.value_type;
 		var value_type = check_expr_for_target(c, unit, ctx, entry.value, field_type) else { return null; };
-		if not can_implicitly_convert(value_type, field_type) {
+		if not can_convert_expr(c, unit, entry.value, value_type, field_type) {
 			const decl_field = st.decl.fields.at(field_index);
 			error_format(c, entry.value.token, `Cannot convert initializer for field {decl_field.name.value} from {value_type} to {field_type}`);
 			return null;
@@ -488,7 +496,7 @@ fn check_tuple_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCon
 	for i in 0..lit.values.size {
 		const element = tuple_type.elements.get(i);
 		const t = check_expr_for_target(c, unit, ctx, lit.values.get(i), element) else return null;
-		if not can_implicitly_convert(t, element) { return null; }
+		if not can_convert_expr(c, unit, lit.values.get(i), t, element) { return null; }
 	}
 	expr.resolved_type = hint;
 	expr.eval_stage = comptime_stage_for_type(c, hint);
@@ -526,7 +534,7 @@ fn check_array_literal_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckCon
 		var expected : *ResolvedType = value_type;
 		if const common = element_type { expected = common; }
 		element_type = expected;
-		if not can_implicitly_convert(value_type, expected) {
+		if not can_convert_expr(c, unit, lit.values.get(i), value_type, expected) {
 			error_format(c, expr.token, `Cannot convert array literal element from {value_type} to {element_type}`);
 			return null;
 		}
@@ -553,6 +561,13 @@ fn symbol_is_reflection_number(sym : *Symbol) : bool {
 // `selected` is an already resolved symbol, or null.
 fn check_identifier_expr(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, expr : *Expression, hint : ?*ResolvedType, first_arg_type : ?*ResolvedType, selected : ?*SymbolRef) : ?*Expression {
 	const id = cast(expr, IdentifierExpression);
+	if id.symbol == null and id.slot == null {
+		if const resolved_fn = id.resolved_fn {
+			if is_resolved(resolved_fn.base.resolved_type) {
+				return resolved(expr, resolved_fn.base.resolved_type, .RUNTIME);
+			}
+		}
+	}
 	if const context = ctx {
 		if const slot = id.slot {
 			for i in 0..context.locals.size {
@@ -783,14 +798,70 @@ fn check_expr_first(c : *Checker, unit : *Unit, ctx : ?*FunctionCheckContext, ex
 			return resolved(expr, make_meta(unit.arena, as_type(st_type)), .COMPTIME_ONLY);
 		case .IDENTIFIER: return check_identifier_expr(c, unit, ctx, expr, hint, first_arg_type, null);
 		case .YIELD:
-			var context = ctx else return error_expr(c, expr.token, "Yield expression cannot be used in a defer statement");
+			var context = ctx else return error_expr(c, expr.token, "Yield expression cannot be used outside a function");
 			if context.in_defer != 0 { return error_expr(c, expr.token, "Yield expression cannot be used in a defer statement"); }
+			const ye = cast(expr, YieldExpression);
+			if context.in_coro {
+				if not context.coro_yield_allowed {
+					return error_expr(c, expr.token, "In a coroutine, 'yield' can only be used as a statement or direct initializer/assignment");
+				}
+				context.coro_yield_allowed = false;
+				if context.coro_yield_type.kind == .VOID {
+					if ye.value != null { return error_expr(c, expr.token, "Coroutine does not yield values"); }
+				} else {
+					const val_expr = ye.value else return error_expr(c, expr.token, "Coroutine yield requires a value");
+					var vt = check_expr_for_target(c, unit, ctx, val_expr, context.coro_yield_type) else return null;
+					if not can_convert_expr(c, unit, val_expr, vt, context.coro_yield_type) {
+						error_format(c, val_expr.token, `Cannot convert yield value from {vt} to {context.coro_yield_type}`);
+						return null;
+					}
+				}
+				if context.coro_resume_type.kind == .VOID {
+					return error_expr(c, expr.token, "Coroutine does not accept a resume value");
+				}
+				return resolved(expr, context.coro_resume_type, .RUNTIME);
+			}
+			if ye.value != null { return error_expr(c, expr.token, "Yield value is only allowed inside a coroutine"); }
 			if not is_resolved(wanted) or wanted.kind == .UNTYPED_INT or wanted.kind == .UNTYPED_FLOAT {
 				return error_expr(c, expr.token, "Yield expression requires an explicit concrete type");
 			}
 			return resolved(expr, wanted, .RUNTIME);
+		case .AWAIT:
+			var context = ctx else return error_expr(c, expr.token, "'await' can only be used inside a coroutine");
+			if not context.in_coro { return error_expr(c, expr.token, "'await' can only be used inside a coroutine"); }
+			if context.in_defer != 0 { return error_expr(c, expr.token, "'await' cannot be used in a defer statement"); }
+			if not context.coro_yield_allowed {
+				return error_expr(c, expr.token, "'await' can only be used as a statement or direct initializer/assignment");
+			}
+			context.coro_yield_allowed = false;
+			const ae = cast(expr, AwaitExpression);
+			var subj = check_expr(c, unit, ctx, ae.subject, no_type()) else return null;
+			if subj.resolved_type.kind != .STRUCT or not cast(subj.resolved_type, StructResolvedType).decl.is_coro_frame {
+				return error_type(c, ae.subject.token, "'await' requires a coroutine, got ", subj.resolved_type);
+			}
+			const cf = cast(subj.resolved_type, StructResolvedType).decl.coro_fn else return null;
+			if not types_equal(cf.coro_yield_resolved, context.coro_yield_type) {
+				error_format(c, expr.token, `Cannot await coroutine yielding {cf.coro_yield_resolved} inside coroutine yielding {context.coro_yield_type}`);
+				return null;
+			}
+			if not types_equal(cf.coro_resume_resolved, context.coro_resume_type) {
+				error_format(c, expr.token, `Cannot await coroutine resuming {cf.coro_resume_resolved} inside coroutine resuming {context.coro_resume_type}`);
+				return null;
+			}
+			return resolved(expr, cf.coro_return_resolved, .RUNTIME);
+		case .IMPORT:
+			const imp = cast(expr, ImportExpression);
+			var pt = check_expr_for_target(c, unit, ctx, imp.path, c.const_u8_slice) else return null;
+			if not can_convert_expr(c, unit, imp.path, pt, c.const_u8_slice) {
+				error_format(c, imp.path.token, `import() path must be []const u8, got {pt}`);
+				return null;
+			}
+			return resolved(expr, c.import_type, .COMPTIME_ONLY);
 		case .PANIC:
-			if check_expr_for_target(c, unit, ctx, cast(expr, PanicExpression).message, c.const_u8_slice) == null { return null; }
+			const panic_expr = cast(expr, PanicExpression);
+			for i in 0..panic_expr.messages.size {
+				if check_expr_for_target(c, unit, ctx, panic_expr.messages.get(i), c.const_u8_slice) == null { return null; }
+			}
 			return resolved(expr, primitive(c, .VOID), .RUNTIME);
 		case .CALL: return check_call_expr(c, unit, ctx, expr);
 		case .UNARY: return check_unary_expr(c, unit, ctx, expr, hint);

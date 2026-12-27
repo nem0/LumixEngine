@@ -57,6 +57,8 @@ fn new_struct_type(arena : *ex_arena) : *StructResolvedType {
 	st.fields.init(arena);
 	st.byte_size = 1;
 	st.alignment = 1;
+	st.laid_out = false;
+	st.layout_waiters = null;
 	return st;
 }
 
@@ -74,6 +76,13 @@ fn new_function_resolved_type(arena : *ex_arena) : *FunctionResolvedType {
 	result.params.init(arena);
 	result.return_type = unresolved_type();
 	return result;
+}
+
+fn new_interface_type(arena : *ex_arena, decl : *InterfaceExpression) : *InterfaceResolvedType {
+	const iface = new_type(arena, InterfaceResolvedType, .INTERFACE);
+	iface.decl = decl;
+	iface.methods.init(arena);
+	return iface;
 }
 
 fn kind_of(t : *ResolvedType) : TypeKind { return t.kind; }
@@ -149,7 +158,7 @@ fn type_byte_size(t : *ResolvedType) : u32 {
 				if member > max_size { max_size = member; }
 			}
 			return 4 + max_size; // i32 tag followed by the largest member payload
-		case .SLICE: return 16;
+		case .SLICE, .INTERFACE: return 16;
 		case .TUPLE: return cast(t, TupleResolvedType).byte_size;
 		case .ARRAY:
 			const array = cast(t, ArrayResolvedType);
@@ -184,6 +193,7 @@ fn cache_struct_field_offsets(st : *StructResolvedType) : void {
 		size += type_byte_size(field.value_type);
 	}
 	st.byte_size = size != 0 ? align_to(size, st.alignment) : 1;
+	st.laid_out = true;
 }
 
 fn is_type_factory(function : *FunctionExpression) : bool {
@@ -295,7 +305,7 @@ fn contains_type(types : *Vec(*ResolvedType), t : *ResolvedType) : bool {
 fn is_zeroable(t : *ResolvedType) : bool {
 	if not is_resolved(t) { return true; }
 	match t.kind {
-		case .POINTER: return false;
+		case .POINTER, .INTERFACE: return false;
 		case .STRUCT:
 			const st = cast(t, StructResolvedType);
 			for i in 0..st.fields.size {
@@ -475,6 +485,7 @@ fn append_type_name(out : *TextBuilder, t : *ResolvedType) : void {
 	match t.kind {
 		case .ENUM: append_text(out, cast(t, EnumResolvedType).decl.cached_name);
 		case .STRUCT: append_text(out, cast(t, StructResolvedType).decl.cached_name);
+		case .INTERFACE: append_text(out, cast(t, InterfaceResolvedType).decl.cached_name);
 		case .FUNCTION:
 			const function = cast(t, FunctionResolvedType);
 			append_text(out, "fn(");
@@ -565,9 +576,9 @@ fn factory_type_name(arena : *ex_arena, function : *FunctionExpression, args : *
 	return builder_to_arena(arena, &out);
 }
 
-// `?*T` is a plain pointer where null means empty. Every other nullable is a
-// presence byte followed by the value.
-fn is_pointer_payload(inner : *ResolvedType) : bool { return inner.kind == .POINTER; }
+// `?*T` and `?Interface` use a null pointer in the first 8 bytes as empty.
+// Every other nullable is a presence byte followed by the value.
+fn is_pointer_payload(inner : *ResolvedType) : bool { return inner.kind == .POINTER or inner.kind == .INTERFACE; }
 fn nullable_payload_offset(inner : *ResolvedType) : u32 { return is_pointer_payload(inner) ? 0 : 1; }
 
 fn nullable_has_value(inner : *ResolvedType, bytes : *u8) : bool {

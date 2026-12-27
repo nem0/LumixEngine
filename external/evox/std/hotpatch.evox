@@ -1,0 +1,109 @@
+// Runtime loader for Evox AOT hot patches (--hotpatch / --patch).
+
+import "std:target" as target
+
+extern "kernel32.dll" fn GetModuleHandleA(name : cptr) : cptr;
+extern "kernel32.dll" fn GetModuleFileNameA(module : cptr, buf : cptr, size : u32) : u32;
+extern "kernel32.dll" fn GetFileAttributesA(path : cstr) : u32;
+extern "kernel32.dll" fn LoadLibraryA(path : cstr) : cptr;
+extern "kernel32.dll" fn GetProcAddress(library : cptr, name : cstr) : cptr;
+
+def HP_MAGIC : u32 = 0x48505845;
+def HP_VERSION : u32 = 1;
+def INVALID_FILE_ATTRIBUTES : u32 = 0xffffffff;
+
+extern struct HpHostHeader {
+	magic : u32;
+	version : u32;
+	bss : cptr;
+	slots : cptr;
+	thunks : cptr;
+	slot_count : u32;
+	slot_cap : u32;
+	patch_gen : u32;
+	bss_size : u32;
+}
+
+fn host_header() : ?*HpHostHeader {
+	if target.os != .Windows { return null; }
+	const exe = GetModuleHandleA(null);
+	if exe == null { return null; }
+	const raw = GetProcAddress(exe, "evox_hp_host");
+	const hdr = raw as ?*HpHostHeader else return null;
+	if hdr.magic != HP_MAGIC or hdr.version != HP_VERSION { return null; }
+	return hdr;
+}
+
+// True if this executable was built with `evoxc build --hotpatch`.
+fn enabled() : bool {
+	if const _ = host_header() { return true; }
+	return false;
+}
+
+// Number of hot patches applied so far (0 before any patch is loaded).
+fn generation() : u32 {
+	const hdr = host_header() else return 0;
+	return hdr.patch_gen;
+}
+
+// Loads a hotpatch DLL (and its .pdb if attached to a debugger) and atomically swaps patched functions.
+// Returns the number of patched functions, or -1 on failure.
+fn apply(dll_path : cstr) : i32 {
+	const hdr = host_header() else return -1;
+	const lib = LoadLibraryA(dll_path);
+	if lib == null { return -1; }
+	const sym = GetProcAddress(lib, "evox_hp_apply");
+	if sym == null { return -1; }
+	const apply_fn = sym as extern fn(cptr) : i32;
+	return apply_fn(hdr as cptr);
+}
+
+fn append_u32(buf : []u8, pos : *isize, value : u32) : void {
+	var digits : [12]u8 = undefined;
+	var n : i32 = 0;
+	var v = value;
+	while n == 0 or v > 0 {
+		digits[n] = (48 + v % 10) as u8;
+		v = v / 10;
+		n += 1;
+	}
+	for i in 0..n {
+		if pos.* + 1 >= buf.length { return; }
+		buf[pos.*] = digits[n - 1 - i];
+		pos.* += 1;
+	}
+}
+
+fn append_str(buf : []u8, pos : *isize, s : []const u8) : void {
+	for i in 0..s.length {
+		if pos.* + 1 >= buf.length { return; }
+		buf[pos.*] = s[i];
+		pos.* += 1;
+	}
+}
+
+// Checks for `<exe>.patch.<gen + 1>.dll` next to the running executable and applies any available patches.
+// Safe to call once per frame; returns total functions patched (0 if no new patch is available).
+fn poll() : i32 {
+	const hdr = host_header() else return 0;
+	var exe_buf : [1024]u8 = zero;
+	const exe_len = GetModuleFileNameA(null, (exe_buf[0:1024] as []byte) as cptr, 1023) as isize;
+	if exe_len <= 0 { return 0; }
+	var total : i32 = 0;
+	while true {
+		const next_gen = hdr.patch_gen + 1;
+		var path_buf : [1100]u8 = zero;
+		var pos : isize = 0;
+		append_str(path_buf[0:1100], &pos, exe_buf[0:exe_len]);
+		append_str(path_buf[0:1100], &pos, ".patch.");
+		append_u32(path_buf[0:1100], &pos, next_gen);
+		append_str(path_buf[0:1100], &pos, ".dll");
+		path_buf[pos] = 0;
+		const cpath = ((path_buf[0:1100] as []byte) as cptr) as cstr;
+		if GetFileAttributesA(cpath) == INVALID_FILE_ATTRIBUTES { break; }
+		const count = apply(cpath);
+		if count < 0 { return total > 0 ? total : -1; }
+		total += count;
+	}
+	return total;
+}

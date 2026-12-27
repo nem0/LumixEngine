@@ -1,9 +1,11 @@
-// The evoxc command line tool: compiles and runs a script, or emits C or a native object.
+// The evoxc command line tool: compiles and runs a script, or emits C, a native object or wasm.
 //
 // src/evoxc.evox supplies main. The driver is not part of the library (src/lib.evox).
 
+import "std:io" as io
 import "std:mem" as mem
 import "std:os" as os
+import "std:target" as target
 import "base"
 import "capi_types"
 import "arena"
@@ -13,7 +15,9 @@ import "capi"
 import "lsp/server"
 import "lsp/json"
 
-// C runtime. fopen, fclose, fread, fwrite, fseek, ftell, remove, strlen, strtod and _fcvt_s come
+def host_os = target.os == .Linux ? import("host_linux") : import("host_windows");
+
+// C runtime. fopen, fclose, fread, fwrite, fseek, ftell, remove, strlen and strtod come
 // from the standard headers in C builds (see is_standard_header_func in ssa/emit_c.evox).
 extern fn fopen(path : cptr, mode : cstr) : cptr;
 extern fn fclose(file : cptr) : i32;
@@ -23,23 +27,11 @@ extern fn fseek(file : cptr, offset : i32, origin : i32) : i32;
 extern fn ftell(file : cptr) : i32;
 extern fn remove(path : cptr) : i32;
 extern fn strtod(text : cptr, end : *cptr) : f64;
-extern fn _fcvt_s(buffer : cptr, size : u64, value : f64, decimals : i32, point : *i32, sign : *i32) : i32;
-
-extern fn SleepConditionVariableSRW(condition : *cptr, lock : *cptr, milliseconds : u32, flags : u32) : i32;
-extern fn WakeAllConditionVariable(condition : *cptr) : void;
-extern fn CreateThread(attributes : cptr, stack_size : u64, start : cptr, parameter : cptr, flags : u32, id : cptr) : cptr;
-extern fn WaitForSingleObject(handle : cptr, milliseconds : u32) : u32;
-extern fn CloseHandle(handle : cptr) : i32;
-extern fn GetModuleFileNameA(module : cptr, filename : cptr, size : u32) : u32;
-extern fn GetFullPathNameA(filename : cptr, size : u32, buffer : cptr, file_part : cptr) : u32;
-extern fn CreateProcessA(application : cptr, command_line : cptr, process_attributes : cptr, thread_attributes : cptr, inherit_handles : i32, flags : u32, environment : cptr, directory : cptr, startup_info : cptr, process_information : cptr) : i32;
-extern fn GetExitCodeProcess(process : cptr, exit_code : *u32) : i32;
 
 def STDOUT = 1;
 def STDERR = 2;
 def SEEK_SET = 0;
 def SEEK_END = 2;
-def INFINITE = 0xffffffff;
 def MAX_WORKERS = 16;
 def PATH_CAPACITY = 4096;
 
@@ -50,7 +42,7 @@ fn text_of(c_string : cptr) : []const u8 {
 }
 
 fn write_text(file : i32, text : []const u8) : void {
-	if text.length > 0 { _ = _write(file, ptr_of(text), text.length as u32); }
+	if text.length > 0 { host_os.write_fd(file, ptr_of(text), text.length as u32); }
 }
 
 fn out_text(text : []const u8) : void { write_text(STDOUT, text); }
@@ -124,23 +116,33 @@ fn add_hex(line : *Line, value : u64, digits : i32) : void {
 	}
 }
 
-// Same text as printf("%f", value).
+// Same text as printf("%f", value) for normal values, falling back to format_f64 for huge magnitudes.
 fn add_float(line : *Line, value : f64) : void {
 	if value != value { add(line, "nan"); return; }
 	if value - value != 0.0 { add(line, value < 0.0 ? "-inf" : "inf"); return; }
-	var buffer : [400]u8 = zero;
-	var point : i32 = 0;
-	var sign : i32 = 0;
-	const memory = ptr_of(buffer[0:400]);
-	if _fcvt_s(memory, 400, value, 6, &point, &sign) != 0 { add(line, "?"); return; }
-	const length = strlen(memory as cstr) as i32;
-	if sign != 0 { add(line, "-"); }
-	if point <= 0 { add(line, "0"); }
-	for i in 0..point { add_char(line, i < length ? buffer[i] : 48 as u8); }
+	var v = value;
+	if v < 0.0 {
+		add(line, "-");
+		v = -v;
+	}
+	if v >= 1.0e15 {
+		var buffer : [64]u8 = zero;
+		io.format_f64(v, buffer[0:64], 15);
+		add(line, text_of(ptr_of(buffer[0:64])));
+		return;
+	}
+	var whole = v as u64;
+	var frac = ((v - (whole as f64)) * 1000000.0 + 0.5) as u64;
+	if frac >= 1000000 {
+		whole += 1;
+		frac -= 1000000;
+	}
+	add_u(line, whole);
 	add(line, ".");
+	var div : u64 = 100000;
 	for k in 0..6 {
-		const i = point + k;
-		add_char(line, i >= 0 and i < length ? buffer[i] : 48 as u8);
+		add_char(line, (48 + (frac / div) % 10) as u8);
+		div /= 10;
 	}
 }
 
@@ -174,12 +176,67 @@ export fn evoxc_file_write(userdata : cptr, data : cptr, size : u64) : void {
 	if fwrite(data, 1, size, file.handle) != size { file.failed = true; }
 }
 
+// The static libraries to link, as arguments of the linker.
+struct StaticLibs {
+	arguments : Line;
+	directory : []const u8; // relative paths start here
+}
+
+export fn evoxc_add_static_lib(userdata : cptr, data : cptr, size : u64) : void {
+	const libs = from_cptr(userdata, StaticLibs);
+	const name = mem.bytes_from_ptr(data, size as i64) as []const u8;
+	const absolute = name[0] == '\\' or name[0] == '/' or (name.length > 1 and name[1] == ':');
+	add(&libs.arguments, " \"");
+	if not absolute {
+		add(&libs.arguments, libs.directory);
+		add_char(&libs.arguments, '\\');
+	}
+	add(&libs.arguments, name);
+	add_char(&libs.arguments, '"');
+}
+
 // The directory of this executable, with a trailing separator.
 fn add_exe_directory(line : *Line) : void {
 	var path : [1024]u8 = zero;
-	var length = GetModuleFileNameA(null, ptr_of(path[0:1024]), 1024) as i32;
-	while length > 0 and path[length - 1] != '\\' and path[length - 1] != '/' { length -= 1; }
+	const length = host_os.exe_directory(path[0:1024]);
 	add(line, path[0:length]);
+}
+
+def WATCH_MAX_FILES = 512;
+def WATCH_PATH_CAP = 512;
+
+struct WatchFile {
+	path : [512]u8;
+	length : isize;
+}
+
+struct WatchList {
+	files : [512]WatchFile;
+	count : i32;
+}
+
+fn watch_list_add(list : *WatchList, path : []const u8) : void {
+	if path.length == 0 or path.length >= WATCH_PATH_CAP or list.count >= WATCH_MAX_FILES { return; }
+	for i in 0..list.count {
+		const f = &list.files[i];
+		if f.length == path.length and f.path[0:f.length] == path { return; }
+	}
+	const dst = &list.files[list.count];
+	for i in 0..path.length { dst.path[i] = path[i]; }
+	dst.path[path.length] = 0;
+	dst.length = path.length;
+	list.count += 1;
+}
+
+fn watch_mtime_hash(list : *WatchList) : u64 {
+	var h : u64 = 0xcbf29ce484222325;
+	for i in 0..list.count {
+		const f = &list.files[i];
+		const t = host_os.file_mtime(ptr_of(f.path[0:WATCH_PATH_CAP]));
+		h = (h ^ t) * 0x100000001b3;
+		h = (h ^ (i as u64)) * 0x100000001b3;
+	}
+	return h;
 }
 
 struct ImportContext {
@@ -187,6 +244,7 @@ struct ImportContext {
 	core_directory : []const u8;    // empty: not set
 	plugins_directory : []const u8; // empty: not set
 	root_path : []const u8;         // the script, as named on the command line
+	watch_list : cptr;              // optional *WatchList for --watch
 }
 
 fn starts_with(text : []const u8, prefix : []const u8) : bool {
@@ -253,6 +311,9 @@ export fn evoxc_resolve_import(userdata : cptr, path : ex_string_view, alias : e
 	}
 	if filename.length >= PATH_CAPACITY { return 0; }
 	filename.data[filename.length] = 0;
+	if ctx.watch_list != null {
+		watch_list_add(from_cptr(ctx.watch_list, WatchList), line_text(&filename));
+	}
 
 	const contents = read_file(ptr_of(filename.data[0:PATH_CAPACITY])) else {
 		const what : []const u8 = starts_with(request, "embed:") ? "Cannot read embedded file '" : "Cannot resolve import '";
@@ -281,8 +342,7 @@ export fn evoxc_source_path(userdata : cptr, unit : ex_string_view, path : *ex_s
 	else { add_import_path(ctx, &filename, name); }
 	const memory = mem.alloc(PATH_CAPACITY, 16) as cptr;
 	if memory == null { return; }
-	var length = GetFullPathNameA(terminate(&filename), PATH_CAPACITY, memory, null);
-	if length >= PATH_CAPACITY { length = 0; }
+	const length = host_os.full_path(terminate(&filename), memory, PATH_CAPACITY);
 	path.* = ex_string_view { memory as cstr, length as i64 };
 }
 
@@ -319,9 +379,9 @@ struct WorkerArg {
 
 struct Pool {
 	lock : os.Mutex;
-	cv_start : cptr; // CONDITION_VARIABLE
-	cv_done : cptr;
-	threads : [16]cptr;
+	cv_start : os.Cond;
+	cv_done : os.Cond;
+	threads : [16]?os.Thread;
 	args : [16]WorkerArg;
 	num_workers : u32;
 	generation : u32;
@@ -351,17 +411,17 @@ fn pool_run_chunk(worker_index : u32) : void {
 	}
 }
 
-export fn evoxc_worker(parameter : cptr) : u32 {
-	const worker_index = from_cptr(parameter, WorkerArg).index;
+fn pool_worker(arg : *WorkerArg) : void {
+	const worker_index = arg.index;
 	var seen_generation : u32 = 0;
 	while true {
 		os.lock(&g_pool.lock);
 		while not g_pool.shutdown and g_pool.generation == seen_generation {
-			_ = SleepConditionVariableSRW(&g_pool.cv_start, &g_pool.lock.handle, INFINITE, 0);
+			os.cond_wait(&g_pool.cv_start, &g_pool.lock);
 		}
 		if g_pool.shutdown {
 			os.unlock(&g_pool.lock);
-			return 0;
+			return;
 		}
 		seen_generation = g_pool.generation;
 		os.unlock(&g_pool.lock);
@@ -370,10 +430,9 @@ export fn evoxc_worker(parameter : cptr) : u32 {
 
 		os.lock(&g_pool.lock);
 		g_pool.active_workers -= 1;
-		if g_pool.active_workers == 0 { WakeAllConditionVariable(&g_pool.cv_done); }
+		if g_pool.active_workers == 0 { os.cond_broadcast(&g_pool.cv_done); }
 		os.unlock(&g_pool.lock);
 	}
-	return 0;
 }
 
 fn pool_init() : void {
@@ -384,8 +443,7 @@ fn pool_init() : void {
 	for i in 1..count {
 		const idx = g_pool.num_workers;
 		g_pool.args[idx].index = idx;
-		const thread = CreateThread(null, 0, evoxc_worker as cptr, (&g_pool.args[idx]) as cptr, 0, null);
-		if thread != null {
+		if const thread = os.create_thread(0, &g_pool.args[idx], pool_worker) {
 			g_pool.threads[idx] = thread;
 			g_pool.num_workers += 1;
 		}
@@ -396,12 +454,11 @@ fn pool_destroy() : void {
 	if g_pool.num_workers <= 1 { return; }
 	os.lock(&g_pool.lock);
 	g_pool.shutdown = true;
-	WakeAllConditionVariable(&g_pool.cv_start);
+	os.cond_broadcast(&g_pool.cv_start);
 	os.unlock(&g_pool.lock);
 	for i in 1..g_pool.num_workers {
-		if g_pool.threads[i] != null {
-			_ = WaitForSingleObject(g_pool.threads[i], INFINITE);
-			_ = CloseHandle(g_pool.threads[i]);
+		if const thread = g_pool.threads[i] {
+			os.join_thread(thread);
 			g_pool.threads[i] = null;
 		}
 	}
@@ -420,14 +477,14 @@ export fn evoxc_parallel_for(userdata : cptr, count : u32, task : cptr, task_use
 	g_pool.next = 0;
 	g_pool.active_workers = g_pool.num_workers - 1;
 	g_pool.generation += 1;
-	WakeAllConditionVariable(&g_pool.cv_start);
+	os.cond_broadcast(&g_pool.cv_start);
 	os.unlock(&g_pool.lock);
 
 	pool_run_chunk(0);
 
 	os.lock(&g_pool.lock);
 	while g_pool.active_workers > 0 {
-		_ = SleepConditionVariableSRW(&g_pool.cv_done, &g_pool.lock.handle, INFINITE, 0);
+		os.cond_wait(&g_pool.cv_done, &g_pool.lock);
 	}
 	os.unlock(&g_pool.lock);
 }
@@ -814,12 +871,14 @@ enum Command : u8 {
 enum Kind : u8 {
 	EXE,
 	OBJ,
-	C
+	C,
+	WASM
 }
 
 struct Options {
 	command : Command;
 	kind : Kind;
+	target_os : i32;     // 0: windows, 1: linux, 2: wasm
 	entry : cptr;        // run: function to call, null: main
 	output_path : cptr;  // build: file to write
 	dump : bool;
@@ -828,6 +887,9 @@ struct Options {
 	export_macro : cptr;
 	gui : bool;          // Windows subsystem instead of console
 	debug : bool;        // emit debug info
+	hotpatch : bool;     // build a hot-patchable executable
+	patch_target : cptr; // build a hot-patch DLL for this executable
+	watch : bool;        // watch source files and rebuild patches on save
 	imports : cptr;       // ImportContext
 	dlls : [16]ex_string_view; // searched for undefined symbols
 	dll_count : i32;
@@ -842,11 +904,15 @@ fn usage() : void {
 	out_line("       evoxc <script.evox> [args...]                   the same as run");
 	out_line("");
 	out_line("build:");
-	out_line("  -o FILE                      File to write, default: <script>.exe, .obj or .c");
+	out_line("  -o FILE                      File to write, default: <script>.exe, .obj, .c or .wasm");
 	out_line("  -g                           Debug info: a .pdb for an executable, line tables in an object");
-	out_line("  --kind exe|obj|c             Executable (default), x64 COFF object or C99 source");
+	out_line("  --kind exe|obj|c|wasm        Executable (default), x64 COFF object, C99 source or WebAssembly");
+	out_line("  --target windows|linux       Target operating system (default: windows)");
 	out_line("  --subsystem console|windows  Of an executable; windows opens no console");
 	out_line("  --lib DLL                    Also import into an executable from DLL (repeatable)");
+	out_line("  --hotpatch                   Build a hot-patchable executable and <exe>.evoxhp manifest");
+	out_line("  --patch EXE                  Build a hot-patch DLL (+ .pdb with -g) for EXE");
+	out_line("  --watch                      With --patch: watch sources and emit patches on save");
 	out_line("run:");
 	out_line("  --entry NAME                 Function to call, default: main");
 	out_line("  --no-jit                     Interpret the bytecode");
@@ -1001,7 +1067,7 @@ fn source_path_callback(options : *Options) : cptr {
 	return options.debug ? evoxc_source_path as cptr : null;
 }
 
-// An object or C source.
+// An object, C source or a WebAssembly module.
 fn write_output(module : *CModule, host : *ex_host, options : *Options) : i32 {
 	const emit_c = options.kind == .C;
 	const path = options.output_path;
@@ -1017,6 +1083,8 @@ fn write_output(module : *CModule, host : *ex_host, options : *Options) : i32 {
 		var macro : cstr = "";
 		if options.export_macro != null { macro = options.export_macro as cstr; }
 		result = evoxc_emit_c(module, host, true, macro, evoxc_file_write as cptr, (&file) as cptr);
+	} else if options.kind == .WASM {
+		result = evoxc_emit_wasm(module, host, evoxc_file_write as cptr, (&file) as cptr);
 	} else {
 		result = evoxc_emit_obj(module, host, evoxc_file_write as cptr, (&file) as cptr,
 			source_path_callback(options), options.imports);
@@ -1035,17 +1103,7 @@ fn write_output(module : *CModule, host : *ex_host, options : *Options) : i32 {
 fn run_process(command : *Line) : ?u32 {
 	if command.length >= PATH_CAPACITY { return null; }
 	command.data[command.length] = 0;
-	var startup : [13]u64 = zero; // STARTUPINFOA, 104 bytes, starting with its size
-	startup[0] = 104;
-	var process : [3]u64 = zero;  // PROCESS_INFORMATION: process, thread, ids
-	if CreateProcessA(null, ptr_of(command.data[0:PATH_CAPACITY]), null, null, 1, 0, null, null, (&startup) as cptr, (&process) as cptr) == 0 { return null; }
-	const handle = process[0] as cptr;
-	_ = WaitForSingleObject(handle, INFINITE);
-	var code : u32 = 1;
-	_ = GetExitCodeProcess(handle, &code);
-	_ = CloseHandle(handle);
-	_ = CloseHandle(process[1] as cptr);
-	return code;
+	return host_os.run_process(ptr_of(command.data[0:PATH_CAPACITY]));
 }
 
 fn is_separator(c : u8) : bool { return c == '\\' or c == '/' or c == ':'; }
@@ -1093,21 +1151,42 @@ fn write_executable(module : *CModule, host : *ex_host, options : *Options) : i3
 
 	var obj : OutputFile = zero;
 	var lib : OutputFile = zero;
+	var manifest : OutputFile = zero;
+	var manifest_path : Line = zero;
 	obj.handle = fopen(terminate(&obj_path), "wb");
 	lib.handle = fopen(terminate(&lib_path), "wb");
+	if options.hotpatch {
+		add(&manifest_path, path);
+		add(&manifest_path, ".evoxhp");
+		manifest.handle = fopen(terminate(&manifest_path), "wb");
+	}
 	defer {
 		_ = remove(terminate(&obj_path));
 		_ = remove(terminate(&lib_path));
 	}
+	var static_libs : StaticLibs = zero;
+	const imports = from_cptr(options.imports, ImportContext);
+	static_libs.directory = imports.directory;
 	var result : ex_result = .EX_RESULT_FAILURE;
-	if obj.handle != null and lib.handle != null {
-		result = evoxc_emit_exe(module, host, &options.dlls, options.dll_count,
-			evoxc_file_write as cptr, (&obj) as cptr, evoxc_file_write as cptr, (&lib) as cptr,
-			source_path_callback(options), options.imports);
+	if obj.handle != null and lib.handle != null and (not options.hotpatch or manifest.handle != null) {
+		if options.hotpatch {
+			result = evoxc_emit_hotpatch_exe(module, host, &options.dlls, options.dll_count,
+				evoxc_file_write as cptr, (&obj) as cptr, evoxc_file_write as cptr, (&lib) as cptr,
+				evoxc_add_static_lib as cptr, (&static_libs) as cptr,
+				evoxc_file_write as cptr, (&manifest) as cptr,
+				source_path_callback(options), options.imports);
+		} else {
+			result = evoxc_emit_exe(module, host, &options.dlls, options.dll_count,
+				evoxc_file_write as cptr, (&obj) as cptr, evoxc_file_write as cptr, (&lib) as cptr,
+				evoxc_add_static_lib as cptr, (&static_libs) as cptr,
+				source_path_callback(options), options.imports);
+		}
 	}
 	if obj.handle != null and fclose(obj.handle) != 0 { obj.failed = true; }
 	if lib.handle != null and fclose(lib.handle) != 0 { lib.failed = true; }
-	if result != .EX_RESULT_OK or obj.failed or lib.failed {
+	if manifest.handle != null and fclose(manifest.handle) != 0 { manifest.failed = true; }
+	if result != .EX_RESULT_OK or obj.failed or lib.failed or manifest.failed {
+		if options.hotpatch { _ = remove(terminate(&manifest_path)); }
 		err_about("Error: Failed to build '", path, "'");
 		end_line(STDERR);
 		return 1;
@@ -1123,22 +1202,258 @@ fn write_executable(module : *CModule, host : *ex_host, options : *Options) : i3
 	add_char(&command, '"');
 	add(&command, " /nologo /nodefaultlib /entry:evox_start /subsystem:");
 	add(&command, options.gui ? "windows" : "console");
+	if options.hotpatch { add(&command, " /export:evox_hp_host /noimplib /noexp"); }
 	if options.debug { add(&command, " /debug"); }
-	else { add(&command, " /opt:ref /opt:icf"); }
+	else if not options.hotpatch { add(&command, " /opt:ref /opt:icf"); }
 	add_quoted(&command, "/out:", path);
 	add_quoted(&command, "", line_text(&obj_path));
 	add_quoted(&command, "", line_text(&lib_path));
+	if static_libs.arguments.length > 0 {
+		add(&command, line_text(&static_libs.arguments));
+		// what libraries built by MSVC expect to be there, found through the LIB variable
+		add(&command, " msvcrt.lib vcruntime.lib ucrt.lib kernel32.lib");
+	}
 	var linked = false;
 	if const code = run_process(&command) { linked = code == 0; }
 	if not linked {
+		if options.hotpatch { _ = remove(terminate(&manifest_path)); }
 		err_about("Error: Linking failed, using '", line_text(&linker), "'");
+		end_line(STDERR);
+		return 1;
+	}
+	if options.hotpatch {
+		// Remove stale patch DLLs/PDBs from earlier sessions so hotpatch.poll() starts clean.
+		for gen in 1..256 {
+			var stale : Line = zero;
+			add(&stale, path);
+			add(&stale, ".patch.");
+			add_u(&stale, gen as u64);
+			add(&stale, ".dll");
+			const removed_dll = remove(terminate(&stale)) == 0;
+			var stale_pdb : Line = zero;
+			add(&stale_pdb, path);
+			add(&stale_pdb, ".patch.");
+			add_u(&stale_pdb, gen as u64);
+			add(&stale_pdb, ".pdb");
+			const removed_pdb = remove(terminate(&stale_pdb)) == 0;
+			if not removed_dll and not removed_pdb { break; }
+		}
+	}
+	return 0;
+}
+
+fn write_patch(module : *CModule, host : *ex_host, options : *Options, out_dll_path : *Line) : i32 {
+	const exe_path = text_of(options.patch_target);
+	var manifest_path : Line = zero;
+	add(&manifest_path, exe_path);
+	add(&manifest_path, ".evoxhp");
+	const base_manifest = read_file(terminate(&manifest_path)) else {
+		err_about("Error: Cannot read hotpatch manifest '", line_text(&manifest_path), "'");
+		end_line(STDERR);
+		return 1;
+	};
+
+	var obj_path : Line = zero;
+	add(&obj_path, exe_path);
+	add(&obj_path, ".patch.obj");
+	var lib_path : Line = zero;
+	add(&lib_path, exe_path);
+	add(&lib_path, ".patch.lib");
+	var next_manifest_path : Line = zero;
+	add(&next_manifest_path, line_text(&manifest_path));
+	add(&next_manifest_path, ".tmp");
+
+	var obj : OutputFile = zero;
+	var lib : OutputFile = zero;
+	var next_manifest : OutputFile = zero;
+	obj.handle = fopen(terminate(&obj_path), "wb");
+	lib.handle = fopen(terminate(&lib_path), "wb");
+	next_manifest.handle = fopen(terminate(&next_manifest_path), "wb");
+	defer {
+		_ = remove(terminate(&obj_path));
+		_ = remove(terminate(&lib_path));
+	}
+	var static_libs : StaticLibs = zero;
+	const imports = from_cptr(options.imports, ImportContext);
+	static_libs.directory = imports.directory;
+	var gen : u32 = 0;
+	var patched_count : u32 = 0;
+	var result : ex_result = .EX_RESULT_FAILURE;
+	if obj.handle != null and lib.handle != null and next_manifest.handle != null {
+		result = evoxc_emit_hotpatch_dll(module, host, &options.dlls, options.dll_count,
+			base_manifest.begin as cptr, base_manifest.length as u64,
+			evoxc_file_write as cptr, (&obj) as cptr,
+			evoxc_file_write as cptr, (&lib) as cptr,
+			evoxc_add_static_lib as cptr, (&static_libs) as cptr,
+			evoxc_file_write as cptr, (&next_manifest) as cptr,
+			source_path_callback(options), options.imports,
+			&gen, &patched_count);
+	}
+	if obj.handle != null and fclose(obj.handle) != 0 { obj.failed = true; }
+	if lib.handle != null and fclose(lib.handle) != 0 { lib.failed = true; }
+	if next_manifest.handle != null and fclose(next_manifest.handle) != 0 { next_manifest.failed = true; }
+	if result != .EX_RESULT_OK or obj.failed or lib.failed or next_manifest.failed {
+		_ = remove(terminate(&next_manifest_path));
+		err_about("Error: Failed to build hotpatch for '", exe_path, "'");
+		end_line(STDERR);
+		return 1;
+	}
+	if patched_count == 0 {
+		_ = remove(terminate(&next_manifest_path));
+		out_line("No changes to patch");
+		return 0;
+	}
+
+	if options.output_path != null {
+		add(out_dll_path, text_of(options.output_path));
+	} else {
+		add(out_dll_path, exe_path);
+		add(out_dll_path, ".patch.");
+		add_u(out_dll_path, gen as u64);
+		add(out_dll_path, ".dll");
+	}
+
+	var linker : Line = zero;
+	add_exe_directory(&linker);
+	add(&linker, "radlink.exe");
+
+	var command : Line = zero;
+	add_char(&command, '"');
+	add(&command, line_text(&linker));
+	add_char(&command, '"');
+	add(&command, " /nologo /dll /noentry /nodefaultlib /noimplib /noexp /export:evox_hp_apply");
+	if options.debug { add(&command, " /debug"); }
+	add_quoted(&command, "/out:", line_text(out_dll_path));
+	add_quoted(&command, "", line_text(&obj_path));
+	add_quoted(&command, "", line_text(&lib_path));
+	if static_libs.arguments.length > 0 {
+		add(&command, line_text(&static_libs.arguments));
+		add(&command, " msvcrt.lib vcruntime.lib ucrt.lib kernel32.lib");
+	}
+	var linked = false;
+	if const code = run_process(&command) { linked = code == 0; }
+	if not linked {
+		_ = remove(terminate(&next_manifest_path));
+		err_about("Error: Linking hotpatch failed, using '", line_text(&linker), "'");
+		end_line(STDERR);
+		return 1;
+	}
+
+	// Commit the updated manifest only after the patch DLL links cleanly.
+	const updated = read_file(terminate(&next_manifest_path)) else {
+		_ = remove(terminate(&next_manifest_path));
+		err_line("Error: Failed to read updated hotpatch manifest");
+		return 1;
+	};
+	_ = remove(terminate(&next_manifest_path));
+	const mf = fopen(terminate(&manifest_path), "wb");
+	if mf == null or fwrite(updated.begin as cptr, 1, updated.length as u64, mf) != updated.length as u64 or fclose(mf) != 0 {
+		err_about("Error: Failed to update hotpatch manifest '", line_text(&manifest_path), "'");
 		end_line(STDERR);
 		return 1;
 	}
 	return 0;
 }
 
+fn watch_compile_and_patch(script_path : cptr, script_name : []const u8, imports : *ImportContext, options : *Options, watch_list : *WatchList, quiet_noop : bool) : void {
+	const start = os.ticks();
+	const source = read_file(script_path) else {
+		err_about("Error: Cannot read file '", script_name, "'");
+		end_line(STDERR);
+		return;
+	};
+	var prev_count = watch_list.count;
+	watch_list.count = 0;
+	watch_list_add(watch_list, script_name);
+
+	const module = ex_module_create(&g_host) else {
+		err_line("Error: Failed to create Evox module");
+		return;
+	};
+	defer ex_module_destroy(module);
+	evoxc_set_target_os(module, options.target_os);
+	set_root_import_name(module, imports);
+
+	if ex_module_compile(module, source, view_of(script_name), evoxc_resolve_import as cptr, imports as cptr) != .EX_RESULT_OK {
+		err_line("Compile error");
+		// Keep previous watch list size if compile failed early before all imports were resolved.
+		if watch_list.count < prev_count { watch_list.count = prev_count; }
+		return;
+	}
+
+	var dll_path : Line = zero;
+	const code = write_patch(module, &g_host, options, &dll_path);
+	if code == 0 and dll_path.length > 0 {
+		report_success("Patched", line_text(&dll_path), start);
+	}
+}
+
+fn run_watch_patch(script_path : cptr, script_name : []const u8, imports : *ImportContext, options : *Options) : i32 {
+	var watch_dir : Line = zero;
+	add(&watch_dir, imports.directory);
+	const handle = host_os.watch_open(terminate(&watch_dir));
+	if handle == null {
+		err_about("Error: Cannot watch directory '", imports.directory, "'");
+		end_line(STDERR);
+		return 1;
+	}
+	defer host_os.watch_close(handle);
+
+	const wl_buf = mem.alloc(sizeof(WatchList) as isize, 8);
+	if (wl_buf as cptr) == null {
+		err_line("Error: Out of memory");
+		return 1;
+	}
+	defer mem.free(wl_buf);
+	const watch_list = from_cptr(wl_buf as cptr, WatchList);
+	watch_list.count = 0;
+	imports.watch_list = watch_list as cptr;
+
+	ex_default_arena_create(&g_host.arena);
+	defer ex_default_arena_destroy(&g_host.arena);
+	g_host.print = (evoxc_diagnostics_print as cptr) as extern fn(cptr, ex_string_view) : void;
+	pool_init();
+	if g_pool.num_workers > 1 {
+		g_host.parallel_for = (evoxc_parallel_for as cptr) as extern fn(cptr, u32, cptr, cptr) : void;
+		g_host.max_workers = g_pool.num_workers;
+	}
+	defer pool_destroy();
+	ex_set_ir_verification(options.verify_ir);
+
+	var msg : Line = zero;
+	add(&msg, "Watching '");
+	add(&msg, imports.directory);
+	add(&msg, "' for changes to patch '");
+	add(&msg, text_of(options.patch_target));
+	add(&msg, "' (Ctrl+C to stop)...");
+	out_line(line_text(&msg));
+
+	watch_compile_and_patch(script_path, script_name, imports, options, watch_list, true);
+	var last_stamp = watch_mtime_hash(watch_list);
+
+	while host_os.watch_wait(handle) {
+		const stamp = watch_mtime_hash(watch_list);
+		if stamp == last_stamp { continue; }
+		last_stamp = stamp;
+		watch_compile_and_patch(script_path, script_name, imports, options, watch_list, false);
+		last_stamp = watch_mtime_hash(watch_list);
+	}
+	return 0;
+}
+
 var g_host : ex_host = zero;
+
+// Reports a successful build or check: "<what> <path> in <n> ms".
+fn report_success(what : []const u8, path : []const u8, start : u64) : void {
+	var line : Line = zero;
+	add(&line, what);
+	add(&line, " ");
+	add(&line, path);
+	add(&line, " in ");
+	add_u(&line, (os.ticks() - start) * 1000 / os.ticks_per_second());
+	add(&line, " ms");
+	out_line(line_text(&line));
+}
 
 fn fail(before : []const u8, name : []const u8, after : []const u8) : i32 {
 	err_about(before, name, after);
@@ -1155,15 +1470,17 @@ fn command_name(command : Command) : []const u8 {
 }
 
 fn takes_value(option : []const u8) : bool {
-	return option == "-o" or option == "--kind" or option == "--subsystem" or option == "--lib"
-		or option == "--export-macro" or option == "--entry" or option == "--import-dir" or option == "--core-dir" or option == "--plugins-dir";
+	return option == "-o" or option == "--kind" or option == "--target" or option == "--subsystem" or option == "--lib"
+		or option == "--export-macro" or option == "--entry" or option == "--import-dir" or option == "--core-dir" or option == "--plugins-dir"
+		or option == "--patch";
 }
 
 fn is_option_of(option : []const u8, command : Command) : bool {
 	if option == "--import-dir" or option == "--core-dir" or option == "--plugins-dir" or option == "--verify-ir" { return true; }
+	if option == "--target" { return command != .RUN; }
 	if option == "--dump-bytecode" { return command != .BUILD; }
 	if option == "--entry" or option == "--no-jit" { return command == .RUN; }
-	return command == .BUILD and (option == "-o" or option == "-g" or option == "--kind" or option == "--subsystem" or option == "--lib" or option == "--export-macro");
+	return command == .BUILD and (option == "-o" or option == "-g" or option == "--kind" or option == "--subsystem" or option == "--lib" or option == "--export-macro" or option == "--hotpatch" or option == "--patch" or option == "--watch");
 }
 
 fn is_known_option(option : []const u8) : bool {
@@ -1180,20 +1497,16 @@ struct CommandLine {
 	exit_code : i32;
 }
 
-export fn evoxc_command_thread(parameter : cptr) : u32 {
-	const line = parameter as ?*CommandLine else return 1;
+fn run_command_thread(line : *CommandLine) : void {
 	line.exit_code = run_command(line.argc, line.argv);
-	return 0;
 }
 
 export fn evoxc_main(argc : i32, argv : cptr) : i32 {
 	var line = CommandLine { argc, argv, 1 };
-	// the size is what to reserve, not what to commit up front
-	def STACK_SIZE_IS_RESERVATION = 0x10000;
-	const thread = CreateThread(null, COMPILER_STACK_SIZE, evoxc_command_thread as cptr, (&line) as cptr, STACK_SIZE_IS_RESERVATION, null);
-	if thread == null { return run_command(argc, argv); }
-	_ = WaitForSingleObject(thread, 0xFFFFFFFF);
-	_ = CloseHandle(thread);
+	const thread = os.create_thread(COMPILER_STACK_SIZE, &line, run_command_thread) else {
+		return run_command(argc, argv);
+	};
+	os.join_thread(thread);
 	return line.exit_code;
 }
 
@@ -1224,12 +1537,13 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 	}
 
 	var options : Options = zero;
+	options.target_os = target.os == .Linux ? 1 : 0;
 	options.enable_jit = true;
 	options.dlls[0] = view_of("kernel32.dll");
 	options.dlls[1] = view_of("ucrtbase.dll");
 	options.dlls[2] = view_of("ntdll.dll");
 	options.dll_count = 3;
-	var imports = ImportContext { "", "", "", "" };
+	var imports = ImportContext { "", "", "", "", null };
 	options.imports = (&imports) as cptr;
 	var script_argument : i32 = 2;
 	match first {
@@ -1242,6 +1556,7 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 	}
 
 	var exe_option : []const u8 = ""; // one that only makes sense for an executable
+	var target_given = false;
 	while script_argument < argc {
 		const option = text_of(argument(argv, script_argument));
 		if option.length == 0 or option[0] != '-' { break; }
@@ -1267,6 +1582,15 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 			case "--entry": options.entry = value;
 			case "-o": options.output_path = value;
 			case "-g": options.debug = true;
+			case "--hotpatch":
+				exe_option = option;
+				options.hotpatch = true;
+			case "--patch":
+				exe_option = option;
+				options.patch_target = value;
+			case "--watch":
+				exe_option = option;
+				options.watch = true;
 			case "--export-macro": options.export_macro = value;
 			case "--import-dir": imports.directory = text;
 			case "--core-dir": imports.core_directory = text;
@@ -1276,7 +1600,15 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 					case "exe": options.kind = .EXE;
 					case "obj": options.kind = .OBJ;
 					case "c": options.kind = .C;
-					case: return fail("Error: Unknown kind '", text, "', expected exe, obj or c");
+					case "wasm": options.kind = .WASM;
+					case: return fail("Error: Unknown kind '", text, "', expected exe, obj, c or wasm");
+				}
+			case "--target":
+				target_given = true;
+				match text {
+					case "windows": options.target_os = 0;
+					case "linux": options.target_os = 1;
+					case: return fail("Error: Unknown target '", text, "', expected windows or linux");
 				}
 			case "--subsystem":
 				exe_option = option;
@@ -1296,8 +1628,19 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 		script_argument += 1;
 	}
 	if exe_option.length > 0 and options.kind != .EXE { return fail("Error: ", exe_option, " is only used when building an executable"); }
+	if options.hotpatch and options.patch_target != null { return fail("Error: ", "--hotpatch", " and --patch cannot be used together"); }
+	if options.watch and options.patch_target == null { return fail("Error: ", "--watch", " is only used with --patch"); }
 	if options.export_macro != null and options.kind != .C { return fail("Error: ", "--export-macro", " is only used with --kind c"); }
 	if options.debug and options.kind == .C { return fail("Error: ", "-g", " is not supported with --kind c"); }
+	if options.kind == .WASM {
+		if options.debug { return fail("Error: ", "-g", " is not supported with --kind wasm"); }
+		if target_given { return fail("Error: ", "--target", " is not used with --kind wasm"); }
+		options.target_os = 2;
+	}
+	if options.command == .BUILD and options.target_os == 1 and options.kind != .C {
+		err_line("Error: Only --kind c is supported for --target linux");
+		return 1;
+	}
 	if argc <= script_argument {
 		err_line("Error: Missing script path");
 		return 1;
@@ -1312,16 +1655,22 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 	imports.root_path = script_name;
 
 	var default_output : Line = zero;
-	if options.command == .BUILD and options.output_path == null {
+	if options.command == .BUILD and options.output_path == null and options.patch_target == null {
 		add(&default_output, script_stem(script_name));
 		match options.kind {
 			case .EXE: add(&default_output, ".exe");
 			case .OBJ: add(&default_output, ".obj");
 			case .C: add(&default_output, ".c");
+			case .WASM: add(&default_output, ".wasm");
 		}
 		options.output_path = terminate(&default_output);
 	}
 
+	if options.command == .BUILD and options.watch {
+		return run_watch_patch(script_path, script_name, &imports, &options);
+	}
+
+	const start = os.ticks();
 	const source = read_file(script_path) else { return fail("Error: Cannot read file '", script_name, "'"); };
 
 	ex_default_arena_create(&g_host.arena);
@@ -1343,6 +1692,7 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 		return 1;
 	};
 	defer ex_module_destroy(module);
+	evoxc_set_target_os(module, options.target_os);
 	set_root_import_name(module, &imports);
 
 	if ex_module_compile(module, source, view_of(script_name), evoxc_resolve_import as cptr, (&imports) as cptr) != .EX_RESULT_OK {
@@ -1351,10 +1701,20 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 	}
 
 	if options.command == .BUILD {
-		if options.kind == .EXE { return write_executable(module, &g_host, &options); }
-		return write_output(module, &g_host, &options);
+		if options.patch_target != null {
+			var dll_path : Line = zero;
+			const code = write_patch(module, &g_host, &options, &dll_path);
+			if code == 0 and dll_path.length > 0 { report_success("Patched", line_text(&dll_path), start); }
+			return code;
+		}
+		const code = options.kind == .EXE ? write_executable(module, &g_host, &options) : write_output(module, &g_host, &options);
+		if code == 0 { report_success("Built", text_of(options.output_path), start); }
+		return code;
 	}
-	if options.command == .CHECK and not options.dump and not options.verify_ir { return 0; }
+	if options.command == .CHECK and not options.dump and not options.verify_ir {
+		report_success("Checked", script_name, start);
+		return 0;
+	}
 
 	var compile_options = ex_bytecode_compile_options { true };
 	const bytecode = ex_bytecode_compile(module, &g_host, &compile_options) else {
@@ -1366,7 +1726,10 @@ fn run_command(argc : i32, argv : cptr) : i32 {
 		dump_bytecode(bytecode, string_from_view(source));
 		return 0;
 	}
-	if options.command == .CHECK { return 0; }
+	if options.command == .CHECK {
+		report_success("Checked", script_name, start);
+		return 0;
+	}
 	const function_name = options.entry != null ? text_of(options.entry) : "main";
 	return run_script(bytecode, &g_host, &options, function_name, argc, argv, first_argument);
 }

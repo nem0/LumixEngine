@@ -9,6 +9,7 @@ import "vec"
 import "base"
 import "ssa/ir" as ssa
 import "native/coff"
+import "native/hotpatch"
 
 def CV_SIGNATURE = 4;
 def CV_SUBSECTION_SYMBOLS = 0xF1;
@@ -461,8 +462,28 @@ fn cv_local(t : *CvTypes, b : *JitCodeBuf, local : *DebugLocal) : void {
 	cv_end_record(b, record);
 }
 
-fn cv_globals(obj : *ObjFile, t : *CvTypes) : void {
+fn cv_globals(obj : *ObjFile, t : *CvTypes, hp : ?*NativeHotpatch) : void {
 	const b = obj_data(obj, .DEBUG_SYMBOLS);
+	if const patch = hp {
+		if patch.is_patch {
+			// Existing globals already have CV_S_GDATA32 in the host (or earlier patch) PDB at their live .bss.
+			// Only emit symbols for globals newly added in this patch DLL's own .bss.
+			for i in 0..patch.global_maps.size {
+				const gm = patch.global_maps.at(i);
+				if not gm.is_new { continue; }
+				const global = t.mod.global_debug.at(gm.debug_index);
+				const type_index = cv_type(t, global.type_index);
+				const record = cv_begin_record(b, CV_S_GDATA32);
+				jb_u32(b, type_index);
+				const address = b.size;
+				cv_code_address(obj, obj_section_symbol(.BSS));
+				cv_patch_u32(b, address, gm.target_offset);
+				cv_string(b, string_from_view(global.name));
+				cv_end_record(b, record);
+			}
+			return;
+		}
+	}
 	for i in 0..t.mod.global_debug.size {
 		const global = t.mod.global_debug.at(i);
 		const type_index = cv_type(t, global.type_index);
@@ -476,7 +497,7 @@ fn cv_globals(obj : *ObjFile, t : *CvTypes) : void {
 	}
 }
 
-fn cv_symbols(obj : *ObjFile, t : *CvTypes, functions : *Vec(DebugFunction), locals : *Vec(DebugLocal)) : void {
+fn cv_symbols(obj : *ObjFile, t : *CvTypes, functions : *Vec(DebugFunction), locals : *Vec(DebugLocal), hp : ?*NativeHotpatch) : void {
 	const b = obj_data(obj, .DEBUG_SYMBOLS);
 	const subsection = cv_begin_subsection(b, CV_SUBSECTION_SYMBOLS);
 	cv_compiler_record(b);
@@ -497,7 +518,7 @@ fn cv_symbols(obj : *ObjFile, t : *CvTypes, functions : *Vec(DebugFunction), loc
 		for k in 0..f.local_count { cv_local(t, b, locals.at(f.first_local + k)); }
 		cv_end_record(b, cv_begin_record(b, CV_S_END));
 	}
-	cv_globals(obj, t);
+	cv_globals(obj, t, hp);
 	cv_end_subsection(b, subsection);
 }
 
@@ -555,7 +576,7 @@ fn cv_files(obj : *ObjFile, debug : *NativeDebug, mod : *ssa.Module) : void {
 	if strings.data != null { host_free(null, strings.data); }
 }
 
-fn codeview_write(obj : *ObjFile, debug : *NativeDebug, mod : *ssa.Module, arena : *ex_arena, functions : *Vec(DebugFunction), lines : *Vec(DebugLine), locals : *Vec(DebugLocal)) : void {
+fn codeview_write(obj : *ObjFile, debug : *NativeDebug, mod : *ssa.Module, arena : *ex_arena, functions : *Vec(DebugFunction), lines : *Vec(DebugLine), locals : *Vec(DebugLocal), hp : ?*NativeHotpatch) : void {
 	var types : CvTypes = undefined;
 	types.mod = mod;
 	types.arena = arena;
@@ -565,7 +586,7 @@ fn codeview_write(obj : *ObjFile, debug : *NativeDebug, mod : *ssa.Module, arena
 	cv_declare_structures(&types);
 	cv_define_structures(&types);
 	jb_u32(obj_data(obj, .DEBUG_SYMBOLS), CV_SIGNATURE);
-	cv_symbols(obj, &types, functions, locals);
+	cv_symbols(obj, &types, functions, locals, hp);
 	cv_lines(obj, functions, lines);
 	cv_files(obj, debug, mod);
 }

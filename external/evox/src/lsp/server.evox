@@ -6,6 +6,7 @@
 // '/' as the separator.
 
 import "std:mem" as mem
+import "std:target" as tgt
 import "base"
 import "capi_types"
 import "arena"
@@ -19,13 +20,8 @@ import "list"
 import "vec"
 import "ast"
 
-extern fn GetStdHandle(which : u32) : cptr;
-extern fn ReadFile(file : cptr, data : cptr, size : u32, read : *u32, overlapped : cptr) : i32;
-extern fn WriteFile(file : cptr, data : cptr, size : u32, written : *u32, overlapped : cptr) : i32;
-extern fn PeekNamedPipe(pipe : cptr, data : cptr, size : u32, read : cptr, available : *u32, left : cptr) : i32;
+def host_os = tgt.os == .Linux ? import("host_linux") : import("host_windows");
 
-def STD_INPUT = 0xfffffff6 as u32;  // -10
-def STD_OUTPUT = 0xfffffff5 as u32; // -11
 def CHUNK_SIZE = 65536;
 
 struct Document {
@@ -102,8 +98,7 @@ fn add_absolute_path(out : *Buffer, path : []const u8) : void {
 	var relative : Line = zero;
 	add(&relative, path);
 	var full : [4096]u8 = zero;
-	var length = GetFullPathNameA(terminate(&relative), 4096, ptr_of(full[0:4096]), null) as i32;
-	if length <= 0 or length >= 4096 { length = 0; }
+	const length = host_os.full_path(terminate(&relative), ptr_of(full[0:4096]), 4096) as i32;
 	for i in 0..length { buf_add_char(out, full[i] == '\\' ? '/' as u8 : full[i]); }
 }
 
@@ -447,7 +442,7 @@ fn session_begin(session : *Session, server : *LspServer, document : *Document) 
 	session.server = server;
 	session.host = zero;
 	session.module = null;
-	session.imports = ImportContext { "", "", "", "" };
+	session.imports = ImportContext { "", "", "", "", null };
 	session.import_directory = zero;
 	session.root_name = zero;
 	session.loaded = null;
@@ -979,11 +974,11 @@ fn content_length(header : []const u8) : i64 {
 	return -1 as i64;
 }
 
-fn flush_output(server : *LspServer, out : cptr) : bool {
+fn flush_output(server : *LspServer) : bool {
 	var done : i64 = 0;
 	while done < server.output.size {
-		var written : u32 = 0;
-		if WriteFile(out, (&server.output.buf[done]) as cptr, (server.output.size - done) as u32, &written, null) == 0 or written == 0 { return false; }
+		const written = host_os.lsp_write_stdout((&server.output.buf[done]) as cptr, (server.output.size - done) as u32);
+		if written == 0 { return false; }
 		done += written as i64;
 	}
 	server.output.size = 0;
@@ -991,8 +986,6 @@ fn flush_output(server : *LspServer, out : cptr) : bool {
 }
 
 fn run_lsp() : i32 {
-	const input = GetStdHandle(STD_INPUT);
-	const output = GetStdHandle(STD_OUTPUT);
 	var server : LspServer = zero;
 	defer lsp_destroy(&server);
 	var pending : Buffer = zero;
@@ -1008,20 +1001,19 @@ fn run_lsp() : i32 {
 			if pending.size >= total {
 				lsp_handle(&server, data[header:total as isize]);
 				buf_consume(&pending, total);
-				if not flush_output(&server, output) { return 1; }
+				if not flush_output(&server) { return 1; }
 				continue;
 			}
 		}
 
 		// compile once there is no more input, not for every keystroke that is already queued
-		var available : u32 = 0;
-		if pending.size == 0 and (PeekNamedPipe(input, null, 0, null, &available, null) == 0 or available == 0) {
+		if pending.size == 0 and not host_os.lsp_stdin_available() {
 			lsp_update(&server);
-			if not flush_output(&server, output) { return 1; }
+			if not flush_output(&server) { return 1; }
 		}
 		buf_reserve(&pending, pending.size + CHUNK_SIZE);
-		var read : u32 = 0;
-		if ReadFile(input, (&pending.buf[pending.size]) as cptr, CHUNK_SIZE, &read, null) == 0 or read == 0 { break; }
+		const read = host_os.lsp_read_stdin((&pending.buf[pending.size]) as cptr, CHUNK_SIZE);
+		if read == 0 { break; }
 		pending.size += read as i64;
 	}
 	return server.shutdown_requested ? 0 : 1;

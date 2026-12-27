@@ -1,5 +1,7 @@
 // Core VM dispatch loop, runtime/task lifecycle and accessors.
 
+import "std:atomic" as atomic
+import "std:io" as io
 import "std:mem" as mem
 import "std:math" as math
 import "std:os" as os
@@ -166,8 +168,6 @@ extern fn log(x : f64) : f64;
 extern fn hypot(x : f64, y : f64) : f64;
 extern fn fmod(x : f64, y : f64) : f64;
 extern fn strlen(s : cstr) : u64;
-extern fn _write(fd : i32, data : cptr, count : u32) : i32;
-extern fn _gcvt(value : f64, digits : i32, buffer : cptr) : cptr;
 
 fn native_alloc(rt_ptr : cptr, frame : ex_call_frame) : void {
 	var rt : *ex_runtime = from_cptr(rt_ptr, ex_runtime);
@@ -298,15 +298,46 @@ fn native_leading_zeros(rt_ptr : cptr, frame : ex_call_frame) : void {
 // std:io
 fn native_write_bytes(rt_ptr : cptr, frame : ex_call_frame) : void {
 	const data = from_cptr(frame.args, ex_slice);
-	if data.data != null and data.length > 0 { _ = _write(1, data.data, data.length as u32); }
+	if data.data != null and data.length > 0 { io.write_bytes(mem.bytes_from_ptr(data.data, data.length) as []const u8); }
 }
 
 fn native_format_f64(rt_ptr : cptr, frame : ex_call_frame) : void {
 	const value = rd_f64(frame.args as u64);
 	const buffer = from_cptr(((frame.args as u64) + 8) as cptr, ex_slice);
 	const digits = rd_u32((frame.args as u64) + 24) as i32;
-	// _gcvt has no length parameter; require a buffer large enough for any formatted double
-	if buffer.data != null and buffer.length >= 32 { _ = _gcvt(value, digits, buffer.data); }
+	if buffer.data != null and buffer.length >= 32 { io.format_f64(value, mem.bytes_from_ptr(buffer.data, buffer.length) as []u8, digits); }
+}
+
+// std:atomic. The arguments are packed: the pointer, then the values.
+fn atomic_i32_at(frame : ex_call_frame) : *i32 {
+	const p = rd_u64(frame.args as u64) as cptr as ?*i32 else panic("atomic operation on null");
+	return p;
+}
+
+fn atomic_i64_at(frame : ex_call_frame) : *i64 {
+	const p = rd_u64(frame.args as u64) as cptr as ?*i64 else panic("atomic operation on null");
+	return p;
+}
+
+fn rt_invoke_atomic(name : ex_string_view, frame : ex_call_frame) : bool {
+	const a = (frame.args as u64) + 8; // first value
+	const result = frame.result as u64;
+	match string_from_view(name) {
+		case "atomic_load_i32": wr_u32(result, atomic.load(atomic_i32_at(frame)) as u32);
+		case "atomic_load_i64": wr_u64(result, atomic.load(atomic_i64_at(frame)) as u64);
+		case "atomic_store_i32": atomic.store(atomic_i32_at(frame), rd_u32(a) as i32);
+		case "atomic_store_i64": atomic.store(atomic_i64_at(frame), rd_i64(a));
+		case "atomic_exchange_i32": wr_u32(result, atomic.exchange(atomic_i32_at(frame), rd_u32(a) as i32) as u32);
+		case "atomic_exchange_i64": wr_u64(result, atomic.exchange(atomic_i64_at(frame), rd_i64(a)) as u64);
+		case "atomic_cas_i32": wr_u32(result, atomic.atomic_cas_i32(atomic_i32_at(frame), rd_u32(a) as i32, rd_u32(a + 4) as i32) as u32);
+		case "atomic_cas_i64": wr_u64(result, atomic.atomic_cas_i64(atomic_i64_at(frame), rd_i64(a), rd_i64(a + 8)) as u64);
+		case "atomic_add_i32": wr_u32(result, atomic.add(atomic_i32_at(frame), rd_u32(a) as i32) as u32);
+		case "atomic_add_i64": wr_u64(result, atomic.add(atomic_i64_at(frame), rd_i64(a)) as u64);
+		case "atomic_fence": atomic.fence();
+		case "atomic_pause": atomic.pause();
+		case: return false;
+	}
+	return true;
 }
 
 fn rt_invoke_builtin_native(rt : *ex_runtime, f : *ex_function_bc, frame : ex_call_frame) : bool {
@@ -355,7 +386,7 @@ fn rt_invoke_builtin_native(rt : *ex_runtime, f : *ex_function_bc, frame : ex_ca
 	else if sv_eq_lit(f.name, "cstr_bytes") { native_cstr_bytes(rt as cptr, frame); return true; }
 	else if sv_eq_lit(f.name, "write_bytes") { native_write_bytes(rt as cptr, frame); return true; }
 	else if sv_eq_lit(f.name, "format_f64") { native_format_f64(rt as cptr, frame); return true; }
-	return false;
+	return rt_invoke_atomic(f.name, frame);
 }
 
 fn rt_bind_builtin_callbacks(rt : *ex_runtime) : void {
@@ -477,6 +508,7 @@ export fn ex_task_destroy(maybe_task : ?*ex_task) : void {
 	var h : cptr = task.host;
 	host_free(h, task.call_stack);
 	host_free(h, task.stack);
+	host_free(h, task.panic_message);
 	host_free(h, task as cptr);
 }
 
@@ -2002,11 +2034,7 @@ fn vm_execute(task : *ex_task, entry_fn : *ex_function_bc, resume_frame : cptr, 
 			case .BREAK:
 				return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, .EX_DEBUG_PAUSE_BREAKPOINT, zero, .EX_CALL_RESULT_SUSPENDED);
 			case .PANIC:
-				var p_msg : ex_string_view = zero;
-				var p_str_off : u32 = rd_u32(ip);
-				var p_sl : *ex_slice = from_cptr((frame + (p_str_off as u64)) as cptr, ex_slice);
-				p_msg.begin = p_sl.data as cstr;
-				p_msg.length = p_sl.length;
+				const p_msg = rt_panic_message(task, insn, (frame + (rd_u32(ip) as u64)) as cptr);
 				return rt_suspend(task, cur_fn, ip - 4, frame, stack_top, .EX_DEBUG_PAUSE_ERROR, p_msg, .EX_CALL_RESULT_PANIC);
 			case:
 				return .EX_CALL_RESULT_RUNTIME_ERROR;

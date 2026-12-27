@@ -26,6 +26,19 @@ fn main() : cptr {
 }
 
 fn types_tests() : void {
+	// Counter is resolved while Signal, which it contains by value, is still being resolved
+	returns("StructLayoutThroughPointerCycle", "
+struct Signal { state : i32; waiting : ?*Pair; }
+struct Counter { signal : Signal; }
+struct Outer { counters : [2]Counter; tail : i32; }
+struct Job { dec : ?*Counter; outer : ?*Outer; }
+struct Pair { job : Job; }
+
+fn main() : i32 {
+	return sizeof(Signal) as i32 * 10000 + sizeof(Counter) as i32 * 100 + sizeof(Outer) as i32;
+}
+	", "main", 161640);
+
 	compiles("ExtendedScalarTypesTypecheck", "
 fn main() : i32 {
 	const a : i8 = 10;

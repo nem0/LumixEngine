@@ -69,6 +69,17 @@ fn find_imported_unit_by_alias(c : *Checker, unit : *Unit, alias : []const u8) :
 		const imported = unit.imports.at(i);
 		if imported.alias == alias { return imported.unit; }
 	}
+	// Resolve `def alias = import(...)` on demand if referenced before its declaration is checked.
+	if const sym = find_symbol(unit, alias) {
+		if sym.kind == .COMPTIME and sym.check_state == .UNCHECKED {
+			if check_symbol(c, unit, sym) {
+				for i in 0..unit.imports.size {
+					const imported = unit.imports.at(i);
+					if imported.alias == alias { return imported.unit; }
+				}
+			}
+		}
+	}
 	return null;
 }
 
@@ -76,6 +87,7 @@ fn find_type_namespace_unit(optional : ?*ResolvedType) : ?*Unit {
 	const t = optional else return null;
 	match t.kind {
 		case .STRUCT: return cast(t, StructResolvedType).decl.cached_owner;
+		case .INTERFACE: return cast(t, InterfaceResolvedType).decl.cached_owner;
 		case .ENUM: return cast(t, EnumResolvedType).decl.cached_owner;
 		case: return null;
 	}
@@ -280,13 +292,24 @@ fn check_symbol(c : *Checker, unit : *Unit, sym : *Symbol) : bool {
 }
 
 // The standard library is in std/, built into the compiler.
-fn builtin_source(path : []const u8) : []const u8 {
+fn builtin_source(target : TargetOS, path : []const u8) : []const u8 {
+	if path == "std:target" {
+		match target {
+			case .WINDOWS: return "enum OS { Windows, Linux, Wasm }\ndef os = OS.Windows;\n";
+			case .LINUX: return "enum OS { Windows, Linux, Wasm }\ndef os = OS.Linux;\n";
+			case .WASM: return "enum OS { Windows, Linux, Wasm }\ndef os = OS.Wasm;\n";
+		}
+	}
+	if path == "std:atomic" { return embed("../../std/atomic.evox"); }
 	if path == "std:math" { return embed("../../std/math.evox"); }
 	if path == "std:mem" { return embed("../../std/mem.evox"); }
 	if path == "std:random" { return embed("../../std/random.evox"); }
 	if path == "std:io" { return embed("../../std/io.evox"); }
 	if path == "std:os" { return embed("../../std/os.evox"); }
 	if path == "std:os/windows" { return embed("../../std/os/windows.evox"); }
+	if path == "std:os/linux" { return embed("../../std/os/linux.evox"); }
+	if path == "std:os/wasm" { return embed("../../std/os/wasm.evox"); }
+	if path == "std:hotpatch" { return embed("../../std/hotpatch.evox"); }
 	return "";
 }
 
@@ -348,7 +371,7 @@ fn resolve_imports_for_unit(c : *Checker, unit : *Unit, resolver : ?*ImportResol
 			}
 		}
 		if imported == null {
-			var source = builtin_source(entry.path);
+			var source = builtin_source(c.module.target_os, entry.path);
 			if source.length == 0 {
 				const handler = resolver else return import_error(c, "No import resolver for: ", entry.path);
 				var resolved : ex_string_view = view_of("");
@@ -397,7 +420,7 @@ export fn ex_self_parse_import_task(ud : cptr, index : u32, worker_idx : u32) : 
 	res.missing = false;
 	res.no_resolver = false;
 
-	var source = builtin_source(item.path);
+	var source = builtin_source(ctx.module.target_os, item.path);
 	if source.length == 0 {
 		const handler = ctx.resolver else { res.no_resolver = true; return; };
 		var resolved : ex_string_view = view_of("");
@@ -446,6 +469,39 @@ fn resolve_embeds(c : *Checker, resolver : ?*ImportResolver) : bool {
 		unit.embeds.truncate(0);
 	}
 	return true;
+}
+
+fn load_dynamic_import(c : *Checker, importer : *Unit, raw_path : []const u8, token : Token) : ?*Unit {
+	const path = copy_string(c.module.arena, raw_path);
+	for k in 0..c.module.units.size {
+		const candidate = c.module.units.get(k);
+		if unit_is(candidate, path) { return candidate; }
+	}
+	var source = builtin_source(c.module.target_os, path);
+	if source.length == 0 {
+		const handler = c.import_resolver else {
+			error_name(c, token, "No import resolver for: ", path);
+			return null;
+		};
+		var resolved : ex_string_view = view_of("");
+		if not handler.resolve(handler.user_data, view_of(path), view_of(""), &resolved) {
+			error_format(c, token, `Import not found: {path} (while importing from {importer.path})`);
+			return null;
+		}
+		source = string_from_view(resolved);
+	}
+	const prev_count = c.module.units.size;
+	if not module_parse(c.module, c.out.host, source, path) { return null; }
+	const loaded = c.module.units.get(prev_count);
+	if not resolve_imports_parallel(c, c.import_resolver) { return null; }
+	// Attach operators for all newly loaded units in this wave.
+	for ui in prev_count..c.module.units.size {
+		const u = c.module.units.get(ui);
+		for i in 0..u.symbols.size {
+			if not attach_operator(c, u, u.symbols.at(i)) { return null; }
+		}
+	}
+	return loaded;
 }
 
 fn resolve_imports_parallel(c : *Checker, resolver : ?*ImportResolver) : bool {
@@ -766,9 +822,10 @@ fn typecheck_units(c : *Checker) : bool {
 	const host = c.out.host;
 	const use_parallel = host.parallel_for != null and host.max_workers > 1 and c.module.units.size > 4;
 	if not use_parallel {
-		// Phase 2: check all symbols including operator bodies.
+		// Phase 2: check all symbols including operator bodies (while loop picks up dynamic imports).
 		var ok = true;
-		for u in 0..c.module.units.size {
+		var u : i32 = 0;
+		while u < c.module.units.size {
 			const unit = c.module.units.get(u);
 			var i : i32 = 0;
 			while i < unit.symbols.size {
@@ -778,13 +835,15 @@ fn typecheck_units(c : *Checker) : bool {
 				}
 				i += 1;
 			}
+			u += 1;
 		}
 		if not ok { return false; }
 	} else {
 		// Phase 2a: check all top-level signatures, types, comptime values, and globals serially.
 		c.defer_function_bodies = true;
 		var phase2a_ok = true;
-		for u in 0..c.module.units.size {
+		var u : i32 = 0;
+		while u < c.module.units.size {
 			const unit = c.module.units.get(u);
 			var i : i32 = 0;
 			while i < unit.symbols.size {
@@ -797,6 +856,7 @@ fn typecheck_units(c : *Checker) : bool {
 				}
 				i += 1;
 			}
+			u += 1;
 		}
 		c.defer_function_bodies = false;
 		if not phase2a_ok { return false; }
@@ -910,6 +970,7 @@ fn module_compile(module : *Module, host : *ex_host, source : []const u8, source
 	var checker : Checker = undefined;
 	init_checker(&checker, module, host);
 	if not module_parse(module, host, source, source_name) { return false; }
+	checker.import_resolver = resolver;
 	var i : i32 = 0;
 	while i < module.units.size {
 		if not resolve_imports_for_unit(&checker, module.units.get(i), resolver) { return false; }
