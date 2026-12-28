@@ -23,11 +23,6 @@ src/engine/plugins.inl
 .shader_cache_dx11
 scripts/itch_io/
 !data/editor/scripts/plugins/
-external/evox/build/
 *.dmp
 vc140.pdb
 external/nsight_perf/
-external/evox/samples/*/build/
-!external/evox/bin/
-external/evox/bin/evoxc
-external/evox/bin/*.pdb

@@ -1,6 +1,6 @@
 # Particle Scripts
 
-Particle systems are scripted in [Evox](../evox.md) (see the [language reference](../../external/evox/reference.md)). The asset compiler compiles each script to bytecode, and the engine runs it on the CPU. On supported targets (x64) the bytecode is JIT-compiled to native code, and elsewhere it is interpreted.
+Particle systems are scripted in [Evox](../evox.md) (see the [language reference](https://github.com/nem0/evox/blob/master/reference.md)). The asset compiler compiles each script to bytecode, and the engine runs it on the CPU. On supported targets (x64) the bytecode is JIT-compiled to native code, and elsewhere it is interpreted.
 
 The API is in `engine/scripts/core/particles.evox`. The demo has more examples in `demo/maps/particles/*.ptx`.
 

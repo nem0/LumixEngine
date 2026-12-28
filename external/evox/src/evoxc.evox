@@ -1,9 +1,0 @@
-// Root of the natively built compiler: the library plus the command line tool.
-//   evoxc build src/evoxc.evox
-
-import "lib"
-import "driver"
-
-export fn main(argc : i32, argv : cptr) : i32 {
-	return evoxc_main(argc, argv);
-}

@@ -2,7 +2,7 @@
 
 Evox is Lumix Engine's statically typed scripting language. This page documents the **Lumix integration**: where scripts live, how the engine starts them, how engine APIs are exposed, and how Evox data components and Studio tooling work.
 
-For the language itself—types, declarations, control flow, pointers, slices, templates, reflection, and native ABI—see the [Evox language reference](../external/evox/reference.md). Evox is still experimental and its API can change.
+For the language itself—types, declarations, control flow, pointers, slices, templates, reflection, and native ABI—see the [Evox language reference](https://github.com/nem0/evox/blob/master/reference.md). Evox is still experimental and its API can change.
 
 ## Getting started
 
@@ -94,7 +94,7 @@ fn removeNamed(world : World) : void {
 }
 ```
 
-See [Imports](../external/evox/reference.md#imports), [argument-dependent lookup](../external/evox/reference.md#argument-dependent-lookup), and [UFCS](../external/evox/reference.md#ufcs) for the precise lookup rules.
+See [Imports](https://github.com/nem0/evox/blob/master/reference.md#imports), [argument-dependent lookup](https://github.com/nem0/evox/blob/master/reference.md#argument-dependent-lookup), and [UFCS](https://github.com/nem0/evox/blob/master/reference.md#ufcs) for the precise lookup rules.
 
 ## Using the engine API
 

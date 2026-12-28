@@ -1,9 +1,0 @@
-// Raw memory. The extern functions here are builtins of the compiler.
-
-extern fn alloc(size : isize, align : isize) : []byte;
-extern fn free(memory : []byte) : void;
-extern fn bytes_from_ptr(ptr : cptr, len : i64) : []byte;
-extern fn memcpy(dst : []byte, src : []const byte) : void;
-extern fn memmove(dst : []byte, src : []const byte) : void;
-extern fn memset(dst : []byte, value : u8) : void;
-extern fn cstr_bytes(s : cstr) : []const u8;

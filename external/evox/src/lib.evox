@@ -1,9 +1,0 @@
-// The self-hosted compiler and runtime as a library exporting the C API (evox.h).
-
-import "bytecode"
-import "jit_loader"
-import "jit_x64"
-import "runtime"
-import "debugger"
-// formatter is imported by capi
-import "capi"

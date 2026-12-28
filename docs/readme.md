@@ -14,7 +14,7 @@
 
 # Evox
 * [Evox overview](evox.md)
-* [Language reference](../external/evox/reference.md)
+* [Language reference](https://github.com/nem0/evox/blob/master/reference.md)
 
 # Ingame UI
 * [Text-based markup](ui/markup.md)
